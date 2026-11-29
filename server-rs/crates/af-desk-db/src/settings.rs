@@ -6,12 +6,16 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini"];
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "opencode", "cursor", "gemini"];
 
 pub fn normalize_provider_id(id: &str) -> &str {
-    match id.trim() {
-        "claude-code" => "claude",
-        other => other,
+    let trimmed = id.trim();
+    if trimmed.eq_ignore_ascii_case("claude-code") {
+        "claude"
+    } else if trimmed.eq_ignore_ascii_case("antigravity") {
+        "agy"
+    } else {
+        trimmed
     }
 }
 
@@ -446,6 +450,22 @@ mod tests {
             resolve_enabled_provider(Some("claude-code"), &[], &order).expect("alias enabled"),
             "claude"
         );
+        assert_eq!(normalize_provider_id("antigravity"), "agy");
+        assert!(is_known_provider_id("agy"));
+        assert_eq!(
+            resolve_enabled_provider(Some("antigravity"), &[], &order).expect("agy alias enabled"),
+            "agy"
+        );
+        let agy_alias_disabled =
+            resolve_enabled_provider(Some("antigravity"), &["agy".to_string()], &order)
+                .expect_err("agy alias disabled");
+        assert!(matches!(
+            agy_alias_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
         assert_eq!(
             resolve_enabled_provider(None, &disabled, &order).expect("fallback skips disabled"),
             "codex"

@@ -15,6 +15,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
+            let discovery = ctx.model_discovery.cloned();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
                 let settings = read_settings_json(&data_dir);
@@ -22,6 +23,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let sessions = db.snapshot_sessions()?;
                 let archived_counts = db.archived_session_counts()?;
                 let inbox = db.list_inbox(Some("open"), None, 500)?;
+                let accounts = db.list_provider_accounts().unwrap_or_default();
                 let automations_enabled = settings
                     .get("factory")
                     .and_then(|f| f.get("automations"))
@@ -38,6 +40,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     Vec::new()
                 };
                 let (orchestrator, pms) = db.role_session_refs()?;
+                let providers = match discovery {
+                    Some(cache) => cache.snapshot_providers(&data_dir, &accounts),
+                    None => Vec::new(),
+                };
                 let runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
                 let runner_status = match home_runner {
@@ -45,7 +51,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "state": r.state,
                         "runnerId": r.runner_id,
                         "version": r.version,
-                        "providers": [],
+                        "providers": providers,
                         "lastError": r.last_error,
                         "responsive": r.state == "connected",
                     }),
@@ -53,7 +59,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "state": "disconnected",
                         "runnerId": null,
                         "version": null,
-                        "providers": [],
+                        "providers": providers,
                         "lastError": null,
                         "responsive": null,
                     }),

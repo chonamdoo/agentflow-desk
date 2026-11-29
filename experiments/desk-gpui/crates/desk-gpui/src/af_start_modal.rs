@@ -14,10 +14,10 @@ use gpui::{
 };
 
 use crate::af_workflow_codec::{
-    AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
+    AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo, af_provider_display_name,
     available_af_efforts_for_model, builtin_flow_label_ko, clamp_af_effort_for_model,
-    format_start_refusal_ko, lookup_workflow_default, parse_v2_composition_yaml,
-    resolve_af_models_for_provider,
+    format_start_refusal_ko, lookup_workflow_default, normalize_af_provider_id,
+    parse_v2_composition_yaml, resolve_af_models_for_provider,
 };
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
@@ -28,43 +28,34 @@ use crate::theme::{
 
 actions!(desk_af_start_modal, [AfStartModalPaste]);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AfStartProviderChoice {
     #[default]
     FollowDefault,
-    Claude,
-    Codex,
+    Provider(String),
 }
 
 impl AfStartProviderChoice {
-    pub const ALL: [Self; 3] = [Self::FollowDefault, Self::Claude, Self::Codex];
-
-    pub fn label_ko(self, default_provider: &str) -> String {
+    pub fn label_ko(&self, default_provider: &str, providers: &[PickerProvider]) -> String {
         match self {
             Self::FollowDefault => {
-                let resolved = normalize_coding_provider(default_provider);
-                let display = if resolved == "codex" { "Codex" } else { "Claude" };
+                let resolved = normalize_af_provider_id(default_provider)
+                    .unwrap_or_else(|| "claude".to_string());
+                let display = af_provider_display_name(&resolved, providers);
                 format!("기본값 따름 ({display})")
             }
-            Self::Claude => "Claude".to_string(),
-            Self::Codex => "Codex".to_string(),
+            Self::Provider(id) => af_provider_display_name(id, providers),
         }
     }
 
-    pub fn resolve_wire_provider(self, default_provider: &str) -> String {
+    pub fn resolve_wire_provider(&self, default_provider: &str) -> String {
         match self {
-            Self::FollowDefault => normalize_coding_provider(default_provider).to_string(),
-            Self::Claude => "claude".to_string(),
-            Self::Codex => "codex".to_string(),
+            Self::FollowDefault => normalize_af_provider_id(default_provider)
+                .unwrap_or_else(|| "claude".to_string()),
+            Self::Provider(id) => {
+                normalize_af_provider_id(id).unwrap_or_else(|| "claude".to_string())
+            }
         }
-    }
-}
-
-fn normalize_coding_provider(raw: &str) -> &'static str {
-    if raw.trim().eq_ignore_ascii_case("codex") {
-        "codex"
-    } else {
-        "claude"
     }
 }
 
@@ -80,6 +71,7 @@ pub struct AfStartModalCallbacks {
     pub on_submit: Arc<dyn Fn(AfStartRunRequest) + Send + Sync>,
     pub on_open_workflow_editor: Arc<dyn Fn(String, Option<String>) + Send + Sync>,
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_refresh_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_tasks_pr: Arc<dyn Fn() + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -125,7 +117,8 @@ impl AfStartModalState {
     ) {
         self.project_id = project_id;
         self.project_name = project_name;
-        self.default_provider = normalize_coding_provider(&default_provider).to_string();
+        self.default_provider = normalize_af_provider_id(&default_provider)
+            .unwrap_or_else(|| "claude".to_string());
         self.selected_selector = "core-stage1".to_string();
         self.active_field = AfStartInputField::Title;
         self.title_composer.clear();
@@ -171,11 +164,12 @@ impl AfStartModalState {
     pub fn apply_workflow_default_for_selected(&mut self) {
         let saved = lookup_workflow_default(&self.workflow_defaults, &self.selected_selector).cloned();
         if let Some(def) = saved.filter(|d| !d.is_empty()) {
-            self.provider_choice = match def.provider.as_deref() {
-                Some("claude") => AfStartProviderChoice::Claude,
-                Some("codex") => AfStartProviderChoice::Codex,
-                _ => AfStartProviderChoice::FollowDefault,
-            };
+            self.provider_choice = def
+                .provider
+                .as_deref()
+                .and_then(normalize_af_provider_id)
+                .map(AfStartProviderChoice::Provider)
+                .unwrap_or(AfStartProviderChoice::FollowDefault);
             self.selected_model = def.model;
             let wire = self
                 .provider_choice
@@ -193,6 +187,39 @@ impl AfStartModalState {
             self.selected_effort = None;
             self.model_source = AfStartModelSource::None;
         }
+    }
+
+    pub fn available_provider_choices(&self) -> Vec<AfStartProviderChoice> {
+        let mut choices = vec![AfStartProviderChoice::FollowDefault];
+        if self.picker_providers.is_empty() {
+            for pid in ["claude", "codex", "agy"] {
+                choices.push(AfStartProviderChoice::Provider(pid.to_string()));
+            }
+        } else {
+            for prov in &self.picker_providers {
+                if let Some(norm) = normalize_af_provider_id(&prov.id) {
+                    let choice = AfStartProviderChoice::Provider(norm);
+                    if !choices.contains(&choice) {
+                        choices.push(choice);
+                    }
+                }
+            }
+        }
+        if let AfStartProviderChoice::Provider(ref active) = self.provider_choice
+            && let Some(norm) = normalize_af_provider_id(active)
+        {
+            let choice = AfStartProviderChoice::Provider(norm);
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        choices
+    }
+
+    pub fn selected_workflow_step_override_count(&self) -> usize {
+        lookup_workflow_default(&self.workflow_defaults, &self.selected_selector)
+            .map(|d| d.steps.len())
+            .unwrap_or(0)
     }
 
     pub fn available_models(&self) -> Vec<PickerModelOption> {
@@ -1168,7 +1195,7 @@ impl Render for AfStartTaskModal {
                 let active = self.state.selected_selector == *id;
                 let sel_val = (*id).to_string();
                 let model_badge = lookup_workflow_default(&self.state.workflow_defaults, id)
-                    .and_then(AfWorkflowModelDefault::badge_label_ko);
+                    .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
                 let label = match model_badge {
                     Some(badge) => format!("{} · {badge}", builtin_flow_label_ko(id)),
                     None => builtin_flow_label_ko(id),
@@ -1208,7 +1235,7 @@ impl Render for AfStartTaskModal {
                     item.label.clone()
                 };
                 let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &selector)
-                    .and_then(AfWorkflowModelDefault::badge_label_ko);
+                    .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
                 let label = match model_badge {
                     Some(badge) => format!("{base_label} · {badge}"),
                     None => base_label,
@@ -1264,8 +1291,14 @@ impl Render for AfStartTaskModal {
         body_col = body_col.child(flow_picker);
 
         let mut provider_row = div().w_full().flex().flex_wrap().gap(px(6.0));
-        for (pidx, choice) in AfStartProviderChoice::ALL.iter().copied().enumerate() {
+        for (pidx, choice) in self
+            .state
+            .available_provider_choices()
+            .into_iter()
+            .enumerate()
+        {
             let active = self.state.provider_choice == choice;
+            let label = choice.label_ko(&self.state.default_provider, &self.state.picker_providers);
             provider_row = provider_row.child(
                 div()
                     .id(("af-start-provider", pidx))
@@ -1283,15 +1316,46 @@ impl Render for AfStartTaskModal {
                     .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.select_provider(choice);
+                        this.state.select_provider(choice.clone());
                         cx.notify();
                     }))
-                    .child(choice.label_ko(&self.state.default_provider)),
+                    .child(label),
             );
         }
 
-        let mut provider_header = div()
+        let step_override_count = self.state.selected_workflow_step_override_count();
+        let mut badges_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if step_override_count > 0 {
+            badges_row = badges_row.child(status_pill(
+                palette,
+                "•",
+                format!("{step_override_count}개 단계 개별 모델"),
+                StatusTone::Running,
+            ));
+        }
+        match self.state.model_source {
+            AfStartModelSource::WorkflowDefault => {
+                badges_row = badges_row.child(status_pill(
+                    palette,
+                    "•",
+                    "흐름 기본값 적용됨",
+                    StatusTone::Done,
+                ));
+            }
+            AfStartModelSource::ManualOverride => {
+                badges_row = badges_row.child(status_pill(
+                    palette,
+                    "•",
+                    "이 실행에서 직접 변경됨",
+                    StatusTone::Needs,
+                ));
+            }
+            AfStartModelSource::None => {}
+        }
+
+        let provider_header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -1301,26 +1365,8 @@ impl Render for AfStartTaskModal {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .child("실행 프로바이더 (선택)"),
-            );
-        match self.state.model_source {
-            AfStartModelSource::WorkflowDefault => {
-                provider_header = provider_header.child(status_pill(
-                    palette,
-                    "•",
-                    "흐름 기본값 적용됨",
-                    StatusTone::Done,
-                ));
-            }
-            AfStartModelSource::ManualOverride => {
-                provider_header = provider_header.child(status_pill(
-                    palette,
-                    "•",
-                    "이 실행에서 직접 변경됨",
-                    StatusTone::Needs,
-                ));
-            }
-            AfStartModelSource::None => {}
-        }
+            )
+            .child(badges_row);
 
         body_col = body_col.child(
             div()
@@ -1334,6 +1380,27 @@ impl Render for AfStartTaskModal {
         );
 
         let available_models = self.state.available_models();
+        let models_empty = available_models.is_empty();
+        let active_provider_id = self
+            .state
+            .provider_choice
+            .resolve_wire_provider(&self.state.default_provider);
+        let active_provider_info = self
+            .state
+            .picker_providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&active_provider_id));
+        let discovery_status_ko = active_provider_info.and_then(|p| {
+            match p.discovery_status.as_deref() {
+                Some("failed") => Some(
+                    p.discovery_error
+                        .clone()
+                        .unwrap_or_else(|| "모델 목록 조회에 실패했습니다.".to_string()),
+                ),
+                Some("pending") => Some("CLI에서 모델 목록을 조회하는 중입니다...".to_string()),
+                _ => None,
+            }
+        });
         let has_custom_selected_model = self.state.selected_model.as_deref().is_some_and(|mid| {
             !available_models
                 .iter()
@@ -1411,6 +1478,8 @@ impl Render for AfStartTaskModal {
                     .child(model_opt.label),
             );
         }
+        let on_refresh_models = self.callbacks.on_refresh_models.clone();
+        let refresh_provider_id = active_provider_id.clone();
         body_col = body_col.child(
             div()
                 .w_full()
@@ -1420,12 +1489,49 @@ impl Render for AfStartTaskModal {
                 .gap(px(5.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg2))
-                        .child("모델 (선택)"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("모델 (선택)"),
+                        )
+                        .child(
+                            div()
+                                .id("af-start-refresh-models")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    on_refresh_models(refresh_provider_id.clone());
+                                })
+                                .child("모델 새로고침"),
+                        ),
                 )
-                .child(model_row),
+                .child(model_row)
+                .when(models_empty, |d| {
+                    let msg = discovery_status_ko.unwrap_or_else(|| {
+                        "CLI 모델 목록을 아직 불러오지 못했습니다. '모델 새로고침'을 눌러 주세요."
+                            .to_string()
+                    });
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(msg),
+                    )
+                }),
         );
 
         let available_efforts = self.state.available_efforts();
@@ -1653,7 +1759,7 @@ mod tests {
             Some(".agent-flow/compositions/two-phase.yaml")
         );
 
-        state.provider_choice = AfStartProviderChoice::Claude;
+        state.provider_choice = AfStartProviderChoice::Provider("claude".to_string());
         let req2 = state.build_request().expect("override provider");
         assert_eq!(req2.provider, "claude");
     }
@@ -1771,7 +1877,7 @@ mod tests {
         assert_eq!(req_cleared.effort, None);
         assert_eq!(req_cleared.managed, None);
 
-        state.select_provider(AfStartProviderChoice::Codex);
+        state.select_provider(AfStartProviderChoice::Provider("codex".to_string()));
         assert_eq!(state.selected_model, None);
         assert_eq!(state.selected_effort, None);
 
@@ -1791,6 +1897,7 @@ mod tests {
                 provider: Some("claude".to_string()),
                 model: Some("opus".to_string()),
                 effort: Some("high".to_string()),
+                steps: HashMap::new(),
             },
         );
         defaults.insert(
@@ -1799,6 +1906,7 @@ mod tests {
                 provider: Some("codex".to_string()),
                 model: None,
                 effort: None,
+                steps: HashMap::new(),
             },
         );
 
@@ -1807,7 +1915,10 @@ mod tests {
         state.sync_workflow_defaults(defaults);
         state.title_composer.replace_text_in_range(None, "기본 모델 자동 적용");
 
-        assert_eq!(state.provider_choice, AfStartProviderChoice::Claude);
+        assert_eq!(
+            state.provider_choice,
+            AfStartProviderChoice::Provider("claude".to_string())
+        );
         assert_eq!(state.selected_model.as_deref(), Some("opus"));
         assert_eq!(state.selected_effort.as_deref(), Some("high"));
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
@@ -1823,7 +1934,10 @@ mod tests {
         assert_eq!(state.selected_effort.as_deref(), Some("high"));
 
         state.select_composition(".agent-flow/compositions/fast-flow.yaml".to_string());
-        assert_eq!(state.provider_choice, AfStartProviderChoice::Codex);
+        assert_eq!(
+            state.provider_choice,
+            AfStartProviderChoice::Provider("codex".to_string())
+        );
         assert_eq!(state.selected_model, None);
         assert_eq!(state.selected_effort, None);
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
@@ -1875,8 +1989,28 @@ mod tests {
                     "defaultEffort": "medium"
                 })],
             },
+            desk_protocol::ProviderInfo {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "gemini-4-neon-high",
+                    "label": "Gemini 4 Neon (High)",
+                    "efforts": ["low", "medium", "high", "ultra"],
+                    "defaultEffort": "high"
+                })],
+            },
         ]);
 
+        let mut steps = HashMap::new();
+        steps.insert(
+            "work".to_string(),
+            crate::af_workflow_codec::AfStepModelOverride {
+                provider: Some("agy".to_string()),
+                model: Some("gemini-4-neon-high".to_string()),
+                effort: Some("ultra".to_string()),
+            },
+        );
         let mut defaults = HashMap::new();
         defaults.insert(
             "core-stage1".to_string(),
@@ -1884,6 +2018,7 @@ mod tests {
                 provider: Some("claude".to_string()),
                 model: Some("opus".to_string()),
                 effort: Some("high".to_string()),
+                steps,
             },
         );
         defaults.insert(
@@ -1892,6 +2027,7 @@ mod tests {
                 provider: Some("codex".to_string()),
                 model: Some("gpt-6.1-sol".to_string()),
                 effort: Some("medium".to_string()),
+                steps: HashMap::new(),
             },
         );
 
@@ -1902,13 +2038,21 @@ mod tests {
         state.title_composer.replace_text_in_range(None, "흐름별 전환 테스트");
 
         assert!(!state.available_models().iter().any(|m| m.id == "default"));
-        assert_eq!(state.provider_choice, AfStartProviderChoice::Claude);
+        assert_eq!(
+            state.provider_choice,
+            AfStartProviderChoice::Provider("claude".to_string())
+        );
+        assert_eq!(state.selected_workflow_step_override_count(), 1);
         assert_eq!(state.selected_model.as_deref(), Some("opus"));
         assert_eq!(state.selected_effort.as_deref(), Some("high"));
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
 
         state.select_composition("bugfix".to_string());
-        assert_eq!(state.provider_choice, AfStartProviderChoice::Codex);
+        assert_eq!(state.selected_workflow_step_override_count(), 0);
+        assert_eq!(
+            state.provider_choice,
+            AfStartProviderChoice::Provider("codex".to_string())
+        );
         assert_eq!(state.selected_model.as_deref(), Some("gpt-6.1-sol"));
         assert_eq!(state.selected_effort.as_deref(), Some("medium"));
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
@@ -1929,14 +2073,16 @@ mod tests {
         assert_eq!(req_refactor.effort, None);
         assert_eq!(req_refactor.managed, None);
 
-        state.select_provider(AfStartProviderChoice::Claude);
-        state.select_model(Some("sonnet".to_string()));
-        state.select_effort(Some("low".to_string()));
+        let choices = state.available_provider_choices();
+        assert!(choices.contains(&AfStartProviderChoice::Provider("agy".to_string())));
+        state.select_provider(AfStartProviderChoice::Provider("agy".to_string()));
+        state.select_model(Some("gemini-4-neon-high".to_string()));
+        state.select_effort(Some("ultra".to_string()));
         assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
-        let req_manual = state.build_request().expect("manual override request");
-        assert_eq!(req_manual.provider, "claude");
-        assert_eq!(req_manual.model.as_deref(), Some("worker=sonnet"));
-        assert_eq!(req_manual.effort.as_deref(), Some("worker=low"));
-        assert_eq!(req_manual.managed, Some(true));
+        let req_agy = state.build_request().expect("agy manual override request");
+        assert_eq!(req_agy.provider, "agy");
+        assert_eq!(req_agy.model.as_deref(), Some("worker=gemini-4-neon-high"));
+        assert_eq!(req_agy.effort.as_deref(), Some("worker=ultra"));
+        assert_eq!(req_agy.managed, Some(true));
     }
 }

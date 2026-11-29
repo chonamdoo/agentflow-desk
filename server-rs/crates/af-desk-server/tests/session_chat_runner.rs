@@ -1512,3 +1512,215 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
+    use std::io::{BufRead, BufReader};
+
+    let root = unique_temp_dir("provider-catalog-e2e");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let home_dir = root.join("home");
+    let bin_dir = root.join("bin");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_home).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&bin_dir).expect("bin");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    write_executable(
+        &bin_dir.join("claude"),
+        "#!/bin/sh\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
+    );
+    write_executable(
+        &bin_dir.join("codex"),
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+    );
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\necho 'Fetching available models...'\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+    );
+
+    let calls_log = root.join("calls.log");
+    let fake_cli = root.join("fake-codex-logger");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$@\" >> \"{}\"\n\
+         echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
+         echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
+        calls_log.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("HOME", &home_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("utf8 token path"),
+            "--lock-home",
+            lock_home.to_str().expect("utf8 lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8 data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server subprocess");
+
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut srv = ChildServer { child, port: 0 };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before printing ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready line");
+    srv.port = ready["port"].as_u64().expect("ready port") as u16;
+    let port = srv.port;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok((status, _)) = http_req(port, Method::GET, "/api/health", None).await
+            && status == StatusCode::OK
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for af-desk-server on port {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for prov in ["claude", "codex", "agy"] {
+        let (st, refreshed) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/providers/{prov}/refresh-models"),
+            Some(json!({})),
+        )
+        .await
+        .expect("refresh provider models");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(refreshed["id"], prov);
+        assert_eq!(refreshed["status"], "live");
+    }
+
+    let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("get snapshot");
+    assert_eq!(st, StatusCode::OK);
+    let providers = snap["runner"]["providers"]
+        .as_array()
+        .expect("runner.providers array");
+    let provider_ids: Vec<&str> = providers
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(provider_ids.contains(&"claude"));
+    assert!(provider_ids.contains(&"codex"));
+    assert!(provider_ids.contains(&"agy"));
+
+    let claude_entry = providers
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .expect("claude provider in snapshot");
+    assert_eq!(claude_entry["capabilities"]["discoveryStatus"], "live");
+    assert_eq!(claude_entry["models"][0]["resolvedId"], "claude-live-1");
+
+    let agy_entry = providers
+        .iter()
+        .find(|p| p["id"] == "agy")
+        .expect("agy provider in snapshot");
+    assert_eq!(agy_entry["displayName"], "Antigravity");
+    assert_eq!(agy_entry["capabilities"]["reasoningEffort"], true);
+    assert_eq!(agy_entry["capabilities"]["discoveryStatus"], "live");
+    assert_eq!(agy_entry["models"].as_array().expect("agy models").len(), 1);
+    assert_eq!(agy_entry["models"][0]["id"], "gemini-4-neon-high");
+
+    let (st, refreshed) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/codex/refresh-models",
+        Some(json!({})),
+    )
+    .await
+    .expect("refresh codex models");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(refreshed["id"], "codex");
+    assert_eq!(refreshed["status"], "live");
+    let codex_models = refreshed["models"].as_array().expect("codex models array");
+    assert!(codex_models.iter().any(|m| m["id"] == "gpt-5.4"));
+
+    write_executable(&bin_dir.join("agy"), "#!/bin/sh\necho 'broken agy cli' >&2\nexit 1\n");
+    let (st, failed_refresh) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/agy/refresh-models",
+        Some(json!({})),
+    )
+    .await
+    .expect("refresh failed agy");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(failed_refresh["status"], "failed");
+    assert_eq!(failed_refresh["models"], json!([]));
+
+    let (st, fail_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("get snapshot after agy fail");
+    assert_eq!(st, StatusCode::OK);
+    let agy_failed = fail_snap["runner"]["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "agy")
+        .expect("agy entry");
+    assert_eq!(agy_failed["capabilities"]["discoveryStatus"], "failed");
+    assert_eq!(agy_failed["models"], json!([]));
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "text": "모델과 effort 테스트",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create codex session");
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["session"]["provider"], "codex");
+    assert_eq!(created["session"]["model"], "gpt-5.4");
+    assert_eq!(created["session"]["effort"], "high");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let done_snap = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(done_snap["session"]["provider"], "codex");
+    assert_eq!(done_snap["session"]["model"], "gpt-5.4");
+    assert_eq!(done_snap["session"]["effort"], "high");
+    assert_eq!(done_snap["items"][1]["item"]["text"], "Codex 모델 응답");
+
+    let log_text = fs::read_to_string(&calls_log).expect("read calls.log");
+    let first_line = log_text.lines().next().expect("logged cli call");
+    assert!(first_line.contains("-m gpt-5.4"));
+    assert!(first_line.contains("-c model_reasoning_effort=high"));
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}

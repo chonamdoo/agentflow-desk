@@ -37,6 +37,7 @@ use crate::http1::{
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
+use crate::model_discovery::ModelDiscoveryCache;
 use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
@@ -76,6 +77,7 @@ pub struct ServerState {
     pub batch2_state: Arc<Batch2State>,
     pub batch3_state: Arc<Batch3State>,
     pub batch4_state: Arc<Batch4State>,
+    pub model_discovery: Arc<ModelDiscoveryCache>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -122,11 +124,28 @@ impl ServerState {
         let effective_resume_handler =
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
         let batch2_state = Arc::new(Batch2State::default());
+        let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
             write_server_json_atomic(dir, bound_port, &config.version)?;
             batch2_state.load_mobile_sessions(dir);
+            if std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("1") {
+                let cache = Arc::clone(&model_discovery);
+                let warmup_dir = dir.clone();
+                let warmup_db = db.clone();
+                tokio::spawn(async move {
+                    let accounts = match warmup_db {
+                        Some(db_arc) => {
+                            crate::routes_batch1::run_db(&db_arc, |d| d.list_provider_accounts())
+                                .await
+                                .unwrap_or_default()
+                        }
+                        None => Vec::new(),
+                    };
+                    cache.warmup(&warmup_dir, &accounts).await;
+                });
+            }
         }
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
@@ -145,6 +164,7 @@ impl ServerState {
             batch2_state,
             batch3_state: Arc::new(Batch3State::default()),
             batch4_state: Arc::new(Batch4State::default()),
+            model_discovery,
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -1851,6 +1871,7 @@ async fn dispatch_authenticated(
             version: &state.config.version,
             started_at: state.started_at,
             host_state: &state.host_state,
+            model_discovery: Some(&state.model_discovery),
             csp_host: csp_host_ref,
             skip_csp,
             host_mode: state.host_state.current_mode(),
@@ -1867,6 +1888,7 @@ async fn dispatch_authenticated(
             state: &state.batch2_state,
             data_dir,
             host_state: &state.host_state,
+            model_discovery: Some(&state.model_discovery),
             install_token: &state.auth.token,
             version: &state.config.version,
             port: state.auth.port,

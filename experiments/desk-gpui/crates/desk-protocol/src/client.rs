@@ -300,6 +300,36 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Calls `POST /api/providers/:id/refresh-models` with an empty JSON body.
+    pub async fn refresh_provider_models(
+        &self,
+        provider_id: &str,
+    ) -> Result<serde_json::Value, DeskError> {
+        let clean_id = provider_id.trim();
+        if clean_id.is_empty()
+            || clean_id == "."
+            || clean_id == ".."
+            || clean_id.contains('/')
+            || clean_id.contains('\\')
+        {
+            return Err(DeskError::InvalidConfig(
+                "provider_id must be a single non-empty path segment".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/providers")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id)
+            .push("refresh-models");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Calls `GET /api/snapshot` with the active credential.
     pub async fn get_snapshot(&self) -> Result<Snapshot, DeskError> {
         self.get_json("api/snapshot").await
@@ -1816,6 +1846,39 @@ mod tests {
         );
         assert_eq!(preview.servers[0].status.label_ko(), "전송 시 연결");
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_models_posts_empty_json_to_encoded_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /api/providers/agy/refresh-models HTTP/1.1"));
+            assert!(req.ends_with("{}"));
+            let resp_body = json!({ "provider": "agy", "models": [] }).to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, http_resp.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        assert!(matches!(
+            client.refresh_provider_models("../bad").await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+        let resp = client.refresh_provider_models(" agy ").await.unwrap();
+        assert_eq!(resp["provider"], "agy");
         server.await.unwrap();
     }
 }

@@ -538,6 +538,8 @@ struct DeskApp {
     draft_text_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
+    pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
+    pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
     session_providers_slot: Arc<Mutex<HashMap<String, String>>>,
     picker_providers: Vec<PickerProvider>,
@@ -630,6 +632,10 @@ impl DeskApp {
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
+        let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_model_patch_gen = Arc::new(AtomicU64::new(0));
         let session_roles_slot: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let session_providers_slot: Arc<Mutex<HashMap<String, String>>> =
@@ -757,6 +763,7 @@ impl DeskApp {
         let draft_project_for_send = draft_project_slot.clone();
         let draft_text_for_send = draft_text_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
+        let pending_start_for_send = pending_start_submit.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
@@ -769,6 +776,8 @@ impl DeskApp {
         let draft_project_for_change = draft_project_slot.clone();
         let session_roles_for_change = session_roles_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
+        let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let model_patch_gen_for_change = session_model_patch_gen.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
@@ -792,7 +801,7 @@ impl DeskApp {
                             None,
                         );
                         *draft_text_for_send.lock().expect("draft_text") = Some(text.clone());
-                        backend_for_send.start_session(NewSessionSubmit {
+                        let submit = NewSessionSubmit {
                             project_id,
                             provider: picked.as_ref().map(|m| m.provider.clone()),
                             model: picked.as_ref().and_then(|m| m.model.clone()),
@@ -800,7 +809,9 @@ impl DeskApp {
                             account_id,
                             create_worktree: false,
                             text,
-                        });
+                        };
+                        *pending_start_for_send.lock().expect("pending_start") = Some(submit.clone());
+                        backend_for_send.start_session(submit);
                     }
                 }),
                 Arc::new(move || {
@@ -819,6 +830,7 @@ impl DeskApp {
             let draft_project_for_send_att = draft_project_slot.clone();
             let draft_text_for_send_att = draft_text_slot.clone();
             let draft_model_for_send_att = draft_model_slot.clone();
+            let pending_start_for_send_att = pending_start_submit.clone();
             let provider_accounts_for_send_att = provider_accounts_slot.clone();
             pane.set_on_send_with_attachments(Arc::new(move |text, attachments| {
                 if let Some(sid) = sid_for_send_att.lock().expect("sid").clone() {
@@ -840,18 +852,17 @@ impl DeskApp {
                         None,
                     );
                     *draft_text_for_send_att.lock().expect("draft_text") = Some(text.clone());
-                    backend_for_send_att.start_session_with_attachments(
-                        NewSessionSubmit {
-                            project_id,
-                            provider: picked.as_ref().map(|m| m.provider.clone()),
-                            model: picked.as_ref().and_then(|m| m.model.clone()),
-                            effort: picked.as_ref().and_then(|m| m.effort.clone()),
-                            account_id,
-                            create_worktree: false,
-                            text,
-                        },
-                        attachments,
-                    );
+                    let submit = NewSessionSubmit {
+                        project_id,
+                        provider: picked.as_ref().map(|m| m.provider.clone()),
+                        model: picked.as_ref().and_then(|m| m.model.clone()),
+                        effort: picked.as_ref().and_then(|m| m.effort.clone()),
+                        account_id,
+                        create_worktree: false,
+                        text,
+                    };
+                    *pending_start_for_send_att.lock().expect("pending_start") = Some(submit.clone());
+                    backend_for_send_att.start_session_with_attachments(submit, attachments);
                 }
             }));
             pane.set_recovery_handlers(
@@ -862,11 +873,15 @@ impl DeskApp {
             );
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
-                    let current_provider = session_providers_for_change
+                    let patch_gen = model_patch_gen_for_change.fetch_add(1, Ordering::Relaxed) + 1;
+                    pending_model_patches_for_change
                         .lock()
-                        .expect("session_providers")
-                        .get(&sid)
-                        .cloned();
+                        .expect("pending_model_patches")
+                        .insert(sid.clone(), (patch_gen, selection.clone()));
+                    let mut providers_guard = session_providers_for_change
+                        .lock()
+                        .expect("session_providers");
+                    let current_provider = providers_guard.get(&sid).cloned();
                     let (next_provider, next_account_id) = resolve_session_model_patch(
                         current_provider.as_deref(),
                         &selection,
@@ -874,8 +889,13 @@ impl DeskApp {
                             .lock()
                             .expect("provider_accounts"),
                     );
+                    if let Some(ref np) = next_provider {
+                        providers_guard.insert(sid.clone(), np.clone());
+                    }
+                    drop(providers_guard);
                     backend_for_model.update_session_model(
                         sid.clone(),
+                        patch_gen,
                         next_provider,
                         selection.model.clone(),
                         selection.effort.clone(),
@@ -1263,11 +1283,13 @@ impl DeskApp {
         });
 
         let backend_for_modal = backend.clone();
+        let pending_start_for_modal = pending_start_submit.clone();
         let modal_close_tx = backend.ui_tx.clone();
         let new_session_modal = cx.new(|cx| {
             NewSessionModal::new(
                 cx,
                 Arc::new(move |submit| {
+                    *pending_start_for_modal.lock().expect("pending_start") = Some(submit.clone());
                     backend_for_modal.start_session(submit);
                 }),
                 Arc::new(move || {
@@ -1483,6 +1505,7 @@ impl DeskApp {
         });
 
         let backend_af_wf_refresh = backend.clone();
+        let backend_af_wf_refresh_models = backend.clone();
         let backend_af_wf_check = backend.clone();
         let backend_af_wf_save = backend.clone();
         let backend_af_wf_delete = backend.clone();
@@ -1496,6 +1519,9 @@ impl DeskApp {
                 AfWorkflowModalCallbacks {
                     on_refresh: Arc::new(move |pid| {
                         backend_af_wf_refresh.list_af_compositions(pid);
+                    }),
+                    on_refresh_models: Arc::new(move |provider_id| {
+                        backend_af_wf_refresh_models.refresh_provider_models(provider_id);
                     }),
                     on_check: Arc::new(move |pid, yaml| {
                         backend_af_wf_check.check_af_composition(pid, yaml);
@@ -1534,6 +1560,7 @@ impl DeskApp {
 
         let backend_af_start_submit = backend.clone();
         let backend_af_start_kit = backend.clone();
+        let backend_af_start_refresh_models = backend.clone();
         let af_start_edit_tx = backend.ui_tx.clone();
         let af_start_tasks_tx = backend.ui_tx.clone();
         let af_start_close_tx = backend.ui_tx.clone();
@@ -1553,6 +1580,9 @@ impl DeskApp {
                     }),
                     on_install_kit: Arc::new(move |pid| {
                         backend_af_start_kit.install_project_kit(pid);
+                    }),
+                    on_refresh_models: Arc::new(move |pid| {
+                        backend_af_start_refresh_models.refresh_provider_models(pid);
                     }),
                     on_open_tasks_pr: Arc::new(move || {
                         let _ = af_start_tasks_tx.try_send(BackendMsg::CloseAfStartModal);
@@ -1676,6 +1706,8 @@ impl DeskApp {
             draft_text_slot,
             draft_model_slot,
             draft_models_by_project,
+            pending_start_submit,
+            pending_session_model_patches,
             session_roles_slot,
             session_providers_slot,
             picker_providers: Vec::new(),
@@ -1919,6 +1951,7 @@ impl DeskApp {
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_text_slot.lock().expect("draft_text") = None;
+        *self.draft_model_slot.lock().expect("draft_model") = None;
         self.center_mode = if target_pid.is_some() {
             CenterMode::Project
         } else {
@@ -2272,14 +2305,25 @@ impl DeskApp {
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
         let enabled_providers = self.enabled_picker_providers();
         let is_active_session = self.active_session_id.is_some();
-        let selection = if let Some(sid) = self.active_session_id.as_deref()
-            && let Some(meta) = self.sessions_meta.get(sid)
-        {
-            let role_def = self.resolve_role_default(&meta.role);
-            resolve_active_session_selection(meta, &self.picker_providers, role_def.as_ref())
+        let selection = if let Some(sid) = self.active_session_id.as_deref() {
+            if let Some(pending) = self
+                .pending_session_model_patches
+                .lock()
+                .expect("pending_model_patches")
+                .get(sid)
+                .map(|(_, sel)| sel.clone())
+            {
+                Some(pending)
+            } else if let Some(meta) = self.sessions_meta.get(sid) {
+                let role_def = self.resolve_role_default(&meta.role);
+                resolve_active_session_selection(meta, &self.picker_providers, role_def.as_ref())
+            } else {
+                None
+            }
         } else if self.center_mode == CenterMode::Project
             && let Some(pid) = self.active_project_id.as_deref()
         {
+            *self.draft_project_slot.lock().expect("draft_project") = Some(pid.to_string());
             let saved_project_draft = self
                 .draft_models_by_project
                 .lock()
@@ -2321,7 +2365,15 @@ impl DeskApp {
                 })
             }
         } else {
-            self.resolve_role_default("orchestrator")
+            *self.draft_project_slot.lock().expect("draft_project") = None;
+            let saved_home_draft = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .filter(|saved| !self.is_provider_disabled(&saved.provider))
+                .cloned();
+            saved_home_draft.or_else(|| self.resolve_role_default("orchestrator"))
         };
 
         if !is_active_session {
@@ -2425,6 +2477,7 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_text_slot.lock().expect("draft_text") = None;
+        *self.draft_model_slot.lock().expect("draft_model") = None;
         if let Some(sid) = self.orchestrator_session_id.clone() {
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -2864,6 +2917,7 @@ impl DeskApp {
                 self.new_task_draft_mode = false;
                 *self.draft_project_slot.lock().expect("draft_project") = None;
                 *self.draft_text_slot.lock().expect("draft_text") = None;
+                *self.draft_model_slot.lock().expect("draft_model") = None;
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -2939,6 +2993,7 @@ impl DeskApp {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft_project") = None;
                         *self.draft_text_slot.lock().expect("draft_text") = None;
+                        *self.draft_model_slot.lock().expect("draft_model") = None;
                         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                         self.active_session_id = Some(sid.clone());
                         *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -2956,6 +3011,7 @@ impl DeskApp {
                         *self.draft_project_slot.lock().expect("draft_project") =
                             Some(project_id.clone());
                         *self.draft_text_slot.lock().expect("draft_text") = None;
+                        *self.draft_model_slot.lock().expect("draft_model") = None;
                         self.pending_thread_focus = true;
                         self.diff_pane.update(cx, |pane, cx| {
                             pane.clear_session();
@@ -3429,10 +3485,16 @@ impl DeskApp {
                 Ok(StartSessionOutcome::Started { session_id, .. })
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
                 | Ok(StartSessionOutcome::Joined { session_id }) => {
+                    let started_submit = self
+                        .pending_start_submit
+                        .lock()
+                        .expect("pending_start")
+                        .take();
                     self.show_new_session_modal = false;
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_text_slot.lock().expect("draft_text") = None;
+                    *self.draft_model_slot.lock().expect("draft_model") = None;
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.clear_after_submit();
                     });
@@ -3442,6 +3504,51 @@ impl DeskApp {
                         pane.error_message = None;
                         cx.notify();
                     });
+                    if let Some(sub) = started_submit {
+                        if let Some(pid) = sub.project_id.as_deref()
+                            && self.projects.iter().any(|p| p.id == pid)
+                        {
+                            self.active_project_id = Some(pid.to_string());
+                        }
+                        if !self.sessions_meta.contains_key(&session_id) {
+                            let role = if sub.project_id.is_some() {
+                                "pm".to_string()
+                            } else {
+                                "orchestrator".to_string()
+                            };
+                            let provider_norm = sub
+                                .provider
+                                .as_deref()
+                                .map(normalize_session_provider_id)
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                                .unwrap_or("")
+                                .to_string();
+                            if !provider_norm.is_empty() {
+                                self.session_providers_slot
+                                    .lock()
+                                    .expect("session_providers")
+                                    .insert(session_id.clone(), provider_norm.clone());
+                            }
+                            self.session_roles_slot
+                                .lock()
+                                .expect("session_roles")
+                                .insert(session_id.clone(), role.clone());
+                            self.sessions_meta.insert(
+                                session_id.clone(),
+                                SessionModelMeta {
+                                    role,
+                                    provider: provider_norm,
+                                    model: sub.model,
+                                    effort: sub.effort,
+                                    project_id: sub.project_id,
+                                    cwd: String::new(),
+                                    branch: None,
+                                    worktree_path: None,
+                                    status: "starting".to_string(),
+                                },
+                            );
+                        }
+                    }
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
                     self.center_mode = if self.active_project_id.is_some() {
@@ -3458,6 +3565,7 @@ impl DeskApp {
                     cx.notify();
                 }
                 Ok(StartSessionOutcome::Skipped) => {
+                    *self.pending_start_submit.lock().expect("pending_start") = None;
                     self.show_new_session_modal = false;
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.submitting = false;
@@ -3472,6 +3580,7 @@ impl DeskApp {
                     existing,
                     conflict_id,
                 }) => {
+                    *self.pending_start_submit.lock().expect("pending_start") = None;
                     let first = existing.first();
                     let msg = format_conflict_feedback(
                         first
@@ -3500,6 +3609,7 @@ impl DeskApp {
                     });
                 }
                 Err(err) => {
+                    *self.pending_start_submit.lock().expect("pending_start") = None;
                     let failed_draft = self.draft_text_slot.lock().expect("draft_text").take();
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.sending = false;
@@ -3890,10 +4000,37 @@ impl DeskApp {
                     pane.set_error(Some(message), cx);
                 });
             }
+            BackendMsg::SessionModelPatched {
+                session_id,
+                patch_gen,
+            } => {
+                {
+                    let mut guard = self
+                        .pending_session_model_patches
+                        .lock()
+                        .expect("pending_model_patches");
+                    if guard.get(&session_id).is_some_and(|(g, _)| *g == patch_gen) {
+                        guard.remove(&session_id);
+                    }
+                }
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.sync_thread_model_picker(cx);
+                }
+            }
             BackendMsg::SessionModelPatchFailed {
                 session_id,
+                patch_gen,
                 message,
             } => {
+                {
+                    let mut guard = self
+                        .pending_session_model_patches
+                        .lock()
+                        .expect("pending_model_patches");
+                    if guard.get(&session_id).is_some_and(|(g, _)| *g == patch_gen) {
+                        guard.remove(&session_id);
+                    }
+                }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
                     self.thread_pane.update(cx, |pane, cx| {
@@ -3997,7 +4134,7 @@ impl DeskApp {
                     .unwrap_or_else(|| project_id.clone());
                 let project_default = self.project_defaults.get(&project_id).cloned();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
-                let picker_providers = self.picker_providers.clone();
+                let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
@@ -4086,10 +4223,18 @@ impl DeskApp {
                     result.as_deref(),
                     Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))
                 );
+                let mut flushed_model = None;
                 self.af_workflow_modal.update(cx, |modal, cx| {
-                    modal.state.apply_save_result(result.map(|b| *b));
+                    flushed_model = modal.state.apply_save_result(result.map(|b| *b));
                     cx.notify();
                 });
+                if let Some((key, default)) = flushed_model {
+                    let patch = crate::af_workflow_codec::build_workflow_default_settings_patch(
+                        &key,
+                        default.as_ref(),
+                    );
+                    self.backend.patch_provider_settings(patch);
+                }
                 if saved_ok {
                     self.backend.list_af_compositions(project_id);
                 }
@@ -4129,7 +4274,7 @@ impl DeskApp {
                     .and_then(|d| d.provider.clone())
                     .unwrap_or_else(|| "claude".to_string());
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
-                let picker_providers = self.picker_providers.clone();
+                let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
@@ -5120,10 +5265,28 @@ impl DeskApp {
             .set_inbox_open_count(actionable_confirm_count);
 
         let disabled_providers = self.provider_accounts_state.disabled_providers.clone();
-        self.new_session_modal.update(cx, |modal, _| {
-            modal.state.sync_disabled_providers(disabled_providers);
-            modal.state.sync_options(project_options, provider_ids);
-        });
+        if state.snapshot.is_some() {
+            let effective_provider_ids = if provider_ids.is_empty() {
+                desk_protocol::KNOWN_PROVIDER_IDS
+                    .iter()
+                    .map(|id| (*id).to_string())
+                    .collect()
+            } else {
+                provider_ids
+            };
+            let enabled_modal_providers = self.enabled_picker_providers();
+            self.new_session_modal.update(cx, |modal, _| {
+                modal.state.sync_disabled_providers(disabled_providers);
+                modal
+                    .state
+                    .sync_options(project_options, effective_provider_ids);
+                modal.state.sync_picker_providers(enabled_modal_providers);
+            });
+        } else {
+            self.new_session_modal.update(cx, |modal, _| {
+                modal.state.sync_disabled_providers(disabled_providers);
+            });
+        }
 
         self.orchestrator_session_id = state
             .snapshot
@@ -5247,6 +5410,18 @@ impl DeskApp {
 
         self.sessions_meta = sessions_meta;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
+        {
+            let pending_guard = self
+                .pending_session_model_patches
+                .lock()
+                .expect("pending_model_patches");
+            for (sid, (_, sel)) in pending_guard.iter() {
+                session_providers.insert(
+                    sid.clone(),
+                    normalize_session_provider_id(&sel.provider).to_string(),
+                );
+            }
+        }
         *self.session_providers_slot.lock().expect("session_providers") = session_providers;
         self.project_defaults = project_defaults;
         if let Some(active_sid) = self.active_session_id.clone() {
@@ -5269,14 +5444,14 @@ impl DeskApp {
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_picker_providers(bot_picker_providers, cx);
         });
-        let af_start_picker_providers = self.picker_providers.clone();
+        let af_start_picker_providers = self.enabled_picker_providers();
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_picker_providers(af_start_picker_providers);
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();
         });
-        let af_wf_picker_providers = self.picker_providers.clone();
+        let af_wf_picker_providers = self.enabled_picker_providers();
         let af_wf_defaults = self.af_workflow_defaults.clone();
         self.af_workflow_modal.update(cx, |modal, cx| {
             modal.state.set_picker_providers(af_wf_picker_providers);
@@ -10242,6 +10417,8 @@ mod tests {
                 id: "claude".to_string(),
                 display_name: "Claude".to_string(),
                 supports_effort: true,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "opus".to_string(),
                     label: "Claude Opus".to_string(),
@@ -10255,6 +10432,8 @@ mod tests {
                 id: "agy".to_string(),
                 display_name: "AGY".to_string(),
                 supports_effort: false,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "gemini-3".to_string(),
                     label: "Gemini 3".to_string(),

@@ -229,31 +229,188 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     assert!(secrets_str.contains("openai_api_key"));
     assert!(!secrets_str.contains("sk-secret-value-never-echo"));
 
+    let af_bin_dir = repo_dir.join(".agent-flow").join("bin");
+    fs::create_dir_all(&af_bin_dir).expect("mkdir .agent-flow/bin");
+    let af_mock = af_bin_dir.join("af");
+    fs::write(
+        &af_mock,
+        "#!/bin/sh\n\
+         file=\"$4\"\n\
+         if grep -q 'INVALID_YAML' \"$file\"; then\n\
+           echo '{\"ok\":false,\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"errors\":[{\"code\":\"V02\",\"message\":\"invalid node in graph\"}]}'\n\
+           exit 2\n\
+         fi\n\
+         echo '{\"ok\":true,\"digest_expanded\":\"exp1\",\"fuel_bound\":4,\"expanded\":{\"id\":\"comp1\",\"version\":1,\"entry\":\"spec\",\"nodes\":[{\"name\":\"spec\",\"kind\":\"spec\",\"phase\":\"spec_pending\",\"scope\":\"run\",\"collector\":false,\"params\":{}},{\"name\":\"done\",\"kind\":\"done\",\"phase\":null,\"scope\":\"run\",\"collector\":false,\"params\":{\"disposition\":\"pr\"}}],\"edges\":[{\"from\":\"spec\",\"key\":\"baselined\",\"to\":\"done\",\"class\":\"forward\",\"collector\":null,\"generated\":false}]},\"errors\":[]}'\n",
+    )
+    .expect("write mock af");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&af_mock, fs::Permissions::from_mode(0o755)).expect("chmod mock af");
+    }
+
+    let kit_dir = repo_dir.join(".git").join("agent-flow").join("kit");
+    fs::create_dir_all(&kit_dir).expect("mkdir kit");
+    fs::write(
+        kit_dir.join("kit.json"),
+        json!({ "version": "2.5.0", "capabilities": ["afdesk/5"] }).to_string(),
+    )
+    .expect("write kit.json");
+
+    let (st, list_before) = send_req(
+        port,
+        "GET",
+        &format!("/api/af/compositions?project={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_before["kit"]["supportsCustomWorkflows"], true);
+    assert_eq!(list_before["builtins"].as_array().expect("builtins").len(), 7);
+    assert_eq!(list_before["customs"].as_array().expect("customs").len(), 0);
+
+    let (st, check_ok) = send_req(
+        port,
+        "POST",
+        "/api/af/compositions/check",
+        Some(&json!({ "project": pid, "yaml": "id: comp1\nversion: 1\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(check_ok["ok"], true);
+    assert_eq!(check_ok["disposition"], "pr");
+
+    let (st, check_bad) = send_req(
+        port,
+        "POST",
+        "/api/af/compositions/check",
+        Some(&json!({ "project": pid, "yaml": "INVALID_YAML\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(check_bad["ok"], false);
+    assert_eq!(check_bad["errors"][0]["code"], "V02");
+
+    let (st, builtin_ro) = send_req(
+        port,
+        "PUT",
+        "/api/af/compositions/core-stage1",
+        Some(&json!({ "project": pid, "yaml": "id: core-stage1\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(builtin_ro["error"]["code"], "builtin_composition_readonly");
+
+    let (st, comp_invalid) = send_req(
+        port,
+        "PUT",
+        "/api/af/compositions/comp1",
+        Some(&json!({ "project": pid, "yaml": "INVALID_YAML\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(comp_invalid["error"]["code"], "composition_invalid");
+
     let (st, comp) = send_req(
         port,
         "PUT",
         "/api/af/compositions/comp1",
-        Some(&json!({ "composition": { "name": "fast", "steps": [] } })),
+        Some(&json!({ "project": pid, "yaml": "id: comp1\nversion: 1\n", "expectedSha256": Value::Null })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(comp["relPath"], ".agent-flow/compositions/comp1.yaml");
     let csha = comp["sha256"].as_str().expect("csha").to_string();
-    let (st, _) = send_req(
+
+    let (st, conflict) = send_req(
         port,
         "PUT",
         "/api/af/compositions/comp1",
-        Some(&json!({ "expectedSha256": "bad", "composition": { "name": "fast" } })),
+        Some(&json!({ "project": pid, "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000", "yaml": "id: comp1\nversion: 1\n" })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    let (st, _) = send_req(
+    assert_eq!(conflict["error"]["code"], "composition_conflict");
+    assert_eq!(conflict["currentSha256"], csha);
+
+    let (st, comp_updated) = send_req(
         port,
         "PUT",
         "/api/af/compositions/comp1",
-        Some(&json!({ "expectedSha256": csha, "composition": { "name": "fast-2" } })),
+        Some(&json!({ "project": pid, "expectedSha256": csha, "yaml": "id: comp1\nversion: 1\nkind: graph\n" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_ne!(comp_updated["sha256"], csha);
+
+    let (st, list_after) = send_req(
+        port,
+        "GET",
+        &format!("/api/af/compositions?project={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_after["customs"].as_array().expect("customs").len(), 1);
+    assert_eq!(list_after["customs"][0]["id"], "comp1");
+
+    let (st, deleted) = send_req(
+        port,
+        "DELETE",
+        &format!("/api/af/compositions/comp1?project={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+
+    let (st, _) = send_req(
+        port,
+        "PATCH",
+        "/api/settings",
+        Some(&json!({
+            "af": {
+                "workflowDefaults": {
+                    "core-stage1": {
+                        "provider": "claude-code",
+                        "model": "opus",
+                        "effort": "high",
+                        "steps": {
+                            "work": {
+                                "provider": "codex",
+                                "model": "gpt-5.4",
+                                "effort": "xhigh"
+                            }
+                        }
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resolved_models) = send_req(
+        port,
+        "POST",
+        "/api/af/compositions/resolve-models",
+        Some(&json!({
+            "flowKey": "core-stage1",
+            "stepIds": ["work", "review"],
+            "fallbackProvider": "antigravity"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resolved_models["default"]["provider"], "claude");
+    assert_eq!(resolved_models["default"]["model"], "opus");
+    assert_eq!(resolved_models["steps"]["work"]["provider"], "codex");
+    assert_eq!(resolved_models["steps"]["work"]["model"], "gpt-5.4");
+    assert_eq!(resolved_models["steps"]["work"]["effort"], "xhigh");
+    assert_eq!(resolved_models["steps"]["work"]["inherited"], false);
+    assert_eq!(resolved_models["steps"]["review"]["provider"], "claude");
+    assert_eq!(resolved_models["steps"]["review"]["model"], "opus");
+    assert_eq!(resolved_models["steps"]["review"]["inherited"], true);
 
     let (st, auto) = send_req(
         port,

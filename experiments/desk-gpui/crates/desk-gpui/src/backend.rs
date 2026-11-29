@@ -244,8 +244,13 @@ pub enum BackendMsg {
         bot_id: String,
         message: String,
     },
+    SessionModelPatched {
+        session_id: String,
+        patch_gen: u64,
+    },
     SessionModelPatchFailed {
         session_id: String,
+        patch_gen: u64,
         message: String,
     },
     OpenRoutineModal {
@@ -1241,6 +1246,7 @@ impl BackendController {
     pub fn update_session_model(
         &self,
         session_id: String,
+        patch_gen: u64,
         provider: Option<String>,
         model: Option<String>,
         effort: Option<String>,
@@ -1262,12 +1268,19 @@ impl BackendController {
                 let _ = tx
                     .send(BackendMsg::SessionModelPatchFailed {
                         session_id,
+                        patch_gen,
                         message: err.to_string(),
                     })
                     .await;
                 return;
             }
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::SessionModelPatched {
+                    session_id,
+                    patch_gen,
+                })
+                .await;
         });
     }
 
@@ -1503,6 +1516,25 @@ impl BackendController {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
             let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn refresh_provider_models(&self, provider_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .refresh_provider_models(&provider_id)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            if let Err(err) = res {
+                let _ = tx.send(BackendMsg::StateError(err)).await;
+            }
         });
     }
 
