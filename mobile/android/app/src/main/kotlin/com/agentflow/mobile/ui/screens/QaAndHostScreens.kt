@@ -131,7 +131,7 @@ fun HostModeBanner(
     modifier: Modifier = Modifier,
 ) {
     val current = status ?: return
-    if (current.mode == HostMode.NORMAL) return
+    if (current.mode == HostMode.NORMAL && !RemoteAlivePolicy.shouldShow(current)) return
     val tokens = AgentFlowTokens.colors
     when (current.mode) {
         HostMode.BOOT_HOLD -> {
@@ -228,7 +228,27 @@ fun HostModeBanner(
                 tone = NoticeTone.WARN,
             )
         }
-        HostMode.NORMAL -> Unit
+        HostMode.NORMAL -> {
+            if (RemoteAlivePolicy.shouldShow(current)) {
+                DsCard(modifier = modifier, onClick = onOpenDetail) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("데스크톱만 끊겼습니다", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            Text(
+                                "VM · 폰 · QA 노드는 연결 유지 중입니다. 자세한 상태를 봅니다.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                        StatusPill("연결됨", StatusTone.DONE)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -246,6 +266,7 @@ fun HostModeDetailScreen(
     pendingQaCount: Int = 0,
     onOpenApprovals: (() -> Unit)? = null,
     onOpenQaList: (() -> Unit)? = null,
+    desktopConnected: Boolean = status?.desktopConnected ?: true,
 ) {
     val tokens = AgentFlowTokens.colors
     val mode = status?.mode ?: HostMode.NORMAL
@@ -397,14 +418,24 @@ fun HostModeDetailScreen(
                 }
             }
             HostMode.NORMAL -> {
-                item {
-                    RemoteAlivePanel(
-                        qaNodeOnline = qaNodeOnline,
-                        pendingApprovalCount = pendingApprovalCount,
-                        pendingQaCount = pendingQaCount,
-                        onOpenApprovals = onOpenApprovals,
-                        onOpenQaList = onOpenQaList,
-                    )
+                if (RemoteAlivePolicy.shouldShow(mode, desktopConnected)) {
+                    item {
+                        RemoteAlivePanel(
+                            qaNodeOnline = qaNodeOnline,
+                            pendingApprovalCount = pendingApprovalCount,
+                            pendingQaCount = pendingQaCount,
+                            onOpenApprovals = onOpenApprovals,
+                            onOpenQaList = onOpenQaList,
+                        )
+                    }
+                } else {
+                    item {
+                        NoticeBox(
+                            title = "정상 동작 중",
+                            body = "원격 VM 호스트가 정상 모드로 실행 중입니다.",
+                            icon = DsIcons.CheckCircle,
+                        )
+                    }
                 }
             }
         }

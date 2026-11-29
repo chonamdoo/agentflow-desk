@@ -394,7 +394,7 @@ class QaModelsAndPolicyTest {
             approvedSha = "7c1e4d911111",
             checkoutSha = "7c1e4d911111",
             builtSha = "7c1e4d911111",
-            installedSha = "90fe12a8c013",
+            installedSha = "90fe12a8c01390fe12a8c01390fe12a8c01390fe12a8c01390fe12a8c01390fe",
             runId = "dq-1-android-1",
             matched = true,
         )
@@ -404,7 +404,22 @@ class QaModelsAndPolicyTest {
         assertTrue(matchedLinks.all { it.ok })
         assertEquals("일치", matchedLinks.last().value)
 
-        val mismatched = QaBindingChain(
+        val installOnlyMismatch = QaBindingChain(
+            approvedSha = "7c1e4d911111",
+            checkoutSha = "7c1e4d911111",
+            builtSha = "7c1e4d911111",
+            installedSha = "4b17ce0920aa",
+            runId = "dq-1-android-1",
+            matched = false,
+        )
+        val installMismatchLinks = installOnlyMismatch.toSixLinks()
+        assertTrue(installMismatchLinks[0].ok)
+        assertTrue(installMismatchLinks[1].ok)
+        assertTrue(installMismatchLinks[2].ok)
+        assertFalse(installMismatchLinks[3].ok)
+        assertFalse(installMismatchLinks[5].ok)
+
+        val multiMismatch = QaBindingChain(
             approvedSha = "7c1e4d911111",
             checkoutSha = "aaaaaaa22222",
             builtSha = "7c1e4d911111",
@@ -412,12 +427,13 @@ class QaModelsAndPolicyTest {
             runId = "dq-1-android-1",
             matched = false,
         )
-        val mismatchLinks = mismatched.toSixLinks()
-        assertTrue(mismatchLinks[0].ok)
-        assertFalse(mismatchLinks[1].ok)
-        assertTrue(mismatchLinks[2].ok)
-        assertFalse(mismatchLinks[5].ok)
-        assertEquals("불일치", mismatchLinks[5].value)
+        val multiMismatchLinks = multiMismatch.toSixLinks()
+        assertTrue(multiMismatchLinks[0].ok)
+        assertFalse(multiMismatchLinks[1].ok)
+        assertTrue(multiMismatchLinks[2].ok)
+        assertFalse(multiMismatchLinks[3].ok)
+        assertFalse(multiMismatchLinks[5].ok)
+        assertEquals("불일치", multiMismatchLinks[5].value)
     }
 
     @Test
@@ -435,6 +451,11 @@ class QaModelsAndPolicyTest {
 
     @Test
     fun remoteAlivePolicyBuildsFourChannelStatusesAndTunnelGuard() {
+        assertFalse(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.NORMAL, desktopConnected = true)))
+        assertTrue(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.NORMAL, desktopConnected = false)))
+        assertFalse(RemoteAlivePolicy.shouldShow(HostStatus(mode = HostMode.BOOT_HOLD, desktopConnected = false)))
+        assertFalse(RemoteAlivePolicy.shouldShow(null))
+
         val online = RemoteAlivePolicy.build(qaNodeOnline = true)
         assertEquals("데스크톱만 끊겼습니다", online.titleKo)
         assertEquals(4, online.rows.size)

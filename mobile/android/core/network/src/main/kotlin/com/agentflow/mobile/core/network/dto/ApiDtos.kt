@@ -692,6 +692,7 @@ data class HostStatusDto(
     val headlessHost: Boolean = false,
     val canResume: Boolean = false,
     val instanceId: String = "",
+    val desktopConnected: Boolean? = null,
 )
 
 @Serializable

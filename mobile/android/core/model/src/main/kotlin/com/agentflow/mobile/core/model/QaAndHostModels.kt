@@ -59,6 +59,7 @@ data class HostStatus(
     val headlessHost: Boolean = false,
     val canResume: Boolean = false,
     val instanceId: String = "",
+    val desktopConnected: Boolean = true,
 ) {
     fun canUserResume(scope: String?): Boolean =
         mode == HostMode.BOOT_HOLD && canResume && MobileScope.isMobileOwner(scope)
@@ -315,7 +316,7 @@ data class QaBindingChain(
             (approvedSha.isBlank() || checkoutSha.equals(approvedSha, ignoreCase = true))
         val builtOk = builtSha.isNotBlank() &&
             (approvedSha.isBlank() || builtSha.equals(approvedSha, ignoreCase = true))
-        val installedOk = installedSha.isNotBlank() && (matched || !checkoutOk || !builtOk)
+        val installedOk = installedSha.isNotBlank() && matched
         return listOf(
             QaBindingLink(1, "승인", approvedSha.take(7).ifBlank { "미확인" }, approvedSha.isNotBlank()),
             QaBindingLink(2, "체크아웃", checkoutSha.take(7).ifBlank { "미확인" }, checkoutOk),
@@ -761,6 +762,12 @@ data class RemoteAliveSummary(
 )
 
 object RemoteAlivePolicy {
+    fun shouldShow(status: HostStatus?): Boolean =
+        status != null && shouldShow(status.mode, status.desktopConnected)
+
+    fun shouldShow(mode: HostMode, desktopConnected: Boolean): Boolean =
+        mode == HostMode.NORMAL && !desktopConnected
+
     fun build(qaNodeOnline: Boolean? = true): RemoteAliveSummary {
         val nodeAlive = qaNodeOnline != false
         return RemoteAliveSummary(
