@@ -663,6 +663,44 @@ fun QaListScreen(
                 )
             }
         }
+        val nodesWithSimulators = state.nodes.filter { it.simulators.isNotEmpty() }
+        if (nodesWithSimulators.isNotEmpty()) {
+            items(nodesWithSimulators.size, key = { "qa-node-sim-" + nodesWithSimulators[it].nodeId }) { idx ->
+                val node = nodesWithSimulators[idx]
+                DsCard(contentPadding = 12) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${node.label} 시뮬레이터 · 기기",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = tokens.fg,
+                        )
+                        StatusPill(
+                            text = if (node.online) "온라인" else "오프라인",
+                            tone = if (node.online) StatusTone.DONE else StatusTone.IDLE,
+                        )
+                    }
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        node.simulators.forEach { sim ->
+                            val active = sim.state.equals("booted", ignoreCase = true) ||
+                                sim.state.equals("online", ignoreCase = true) ||
+                                sim.state.equals("running", ignoreCase = true)
+                            StatusPill(
+                                text = sim.displayLabel,
+                                tone = if (active) StatusTone.DONE else StatusTone.IDLE,
+                            )
+                        }
+                    }
+                }
+            }
+        }
         when (val loadable = state.requests) {
             Loadable.Idle, Loadable.Loading -> item {
                 Text("QA 요청 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

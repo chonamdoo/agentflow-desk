@@ -674,7 +674,7 @@ pub enum AfStartRunOutcome {
 }
 
 /// Wire payload returned by Desk's `POST /api/af/:op` routes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AfOperationResult {
     pub code: i32,
@@ -694,6 +694,12 @@ pub struct AfOperationResult {
     pub registration: Option<AfProjectRegistration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<AfStartRefusalDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Classified Model 12 outcome of an `af abort` request.
@@ -799,8 +805,11 @@ struct ProjectAddBody<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProjectRemoveBody<'a> {
     id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_cleanup: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -864,6 +873,33 @@ pub fn validate_composition_id(raw: &str) -> Result<String, DeskError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Structured error code returned by `POST /api/af/project-remove`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectRemoveErrorCode {
+    PendingCleanup,
+    ActiveRuns,
+    EaccesPath,
+}
+
+/// Structured delete blocker details extracted from `POST /api/af/project-remove`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRemoveBlocker {
+    pub error_code: Option<ProjectRemoveErrorCode>,
+    pub message: String,
+    pub path: Option<String>,
+    pub can_force_cleanup: bool,
+}
+
+/// Parses a structured `errorCode` string from `POST /api/af/project-remove`.
+pub fn parse_project_remove_error_code(raw: &str) -> Option<ProjectRemoveErrorCode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending_cleanup" => Some(ProjectRemoveErrorCode::PendingCleanup),
+        "active_runs" => Some(ProjectRemoveErrorCode::ActiveRuns),
+        "eacces_path" => Some(ProjectRemoveErrorCode::EaccesPath),
+        _ => None,
+    }
 }
 
 /// Classified outcome of a `POST /api/af/project-remove` operation.
@@ -933,7 +969,35 @@ pub fn classify_project_remove_op(op: &AfOperationResult) -> AfProjectRemoveOutc
     if op.code == 0 {
         return AfProjectRemoveOutcome::Removed;
     }
-    let combined = format!("{}\n{}", op.stderr, op.stdout);
+    if let Some(code) = op
+        .error_code
+        .as_deref()
+        .and_then(parse_project_remove_error_code)
+    {
+        return match code {
+            ProjectRemoveErrorCode::PendingCleanup => AfProjectRemoveOutcome::Busy(
+                "정리 대기 중인 취소 항목이 남아 있어 바로 삭제하지 못했습니다. 잠시 후 다시 시도하거나 정리 후 삭제해 주세요."
+                    .to_string(),
+            ),
+            ProjectRemoveErrorCode::ActiveRuns => AfProjectRemoveOutcome::Busy(
+                "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
+                    .to_string(),
+            ),
+            ProjectRemoveErrorCode::EaccesPath => {
+                let msg = match op.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(path) => format!("권한이 없어 경로를 정리하지 못했습니다: {path}"),
+                    None => "권한이 없어 프로젝트 경로를 정리하지 못했습니다.".to_string(),
+                };
+                AfProjectRemoveOutcome::Failed(msg)
+            }
+        };
+    }
+    let combined = format!(
+        "{}\n{}\n{}",
+        op.stderr,
+        op.stdout,
+        op.message.as_deref().unwrap_or("")
+    );
     if let Some(msg) = project_busy_error_message_ko(&combined) {
         return AfProjectRemoveOutcome::Busy(msg.to_string());
     }
@@ -950,6 +1014,101 @@ pub fn classify_project_remove_op(op: &AfOperationResult) -> AfProjectRemoveOutc
         "프로젝트를 삭제하지 못했습니다 (종료 코드 {}).",
         op.code
     ))
+}
+
+/// Extracts structured blocker metadata from an `AfOperationResult` when project removal is blocked.
+pub fn classify_project_remove_blocker(op: &AfOperationResult) -> Option<ProjectRemoveBlocker> {
+    if op.timed_out || op.code == 0 {
+        return None;
+    }
+    let error_code = op
+        .error_code
+        .as_deref()
+        .and_then(parse_project_remove_error_code)
+        .or_else(|| infer_project_remove_error_code(&op.stderr, &op.stdout));
+    let path = op
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let outcome = classify_project_remove_op(op);
+    match (error_code, outcome) {
+        (Some(code), AfProjectRemoveOutcome::Busy(message) | AfProjectRemoveOutcome::Failed(message)) => {
+            Some(ProjectRemoveBlocker {
+                error_code: Some(code),
+                message,
+                path,
+                can_force_cleanup: matches!(
+                    code,
+                    ProjectRemoveErrorCode::PendingCleanup | ProjectRemoveErrorCode::ActiveRuns
+                ),
+            })
+        }
+        (None, AfProjectRemoveOutcome::Busy(message)) => Some(ProjectRemoveBlocker {
+            error_code: None,
+            message,
+            path,
+            can_force_cleanup: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses structured blocker metadata from a non-2xx HTTP response body for `POST /api/af/project-remove`.
+pub fn parse_project_remove_http_blocker(body: &str) -> Option<ProjectRemoveBlocker> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    let err_obj = val.get("error").unwrap_or(&val);
+    let raw_code = val
+        .get("errorCode")
+        .or_else(|| err_obj.get("errorCode"))
+        .or_else(|| err_obj.get("code"))
+        .and_then(Value::as_str)?;
+    let code = parse_project_remove_error_code(raw_code)?;
+    let path = val
+        .get("path")
+        .or_else(|| err_obj.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let message = match code {
+        ProjectRemoveErrorCode::PendingCleanup => {
+            "정리 대기 중인 취소 항목이 남아 있어 바로 삭제하지 못했습니다. 잠시 후 다시 시도하거나 정리 후 삭제해 주세요."
+                .to_string()
+        }
+        ProjectRemoveErrorCode::ActiveRuns => {
+            "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
+                .to_string()
+        }
+        ProjectRemoveErrorCode::EaccesPath => match &path {
+            Some(p) => format!("권한이 없어 경로를 정리하지 못했습니다: {p}"),
+            None => "권한이 없어 프로젝트 경로를 정리하지 못했습니다.".to_string(),
+        },
+    };
+    Some(ProjectRemoveBlocker {
+        error_code: Some(code),
+        message,
+        path,
+        can_force_cleanup: matches!(
+            code,
+            ProjectRemoveErrorCode::PendingCleanup | ProjectRemoveErrorCode::ActiveRuns
+        ),
+    })
+}
+
+fn infer_project_remove_error_code(stderr: &str, stdout: &str) -> Option<ProjectRemoveErrorCode> {
+    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    if lower.contains("active run") || lower.contains("unfinished run") {
+        return Some(ProjectRemoveErrorCode::ActiveRuns);
+    }
+    if lower.contains("pending cleanup") {
+        return Some(ProjectRemoveErrorCode::PendingCleanup);
+    }
+    if lower.contains("eacces") || lower.contains("permission denied") {
+        return Some(ProjectRemoveErrorCode::EaccesPath);
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -1401,12 +1560,24 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<AfOperationResult, DeskError> {
+        self.remove_af_project_with_options(project_id, false).await
+    }
+
+    /// Removes an `af`-managed project via `POST /api/af/project-remove`, optionally requesting `forceCleanup`.
+    pub async fn remove_af_project_with_options(
+        &self,
+        project_id: &str,
+        force_cleanup: bool,
+    ) -> Result<AfOperationResult, DeskError> {
         let clean_id = validate_project_id(project_id)?;
         let endpoint = self.config().http_url("api/af/project-remove")?;
         let response = self
             .authorized_request(Method::POST, endpoint)?
             .timeout(AF_PROJECT_ADD_TIMEOUT)
-            .json(&ProjectRemoveBody { id: &clean_id })
+            .json(&ProjectRemoveBody {
+                id: &clean_id,
+                force_cleanup: force_cleanup.then_some(true),
+            })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -1727,13 +1898,8 @@ mod tests {
         AfOperationResult {
             code,
             stdout: stdout.to_string(),
-            stderr: String::new(),
             timed_out,
-            requested: None,
-            origin: None,
-            run: None,
-            registration: None,
-            diagnostic: None,
+            ..Default::default()
         }
     }
 
@@ -2562,6 +2728,83 @@ mod tests {
             .unwrap();
         assert!(deleted.deleted);
         assert_eq!(deleted.id, "two-phase");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_remove_parses_structured_blocker_codes_and_sends_force_cleanup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body_part).unwrap();
+                let resp_body = if idx == 0 {
+                    assert_eq!(parsed, serde_json::json!({ "id": "proj-1" }));
+                    serde_json::json!({
+                        "code": 1,
+                        "errorCode": "eacces_path",
+                        "message": "Permission denied",
+                        "path": "/tmp/locked-dir"
+                    })
+                    .to_string()
+                } else {
+                    assert_eq!(
+                        parsed,
+                        serde_json::json!({ "id": "proj-1", "forceCleanup": true })
+                    );
+                    serde_json::json!({ "code": 0 }).to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let first = client.remove_af_project("proj-1").await.unwrap();
+        let blocker = classify_project_remove_blocker(&first).expect("eacces blocker");
+        assert_eq!(blocker.error_code, Some(ProjectRemoveErrorCode::EaccesPath));
+        assert_eq!(blocker.path.as_deref(), Some("/tmp/locked-dir"));
+        assert!(!blocker.can_force_cleanup);
+
+        let pending_op = AfOperationResult {
+            code: 1,
+            error_code: Some("pending_cleanup".to_string()),
+            ..Default::default()
+        };
+        let pending_blocker =
+            classify_project_remove_blocker(&pending_op).expect("pending blocker");
+        assert_eq!(
+            pending_blocker.error_code,
+            Some(ProjectRemoveErrorCode::PendingCleanup)
+        );
+        assert!(pending_blocker.can_force_cleanup);
+
+        let http_blocker = parse_project_remove_http_blocker(
+            r#"{"errorCode":"active_runs","message":"still running"}"#,
+        )
+        .expect("http blocker");
+        assert_eq!(
+            http_blocker.error_code,
+            Some(ProjectRemoveErrorCode::ActiveRuns)
+        );
+
+        let forced = client
+            .remove_af_project_with_options("proj-1", true)
+            .await
+            .unwrap();
+        assert_eq!(classify_project_remove_op(&forced), AfProjectRemoveOutcome::Removed);
 
         server.await.unwrap();
     }

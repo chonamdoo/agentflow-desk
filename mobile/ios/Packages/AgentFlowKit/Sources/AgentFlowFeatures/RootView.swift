@@ -248,6 +248,16 @@ public struct RootView: View {
                 canToggleMcp: canToggleMcp,
                 mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,
                 mcpError: stores.bots.state.mcpError,
+                mcpPreviewServers: stores.bots.state.mcpPreviewByBotId[botId] ?? [],
+                mcpPreviewError: stores.bots.state.mcpPreviewError,
+                botIntegrations: stores.bots.state.botIntegrationsByBotId[botId] ?? [],
+                botIntegrationsError: stores.bots.state.botIntegrationsError,
+                botAutomations: stores.bots.state.automationsByBotId[botId] ?? [],
+                automationsError: stores.bots.state.automationsError,
+                resumableSessions: stores.bots.state.resumableSessions,
+                resumableBusySessionIds: stores.bots.state.resumableBusySessionIds,
+                resumableNotice: stores.bots.state.resumableNotice,
+                resumableError: stores.bots.state.resumableError,
                 sessionScope: sessionScope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
@@ -292,6 +302,18 @@ public struct RootView: View {
                 },
                 onResolveBrowserWall: { action, wallRunId in
                     stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
+                },
+                onResumeSession: { sessionId in
+                    stores.bots.send(.resumeSessionRecovery(sessionId: sessionId))
+                },
+                onDismissResumableNotice: {
+                    stores.bots.send(.dismissResumableNotice)
+                },
+                onLoadPreSendContext: {
+                    stores.bots.send(.loadMcpPreview(projectId: stores.projects.state.selectedProjectId, botId: botId))
+                    stores.bots.send(.loadBotIntegrations(botId: botId))
+                    stores.bots.send(.loadBotAutomations(botId: botId))
+                    stores.bots.send(.loadResumableSessions)
                 },
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },

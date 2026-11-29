@@ -62,7 +62,9 @@ pub use af_ops::{
     AfProjectRegistration, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
     AfSaveCompositionRequest, AfSaveCompositionResponse, AfStartRefusalDiagnostic,
     AfStartRunOutcome, AfStartRunRequest, CloneProjectResponse, ProjectAddFailure,
-    V1RegistrationDiagnostic, classify_project_remove_op, parse_af_abort_outcome,
+    ProjectRemoveBlocker, ProjectRemoveErrorCode, V1RegistrationDiagnostic,
+    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
+    parse_project_remove_error_code, parse_project_remove_http_blocker,
     parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
     validate_project_id,
 };
@@ -87,7 +89,8 @@ pub use bots::{
     BotBrowserWallResolveRequest, BotBrowserWallResolveResponse, BotBundlePreviewRequest,
     BotCapability, BotCapabilityInput, BotChatMessage, BotChatSendRequest, BotChatSendResponse,
     BotChatWorkRef, BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard,
-    BotImportPreviewMeta, BotImportPreviewResponse, BotLinkPreviewRequest, BotMemoryNote,
+    BotImportPreviewMeta, BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
+    BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
     BotRunSummary, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
     BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
@@ -140,8 +143,9 @@ pub use liveness::{
 };
 pub use mcp::{
     McpDegradedReport, McpDiscoveredTool, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
-    McpServerConfig, McpServerDiscoveryOutcome, McpToolDiscoveryReport, McpTransportConfig,
-    mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp, redact_mcp_url,
+    McpPreviewResponse, McpPreviewServer, McpPreviewStatus, McpServerConfig,
+    McpServerDiscoveryOutcome, McpToolDiscoveryReport, McpTransportConfig, mcp_server_signature,
+    mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp, redact_mcp_url,
     sanitize_mcp_error_message, scoped_mcp_config_hash,
 };
 pub use mcp_marketplace::{
@@ -165,11 +169,12 @@ pub use provider_accounts::{
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
-    PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
+    PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, build_pty_ws_path, parse_pty_text_frame,
 };
 pub use qa::{
-    CreateQaRequestBody, QaArtifact, QaAttempt, QaBindingChain, QaJobResult, QaJobState, QaPlatform,
-    QaRequest, QaRequestState, QaTestOutcome, QaVerdict,
+    CreateQaRequestBody, QaArtifact, QaAttempt, QaBindingChain, QaJobResult, QaJobState,
+    QaNodeRecord, QaNodeSimulator, QaNodesResponse, QaPlatform, QaRequest, QaRequestState,
+    QaTestOutcome, QaVerdict,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
 pub use resilience::{
@@ -192,7 +197,8 @@ pub use search::{
 };
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
-    MessageAttachment, StartSessionOutcome, StartSessionRequest, UpdateSessionRequest, WorkSummary,
+    MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
+    StartSessionOutcome, StartSessionRequest, UpdateSessionRequest, WorkSummary,
     WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};

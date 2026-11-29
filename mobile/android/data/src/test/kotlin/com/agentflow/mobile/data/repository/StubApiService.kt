@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
+import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -65,10 +66,15 @@ import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
 import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
+import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
+import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
+import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
+import kotlinx.serialization.json.JsonElement
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import retrofit2.Response
@@ -136,6 +142,12 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto): Response<CompleteWorkflowHandoffResponseDto> = unused()
     override suspend fun getConnectors(): Response<ConnectorsResponseDto> = unused()
     override suspend fun getBotTemplates(botId: String?): Response<BotTemplatesResponseDto> = unused()
+    override suspend fun getResumableSessions(): Response<ResumableSessionsResponseDto> = unused()
+    override suspend fun resumeSessionRecovery(sessionId: String, body: EmptyJsonBodyDto): Response<ResumeRecoveryResponseDto> = unused()
+    override suspend fun getMcpPreview(projectId: String?, botId: String?): Response<McpPreviewResponseDto> = unused()
+    override suspend fun getBotIntegrations(botId: String): Response<BotIntegrationsResponseDto> = unused()
+    override suspend fun getAutomations(projectId: String?, botId: String?, limit: Int?): Response<JsonElement> = unused()
+    override suspend fun getQaNodes(): Response<QaNodesResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

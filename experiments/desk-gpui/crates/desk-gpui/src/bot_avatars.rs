@@ -101,7 +101,7 @@ fn import_custom_avatar_file_into(
     }
 
     let hash_hex = format!("{:016x}", fnv1a_64(&bytes));
-    let short_hex = &hash_hex[..12];
+    let short_hex = crate::ui_components::truncate_utf8_chars(&hash_hex, 12);
     let filename = format!("{short_hex}.{canonical_ext}");
     let seed = format!("{IMG_SEED_PREFIX}{filename}");
 

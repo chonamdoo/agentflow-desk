@@ -74,6 +74,7 @@ data class McpInstallSummary(
     val targetBotIds: List<String> = emptyList(),
     val lastTestOk: Boolean? = null,
     val lastToolCount: Int? = null,
+    val authKind: String = "none",
 ) {
     fun isAttached(botId: String): Boolean = enabled && botId in targetBotIds
 
@@ -83,6 +84,9 @@ data class McpInstallSummary(
             false -> "연결 오류"
             null -> "미점검"
         }
+
+    val resolvedAuthKind: IntegrationAuthKind
+        get() = IntegrationAuthKind.fromWire(authKind)
 }
 
 @Immutable
@@ -310,6 +314,8 @@ data class BotDetailSummary(
     val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
     val workflows: ImmutableList<WorkflowRunSummary> = persistentListOf(),
     val estopActive: Boolean = false,
+    val integrations: ImmutableList<BotIntegrationSummary> = persistentListOf(),
+    val automations: ImmutableList<BotAutomationSummary> = persistentListOf(),
 )
 
 @Immutable
@@ -465,4 +471,98 @@ data class BotChatSendResult(
     val assistantMessage: BotChatMessage? = null,
     val linkedRunId: String? = null,
     val hasPendingApproval: Boolean = false,
+)
+
+@Immutable
+data class ResumableSession(
+    val id: String,
+    val projectId: String? = null,
+    val title: String,
+    val role: String = "",
+    val status: String = "",
+    val provider: String? = null,
+    val accountId: String? = null,
+    val updatedAt: String? = null,
+    val reason: String? = null,
+) {
+    val displayTitle: String
+        get() = TextFidelity.truncateCodepoints(
+            title.ifBlank { projectId?.takeIf { it.isNotBlank() } ?: "중단된 대화" },
+            maxCodePoints = 48,
+            ellipsis = "…",
+        )
+}
+
+@Immutable
+data class ResumeRecoveryResult(
+    val ok: Boolean,
+    val sessionId: String,
+    val alreadyQueued: Boolean,
+    val turnId: String? = null,
+)
+
+@Serializable
+enum class McpPreviewStatus(
+    val wire: String,
+    val labelKo: String,
+    val tone: StatusTone,
+) {
+    CONNECT_ON_SEND("connect_on_send", "전송 시 연결", StatusTone.NEEDS),
+    READY("ready", "연결됨", StatusTone.DONE),
+    ERROR("error", "연결 오류", StatusTone.FAILED);
+
+    companion object {
+        fun fromWire(raw: String?): McpPreviewStatus {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: CONNECT_ON_SEND
+        }
+    }
+}
+
+@Immutable
+data class McpPreviewServer(
+    val id: String,
+    val name: String,
+    val transport: String,
+    val status: McpPreviewStatus,
+    val scope: String = "",
+)
+
+@Serializable
+enum class IntegrationAuthKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    OAUTH("oauth", "OAuth"),
+    HEADER_OR_KEY("header_or_key", "헤더 · API 키"),
+    NONE("none", "인증 없음");
+
+    companion object {
+        fun fromWire(raw: String?): IntegrationAuthKind {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: NONE
+        }
+    }
+}
+
+@Immutable
+data class BotIntegrationSummary(
+    val id: String,
+    val displayName: String,
+    val kind: String,
+    val authKind: IntegrationAuthKind,
+    val transportLabel: String,
+    val state: ExternalConnectorState,
+    val isMcp: Boolean = false,
+)
+
+@Immutable
+data class BotAutomationSummary(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+    val enabled: Boolean = false,
+    val source: String = "database",
+    val triggerSummary: String = "",
+    val botId: String? = null,
 )

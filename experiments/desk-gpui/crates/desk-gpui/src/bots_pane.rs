@@ -5,15 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
-    BotCapability, BotChannelBinding, BotChannelBindingMode, BotProviderBinding,
-    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
-    ExternalConnectorStatus, GenUiBlock, HostMode, QaJobState, QaPlatform, QaRequest,
-    QaRequestState, QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision,
-    RecoveryFailureKind, RecoveryPolicy, RoomDetail, RoomMessage, RoomMode, RoomSummary,
-    SessionLiveness, UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
-    extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
+    AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
+    BotBrowserWallEvent, BotCapability, BotChannelBinding, BotChannelBindingMode,
+    BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding, BotProviderPreference,
+    BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus,
+    GenUiBlock, HostMode, McpPreviewServer, QaJobState, QaPlatform, QaRequest, QaRequestState,
+    QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
+    RecoveryPolicy, RoomDetail, RoomMessage, RoomMode, RoomSummary, SessionLiveness,
+    UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
+    project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
@@ -66,7 +67,7 @@ use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotMentionCandidate,
     MentionSegment, apply_at_mention, extract_at_mention_query, filter_mention_candidates,
     parse_bot_call_events, parse_mention_segments, render_bot_call_row, render_bot_mention_popup,
-    render_user_message_with_mentions,
+    render_mcp_preview_tray, render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -1128,7 +1129,7 @@ fn short_run_id(run_id: &str) -> String {
     if trimmed.chars().count() <= 12 {
         return trimmed.to_string();
     }
-    let prefix: String = trimmed.chars().take(8).collect();
+    let prefix = crate::ui_components::truncate_utf8_chars(trimmed, 8);
     format!("#{prefix}")
 }
 
@@ -1176,6 +1177,9 @@ pub struct BotsPane {
     workflow_dry_run_notice: Option<WorkflowDryRunResponse>,
     available_connectors: Vec<ExternalConnectorStatus>,
     bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
+    integrations_by_bot: HashMap<String, Vec<BotIntegrationRecord>>,
+    automations_by_bot: HashMap<String, Vec<AutomationItemRecord>>,
+    mcp_preview_by_bot: HashMap<String, Vec<McpPreviewServer>>,
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
     qa_requests: Vec<QaRequest>,
     rooms: Vec<RoomSummary>,
@@ -1280,6 +1284,9 @@ impl BotsPane {
             workflow_dry_run_notice: None,
             available_connectors: Vec::new(),
             bindings_by_bot: HashMap::new(),
+            integrations_by_bot: HashMap::new(),
+            automations_by_bot: HashMap::new(),
+            mcp_preview_by_bot: HashMap::new(),
             approval_cards_by_bot: HashMap::new(),
             qa_requests: Vec::new(),
             rooms: Vec::new(),
@@ -1885,6 +1892,30 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.routines_by_bot.insert(bot_id.to_string(), routines);
+        cx.notify();
+    }
+
+    pub fn set_bot_integrations_and_automations(
+        &mut self,
+        bot_id: &str,
+        integrations: Vec<BotIntegrationRecord>,
+        automations: Vec<AutomationItemRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        self.integrations_by_bot
+            .insert(bot_id.to_string(), integrations);
+        self.automations_by_bot
+            .insert(bot_id.to_string(), automations);
+        cx.notify();
+    }
+
+    pub fn set_mcp_preview_for_bot(
+        &mut self,
+        bot_id: &str,
+        servers: Vec<McpPreviewServer>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_preview_by_bot.insert(bot_id.to_string(), servers);
         cx.notify();
     }
 
@@ -5178,7 +5209,9 @@ impl BotsPane {
                 let deny_card = card.clone();
                 let (action_bg, action_fg) = primary_action_style(palette, !send_gate_blocked);
                 let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-                let sha_short: String = preview.payload_sha256.chars().take(12).collect();
+                let sha_short =
+                    crate::ui_components::truncate_utf8_chars(&preview.payload_sha256, 12)
+                        .to_string();
                 let mut auth_card = div()
                     .id(("bots-send-preview-card", ix))
                     .relative()
@@ -5500,7 +5533,7 @@ impl BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
 
-        let short_sha: String = req.commit_sha.chars().take(8).collect();
+        let short_sha = crate::ui_components::truncate_utf8_chars(&req.commit_sha, 8);
         let mut header_badges = div().flex().items_center().flex_wrap().gap(px(6.0)).child(
             div()
                 .flex()
@@ -6536,6 +6569,18 @@ impl BotsPane {
                 this.add_attachment_paths(paths.paths(), cx);
             }));
 
+        let has_bot_messages = self
+            .messages_by_bot
+            .get(&bot.bot_id)
+            .is_some_and(|msgs| !msgs.is_empty());
+        if !has_bot_messages
+            && let Some(servers) = self.mcp_preview_by_bot.get(&bot.bot_id)
+            && let Some(mcp_tray) =
+                render_mcp_preview_tray("bots-mcp-preview", servers, palette)
+        {
+            card = card.child(mcp_tray);
+        }
+
         if let Some(chips) = render_attachment_chips(
             "bots-attach",
             &self.pending_attachments,
@@ -7068,12 +7113,18 @@ impl BotsPane {
                     ),
             );
 
-        if self.available_connectors.is_empty() {
+        let integrations = self
+            .integrations_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if self.available_connectors.is_empty() && integrations.is_empty() {
             return card.child(
                 div()
                     .text_size(px(11.0))
                     .text_color(rgb(palette.fg4))
-                    .child("등록된 채널이 없습니다. 상단 '채널 관리 →'에서 먼저 연결하세요."),
+                    .child("등록된 채널이나 연동 서버가 없습니다. 상단 '채널 관리 →'에서 먼저 연결하세요."),
             );
         }
 
@@ -7157,16 +7208,90 @@ impl BotsPane {
                                         .bg(rgb(palette.s2))
                                         .text_size(px(10.0))
                                         .text_color(rgb(palette.fg3))
-                                        .when(!gate_blocked, |d| {
-                                            d.cursor_pointer().on_click(move |_, _, _| {
-                                                on_unlink(unlink_bot.clone(), unlink_conn.clone());
-                                            })
+                                    .when(!gate_blocked, |d| {
+                                        d.cursor_pointer().on_click(move |_, _, _| {
+                                            on_unlink(unlink_bot.clone(), unlink_conn.clone());
                                         })
-                                        .child("해제"),
+                                    })
+                                    .child("해제"),
                                 )
                             }),
                     ),
             );
+        }
+
+        if !integrations.is_empty() {
+            card = card.child(
+                div()
+                    .pt(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("연동 도구 · MCP / OAuth ({})", integrations.len())),
+            );
+            for (ix, item) in integrations.iter().enumerate() {
+                let auth_badge = match item.auth_kind {
+                    BotIntegrationAuthKind::HeaderOrKey => {
+                        if item.has_vault_ref {
+                            "헤더/키 · 저장됨"
+                        } else {
+                            "헤더/키 인증"
+                        }
+                    }
+                    BotIntegrationAuthKind::Oauth => "OAuth",
+                    BotIntegrationAuthKind::None => {
+                        if item.verified_read_only {
+                            "읽기 전용"
+                        } else {
+                            "기본"
+                        }
+                    }
+                    BotIntegrationAuthKind::Unknown => "연동",
+                };
+                let tone = match item.auth_kind {
+                    BotIntegrationAuthKind::HeaderOrKey => {
+                        if item.has_vault_ref {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Needs
+                        }
+                    }
+                    BotIntegrationAuthKind::Oauth => StatusTone::Done,
+                    _ => StatusTone::Idle,
+                };
+                let title = item
+                    .display_name
+                    .as_deref()
+                    .or(item.name.as_deref())
+                    .or(item.slot.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(item.id.as_str());
+                card = card.child(
+                    div()
+                        .id(("bot-integration-row", ix))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(palette.bg))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .truncate()
+                                .child(title.to_string()),
+                        )
+                        .child(status_pill(palette, "•", auth_badge, tone)),
+                );
+            }
         }
 
         card
@@ -7225,7 +7350,7 @@ impl BotsPane {
             let soul_preview = bot
                 .soul_sha256
                 .as_deref()
-                .map(|s| s.chars().take(12).collect::<String>())
+                .map(|s| crate::ui_components::truncate_utf8_chars(s, 12).to_string())
                 .unwrap_or_else(|| "-".to_string());
             let recent_run = runs
                 .first()
@@ -7574,6 +7699,12 @@ impl BotsPane {
     ) -> gpui::Div {
         let routines = self.routines_by_bot.get(&bot.bot_id);
         let routine_list = routines.map(Vec::as_slice).unwrap_or(&[]);
+        let automations = self
+            .automations_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let total_schedules = routine_list.len() + automations.len();
         let boot_hold = self.host_mode != HostMode::Normal;
         let blocked = boot_hold || self.estop_active;
         let on_open_create = self.callbacks.on_open_routine_modal.clone();
@@ -7601,7 +7732,7 @@ impl BotsPane {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
-                            .child(format!("예약 스케줄 ({})", routine_list.len())),
+                            .child(format!("예약 스케줄 ({total_schedules})")),
                     )
                     .child(
                         div()
@@ -7658,7 +7789,7 @@ impl BotsPane {
             );
         }
 
-        if routine_list.is_empty() {
+        if routine_list.is_empty() && automations.is_empty() {
             return card.child(
                 div()
                     .text_size(px(10.5))
@@ -7836,6 +7967,95 @@ impl BotsPane {
                             ),
                     ),
             );
+        }
+
+        if !automations.is_empty() {
+            card = card.child(
+                div()
+                    .pt(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("자동화 작업 ({})", automations.len())),
+            );
+            for (ix, item) in automations.iter().enumerate() {
+                let title = item
+                    .automation
+                    .get("name")
+                    .or_else(|| item.automation.get("title"))
+                    .or_else(|| item.automation.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("자동화");
+                let schedule = item
+                    .automation
+                    .get("rrule")
+                    .or_else(|| item.automation.get("cron"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("수동");
+                let status_text = item
+                    .automation
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("active");
+                let badge = if item.read_only {
+                    "읽기 전용".to_string()
+                } else {
+                    status_text.to_string()
+                };
+                card = card.child(
+                    div()
+                        .id(("bots-automation-item", ix))
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(palette.bg))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(title.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(palette.fg4))
+                                        .truncate()
+                                        .child(schedule.to_string()),
+                                ),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "•",
+                            badge,
+                            if item.read_only {
+                                StatusTone::Idle
+                            } else {
+                                StatusTone::Running
+                            },
+                        )),
+                );
+            }
         }
 
         card
@@ -10157,7 +10377,7 @@ fn render_untrusted_web_snippet_card(
     snippet: &UntrustedWebSnippet,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let preview: String = snippet.content.chars().take(420).collect();
+    let preview = crate::ui_components::truncate_utf8_preview(&snippet.content, 420, "…");
     div()
         .flex_shrink_0()
         .w_full()

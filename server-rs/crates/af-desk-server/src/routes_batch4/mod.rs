@@ -4,6 +4,7 @@ pub mod sse_streams;
 pub mod ws_hub;
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -157,6 +158,7 @@ pub struct Batch4WsParams<'a> {
     pub skip_csp: bool,
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
+    pub data_dir: Option<&'a Path>,
     pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
 }
@@ -219,6 +221,8 @@ pub fn try_handle_batch4_ws(
     let path = params.decoded_path.to_string();
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
+    let raw_query = params.parts.uri.query().map(ToString::to_string);
+    let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
@@ -227,7 +231,16 @@ pub fn try_handle_batch4_ws(
         if path == "/runner" {
             runner_hub::serve_runner_ws(upgraded, db, realtime).await;
         } else {
-            ws_hub::serve_socket(path, upgraded, db, realtime, server_version).await;
+            ws_hub::serve_socket(
+                path,
+                upgraded,
+                db,
+                realtime,
+                server_version,
+                raw_query,
+                data_dir,
+            )
+            .await;
         }
     });
     Some((resp, Some(fut)))

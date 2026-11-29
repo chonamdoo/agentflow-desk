@@ -672,7 +672,8 @@ public struct WorkingCardView: View {
 
     @ViewBuilder
     private func streamingProseSection(_ text: String, palette: AgentFlowPalette) -> some View {
-        (Text(text).foregroundStyle(palette.fg2) + Text("\u{200A}\u{258F}").foregroundStyle(palette.ember))
+        let preserved = UnicodeSafeText.preserveTranscriptBlock(text)
+        (Text(verbatim: preserved).foregroundStyle(palette.fg2) + Text("\u{200A}\u{258F}").foregroundStyle(palette.ember))
             .font(AgentFlowFont.body)
             .lineSpacing(6)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -742,7 +743,7 @@ public struct WorkingCardView: View {
                         .foregroundStyle(palette.fg4)
 
                     HStack(alignment: .top, spacing: 10) {
-                        Text(command)
+                        Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(command))
                             .font(AgentFlowFont.monoXxs)
                             .foregroundStyle(palette.fg2)
                             .lineSpacing(4)

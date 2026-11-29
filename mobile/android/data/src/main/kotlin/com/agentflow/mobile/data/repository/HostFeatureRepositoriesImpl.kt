@@ -4,7 +4,9 @@ import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.McpInstallSummary
+import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.GenUiSubmission
@@ -65,6 +67,7 @@ class GenUiRepositoryImpl @Inject constructor(
         "block_not_found" -> "이 폼은 더 이상 열려 있지 않습니다 ($code)"
         "block_not_form" -> "보낼 수 있는 폼이 아닙니다 ($code)"
         "invalid_values" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
+        "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다 ($code)"
         "E_ESTOP" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
         else -> if (code != null) "보내지 못했습니다 (HTTP $httpCode · $code)" else "보내지 못했습니다 (HTTP $httpCode)"
     }
@@ -201,7 +204,11 @@ class BotChatRepositoryImpl @Inject constructor(
     override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
         runCatching {
             hostRepository.requireActiveHost()
-            val response = api.getBotMessages(botId = botId, conversationId = conversationId, limit = 200)
+            val response = api.getBotMessages(
+                botId = botId,
+                conversationId = conversationId,
+                limit = BoundedPaging.clampLimit(BoundedPaging.MAX_LIMIT),
+            )
             if (response.code() == 404 || response.code() == 405) {
                 return@runCatching BotChatThread(conversationId = conversationId, messages = emptyList())
             }
@@ -301,9 +308,32 @@ class BotChatRepositoryImpl @Inject constructor(
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"
         "E_ESTOP" -> "전체 봇 멈춤 중이라 메시지를 보낼 수 없습니다"
         "bot_not_found" -> "이 봇을 찾을 수 없습니다"
+        "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
     }
+
+    override suspend fun loadMcpPreview(projectId: String?, botId: String?): Result<List<McpPreviewServer>> =
+        runCatching {
+            hostRepository.requireActiveHost()
+            val response = api.getMcpPreview(
+                projectId = projectId?.takeIf { it.isNotBlank() },
+                botId = botId?.takeIf { it.isNotBlank() },
+            )
+            if (response.code() == 401) throw com.agentflow.mobile.domain.repository.UnauthorizedSessionException()
+            if (response.code() == 404 || response.code() == 405) {
+                return@runCatching emptyList()
+            }
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val error = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    error?.message?.takeIf { it.isNotBlank() }
+                        ?: "MCP 미리보기를 불러오지 못했습니다 (HTTP ${response.code()})",
+                )
+            }
+            body.servers.map(DeskMappers::mapMcpPreviewServer)
+        }
 
     override suspend fun loadMcpInstalls(): Result<List<McpInstallSummary>> = runCatching {
         hostRepository.requireActiveHost()
@@ -350,5 +380,6 @@ class BotChatRepositoryImpl @Inject constructor(
         targetBotIds = dto.targetBotIds,
         lastTestOk = dto.lastTestOk,
         lastToolCount = dto.lastToolCount,
+        authKind = dto.authKind,
     )
 }

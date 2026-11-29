@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaNode
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaResumeAnchor
@@ -180,6 +181,18 @@ class QaRepositoryImpl @Inject constructor(
         )
     }
 
+    override suspend fun listNodes(): Result<List<QaNode>> = runCatching {
+        requireHost()
+        val response = api.getQaNodes()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw IllegalStateException(qaError("QA 노드 목록 조회 실패", response.code(), response.errorBody()?.string()))
+        }
+        body.nodes.map(DeskMappers::mapQaNode)
+    }
+
     private fun requireHost() {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
     }
@@ -194,6 +207,7 @@ class QaRepositoryImpl @Inject constructor(
     private fun qaError(fallback: String, httpCode: Int, rawErrorBody: String?): String {
         val error = parseApiError(rawErrorBody)
         val code = error?.code
+        mapInvalidDateTimeError(code, error?.message)?.let { return it }
         return when (code) {
             "mobile_scope_denied", "mobile_readonly" ->
                 "거부 — 읽기 전용 모바일 세션에서는 실행할 수 없습니다 ($code)"

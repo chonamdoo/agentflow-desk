@@ -13,6 +13,7 @@ import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
@@ -44,6 +45,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
+import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -153,4 +155,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindBotOperationsRepository(impl: BotOperationsRepositoryImpl): BotOperationsRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindSessionRecoveryRepository(impl: SessionRecoveryRepositoryImpl): SessionRecoveryRepository
 }

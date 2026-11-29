@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -34,6 +35,17 @@ pub enum PtyControlFrame {
     },
     Error {
         message: String,
+    },
+    #[serde(rename = "pty.ready")]
+    Ready {
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default, rename = "accountId")]
+        account_id: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
     },
 }
 
@@ -81,6 +93,12 @@ pub enum PtyEvent {
     },
     Error {
         message: String,
+    },
+    Ready {
+        cols: Option<u16>,
+        rows: Option<u16>,
+        account_id: Option<String>,
+        env: BTreeMap<String, String>,
     },
     Closed,
 }
@@ -143,11 +161,17 @@ impl ScrollbackTracker {
     }
 }
 
-/// Parses a `/ws/pty` text frame, separating `\u0000`-prefixed JSON control frames from UTF-8 output.
+/// Parses a `/ws/pty` text frame, separating `\u0000`-prefixed JSON control frames and `pty.ready` frames from UTF-8 output.
 pub fn parse_pty_text_frame(frame: &str) -> Result<ParsedPtyFrame, DeskError> {
     if let Some(json_payload) = frame.strip_prefix(TERMINAL_CONTROL_PREFIX) {
         let control: PtyControlFrame = serde_json::from_str(json_payload)?;
         return Ok(ParsedPtyFrame::Control(control));
+    }
+    if frame.trim_start().starts_with('{')
+        && let Ok(ctrl @ PtyControlFrame::Ready { .. }) =
+            serde_json::from_str::<PtyControlFrame>(frame)
+    {
+        return Ok(ParsedPtyFrame::Control(ctrl));
     }
     Ok(ParsedPtyFrame::Output(frame.to_string()))
 }
@@ -182,6 +206,57 @@ enum OpenMode<'a> {
     OpenNew { session_id: Option<&'a str> },
 }
 
+#[derive(Debug, Clone)]
+struct PendingPtyReady {
+    cols: Option<u16>,
+    rows: Option<u16>,
+    account_id: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+/// Builds a validated `/ws/pty?...` request path including optional `provider` and `accountId` query parameters.
+pub fn build_pty_ws_path(
+    pty_id: Option<&str>,
+    session_id: Option<&str>,
+    cols: u16,
+    rows: u16,
+    provider: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<String, DeskError> {
+    validate_dimensions(cols, rows)?;
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    if let Some(pid) = pty_id {
+        validate_pty_id(pid)?;
+        serializer.append_pair("ptyId", pid);
+    } else if let Some(sid) = session_id {
+        if sid.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        serializer.append_pair("sessionId", sid);
+    }
+    if let Some(prov) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        if prov.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "provider must not contain NUL bytes".to_string(),
+            ));
+        }
+        serializer.append_pair("provider", prov);
+    }
+    if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if aid.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "account_id must not contain NUL bytes".to_string(),
+            ));
+        }
+        serializer.append_pair("accountId", aid);
+    }
+    serializer.append_pair("cols", &cols.to_string());
+    serializer.append_pair("rows", &rows.to_string());
+    Ok(format!("/ws/pty?{}", serializer.finish()))
+}
+
 impl PtyClient {
     /// Attaches strictly to an existing runner PTY (`ptyId` is required and never omitted).
     ///
@@ -193,11 +268,25 @@ impl PtyClient {
         cols: u16,
         rows: u16,
     ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
+        Self::attach_existing_with_options(client, pty_id, cols, rows, None, None).await
+    }
+
+    /// Attaches strictly to an existing runner PTY, forwarding optional `provider` and `accountId` hints.
+    pub async fn attach_existing_with_options(
+        client: &DeskClient,
+        pty_id: &str,
+        cols: u16,
+        rows: u16,
+        provider: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
         Self::connect_with_timeout(
             client,
             OpenMode::AttachExisting(pty_id),
             cols,
             rows,
+            provider,
+            account_id,
             PTY_CONNECT_TIMEOUT,
         )
         .await
@@ -216,6 +305,8 @@ impl PtyClient {
             OpenMode::AttachExisting(pty_id),
             cols,
             rows,
+            None,
+            None,
             timeout,
         )
         .await
@@ -228,11 +319,25 @@ impl PtyClient {
         cols: u16,
         rows: u16,
     ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
+        Self::open_new_with_options(client, session_id, None, None, cols, rows).await
+    }
+
+    /// Explicitly opens a brand-new runner PTY, forwarding optional `provider` and `accountId` hints.
+    pub async fn open_new_with_options(
+        client: &DeskClient,
+        session_id: Option<&str>,
+        provider: Option<&str>,
+        account_id: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
         Self::connect_with_timeout(
             client,
             OpenMode::OpenNew { session_id },
             cols,
             rows,
+            provider,
+            account_id,
             PTY_CONNECT_TIMEOUT,
         )
         .await
@@ -243,35 +348,15 @@ impl PtyClient {
         mode: OpenMode<'_>,
         cols: u16,
         rows: u16,
+        provider: Option<&str>,
+        account_id: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
-        validate_dimensions(cols, rows)?;
-
-        let (expected_pty_id, query) = {
-            let mut serializer = form_urlencoded::Serializer::new(String::new());
-            let expected = match mode {
-                OpenMode::AttachExisting(pty_id) => {
-                    validate_pty_id(pty_id)?;
-                    serializer.append_pair("ptyId", pty_id);
-                    Some(pty_id)
-                }
-                OpenMode::OpenNew { session_id } => {
-                    if let Some(sid) = session_id {
-                        if sid.trim().is_empty() {
-                            return Err(DeskError::InvalidConfig(
-                                "session_id must not be empty".to_string(),
-                            ));
-                        }
-                        serializer.append_pair("sessionId", sid);
-                    }
-                    None
-                }
-            };
-            serializer.append_pair("cols", &cols.to_string());
-            serializer.append_pair("rows", &rows.to_string());
-            (expected, serializer.finish())
+        let (expected_pty_id, session_id) = match mode {
+            OpenMode::AttachExisting(pty_id) => (Some(pty_id), None),
+            OpenMode::OpenNew { session_id } => (None, session_id),
         };
-        let path = format!("/ws/pty?{query}");
+        let path = build_pty_ws_path(expected_pty_id, session_id, cols, rows, provider, account_id)?;
 
         let err_id = expected_pty_id.unwrap_or("new");
         let request = client.build_ws_request(&path).map_err(|err| {
@@ -281,7 +366,7 @@ impl PtyClient {
             }
         })?;
 
-        let (mut write, mut read, info) = tokio::time::timeout(connect_timeout, async {
+        let (mut write, mut read, info, early_ready) = tokio::time::timeout(connect_timeout, async {
             let (ws_stream, _) = connect_async(request).await.map_err(|err| {
                 DeskError::PtyAttachFailed {
                     pty_id: err_id.to_string(),
@@ -289,8 +374,8 @@ impl PtyClient {
                 }
             })?;
             let (write, mut read) = ws_stream.split();
-            let info = read_opened(expected_pty_id, &mut read).await?;
-            Ok::<_, DeskError>((write, read, info))
+            let (info, early_ready) = read_opened(expected_pty_id, &mut read).await?;
+            Ok::<_, DeskError>((write, read, info, early_ready))
         })
         .await
         .map_err(|_| DeskError::PtyAttachFailed {
@@ -309,6 +394,16 @@ impl PtyClient {
                 attached: info.attached,
             })
             .await;
+        if let Some(ready) = early_ready {
+            let _ = event_tx
+                .send(PtyEvent::Ready {
+                    cols: ready.cols,
+                    rows: ready.rows,
+                    account_id: ready.account_id,
+                    env: ready.env,
+                })
+                .await;
+        }
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let mut tracker = ScrollbackTracker::new(info.attached);
@@ -489,11 +584,12 @@ impl Drop for PtyClient {
 async fn read_opened<R>(
     expected_pty_id: Option<&str>,
     read: &mut R,
-) -> Result<AttachedPtyInfo, DeskError>
+) -> Result<(AttachedPtyInfo, Option<PendingPtyReady>), DeskError>
 where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let err_pty_id = expected_pty_id.unwrap_or("new");
+    let mut early_ready = None;
     while let Some(item) = read.next().await {
         let msg = item.map_err(|err| DeskError::PtyAttachFailed {
             pty_id: err_pty_id.to_string(),
@@ -528,10 +624,26 @@ where
                             message: "server returned empty ptyId".to_string(),
                         });
                     }
-                    return Ok(AttachedPtyInfo {
-                        pty_id,
-                        pid,
-                        attached,
+                    return Ok((
+                        AttachedPtyInfo {
+                            pty_id,
+                            pid,
+                            attached,
+                        },
+                        early_ready,
+                    ));
+                }
+                ParsedPtyFrame::Control(PtyControlFrame::Ready {
+                    cols,
+                    rows,
+                    account_id,
+                    env,
+                }) => {
+                    early_ready = Some(PendingPtyReady {
+                        cols,
+                        rows,
+                        account_id,
+                        env,
                     });
                 }
                 ParsedPtyFrame::Control(PtyControlFrame::Error { message }) => {
@@ -628,6 +740,20 @@ async fn handle_control_frame(
                 .is_ok()
         }
         PtyControlFrame::Error { message } => event_tx.send(PtyEvent::Error { message }).await.is_ok(),
+        PtyControlFrame::Ready {
+            cols,
+            rows,
+            account_id,
+            env,
+        } => event_tx
+            .send(PtyEvent::Ready {
+                cols,
+                rows,
+                account_id,
+                env,
+            })
+            .await
+            .is_ok(),
     }
 }
 
@@ -784,5 +910,52 @@ mod tests {
         let second = decode_utf8_streaming(&mut pending, &[0x9C, b'!']);
         assert_eq!(second, "한!");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pty_ready_frame_and_ws_path_preserve_optional_agy_account_and_env() {
+        let path = super::build_pty_ws_path(
+            None,
+            Some("sess-agy"),
+            100,
+            32,
+            Some("agy"),
+            Some("acct-agy-work"),
+        )
+        .unwrap();
+        assert!(path.starts_with("/ws/pty?"));
+        assert!(path.contains("sessionId=sess-agy"));
+        assert!(path.contains("provider=agy"));
+        assert!(path.contains("accountId=acct-agy-work"));
+
+        let legacy_ready = super::parse_pty_text_frame(r#"{"type":"pty.ready","cols":80,"rows":24}"#).unwrap();
+        assert_eq!(
+            legacy_ready,
+            super::ParsedPtyFrame::Control(super::PtyControlFrame::Ready {
+                cols: Some(80),
+                rows: Some(24),
+                account_id: None,
+                env: super::BTreeMap::new(),
+            })
+        );
+
+        let agy_ready = super::parse_pty_text_frame(
+            "\u{0000}{\"type\":\"pty.ready\",\"cols\":120,\"rows\":40,\"accountId\":\"acct-agy-work\",\"env\":{\"AGY_HOME\":\"/tmp/agy-work\"}}",
+        )
+        .unwrap();
+        match agy_ready {
+            super::ParsedPtyFrame::Control(super::PtyControlFrame::Ready {
+                cols,
+                rows,
+                account_id,
+                env,
+            }) => {
+                assert_eq!(cols, Some(120));
+                assert_eq!(rows, Some(40));
+                assert_eq!(account_id.as_deref(), Some("acct-agy-work"));
+                assert_eq!(env.get("AGY_HOME").map(String::as_str), Some("/tmp/agy-work"));
+            }
+            other => panic!("expected Ready control frame, got {other:?}"),
+        }
     }
 }

@@ -161,6 +161,20 @@ pub struct ArchivedSessionsPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResumableSessionItem {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub title: Option<String>,
+    pub role: String,
+    pub status: String,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub updated_at: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueuedMessageRecord {
     pub id: String,
     pub session_id: String,

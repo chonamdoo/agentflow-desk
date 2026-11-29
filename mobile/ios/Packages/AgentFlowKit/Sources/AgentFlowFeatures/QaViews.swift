@@ -107,6 +107,10 @@ public struct QaRequestListView: View {
                     QaNodeOfflineBanner()
                 }
 
+                if !state.nodes.isEmpty {
+                    QaNodesSummaryCard(nodes: state.nodes)
+                }
+
                 if let error = state.errorMessage {
                     RefusalNoticeBanner(title: "QA 요청 처리 실패", detail: error) {
                         qa.send(.clearError)
@@ -193,7 +197,10 @@ public struct QaRequestListView: View {
             .padding(.top, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
-        .refreshable { qa.send(.load(projectId: nil, afRun: nil)) }
+        .refreshable {
+            qa.send(.load(projectId: nil, afRun: nil))
+            qa.send(.loadNodes)
+        }
         .screenBackground(palette)
         .navigationTitle("모바일 QA")
         #if os(iOS)
@@ -213,6 +220,7 @@ public struct QaRequestListView: View {
         }
         .onAppear {
             qa.send(.load(projectId: nil, afRun: nil))
+            qa.send(.loadNodes)
         }
     }
 }
@@ -873,7 +881,7 @@ private struct QaArtifactCardView: View {
                 if artifact.isImage, let img = Self.image(from: data) {
                     phase = .image(img)
                 } else {
-                    let preview = String(data: data.prefix(240), encoding: .utf8) ?? "\(data.count) bytes"
+                    let preview = UnicodeSafeText.decodeUTF8Preview(data, maxBytes: 240) ?? "\(data.count) bytes"
                     phase = .textPreview(preview)
                 }
             } catch {
@@ -890,5 +898,69 @@ private struct QaArtifactCardView: View {
         #else
         return nil
         #endif
+    }
+}
+
+/// QA runner node summary card showing registered nodes and discovered simulators/devices (`O7`).
+public struct QaNodesSummaryCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let nodes: [QaNodeSummary]
+
+    public init(nodes: [QaNodeSummary]) {
+        self.nodes = nodes
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            ForEach(nodes) { node in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Circle()
+                            .fill(node.online ? palette.done : palette.fg4)
+                            .frame(width: 7, height: 7)
+                        Text(node.label)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        Text(node.online ? "연결됨" : "오프라인")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.badgeTextColor(for: node.online ? .done : .idle, isDark: isDark))
+                    }
+                    if !node.simulators.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(node.simulators) { sim in
+                                HStack(spacing: 6) {
+                                    KindTag(sim.platformDisplayName)
+                                    Text(sim.name)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg2)
+                                        .lineLimit(1)
+                                    if !sim.udidOrAvd.isEmpty {
+                                        Text(UnicodeSafeText.truncateCharacters(sim.udidOrAvd, maxCharacters: 12, suffix: "…"))
+                                            .font(AgentFlowFont.monoXxs)
+                                            .foregroundStyle(palette.fg4)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(sim.stateLabelKo)
+                                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                                        .foregroundStyle(palette.badgeTextColor(for: sim.isReadyOrBooted ? .done : .idle, isDark: isDark))
+                                }
+                            }
+                        }
+                    } else {
+                        Text("발견된 시뮬레이터 없음")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+            }
+        }
+        .accessibilityIdentifier("qa-nodes-summary-card")
     }
 }

@@ -532,6 +532,123 @@ pub struct BotDetail {
     pub usage_summary: Option<BotUsageSummary>,
 }
 
+/// Authentication mechanism for a bot integration returned by `GET /api/bots/:id/integrations`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotIntegrationAuthKind {
+    Oauth,
+    HeaderOrKey,
+    None,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl BotIntegrationAuthKind {
+    /// Returns the plain Korean label for the integration authentication kind.
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Oauth => "OAuth 연결",
+            Self::HeaderOrKey => "헤더 · API 키",
+            Self::None => "인증 없음",
+            Self::Unknown => "기타 연동",
+        }
+    }
+}
+
+/// Single integration entry (OAuth connector or header/key MCP server) for a bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotIntegrationRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub slot: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub auth_kind: BotIntegrationAuthKind,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub connected: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub has_vault_ref: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub verified_read_only: bool,
+    #[serde(default)]
+    pub transport: Option<String>,
+}
+
+impl BotIntegrationRecord {
+    /// Returns the human-friendly label for display in the bot inspector.
+    pub fn resolved_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.slot
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&self.id)
+    }
+}
+
+/// Response returned by `GET /api/bots/:id/integrations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotIntegrationsResponse {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub integrations: Vec<BotIntegrationRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mcp_servers: Vec<BotIntegrationRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub connectors: Vec<BotIntegrationRecord>,
+}
+
+impl BotIntegrationsResponse {
+    /// Combines OAuth connectors and header/key MCP servers without duplicates.
+    pub fn merged_entries(&self) -> Vec<BotIntegrationRecord> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in self
+            .integrations
+            .iter()
+            .chain(self.mcp_servers.iter())
+            .chain(self.connectors.iter())
+        {
+            let key = if item.id.trim().is_empty() {
+                format!(
+                    "{}:{}",
+                    item.slot.as_deref().unwrap_or(""),
+                    item.resolved_label()
+                )
+            } else {
+                item.id.clone()
+            };
+            if seen.insert(key) {
+                out.push(item.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Bot run record returned by `GET /api/bots/:id/runs` and `POST /api/bots/:id/runs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -969,6 +1086,16 @@ impl DeskClient {
     /// Calls `GET /api/bots/:id` to load detailed bot metadata, guards, routines, and usage.
     pub async fn get_bot_detail(&self, bot_id: &str) -> Result<BotDetail, DeskError> {
         let url = self.bot_scoped_url(bot_id, None)?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `GET /api/bots/:id/integrations` to fetch OAuth connectors and header/key MCP servers.
+    pub async fn get_bot_integrations(
+        &self,
+        bot_id: &str,
+    ) -> Result<BotIntegrationsResponse, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("integrations"))?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
     }
@@ -2044,5 +2171,40 @@ mod tests {
             locator: "instructionsMd".to_string(),
         });
         assert!(blocked.validate_forced_t1().is_err());
+    }
+
+    #[test]
+    fn bot_integrations_decodes_oauth_and_header_key_mcp_entries() {
+        let raw = r#"{
+            "botId": "bot-1",
+            "integrations": [
+                {
+                    "id": "conn-gmail",
+                    "displayName": "Gmail",
+                    "kind": "oauth",
+                    "authKind": "oauth",
+                    "connected": true
+                },
+                {
+                    "id": "mcp-linear",
+                    "name": "Linear MCP",
+                    "kind": "mcp",
+                    "authKind": "header_or_key",
+                    "connected": true,
+                    "hasVaultRef": true,
+                    "verifiedReadOnly": true,
+                    "transport": "http"
+                }
+            ]
+        }"#;
+        let parsed: BotIntegrationsResponse = serde_json::from_str(raw).expect("integrations");
+        let entries = parsed.merged_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].auth_kind, BotIntegrationAuthKind::Oauth);
+        assert_eq!(entries[0].auth_kind.label_ko(), "OAuth 연결");
+        assert_eq!(entries[1].auth_kind, BotIntegrationAuthKind::HeaderOrKey);
+        assert_eq!(entries[1].auth_kind.label_ko(), "헤더 · API 키");
+        assert!(entries[1].has_vault_ref);
+        assert!(entries[1].verified_read_only);
     }
 }

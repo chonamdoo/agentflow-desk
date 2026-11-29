@@ -98,6 +98,13 @@ pub async fn handle(
         }
 
         if let Some(action) = sub {
+            if action == "resume-recovery" && *method == Method::POST {
+                let res = run_db(ctx.db, move |db| db.resume_session_recovery(&sid)).await;
+                return Some(match res {
+                    Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
             if let Some(qrest) = action.strip_prefix("queue") {
                 return handle_queue(method, sid, qrest, ctx).await;
             }

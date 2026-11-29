@@ -784,3 +784,28 @@ object RemoteAlivePolicy {
         )
     }
 }
+
+@Immutable
+data class QaNodeSimulator(
+    val name: String,
+    val platform: String,
+    val udidOrAvd: String,
+    val state: String,
+) {
+    val displayLabel: String
+        get() {
+            val label = name.ifBlank { udidOrAvd }
+            val stateSuffix = state.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            return "$label$stateSuffix"
+        }
+}
+
+@Immutable
+data class QaNode(
+    val nodeId: String,
+    val label: String,
+    val platforms: List<String> = emptyList(),
+    val online: Boolean = false,
+    val state: String = "offline",
+    val simulators: List<QaNodeSimulator> = emptyList(),
+)

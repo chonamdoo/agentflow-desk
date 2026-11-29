@@ -2891,6 +2891,19 @@ async fn handle_bot_subroute(
         });
     }
 
+    if tail == "integrations" && *method == Method::GET {
+        let bid = bot_id.clone();
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            db.list_bot_integrations(&bid, Some(&data_dir))
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
     if *method == Method::POST && matches!(tail, "onboarding/first-chat/accept" | "mcp-connectors")
     {
         let bid = bot_id.clone();

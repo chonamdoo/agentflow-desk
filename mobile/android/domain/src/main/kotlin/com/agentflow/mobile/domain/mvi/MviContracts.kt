@@ -12,8 +12,10 @@ import kotlinx.collections.immutable.toImmutableSet
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BotSummary
@@ -24,6 +26,7 @@ import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.McpInstallSummary
+import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
@@ -220,9 +223,12 @@ data class BotLiveUiState(
     val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
     val mcpBusyInstallIds: Set<String> = emptySet(),
     val mcpError: String? = null,
+    val mcpPreviewServers: ImmutableList<McpPreviewServer> = persistentListOf(),
     val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
     val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
     val workflows: ImmutableList<WorkflowRunSummary> = persistentListOf(),
+    val integrations: ImmutableList<BotIntegrationSummary> = persistentListOf(),
+    val automations: ImmutableList<BotAutomationSummary> = persistentListOf(),
     val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
     val busyWorkflowRunIds: ImmutableSet<String> = persistentSetOf(),
     val isTogglingBotState: Boolean = false,
@@ -247,11 +253,14 @@ sealed interface BotLiveUiIntent {
     @Immutable data class McpToggleStarted(val installId: String) : BotLiveUiIntent
     @Immutable data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
     @Immutable data class McpFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class McpPreviewLoaded(val servers: List<McpPreviewServer>) : BotLiveUiIntent
     @Immutable data class DetailLoaded(
         val bot: BotSummary,
         val browserCapability: BotBrowserCapabilityState,
         val routines: List<BotRoutineSummary>,
         val workflows: List<WorkflowRunSummary>,
+        val integrations: List<BotIntegrationSummary> = emptyList(),
+        val automations: List<BotAutomationSummary> = emptyList(),
     ) : BotLiveUiIntent
     @Immutable data class DetailFailed(val message: String) : BotLiveUiIntent
     @Immutable data object BotStateToggleStarted : BotLiveUiIntent
@@ -329,12 +338,17 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     mcpError = intent.message,
                 ),
             )
+            is BotLiveUiIntent.McpPreviewLoaded -> Reduction(
+                state.copy(mcpPreviewServers = intent.servers.toImmutableList()),
+            )
             is BotLiveUiIntent.DetailLoaded -> Reduction(
                 state.copy(
                     bot = intent.bot,
                     browserCapability = intent.browserCapability,
                     routines = intent.routines.toImmutableList(),
                     workflows = intent.workflows.toImmutableList(),
+                    integrations = intent.integrations.toImmutableList(),
+                    automations = intent.automations.toImmutableList(),
                     detailError = null,
                 ),
             )

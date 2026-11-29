@@ -192,6 +192,31 @@ public struct DiffFile: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum IntegrationAuthKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case oauth = "oauth"
+    case headerOrKey = "header_or_key"
+    case none = "none"
+    case unknown = "unknown"
+
+    public init(rawOptional: String?) {
+        guard let raw = rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            self = .unknown
+            return
+        }
+        self = IntegrationAuthKind(rawValue: raw) ?? .unknown
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .oauth: return "OAuth"
+        case .headerOrKey: return "헤더/키 인증"
+        case .none: return "인증 없음"
+        case .unknown: return "연결됨"
+        }
+    }
+}
+
 public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let installId: String
     public let titleKo: String
@@ -202,6 +227,7 @@ public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Has
     public let targetBotIds: [String]
     public let lastTestOk: Bool?
     public let lastToolCount: Int?
+    public let authKind: IntegrationAuthKind?
 
     public var id: String { installId }
 
@@ -214,7 +240,8 @@ public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Has
         enabled: Bool,
         targetBotIds: [String],
         lastTestOk: Bool? = nil,
-        lastToolCount: Int? = nil
+        lastToolCount: Int? = nil,
+        authKind: IntegrationAuthKind? = nil
     ) {
         self.installId = installId
         self.titleKo = titleKo
@@ -225,6 +252,7 @@ public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Has
         self.targetBotIds = targetBotIds
         self.lastTestOk = lastTestOk
         self.lastToolCount = lastToolCount
+        self.authKind = authKind
     }
 
     public func isAttached(toBot botId: String) -> Bool {
@@ -979,5 +1007,225 @@ public enum MobileBotActionGate {
         hostMode: HostMode?
     ) -> Bool {
         scope == .standard && !estopActive && !isHostBlocked(hostMode)
+    }
+
+    public static func canResumeRecovery(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?
+    ) -> Bool {
+        scope == .standard && !estopActive && !isHostBlocked(hostMode)
+    }
+}
+
+/// Interrupted or stalled session that can be resumed after a Desk restart (`GET /api/sessions/resumable`, `O2`).
+public struct ResumableSessionSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let projectId: String?
+    public let title: String?
+    public let role: String?
+    public let status: String?
+    public let provider: String?
+    public let accountId: String?
+    public let updatedAt: Date?
+    public let reason: String?
+
+    public init(
+        id: String,
+        projectId: String? = nil,
+        title: String? = nil,
+        role: String? = nil,
+        status: String? = nil,
+        provider: String? = nil,
+        accountId: String? = nil,
+        updatedAt: Date? = nil,
+        reason: String? = nil
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.title = title
+        self.role = role
+        self.status = status
+        self.provider = provider
+        self.accountId = accountId
+        self.updatedAt = updatedAt
+        self.reason = reason
+    }
+
+    public var displayTitleKo: String {
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return title
+        }
+        return id
+    }
+
+    public var statusLabelKo: String {
+        switch (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "interrupted": return "중단됨"
+        case "stalled": return "멈춤"
+        case "waiting": return "대기 중"
+        case "": return "복구 가능"
+        default: return status ?? "복구 가능"
+        }
+    }
+}
+
+/// Result of `POST /api/sessions/:id/resume-recovery` (`O2`).
+public struct ResumeRecoveryOutcome: Codable, Sendable, Equatable, Hashable {
+    public let ok: Bool
+    public let sessionId: String
+    public let alreadyQueued: Bool
+    public let turnId: String?
+
+    public init(ok: Bool, sessionId: String, alreadyQueued: Bool, turnId: String? = nil) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.alreadyQueued = alreadyQueued
+        self.turnId = turnId
+    }
+}
+
+/// Connection readiness state returned by `GET /api/mcp/preview` (`O3`).
+public enum McpPreviewStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case connectOnSend = "connect_on_send"
+    case ready = "ready"
+    case error = "error"
+    case unknown = "unknown"
+
+    public init(rawOptional: String?) {
+        guard let raw = rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            self = .unknown
+            return
+        }
+        self = McpPreviewStatus(rawValue: raw) ?? .unknown
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .connectOnSend: return "전송 시 연결"
+        case .ready: return "연결됨"
+        case .error: return "연결 오류"
+        case .unknown: return "확인 중"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .connectOnSend: return .needs
+        case .ready: return .done
+        case .error: return .failed
+        case .unknown: return .idle
+        }
+    }
+}
+
+/// Pre-send MCP server preview item (`GET /api/mcp/preview?projectId=...&botId=...`, `O3`).
+public struct McpPreviewServer: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let transport: String
+    public let status: McpPreviewStatus
+    public let scope: String?
+
+    public init(
+        id: String,
+        name: String,
+        transport: String = "stdio",
+        status: McpPreviewStatus,
+        scope: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.transport = transport
+        self.status = status
+        self.scope = scope
+    }
+}
+
+/// Bot integration entry combining OAuth connectors and header/key MCP servers (`GET /api/bots/:id/integrations`, `O4`).
+public struct BotIntegrationItem: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let transport: String?
+    public let authKind: IntegrationAuthKind
+    public let state: String
+    public let headerNames: [String]
+
+    public init(
+        id: String,
+        name: String,
+        kind: String = "mcp",
+        transport: String? = nil,
+        authKind: IntegrationAuthKind,
+        state: String = "connected",
+        headerNames: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.transport = transport
+        self.authKind = authKind
+        self.state = state
+        self.headerNames = headerNames
+    }
+
+    public var isConnected: Bool {
+        let lower = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "connected" || lower == "ready" || lower == "enabled" || lower == "active"
+    }
+
+    public var stateLabelKo: String {
+        switch state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "connected", "ready", "enabled", "active": return "연결됨"
+        case "connect_on_send": return "전송 시 연결"
+        case "error", "failed": return "오류"
+        case "not_connected", "disconnected": return "미연결"
+        case "paused", "disabled": return "꺼짐"
+        default: return state
+        }
+    }
+
+    public var stateTone: StatusTone {
+        let lower = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isConnected { return .done }
+        if lower == "connect_on_send" { return .needs }
+        if lower == "error" || lower == "failed" { return .failed }
+        return .idle
+    }
+}
+
+/// Bot-scoped automation returned by `GET /api/automations?botId=...` (`O4`).
+public struct BotAutomationSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let enabled: Bool
+    public let source: String?
+    public let botId: String?
+
+    public init(
+        id: String,
+        name: String,
+        description: String? = nil,
+        enabled: Bool,
+        source: String? = nil,
+        botId: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.enabled = enabled
+        self.source = source
+        self.botId = botId
+    }
+
+    public var stateLabelKo: String {
+        enabled ? "켜짐" : "멈춤"
+    }
+
+    public var stateTone: StatusTone {
+        enabled ? .done : .idle
     }
 }

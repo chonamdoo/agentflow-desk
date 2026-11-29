@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.core.model.QaPlatform
@@ -76,6 +77,7 @@ import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
+import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -115,6 +117,7 @@ fun AgentFlowAppShell(
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
     val connectorsViewModel: ConnectorsViewModel = hiltViewModel()
+    val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -133,6 +136,7 @@ fun AgentFlowAppShell(
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
     val connectorsState by connectorsViewModel.state.collectAsStateWithLifecycle()
+    val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -247,6 +251,12 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(botLiveViewModel) {
         botLiveViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(sessionRecoveryViewModel) {
+        sessionRecoveryViewModel.messages.collect {
+            snackbarHostState.showAgentFlowSnackbar(it)
+            homeViewModel.refresh()
+        }
     }
     LaunchedEffect(botLiveViewModel) {
         botLiveViewModel.submittedApprovals.collect { homeViewModel.refresh() }
@@ -374,6 +384,9 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Projects> {
+                    LaunchedEffect(connected) {
+                        if (connected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
+                    }
                     EvidenceListScreen(
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
@@ -382,9 +395,16 @@ fun AgentFlowAppShell(
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
+                        resumableSessions = recoveryState.sessions,
+                        resumingSessionIds = recoveryState.resumingIds,
+                        canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
+                        onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
                 entry<AppDestination.Bots> {
+                    LaunchedEffect(connected) {
+                        if (connected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
+                    }
                     val threadBots = remember(snapshot?.bots, snapshot?.approvals, snapshot?.estop?.active) {
                         com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(
                             snapshot?.bots.orEmpty(),
@@ -406,6 +426,10 @@ fun AgentFlowAppShell(
                             botCatalogViewModel.load()
                             push(AppDestination.BotCatalog)
                         },
+                        resumableSessions = recoveryState.sessions,
+                        resumingSessionIds = recoveryState.resumingIds,
+                        canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
+                        onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
                 entry<AppDestination.BotCatalog> {
@@ -600,6 +624,9 @@ fun AgentFlowAppShell(
                         onDiscardQa = onDiscardQa,
                         onRerunQaPlatform = qaViewModel::rerun,
                         onOpenQaDetail = onOpenQaDetail,
+                        resumableSessions = recoveryState.sessions,
+                        resumingSessionIds = recoveryState.resumingIds,
+                        onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
                 entry<AppDestination.Settings> {

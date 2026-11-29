@@ -776,7 +776,7 @@ fn render_preview_inspection(
     if let Some(pack) = &inst.pack
         && !pack.instructions_md.trim().is_empty()
     {
-        let snippet: String = pack.instructions_md.trim().chars().take(280).collect();
+        let snippet = crate::ui_components::truncate_utf8_preview(pack.instructions_md.trim(), 280, "…");
         container = container.child(
             div()
                 .id("gpui-import-untrusted-prose")

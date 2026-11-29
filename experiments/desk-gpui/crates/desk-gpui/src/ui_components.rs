@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::{McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker};
 use gpui::{
     AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, anchored, deferred, div,
-    prelude::*, px, rgb, rgba,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Stateful, Styled, Window, anchored, deferred,
+    div, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use serde_json::Value;
 use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, radius, type_scale};
+use crate::theme::{StatusTone, ThemePalette, danger_pill_colors, radius, status_pill, type_scale};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotMentionCandidate {
@@ -778,6 +779,351 @@ pub fn render_block_scroll_viewport(
         .child(body)
 }
 
+/// Returns a UTF-8 safe prefix slice containing at most `max_chars` scalar values.
+pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match input.char_indices().nth(max_chars) {
+        Some((idx, _)) => &input[..idx],
+        None => input,
+    }
+}
+
+/// Truncates `input` at a UTF-8 character boundary and appends `ellipsis` when shortened.
+pub fn truncate_utf8_preview(input: &str, max_chars: usize, ellipsis: &str) -> String {
+    let prefix = truncate_utf8_chars(input, max_chars);
+    if prefix.len() < input.len() {
+        format!("{prefix}{ellipsis}")
+    } else {
+        prefix.to_string()
+    }
+}
+
+/// Auto-dismiss timer that pauses elapsed accumulation while hovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverPausableTimer {
+    pub duration_ms: u64,
+    pub last_observed_ms: u64,
+    pub elapsed_unhovered_ms: u64,
+    pub hovered: bool,
+}
+
+impl HoverPausableTimer {
+    pub fn new(now_ms: u64, duration_ms: u64) -> Self {
+        Self {
+            duration_ms,
+            last_observed_ms: now_ms,
+            elapsed_unhovered_ms: 0,
+            hovered: false,
+        }
+    }
+
+    pub fn advance(&mut self, now_ms: u64) {
+        if !self.hovered {
+            self.elapsed_unhovered_ms = self
+                .elapsed_unhovered_ms
+                .saturating_add(now_ms.saturating_sub(self.last_observed_ms));
+        }
+        self.last_observed_ms = now_ms;
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool, now_ms: u64) {
+        self.advance(now_ms);
+        self.hovered = hovered;
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        if self.hovered {
+            return false;
+        }
+        let total = self
+            .elapsed_unhovered_ms
+            .saturating_add(now_ms.saturating_sub(self.last_observed_ms));
+        total >= self.duration_ms
+    }
+}
+
+/// Renders the pre-send `/mcp` status preview tray shown before the first message.
+pub fn render_mcp_preview_tray(
+    id_prefix: &'static str,
+    servers: &[McpPreviewServer],
+    palette: &'static ThemePalette,
+) -> Option<Div> {
+    if servers.is_empty() {
+        return None;
+    }
+    let mut row = div()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(4.0))
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("MCP 도구"),
+        );
+
+    for (ix, srv) in servers.iter().take(6).enumerate() {
+        let name = if srv.name.trim().is_empty() {
+            srv.id.trim()
+        } else {
+            srv.name.trim()
+        };
+        let (glyph, tone) = match srv.status {
+            McpPreviewStatus::ConnectOnSend => ("◐", StatusTone::Needs),
+            McpPreviewStatus::Ready => ("●", StatusTone::Done),
+            McpPreviewStatus::Error => ("✕", StatusTone::Failed),
+            McpPreviewStatus::Unknown => ("○", StatusTone::Idle),
+        };
+        let label = format!("{name} · {}", srv.status.label_ko());
+        row = row.child(
+            div()
+                .id((id_prefix, ix))
+                .child(status_pill(palette, glyph, label, tone)),
+        );
+    }
+    Some(row)
+}
+
+/// Renders a compact 1-line restart recovery card for interrupted turns.
+#[allow(clippy::too_many_arguments)]
+pub fn render_restart_recovery_card(
+    id: &'static str,
+    label: &str,
+    submitting: bool,
+    palette: &'static ThemePalette,
+    on_resume: impl Fn(&mut App) + 'static,
+    on_dismiss: impl Fn(&mut App) + 'static,
+    on_hover: impl Fn(bool, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+    let preview = truncate_utf8_preview(label.trim(), 54, "…");
+    let resume_label = if submitting {
+        "재개 중…"
+    } else {
+        "이어서 진행"
+    };
+    div()
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .flex_1()
+                .child(icon_svg(IconName::Refresh, 13.0, fg))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .truncate()
+                        .child(format!("중단된 대화 재개 가능 · {preview}")),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id((id, 1usize))
+                        .px(px(9.0))
+                        .py(px(3.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .when(!submitting, |d| {
+                            d.cursor_pointer().on_click(move |_, _, cx| on_resume(cx))
+                        })
+                        .child(resume_label),
+                )
+                .child(
+                    div()
+                        .id((id, 2usize))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| on_dismiss(cx))
+                        .child("닫기"),
+                ),
+        )
+}
+
+/// Renders the 2-row project delete blocker banner with `보기` and `정리 후 강제 삭제` actions.
+#[allow(clippy::too_many_arguments)]
+pub fn render_delete_blocker_banner(
+    project_name: &str,
+    blocker: &ProjectRemoveBlocker,
+    retrying: bool,
+    palette: &'static ThemePalette,
+    on_view: impl Fn(&mut App) + 'static,
+    on_force_cleanup: impl Fn(&mut App) + 'static,
+    on_dismiss: impl Fn(&mut App) + 'static,
+    on_hover: impl Fn(bool, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let detail_line = match blocker.path.as_deref() {
+        Some(path) if !path.trim().is_empty() => {
+            format!("대상 경로: {}", truncate_utf8_preview(path.trim(), 72, "…"))
+        }
+        _ => "상태를 확인하거나 정리 후 다시 삭제할 수 있습니다.".to_string(),
+    };
+    let force_label = if retrying {
+        "정리 후 삭제 중…"
+    } else {
+        "정리 후 강제 삭제"
+    };
+
+    div()
+        .id("project-delete-blocker-banner")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .py(px(8.0))
+        .bg(danger_bg)
+        .border_b_1()
+        .border_color(danger_border)
+        .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(icon_svg(IconName::Alert, 13.5, Hsla::from(danger_fg)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .truncate()
+                                .child(format!("{project_name} · {}", blocker.message)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("delete-blocker-dismiss")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .text_size(px(11.0))
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| on_dismiss(cx))
+                        .child("닫기"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg2))
+                        .truncate()
+                        .child(detail_line),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("delete-blocker-view")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| on_view(cx))
+                                .child("보기"),
+                        )
+                        .child(
+                            div()
+                                .id("delete-blocker-force-cleanup")
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .when(!retrying, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(move |_, _, cx| on_force_cleanup(cx))
+                                })
+                                .child(force_label),
+                        ),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +1326,65 @@ mod tests {
             assert_eq!(chip_style.padding.top, chip_style.padding.bottom);
             assert!(chip_style.background.is_some());
         }
+    }
+
+    #[test]
+    fn utf8_truncation_and_hover_pausable_timer_and_cards_work() {
+        let sample = "가나다라마바사🚀XYZ";
+        assert_eq!(truncate_utf8_chars(sample, 3), "가나다");
+        assert_eq!(truncate_utf8_chars(sample, 8), "가나다라마바사🚀");
+        assert_eq!(truncate_utf8_chars(sample, 50), sample);
+        assert_eq!(truncate_utf8_preview(sample, 4, "…"), "가나다라…");
+        assert_eq!(truncate_utf8_preview("짧음", 10, "…"), "짧음");
+
+        let mut timer = HoverPausableTimer::new(1_000, 5_000);
+        assert!(!timer.is_expired(4_000));
+        timer.set_hovered(true, 4_000);
+        assert_eq!(timer.elapsed_unhovered_ms, 3_000);
+        assert!(!timer.is_expired(20_000));
+        timer.set_hovered(false, 20_000);
+        assert!(!timer.is_expired(21_999));
+        assert!(timer.is_expired(22_000));
+
+        let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+        assert!(render_mcp_preview_tray("t-empty", &[], palette).is_none());
+        let tray = render_mcp_preview_tray(
+            "t-mcp",
+            &[desk_protocol::McpPreviewServer {
+                id: "s1".to_string(),
+                name: "Linear".to_string(),
+                transport: "http".to_string(),
+                status: desk_protocol::McpPreviewStatus::ConnectOnSend,
+                scope: Some("project".to_string()),
+            }],
+            palette,
+        );
+        assert!(tray.is_some());
+
+        let _recovery = render_restart_recovery_card(
+            "t-rec",
+            "이전 대화",
+            false,
+            palette,
+            |_| {},
+            |_| {},
+            |_, _| {},
+        );
+        let blocker = desk_protocol::ProjectRemoveBlocker {
+            error_code: Some(desk_protocol::ProjectRemoveErrorCode::PendingCleanup),
+            message: "정리 필요".to_string(),
+            path: Some("/tmp/repo/.worktree".to_string()),
+            can_force_cleanup: true,
+        };
+        let _banner = render_delete_blocker_banner(
+            "Alpha",
+            &blocker,
+            false,
+            palette,
+            |_| {},
+            |_| {},
+            |_| {},
+            |_, _| {},
+        );
     }
 }

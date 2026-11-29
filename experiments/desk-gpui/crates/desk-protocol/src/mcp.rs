@@ -551,6 +551,54 @@ fn truncate_utf8(input: &str, max_chars: usize) -> String {
     input.to_string()
 }
 
+/// Status of an MCP server in pre-send `/mcp` preview (`GET /api/mcp/preview`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPreviewStatus {
+    ConnectOnSend,
+    Ready,
+    Error,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl McpPreviewStatus {
+    /// Returns the plain Korean label displayed on pre-send MCP preview pills.
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::ConnectOnSend => "전송 시 연결",
+            Self::Ready => "준비됨",
+            Self::Error => "연결 오류",
+            Self::Unknown => "확인 필요",
+        }
+    }
+}
+
+/// Single MCP server entry returned by `GET /api/mcp/preview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPreviewServer {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub status: McpPreviewStatus,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// Response returned by `GET /api/mcp/preview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPreviewResponse {
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub servers: Vec<McpPreviewServer>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

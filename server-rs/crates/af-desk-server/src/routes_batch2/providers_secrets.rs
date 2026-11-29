@@ -4,8 +4,8 @@ use std::path::Path;
 
 use af_desk_db::write::{new_uuid, write_json_atomic};
 use af_desk_db::{
-    KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, read_disabled_providers,
-    read_settings_json,
+    KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, normalize_provider_id,
+    read_disabled_providers, read_settings_json,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -13,7 +13,10 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::agy_account::{
+    is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir,
+};
+use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -61,7 +64,8 @@ pub async fn handle(
             Err(r) => return Some(*r),
         };
         let ids: Vec<String> = body
-            .get("accountIds")
+            .get("orderedIds")
+            .or_else(|| body.get("accountIds"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -80,6 +84,66 @@ pub async fn handle(
             ),
             Err(err) => db_error_response(err, &b1),
         });
+    }
+
+    if path == "/provider-accounts/active-env" && *method == Method::GET {
+        let q = parse_query_map(ctx.raw_query);
+        let raw_provider = q
+            .get("provider")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "agy".to_string());
+        let provider = normalize_account_provider_kind(&raw_provider).to_string();
+        let requested_account_id = q
+            .get("accountId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let accounts = run_db(ctx.db, |db| db.list_provider_accounts())
+            .await
+            .unwrap_or_default();
+        let matched = select_active_account_for_provider(
+            &accounts,
+            &provider,
+            requested_account_id.as_deref(),
+        );
+        let resolved_id = matched
+            .as_ref()
+            .and_then(|a| a.get("id").and_then(Value::as_str))
+            .map(ToString::to_string);
+        if provider == "agy" {
+            let home_dir = resolve_user_home_dir(ctx.data_dir);
+            let env_agy_home = std::env::var("AGY_HOME").ok();
+            let resolved = resolve_agy_account_env(
+                ctx.data_dir,
+                &home_dir,
+                env_agy_home.as_deref(),
+                matched.as_ref(),
+            );
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "provider": "agy",
+                    "accountId": resolved_id,
+                    "agyHome": resolved.agy_home,
+                    "env": resolved.env,
+                    "legacyFallbackUsed": resolved.legacy_fallback_used,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "provider": provider,
+                "accountId": resolved_id,
+                "agyHome": Value::Null,
+                "env": json!({}),
+                "legacyFallbackUsed": false,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if path == "/provider-accounts/probe-all" && *method == Method::POST {
@@ -145,18 +209,34 @@ pub async fn handle(
                     });
                 }
                 (&Method::POST, Some("login-command")) => {
+                    if is_legacy_agy_alias(&id) {
+                        let payload = build_login_command_payload(
+                            &id,
+                            "agy",
+                            None,
+                            ctx.data_dir,
+                        );
+                        return Some(json_response_opts(
+                            StatusCode::OK,
+                            &payload,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            let acc_id = acc["id"].as_str().unwrap_or("").to_string();
                             let kind = acc["providerKind"].as_str().unwrap_or("claude");
-                            let cmd = if kind == "codex" {
-                                "codex login"
-                            } else {
-                                "claude login"
-                            };
+                            let payload = build_login_command_payload(
+                                &acc_id,
+                                kind,
+                                Some(&acc),
+                                ctx.data_dir,
+                            );
                             json_response_opts(
                                 StatusCode::OK,
-                                &json!({ "command": cmd }),
+                                &payload,
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             )
@@ -291,7 +371,7 @@ pub async fn handle(
     if let Some(tool) = path.strip_prefix("/setup/login/")
         && *method == Method::POST
     {
-        if !matches!(tool, "claude" | "codex" | "gh") {
+        if !matches!(tool, "claude" | "codex" | "agy" | "gh") {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "unknown_tool",
@@ -303,6 +383,7 @@ pub async fn handle(
         let command = match tool {
             "claude" => "claude login",
             "codex" => "codex login",
+            "agy" => "agy acp --login",
             _ => "gh auth login",
         };
         return Some(json_response_opts(
@@ -462,6 +543,124 @@ pub async fn handle(
     None
 }
 
+fn normalize_account_provider_kind(raw: &str) -> &str {
+    let normalized = normalize_provider_id(raw);
+    if normalized.eq_ignore_ascii_case("antigravity") || normalized.eq_ignore_ascii_case("agy") {
+        "agy"
+    } else {
+        normalized
+    }
+}
+
+fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
+    account.get("enabled").and_then(Value::as_bool) == Some(true)
+        && account
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
+}
+
+fn select_active_account_for_provider(
+    accounts: &[Value],
+    provider: &str,
+    requested_account_id: Option<&str>,
+) -> Option<Value> {
+    let norm_provider = normalize_account_provider_kind(provider);
+    if let Some(req_id) = requested_account_id {
+        if norm_provider == "agy" && is_legacy_agy_alias(req_id) {
+            return None;
+        }
+        if let Some(exact) = accounts.iter().find(|a| {
+            a.get("id").and_then(Value::as_str) == Some(req_id)
+                && account_matches_enabled_provider(a, norm_provider)
+        }) {
+            return Some(exact.clone());
+        }
+    }
+    accounts
+        .iter()
+        .find(|a| account_matches_enabled_provider(a, norm_provider))
+        .cloned()
+}
+
+fn build_login_command_payload(
+    account_id: &str,
+    provider_kind: &str,
+    account: Option<&Value>,
+    data_dir: &Path,
+) -> Value {
+    let home_dir = resolve_user_home_dir(data_dir);
+    let profile_dir_opt = account
+        .and_then(|acc| acc.get("profileDir").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = std::path::PathBuf::from(s);
+            if p.is_absolute() {
+                p.display().to_string()
+            } else {
+                data_dir.join(p).display().to_string()
+            }
+        });
+
+    match normalize_account_provider_kind(provider_kind) {
+        "agy" => {
+            let env_agy_home = std::env::var("AGY_HOME").ok();
+            let resolved = resolve_agy_account_env(
+                data_dir,
+                &home_dir,
+                env_agy_home.as_deref(),
+                account,
+            );
+            json!({
+                "accountId": account_id,
+                "command": "agy acp --login",
+                "argv": ["agy", "acp", "--login"],
+                "envKeys": ["AGY_HOME"],
+                "env": resolved.env,
+                "cwd": resolved.agy_home,
+                "profileDir": resolved.agy_home,
+            })
+        }
+        "codex" => {
+            let mut env = BTreeMap::new();
+            let mut env_keys = Vec::new();
+            if let Some(ref pdir) = profile_dir_opt {
+                env.insert("CODEX_HOME".to_string(), pdir.clone());
+                env_keys.push("CODEX_HOME".to_string());
+            }
+            let dir = profile_dir_opt.unwrap_or_else(|| home_dir.display().to_string());
+            json!({
+                "accountId": account_id,
+                "command": "codex login",
+                "argv": ["codex", "login"],
+                "envKeys": env_keys,
+                "env": env,
+                "cwd": dir,
+                "profileDir": dir,
+            })
+        }
+        _ => {
+            let mut env = BTreeMap::new();
+            let mut env_keys = Vec::new();
+            if let Some(ref pdir) = profile_dir_opt {
+                env.insert("CLAUDE_CONFIG_DIR".to_string(), pdir.clone());
+                env_keys.push("CLAUDE_CONFIG_DIR".to_string());
+            }
+            let dir = profile_dir_opt.unwrap_or_else(|| home_dir.display().to_string());
+            json!({
+                "accountId": account_id,
+                "command": "claude login",
+                "argv": ["claude", "login"],
+                "envKeys": env_keys,
+                "env": env,
+                "cwd": dir,
+                "profileDir": dir,
+            })
+        }
+    }
+}
+
 fn read_secrets_map(data_dir: &Path) -> BTreeMap<String, String> {
     let file = data_dir.join("secrets.json");
     let Ok(raw) = fs::read_to_string(file) else {
@@ -486,4 +685,48 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
         return write_json_atomic(&file, &val).map_err(|_| ());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_active_account_for_provider;
+    use serde_json::json;
+
+    #[test]
+    fn select_active_account_matches_antigravity_alias_for_agy() {
+        let accounts = vec![
+            json!({
+                "id": "acc-disabled",
+                "providerKind": "antigravity",
+                "enabled": false,
+            }),
+            json!({
+                "id": "acc-antigravity",
+                "providerKind": "antigravity",
+                "enabled": true,
+            }),
+            json!({
+                "id": "acc-claude",
+                "providerKind": "claude-code",
+                "enabled": true,
+            }),
+        ];
+
+        let matched_agy = select_active_account_for_provider(&accounts, "agy", None)
+            .expect("should match enabled antigravity account for agy");
+        assert_eq!(matched_agy["id"], "acc-antigravity");
+
+        let matched_explicit =
+            select_active_account_for_provider(&accounts, "agy", Some("acc-antigravity"))
+                .expect("should match requested antigravity account for agy");
+        assert_eq!(matched_explicit["id"], "acc-antigravity");
+
+        let legacy_fallback =
+            select_active_account_for_provider(&accounts, "agy", Some("default:agy"));
+        assert!(legacy_fallback.is_none());
+
+        let matched_claude = select_active_account_for_provider(&accounts, "claude", None)
+            .expect("should match claude-code alias for claude");
+        assert_eq!(matched_claude["id"], "acc-claude");
+    }
 }

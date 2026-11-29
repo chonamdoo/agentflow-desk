@@ -2063,6 +2063,10 @@ pub fn redact_sensitive_text(text: &str) -> String {
     )
 }
 
+pub fn redact_sensitive_text_untruncated(text: &str) -> String {
+    redact_text_secrets_untruncated_with_depth(text, is_plain_query_boundary, 0)
+}
+
 pub fn format_bytes_preview(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "<empty>".to_string();

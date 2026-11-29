@@ -1382,14 +1382,8 @@ mod tests {
         let failure = classify_project_add_op(
             AfOperationResult {
                 code: 2,
-                stdout: String::new(),
                 stderr,
-                timed_out: false,
-                requested: None,
-                origin: None,
-                run: None,
-                registration: None,
-                diagnostic: None,
+                ..Default::default()
             },
             "/Users/dev/ai_bot_trading",
         )
@@ -1422,14 +1416,8 @@ mod tests {
         let inexact = classify_project_add_op(
             AfOperationResult {
                 code: 2,
-                stdout: String::new(),
                 stderr: "af install: v1 registration: .claude/settings.json Stop: '/other/.agent-flow/bin/agent-flow-hook' '/other/.agent-flow/scripts/hooks/show-phase-status.sh' (not an exact v1 registration of this checkout — remove it yourself)\naf: v1 registrations are present".to_string(),
-                timed_out: false,
-                requested: None,
-                origin: None,
-                run: None,
-                registration: None,
-                diagnostic: None,
+                ..Default::default()
             },
             "/Users/dev/ai_bot_trading",
         )

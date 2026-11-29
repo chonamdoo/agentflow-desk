@@ -43,10 +43,16 @@ public final class LiveHostModeRepository: HostModeRepository, Sendable {
 public final class LiveQaRepository: QaRepository, Sendable {
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
+    private let artifactGate: BoundedConcurrencyGate
 
-    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore) {
+    public init(
+        apiClient: AgentFlowAPIClient,
+        profileStore: RemoteProfileStore,
+        artifactGate: BoundedConcurrencyGate = BoundedConcurrencyGate()
+    ) {
         self.apiClient = apiClient
         self.profileStore = profileStore
+        self.artifactGate = artifactGate
     }
 
     private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
@@ -61,6 +67,16 @@ public final class LiveQaRepository: QaRepository, Sendable {
             throw DomainError.invalidInput("잘못된 \(field) 값입니다.")
         }
         return encoded
+    }
+
+    public func fetchQaNodes() async throws -> QaNodesSnapshot {
+        let (profile, token) = try await activeContext()
+        let dto: QaNodesListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/qa/nodes",
+            bearerToken: token
+        )
+        return QaDtoMapper.mapNodesSnapshot(dto)
     }
 
     public func fetchQaRequests(projectId: String?, afRun: String?) async throws -> [QaRequest] {
@@ -155,12 +171,15 @@ public final class LiveQaRepository: QaRepository, Sendable {
         let (profile, token) = try await activeContext()
         let encodedRequest = try encodedSegment(requestId, field: "requestId")
         let encodedArtifact = try encodedSegment(artifact.artifactId, field: "artifactId")
-        let (data, response) = try await apiClient.getData(
-            baseURL: profile.baseURL,
-            path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/artifacts/\(encodedArtifact)",
-            bearerToken: token,
-            accept: artifact.isImage ? "image/*" : "*/*"
-        )
+        let client = apiClient
+        let (data, response) = try await artifactGate.withPermit {
+            try await client.getData(
+                baseURL: profile.baseURL,
+                path: "/api/qa/requests/\(encodedRequest)/jobs/\(platform.rawValue)/\(attempt)/artifacts/\(encodedArtifact)",
+                bearerToken: token,
+                accept: artifact.isImage ? "image/*" : "*/*"
+            )
+        }
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let served = response.value(forHTTPHeaderField: "X-Content-SHA256")?.lowercased()
         guard actual == artifact.sha256.lowercased(), served == nil || served == actual else {

@@ -587,6 +587,7 @@ pub async fn try_handle_batch2(
         || trimmed.starts_with("/agent-config")
         || trimmed.ends_with("/agent-config/loaded")
         || trimmed.starts_with("/mcp-marketplace")
+        || trimmed == "/mcp/preview"
     {
         return network_mobile_config::handle(method, trimmed, ctx).await;
     }

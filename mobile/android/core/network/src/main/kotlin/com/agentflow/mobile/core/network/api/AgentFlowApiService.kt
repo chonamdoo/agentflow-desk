@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
+import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
@@ -41,6 +42,8 @@ import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
+import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
+import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -61,16 +64,19 @@ import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
 import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
+import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
+import kotlinx.serialization.json.JsonElement
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -377,4 +383,34 @@ interface AgentFlowApiService {
     suspend fun getBotTemplates(
         @Query("botId") botId: String? = null,
     ): Response<BotTemplatesResponseDto>
+
+    @GET("/api/sessions/resumable")
+    suspend fun getResumableSessions(): Response<ResumableSessionsResponseDto>
+
+    @POST("/api/sessions/{id}/resume-recovery")
+    suspend fun resumeSessionRecovery(
+        @Path("id") sessionId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<ResumeRecoveryResponseDto>
+
+    @GET("/api/mcp/preview")
+    suspend fun getMcpPreview(
+        @Query("projectId") projectId: String? = null,
+        @Query("botId") botId: String? = null,
+    ): Response<McpPreviewResponseDto>
+
+    @GET("/api/bots/{botId}/integrations")
+    suspend fun getBotIntegrations(
+        @Path("botId") botId: String,
+    ): Response<BotIntegrationsResponseDto>
+
+    @GET("/api/automations")
+    suspend fun getAutomations(
+        @Query("projectId") projectId: String? = null,
+        @Query("botId") botId: String? = null,
+        @Query("limit") limit: Int? = null,
+    ): Response<JsonElement>
+
+    @GET("/api/qa/nodes")
+    suspend fun getQaNodes(): Response<QaNodesResponseDto>
 }

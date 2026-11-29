@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, McpPreviewServer,
+    MessageAttachment, ResumableSessionEntry,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
@@ -48,8 +49,9 @@ use crate::theme::{
     status_badge,
 };
 use crate::ui_components::{
-    BotMentionCandidate, MentionSegment, apply_at_mention, extract_at_mention_query,
-    filter_mention_candidates, parse_mention_segments, render_bot_mention_popup,
+    BotMentionCandidate, HoverPausableTimer, MentionSegment, apply_at_mention,
+    extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
+    render_bot_mention_popup, render_mcp_preview_tray, render_restart_recovery_card,
     render_user_message_with_mentions,
 };
 use crate::working_card::{
@@ -380,6 +382,12 @@ pub struct ThreadPane {
     a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
     _a2ui_action_task: gpui::Task<()>,
+    mcp_preview_servers: Vec<McpPreviewServer>,
+    resumable_session: Option<ResumableSessionEntry>,
+    resuming_recovery: bool,
+    recovery_timer: Option<HoverPausableTimer>,
+    on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl ThreadPane {
@@ -469,7 +477,64 @@ impl ThreadPane {
             a2ui_toggle_overrides: HashMap::new(),
             a2ui_action_tx,
             _a2ui_action_task: a2ui_action_task,
+            mcp_preview_servers: Vec::new(),
+            resumable_session: None,
+            resuming_recovery: false,
+            recovery_timer: None,
+            on_resume_recovery: None,
+            on_dismiss_recovery: None,
         }
+    }
+
+    pub fn set_recovery_handlers(
+        &mut self,
+        on_resume: Arc<dyn Fn(String) + Send + Sync>,
+        on_dismiss: Arc<dyn Fn(String) + Send + Sync>,
+    ) {
+        self.on_resume_recovery = Some(on_resume);
+        self.on_dismiss_recovery = Some(on_dismiss);
+    }
+
+    pub fn set_mcp_preview(&mut self, servers: Vec<McpPreviewServer>, cx: &mut Context<Self>) {
+        if self.mcp_preview_servers != servers {
+            self.mcp_preview_servers = servers;
+            cx.notify();
+        }
+    }
+
+    pub fn set_resumable_session(
+        &mut self,
+        entry: Option<ResumableSessionEntry>,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.resuming_recovery = false;
+        self.recovery_timer = entry
+            .as_ref()
+            .map(|_| HoverPausableTimer::new(now_ms, 20_000));
+        self.resumable_session = entry;
+        cx.notify();
+    }
+
+    pub fn set_resuming_recovery(&mut self, resuming: bool, cx: &mut Context<Self>) {
+        if self.resuming_recovery != resuming {
+            self.resuming_recovery = resuming;
+            cx.notify();
+        }
+    }
+
+    pub fn tick_recovery_timer(&mut self, now_ms: u64) -> bool {
+        let Some(timer) = self.recovery_timer.as_mut() else {
+            return false;
+        };
+        timer.advance(now_ms);
+        if timer.is_expired(now_ms) {
+            self.resumable_session = None;
+            self.recovery_timer = None;
+            self.resuming_recovery = false;
+            return true;
+        }
+        false
     }
 
     pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
@@ -1970,7 +2035,8 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
     let mut in_code = false;
     let mut code_lang: Option<String> = None;
 
-    for line in text.lines() {
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             if !in_code {
@@ -2017,11 +2083,15 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
     }
     let joined = prose_lines.join("\n");
     prose_lines.clear();
-    for para in joined.split("\n\n") {
-        let trimmed = para.trim();
-        if !trimmed.is_empty() {
-            blocks.push(MessageBlock::Prose(trimmed.to_string()));
+    let has_trailing_newline = joined.ends_with('\n');
+    let parts: Vec<&str> = joined.split("\n\n").collect();
+    let total = parts.len();
+    for (idx, para) in parts.into_iter().enumerate() {
+        if para.is_empty() || (para.trim().is_empty() && !(idx + 1 == total && has_trailing_newline))
+        {
+            continue;
         }
+        blocks.push(MessageBlock::Prose(para.to_string()));
     }
 }
 
@@ -2250,6 +2320,75 @@ impl Render for ThreadPane {
                         .text_xs()
                         .text_color(danger_fg)
                         .child(err.clone()),
+                )
+                .flex_shrink_0(),
+            );
+        }
+
+        let now_ms = thread_now_epoch_ms();
+        if let Some(recovery) = self.resumable_session.clone()
+            && self
+                .recovery_timer
+                .as_ref()
+                .is_none_or(|t| !t.is_expired(now_ms))
+        {
+            let title = recovery
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(recovery.id.as_str());
+            let label = match recovery
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(reason) => format!("{title} ({reason})"),
+                None => title.to_string(),
+            };
+            let resume_sid = recovery.id.clone();
+            let dismiss_sid = recovery.id.clone();
+            let pane_resume = cx.entity().clone();
+            let pane_dismiss = cx.entity().clone();
+            let pane_hover = cx.entity().clone();
+            root = root.child(
+                centered_reading_row(
+                    div().mt_2().child(render_restart_recovery_card(
+                        "thread-restart-recovery",
+                        &label,
+                        self.resuming_recovery,
+                        palette,
+                        move |cx| {
+                            let sid = resume_sid.clone();
+                            pane_resume.update(cx, |this, cx| {
+                                this.set_resuming_recovery(true, cx);
+                                if let Some(handler) = this.on_resume_recovery.clone() {
+                                    handler(sid);
+                                }
+                            });
+                        },
+                        move |cx| {
+                            let sid = dismiss_sid.clone();
+                            pane_dismiss.update(cx, |this, cx| {
+                                this.resumable_session = None;
+                                this.recovery_timer = None;
+                                this.resuming_recovery = false;
+                                if let Some(handler) = this.on_dismiss_recovery.clone() {
+                                    handler(sid);
+                                }
+                                cx.notify();
+                            });
+                        },
+                        move |hovered, cx| {
+                            pane_hover.update(cx, |this, cx| {
+                                if let Some(timer) = this.recovery_timer.as_mut() {
+                                    timer.set_hovered(hovered, thread_now_epoch_ms());
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )),
                 )
                 .flex_shrink_0(),
             );
@@ -2551,6 +2690,16 @@ impl Render for ThreadPane {
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.add_attachment_paths(paths.paths(), cx);
             }));
+
+        if self.items.is_empty()
+            && let Some(mcp_tray) = render_mcp_preview_tray(
+                "thread-mcp-preview",
+                &self.mcp_preview_servers,
+                palette,
+            )
+        {
+            composer_card = composer_card.child(mcp_tray);
+        }
 
         if let Some(chips) = render_attachment_chips(
             "thread-attach",
@@ -3229,7 +3378,6 @@ fn render_user_message(
     let paragraphs: Vec<&str> = item
         .body
         .split("\n\n")
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -4440,6 +4588,13 @@ pub(crate) fn build_thread_working_card_data(
     })
 }
 
+fn thread_now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5140,5 +5295,23 @@ mod tests {
 
         assert!(parse_inline_a2ui_block("msg-4:a2ui:0", r#"{"hello":"world"}"#).is_none());
         assert!(parse_inline_a2ui_block("msg-5:a2ui:0", "{broken json").is_none());
+    }
+
+    #[test]
+    fn preserves_leading_indentation_and_trailing_newlines_in_transcript_and_code_blocks() {
+        let input = "  들여쓰기 첫 줄\n    둘째 줄\n\n```python\n  def f():\n      return 1\n\n```\n  마무리\n";
+        let blocks = parse_message_blocks(input);
+        assert_eq!(
+            blocks,
+            vec![
+                MessageBlock::Prose("  들여쓰기 첫 줄\n    둘째 줄\n".to_string()),
+                MessageBlock::Code {
+                    lang: Some("python".to_string()),
+                    content: "  def f():\n      return 1\n".to_string(),
+                    closed: true,
+                },
+                MessageBlock::Prose("  마무리\n".to_string()),
+            ]
+        );
     }
 }

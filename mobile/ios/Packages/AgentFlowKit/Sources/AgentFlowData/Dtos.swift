@@ -677,6 +677,7 @@ public struct McpInstallItemDTO: Decodable, Sendable {
     public let targetBotIds: [String]?
     public let lastTestOk: Bool?
     public let lastToolCount: Int?
+    public let authKind: String?
 }
 
 public struct McpInstallsResponseDTO: Decodable, Sendable {
@@ -703,7 +704,8 @@ extension DtoMapper {
             enabled: dto.enabled ?? false,
             targetBotIds: dto.targetBotIds ?? [],
             lastTestOk: dto.lastTestOk,
-            lastToolCount: dto.lastToolCount
+            lastToolCount: dto.lastToolCount,
+            authKind: dto.authKind.map { IntegrationAuthKind(rawOptional: $0) }
         )
     }
 
@@ -960,4 +962,226 @@ public struct ExternalConnectorStatusDTO: Decodable, Sendable {
 
 public struct ConnectorsListResponseDTO: Decodable, Sendable {
     public let connectors: [ExternalConnectorStatusDTO]
+}
+
+public struct ResumableSessionDTO: Decodable, Sendable {
+    public let id: String
+    public let projectId: String?
+    public let title: String?
+    public let role: String?
+    public let status: String?
+    public let provider: String?
+    public let accountId: String?
+    public let updatedAt: FlexibleTimestamp?
+    public let reason: String?
+}
+
+public struct ResumableSessionsResponseDTO: Decodable, Sendable {
+    public let sessions: [ResumableSessionDTO]?
+}
+
+public struct ResumeRecoveryResponseDTO: Decodable, Sendable {
+    public let ok: Bool?
+    public let sessionId: String?
+    public let alreadyQueued: Bool?
+    public let turnId: String?
+}
+
+public struct McpPreviewServerDTO: Decodable, Sendable {
+    public let id: String
+    public let name: String?
+    public let transport: String?
+    public let status: String?
+    public let scope: String?
+}
+
+public struct McpPreviewResponseDTO: Decodable, Sendable {
+    public let servers: [McpPreviewServerDTO]?
+}
+
+public struct BotIntegrationItemDTO: Decodable, Sendable {
+    public let id: String?
+    public let installId: String?
+    public let connectorId: String?
+    public let slot: String?
+    public let name: String?
+    public let titleKo: String?
+    public let label: String?
+    public let displayName: String?
+    public let kind: String?
+    public let transport: String?
+    public let authKind: String?
+    public let state: String?
+    public let status: String?
+    public let enabled: Bool?
+    public let headerNames: [String]?
+}
+
+public struct BotIntegrationsResponseDTO: Decodable, Sendable {
+    public let integrations: [BotIntegrationItemDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case integrations
+        case items
+        case mcpServers
+        case connectors
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let singleArray = try? decoder.singleValueContainer().decode([BotIntegrationItemDTO].self) {
+            self.integrations = Self.deduplicate(singleArray)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var combined: [BotIntegrationItemDTO] = []
+        if let list = try container.decodeIfPresent([BotIntegrationItemDTO].self, forKey: .integrations) {
+            combined.append(contentsOf: list)
+        }
+        if let items = try container.decodeIfPresent([BotIntegrationItemDTO].self, forKey: .items) {
+            combined.append(contentsOf: items)
+        }
+        if let mcpServers = try container.decodeIfPresent([BotIntegrationItemDTO].self, forKey: .mcpServers) {
+            combined.append(contentsOf: mcpServers)
+        }
+        if let connectors = try container.decodeIfPresent([BotIntegrationItemDTO].self, forKey: .connectors) {
+            combined.append(contentsOf: connectors)
+        }
+        self.integrations = Self.deduplicate(combined)
+    }
+
+    private static func deduplicate(_ items: [BotIntegrationItemDTO]) -> [BotIntegrationItemDTO] {
+        var seenKeys = Set<String>()
+        var result: [BotIntegrationItemDTO] = []
+        result.reserveCapacity(items.count)
+        for item in items {
+            let keys = deduplicationKeys(for: item)
+            if !keys.isEmpty, keys.contains(where: { seenKeys.contains($0) }) {
+                continue
+            }
+            for key in keys {
+                seenKeys.insert(key)
+            }
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func deduplicationKeys(for item: BotIntegrationItemDTO) -> [String] {
+        let primary = [item.id, item.installId, item.connectorId, item.slot]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if !primary.isEmpty {
+            return primary
+        }
+        return [item.name, item.displayName, item.label, item.titleKo]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .map { "name:\($0)" }
+    }
+}
+
+public struct AutomationRecordDTO: Decodable, Sendable {
+    public let id: String
+    public let name: String?
+    public let description: String?
+    public let enabled: Bool?
+    public let source: String?
+    public let botId: String?
+    public let target: JsonValue?
+}
+
+public struct AutomationsListResponseDTO: Decodable, Sendable {
+    public let automations: [AutomationRecordDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case automations
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let array = try? decoder.singleValueContainer().decode([AutomationRecordDTO].self) {
+            self.automations = array
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.automations = try container.decodeIfPresent([AutomationRecordDTO].self, forKey: .automations) ?? []
+    }
+}
+
+extension DtoMapper {
+    static func mapResumableSession(_ dto: ResumableSessionDTO) -> ResumableSessionSummary {
+        ResumableSessionSummary(
+            id: dto.id,
+            projectId: dto.projectId,
+            title: dto.title,
+            role: dto.role,
+            status: dto.status,
+            provider: dto.provider,
+            accountId: dto.accountId,
+            updatedAt: dto.updatedAt?.date,
+            reason: dto.reason
+        )
+    }
+
+    static func mapResumeRecoveryOutcome(_ dto: ResumeRecoveryResponseDTO, fallbackSessionId: String) -> ResumeRecoveryOutcome {
+        ResumeRecoveryOutcome(
+            ok: dto.ok ?? true,
+            sessionId: dto.sessionId ?? fallbackSessionId,
+            alreadyQueued: dto.alreadyQueued ?? false,
+            turnId: dto.turnId
+        )
+    }
+
+    static func mapMcpPreviewServer(_ dto: McpPreviewServerDTO) -> McpPreviewServer {
+        McpPreviewServer(
+            id: dto.id,
+            name: (dto.name?.isEmpty == false ? dto.name : nil) ?? dto.id,
+            transport: dto.transport ?? "stdio",
+            status: McpPreviewStatus(rawOptional: dto.status),
+            scope: dto.scope
+        )
+    }
+
+    static func mapBotIntegration(_ dto: BotIntegrationItemDTO, fallbackIndex: Int) -> BotIntegrationItem {
+        let resolvedId = dto.id ?? dto.installId ?? dto.connectorId ?? dto.slot ?? "integration-\(fallbackIndex)"
+        let resolvedName = dto.titleKo ?? dto.displayName ?? dto.label ?? dto.name ?? resolvedId
+        let resolvedState: String
+        if let state = dto.state, !state.isEmpty {
+            resolvedState = state
+        } else if let status = dto.status, !status.isEmpty {
+            resolvedState = status
+        } else if let enabled = dto.enabled {
+            resolvedState = enabled ? "enabled" : "disabled"
+        } else {
+            resolvedState = "connected"
+        }
+        let inferredAuth: IntegrationAuthKind
+        if let authKind = dto.authKind, !authKind.isEmpty {
+            inferredAuth = IntegrationAuthKind(rawOptional: authKind)
+        } else if let headers = dto.headerNames, !headers.isEmpty {
+            inferredAuth = .headerOrKey
+        } else {
+            inferredAuth = .unknown
+        }
+        return BotIntegrationItem(
+            id: resolvedId,
+            name: resolvedName,
+            kind: dto.kind ?? (dto.transport != nil ? "mcp" : "connector"),
+            transport: dto.transport,
+            authKind: inferredAuth,
+            state: resolvedState,
+            headerNames: dto.headerNames ?? []
+        )
+    }
+
+    static func mapAutomation(_ dto: AutomationRecordDTO) -> BotAutomationSummary {
+        let targetBotId = dto.botId ?? dto.target?.objectValue?["botId"]?.stringValue
+        return BotAutomationSummary(
+            id: dto.id,
+            name: (dto.name?.isEmpty == false ? dto.name : nil) ?? dto.id,
+            description: dto.description,
+            enabled: dto.enabled ?? false,
+            source: dto.source,
+            botId: targetBotId
+        )
+    }
 }

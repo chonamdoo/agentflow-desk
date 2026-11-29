@@ -389,13 +389,7 @@ pub fn excerpt_for_followup(text: &str, max_chars: usize) -> String {
     if compact.is_empty() {
         return String::new();
     }
-    let char_count = compact.chars().count();
-    let snippet = if char_count > max_chars {
-        let truncated: String = compact.chars().take(max_chars).collect();
-        format!("{truncated}…")
-    } else {
-        compact
-    };
+    let snippet = crate::ui_components::truncate_utf8_preview(&compact, max_chars, "…");
     format!("> \"{snippet}\"\n\n")
 }
 

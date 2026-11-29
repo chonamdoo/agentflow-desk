@@ -165,6 +165,16 @@ public struct BotsState: Sendable, Equatable {
     public var templatesError: String?
     public var connectors: [ConnectorHealthSummary]
     public var connectorsError: String?
+    public var resumableSessions: [ResumableSessionSummary]
+    public var resumableBusySessionIds: Set<String>
+    public var resumableNotice: String?
+    public var resumableError: String?
+    public var mcpPreviewByBotId: [String: [McpPreviewServer]]
+    public var mcpPreviewError: String?
+    public var botIntegrationsByBotId: [String: [BotIntegrationItem]]
+    public var botIntegrationsError: String?
+    public var automationsByBotId: [String: [BotAutomationSummary]]
+    public var automationsError: String?
     public var isLoading: Bool
     public var errorMessage: String?
 
@@ -198,6 +208,16 @@ public struct BotsState: Sendable, Equatable {
         templatesError: String? = nil,
         connectors: [ConnectorHealthSummary] = [],
         connectorsError: String? = nil,
+        resumableSessions: [ResumableSessionSummary] = [],
+        resumableBusySessionIds: Set<String> = [],
+        resumableNotice: String? = nil,
+        resumableError: String? = nil,
+        mcpPreviewByBotId: [String: [McpPreviewServer]] = [:],
+        mcpPreviewError: String? = nil,
+        botIntegrationsByBotId: [String: [BotIntegrationItem]] = [:],
+        botIntegrationsError: String? = nil,
+        automationsByBotId: [String: [BotAutomationSummary]] = [:],
+        automationsError: String? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
@@ -230,6 +250,16 @@ public struct BotsState: Sendable, Equatable {
         self.templatesError = templatesError
         self.connectors = connectors
         self.connectorsError = connectorsError
+        self.resumableSessions = resumableSessions
+        self.resumableBusySessionIds = resumableBusySessionIds
+        self.resumableNotice = resumableNotice
+        self.resumableError = resumableError
+        self.mcpPreviewByBotId = mcpPreviewByBotId
+        self.mcpPreviewError = mcpPreviewError
+        self.botIntegrationsByBotId = botIntegrationsByBotId
+        self.botIntegrationsError = botIntegrationsError
+        self.automationsByBotId = automationsByBotId
+        self.automationsError = automationsError
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
@@ -276,6 +306,22 @@ public enum BotsIntent: Sendable, Equatable {
     case connectorsFailed(String)
     case resolveBrowserWall(botId: String, action: String, runId: String?)
     case browserWallResolved(botId: String)
+    case loadResumableSessions
+    case resumableSessionsLoaded([ResumableSessionSummary])
+    case resumableLoadFailed(String)
+    case resumeSessionRecovery(sessionId: String)
+    case sessionRecoveryResumed(ResumeRecoveryOutcome)
+    case sessionRecoveryFailed(sessionId: String, message: String)
+    case dismissResumableNotice
+    case loadMcpPreview(projectId: String?, botId: String)
+    case mcpPreviewLoaded(botId: String, servers: [McpPreviewServer])
+    case mcpPreviewFailed(String)
+    case loadBotIntegrations(botId: String)
+    case botIntegrationsLoaded(botId: String, items: [BotIntegrationItem])
+    case botIntegrationsFailed(String)
+    case loadBotAutomations(botId: String)
+    case botAutomationsLoaded(botId: String, items: [BotAutomationSummary])
+    case botAutomationsFailed(String)
 }
 
 public enum BotsEffect: Sendable, Equatable {
@@ -296,6 +342,11 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchTemplates(botId: String?)
     case fetchConnectors
     case postBrowserWallResolve(botId: String, action: String, runId: String?)
+    case fetchResumableSessions
+    case postResumeRecovery(sessionId: String)
+    case fetchMcpPreview(projectId: String?, botId: String)
+    case fetchBotIntegrations(botId: String)
+    case fetchBotAutomations(botId: String)
 }
 
 public struct BotsReducer: MviReducer {
@@ -553,6 +604,86 @@ public struct BotsReducer: MviReducer {
 
         case .browserWallResolved(let botId):
             return ReduceResult(state: next, effects: [.fetchBotDetail(botId: botId)])
+
+        case .loadResumableSessions:
+            next.resumableError = nil
+            return ReduceResult(state: next, effects: [.fetchResumableSessions])
+
+        case .resumableSessionsLoaded(let sessions):
+            next.resumableSessions = sessions
+            next.resumableError = nil
+            return ReduceResult(state: next)
+
+        case .resumableLoadFailed(let message):
+            next.resumableError = message
+            return ReduceResult(state: next)
+
+        case .resumeSessionRecovery(let sessionId):
+            guard !next.resumableBusySessionIds.contains(sessionId) else {
+                return ReduceResult(state: next)
+            }
+            next.resumableBusySessionIds.insert(sessionId)
+            next.resumableError = nil
+            next.resumableNotice = nil
+            return ReduceResult(state: next, effects: [.postResumeRecovery(sessionId: sessionId)])
+
+        case .sessionRecoveryResumed(let outcome):
+            next.resumableBusySessionIds.remove(outcome.sessionId)
+            next.resumableSessions.removeAll { $0.id == outcome.sessionId }
+            next.resumableError = nil
+            next.resumableNotice = outcome.alreadyQueued
+                ? "이미 재개 요청이 대기열에 올라가 있습니다."
+                : "중단된 대화를 이어서 실행하도록 요청했습니다."
+            return ReduceResult(state: next, effects: [.fetchResumableSessions])
+
+        case .sessionRecoveryFailed(let sessionId, let message):
+            next.resumableBusySessionIds.remove(sessionId)
+            next.resumableError = message
+            return ReduceResult(state: next)
+
+        case .dismissResumableNotice:
+            next.resumableNotice = nil
+            next.resumableError = nil
+            return ReduceResult(state: next)
+
+        case .loadMcpPreview(let projectId, let botId):
+            next.mcpPreviewError = nil
+            return ReduceResult(state: next, effects: [.fetchMcpPreview(projectId: projectId, botId: botId)])
+
+        case .mcpPreviewLoaded(let botId, let servers):
+            next.mcpPreviewByBotId[botId] = servers
+            next.mcpPreviewError = nil
+            return ReduceResult(state: next)
+
+        case .mcpPreviewFailed(let message):
+            next.mcpPreviewError = message
+            return ReduceResult(state: next)
+
+        case .loadBotIntegrations(let botId):
+            next.botIntegrationsError = nil
+            return ReduceResult(state: next, effects: [.fetchBotIntegrations(botId: botId)])
+
+        case .botIntegrationsLoaded(let botId, let items):
+            next.botIntegrationsByBotId[botId] = items
+            next.botIntegrationsError = nil
+            return ReduceResult(state: next)
+
+        case .botIntegrationsFailed(let message):
+            next.botIntegrationsError = message
+            return ReduceResult(state: next)
+
+        case .loadBotAutomations(let botId):
+            next.automationsError = nil
+            return ReduceResult(state: next, effects: [.fetchBotAutomations(botId: botId)])
+
+        case .botAutomationsLoaded(let botId, let items):
+            next.automationsByBotId[botId] = items
+            next.automationsError = nil
+            return ReduceResult(state: next)
+
+        case .botAutomationsFailed(let message):
+            next.automationsError = message
+            return ReduceResult(state: next)
         }
     }
 }

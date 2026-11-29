@@ -57,6 +57,26 @@ public struct ThreadsView: View {
                 if let detail = state.detailError {
                     RefusalNoticeBanner(title: "일부를 불러오지 못했습니다", detail: detail)
                 }
+                if connection.state.activeProfile != nil,
+                   (!state.resumableSessions.isEmpty || state.resumableNotice != nil || state.resumableError != nil) {
+                    ResumableSessionsBanner(
+                        sessions: state.resumableSessions,
+                        busySessionIds: state.resumableBusySessionIds,
+                        notice: state.resumableNotice,
+                        error: state.resumableError,
+                        canResume: MobileBotActionGate.canResumeRecovery(
+                            scope: connection.state.activeProfile?.scope,
+                            estopActive: false,
+                            hostMode: nil
+                        ),
+                        onResume: { sessionId in
+                            bots.send(.resumeSessionRecovery(sessionId: sessionId))
+                        },
+                        onDismissNotice: {
+                            bots.send(.dismissResumableNotice)
+                        }
+                    )
+                }
                 if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
                     EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
                 }
@@ -134,9 +154,17 @@ public struct ThreadsView: View {
             .padding(.top, AgentFlowSpace.u2)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
-        .refreshable { bots.send(.load) }
+        .refreshable {
+            bots.send(.load)
+            bots.send(.loadResumableSessions)
+        }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botsTitle)
+        .onAppear {
+            if connection.state.activeProfile != nil {
+                bots.send(.loadResumableSessions)
+            }
+        }
     }
 }
 
@@ -157,6 +185,16 @@ public struct BotLiveRunView: View {
     private let canToggleMcp: Bool
     private let mcpBusyInstallIds: Set<String>
     private let mcpError: String?
+    private let mcpPreviewServers: [McpPreviewServer]
+    private let mcpPreviewError: String?
+    private let botIntegrations: [BotIntegrationItem]
+    private let botIntegrationsError: String?
+    private let botAutomations: [BotAutomationSummary]
+    private let automationsError: String?
+    private let resumableSessions: [ResumableSessionSummary]
+    private let resumableBusySessionIds: Set<String>
+    private let resumableNotice: String?
+    private let resumableError: String?
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
@@ -184,6 +222,9 @@ public struct BotLiveRunView: View {
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
     private let onResolveBrowserWall: ((String, String?) -> Void)?
+    private let onResumeSession: ((String) -> Void)?
+    private let onDismissResumableNotice: (() -> Void)?
+    private let onLoadPreSendContext: (() -> Void)?
     private let onSendPrompt: (String) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
@@ -213,6 +254,16 @@ public struct BotLiveRunView: View {
         canToggleMcp: Bool = false,
         mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
+        mcpPreviewServers: [McpPreviewServer] = [],
+        mcpPreviewError: String? = nil,
+        botIntegrations: [BotIntegrationItem] = [],
+        botIntegrationsError: String? = nil,
+        botAutomations: [BotAutomationSummary] = [],
+        automationsError: String? = nil,
+        resumableSessions: [ResumableSessionSummary] = [],
+        resumableBusySessionIds: Set<String> = [],
+        resumableNotice: String? = nil,
+        resumableError: String? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
@@ -240,6 +291,9 @@ public struct BotLiveRunView: View {
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
         onResolveBrowserWall: ((String, String?) -> Void)? = nil,
+        onResumeSession: ((String) -> Void)? = nil,
+        onDismissResumableNotice: (() -> Void)? = nil,
+        onLoadPreSendContext: (() -> Void)? = nil,
         onSendPrompt: @escaping (String) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
@@ -259,6 +313,16 @@ public struct BotLiveRunView: View {
         self.canToggleMcp = canToggleMcp
         self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
+        self.mcpPreviewServers = mcpPreviewServers
+        self.mcpPreviewError = mcpPreviewError
+        self.botIntegrations = botIntegrations
+        self.botIntegrationsError = botIntegrationsError
+        self.botAutomations = botAutomations
+        self.automationsError = automationsError
+        self.resumableSessions = resumableSessions
+        self.resumableBusySessionIds = resumableBusySessionIds
+        self.resumableNotice = resumableNotice
+        self.resumableError = resumableError
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
@@ -286,6 +350,9 @@ public struct BotLiveRunView: View {
         self.onCompleteHandoff = onCompleteHandoff
         self.onLoadScreenshot = onLoadScreenshot
         self.onResolveBrowserWall = onResolveBrowserWall
+        self.onResumeSession = onResumeSession
+        self.onDismissResumableNotice = onDismissResumableNotice
+        self.onLoadPreSendContext = onLoadPreSendContext
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -344,6 +411,32 @@ public struct BotLiveRunView: View {
                         canResolveWall: MobileBotActionGate.canResolveBrowserWall(scope: sessionScope, estopActive: estopActive),
                         loadScreenshot: onLoadScreenshot,
                         onResolveWall: onResolveBrowserWall
+                    )
+                }
+
+                if !resumableSessions.isEmpty || resumableNotice != nil || resumableError != nil {
+                    ResumableSessionsBanner(
+                        sessions: resumableSessions,
+                        busySessionIds: resumableBusySessionIds,
+                        notice: resumableNotice,
+                        error: resumableError,
+                        canResume: MobileBotActionGate.canResumeRecovery(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode
+                        ),
+                        onResume: { sessionId in
+                            onResumeSession?(sessionId)
+                        },
+                        onDismissNotice: onDismissResumableNotice
+                    )
+                }
+
+                let isBeforeFirstTurn = state.messages.isEmpty && !state.isRunning && runId == nil
+                if isBeforeFirstTurn, !mcpPreviewServers.isEmpty || mcpPreviewError != nil {
+                    PreSendMcpPreviewCard(
+                        servers: mcpPreviewServers,
+                        error: mcpPreviewError
                     )
                 }
 
@@ -471,11 +564,13 @@ public struct BotLiveRunView: View {
                         .buttonStyle(SurfaceSecondaryButtonStyle())
                 }
 
-                // WF-5: Bot Schedules/Routines
                 botRoutinesSection(palette: palette)
 
-                // WF-5: Active Workflow Runs & Handoff Approval
+                botAutomationsSection(palette: palette)
+
                 workflowRunsSection(palette: palette)
+
+                botIntegrationsSection(palette: palette)
 
                 if !mcpInstalls.isEmpty || mcpError != nil {
                     SectionHeading(text: "연결된 MCP 도구")
@@ -488,9 +583,14 @@ public struct BotLiveRunView: View {
                             let busy = mcpBusyInstallIds.contains(install.installId)
                             HStack(spacing: AgentFlowSpace.u2) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(install.titleKo)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
+                                    HStack(spacing: 6) {
+                                        Text(install.titleKo)
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                        if let authKind = install.authKind {
+                                            KindTag(authKind.labelKo)
+                                        }
+                                    }
                                     Text("\(install.transport) · \(install.healthLabelKo)")
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(palette.fg3)
@@ -617,6 +717,7 @@ public struct BotLiveRunView: View {
                 lastEventAt = Date()
             }
             viewModel.connect(botId: botId, runId: runId)
+            onLoadPreSendContext?()
         }
         .onChange(of: runId) { _, nextRunId in
             viewModel.connect(botId: botId, runId: nextRunId)
@@ -769,6 +870,84 @@ public struct BotLiveRunView: View {
             Text(UserFacingCopy.scheduleDesktopOnlyNotice)
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
+        }
+    }
+
+    @ViewBuilder
+    private func botAutomationsSection(palette: AgentFlowPalette) -> some View {
+        let isDark = colorScheme == .dark
+        if !botAutomations.isEmpty || automationsError != nil {
+            SectionHeading(text: "봇 자동화")
+            if let automationsError {
+                RefusalNoticeBanner(title: "자동화 목록을 불러오지 못했습니다", detail: automationsError)
+            }
+            ForEach(botAutomations) { automation in
+                HStack(spacing: AgentFlowSpace.u2) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(automation.name)
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        if let description = automation.description, !description.isEmpty {
+                            Text(description)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text(automation.stateLabelKo)
+                        .font(AgentFlowFont.xxxs.weight(.semibold))
+                        .foregroundStyle(palette.badgeTextColor(for: automation.stateTone, isDark: isDark))
+                }
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func botIntegrationsSection(palette: AgentFlowPalette) -> some View {
+        let isDark = colorScheme == .dark
+        if !botIntegrations.isEmpty || botIntegrationsError != nil {
+            SectionHeading(text: "연동 · 인증 도구")
+            if let botIntegrationsError {
+                RefusalNoticeBanner(title: "연동 정보를 불러오지 못했습니다", detail: botIntegrationsError)
+            }
+            VStack(spacing: AgentFlowSpace.u2) {
+                ForEach(botIntegrations) { item in
+                    let tint = palette.color(for: item.stateTone)
+                    let textColor = palette.badgeTextColor(for: item.stateTone, isDark: isDark)
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                KindTag(item.authKind.labelKo)
+                            }
+                            let detailParts = [
+                                item.transport,
+                                item.headerNames.isEmpty ? nil : "헤더: \(item.headerNames.joined(separator: ", "))"
+                            ].compactMap { $0 }
+                            if !detailParts.isEmpty {
+                                Text(detailParts.joined(separator: " · "))
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Text(item.stateLabelKo)
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(textColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+                            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .agentFlowCard()
+                }
+            }
         }
     }
 
@@ -1401,5 +1580,132 @@ public struct BotThreadQaCardView: View {
                 .foregroundStyle(palette.fg4)
         }
         .padding(AgentFlowSpace.u3)
+    }
+}
+
+/// Compact 1-line restart recovery card shown when interrupted sessions exist (`O2`).
+public struct ResumableSessionsBanner: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let sessions: [ResumableSessionSummary]
+    private let busySessionIds: Set<String>
+    private let notice: String?
+    private let error: String?
+    private let canResume: Bool
+    private let onResume: (String) -> Void
+    private let onDismissNotice: (() -> Void)?
+
+    public init(
+        sessions: [ResumableSessionSummary],
+        busySessionIds: Set<String> = [],
+        notice: String? = nil,
+        error: String? = nil,
+        canResume: Bool,
+        onResume: @escaping (String) -> Void,
+        onDismissNotice: (() -> Void)? = nil
+    ) {
+        self.sessions = sessions
+        self.busySessionIds = busySessionIds
+        self.notice = notice
+        self.error = error
+        self.canResume = canResume
+        self.onResume = onResume
+        self.onDismissNotice = onDismissNotice
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if let error {
+                RefusalNoticeBanner(title: "세션 복구 실패", detail: error, onDismiss: onDismissNotice)
+            }
+            if let notice {
+                InlineNotice(tone: .done, icon: "arrow.triangle.2.circlepath", title: "복구 요청 접수", detail: notice)
+            }
+            ForEach(sessions) { session in
+                let busy = busySessionIds.contains(session.id)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Image(systemName: "arrow.clockwise.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.needs)
+                    Text(session.displayTitleKo)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    KindTag(session.statusLabelKo)
+                    Spacer(minLength: 0)
+                    if canResume {
+                        Button(busy ? "재개 중…" : "이어서 실행") {
+                            onResume(session.id)
+                        }
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.actionInk)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 32)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
+                        .disabled(busy)
+                        .opacity(busy ? 0.5 : 1.0)
+                        .accessibilityIdentifier("resumable-session-resume-\(session.id)")
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, 8)
+                .agentFlowCard(borderColor: palette.needs.opacity(0.36))
+            }
+        }
+        .accessibilityIdentifier("resumable-sessions-banner")
+    }
+}
+
+/// Pre-send MCP server status tray shown before the first turn (`GET /api/mcp/preview`, `O3`).
+public struct PreSendMcpPreviewCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let servers: [McpPreviewServer]
+    private let error: String?
+
+    public init(servers: [McpPreviewServer], error: String? = nil) {
+        self.servers = servers
+        self.error = error
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if let error {
+                RefusalNoticeBanner(title: "MCP 미리보기를 불러오지 못했습니다", detail: error)
+            }
+            if !servers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("전송 전 MCP 미리보기")
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .foregroundStyle(palette.fg3)
+                    ForEach(servers) { server in
+                        let tint = palette.color(for: server.status.tone)
+                        let textColor = palette.badgeTextColor(for: server.status.tone, isDark: isDark)
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text(server.name)
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .lineLimit(1)
+                            Text(server.transport)
+                                .font(AgentFlowFont.monoXxs)
+                                .foregroundStyle(palette.fg4)
+                            Spacer(minLength: 0)
+                            Text(server.status.labelKo)
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(textColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+                                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+                        }
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+            }
+        }
+        .accessibilityIdentifier("pre-send-mcp-preview-card")
     }
 }

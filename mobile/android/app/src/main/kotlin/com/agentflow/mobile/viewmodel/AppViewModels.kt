@@ -7,7 +7,9 @@ import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
@@ -63,7 +65,10 @@ import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -411,6 +416,7 @@ class BotLiveViewModel @Inject constructor(
     private var streamJob: Job? = null
     private var historyJob: Job? = null
     private var attachedRunId: String? = null
+    private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
     fun attach(bot: BotSummary) {
         val current = mutableState.value
@@ -450,6 +456,13 @@ class BotLiveViewModel @Inject constructor(
                         mutableState.value = BotLiveReducer.reduce(
                             mutableState.value,
                             BotLiveUiIntent.McpInstallsLoaded(installs),
+                        ).state
+                    }
+                botChat.loadMcpPreview(botId = bot.botId)
+                    .onSuccess { servers ->
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.McpPreviewLoaded(servers),
                         ).state
                     }
                 loadDetailInternal(bot.botId)
@@ -560,6 +573,8 @@ class BotLiveViewModel @Inject constructor(
                         browserCapability = detail.browserCapability,
                         routines = detail.routines,
                         workflows = detail.workflows,
+                        integrations = detail.integrations,
+                        automations = detail.automations,
                     ),
                 ).state
             }
@@ -576,7 +591,9 @@ class BotLiveViewModel @Inject constructor(
         if (mutableBrowserScreenshots.value[key] != null) return
         setBrowserScreenshot(key, EvidenceViewModel.ImageState.Loading)
         viewModelScope.launch {
-            val next = botBrowser.loadScreenshot(botId, artifactId).fold(
+            val next = screenshotLoadSemaphore.withPermit {
+                botBrowser.loadScreenshot(botId, artifactId)
+            }.fold(
                 onSuccess = { bytes ->
                     val bitmap = withContext(Dispatchers.Default) { decodeBoundedBitmap(bytes) }
                     if (bitmap == null) {
@@ -1003,6 +1020,7 @@ class EvidenceViewModel @Inject constructor(
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
+    private val imageLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
     fun unlock(runId: String) {
         mutableState.value = mutableState.value.copy(unlockedRunId = runId)
@@ -1025,7 +1043,7 @@ class EvidenceViewModel @Inject constructor(
         if (mutableState.value.images[key] != null) return
         setImage(key, ImageState.Loading)
         viewModelScope.launch {
-            val result = imageRepository.load(visual)
+            val result = imageLoadSemaphore.withPermit { imageRepository.load(visual) }
             val next = result.fold(
                 onSuccess = { image ->
                     if (!image.matchesRecorded) {
@@ -1323,5 +1341,76 @@ class ConnectorsViewModel @Inject constructor(
                     )
                 }
         }
+    }
+}
+
+@Immutable
+data class SessionRecoveryUiState(
+    val sessions: ImmutableList<ResumableSession> = persistentListOf(),
+    val resumingIds: ImmutableSet<String> = persistentSetOf(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+@HiltViewModel
+class SessionRecoveryViewModel @Inject constructor(
+    private val recoveryRepository: SessionRecoveryRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(SessionRecoveryUiState())
+    val state: StateFlow<SessionRecoveryUiState> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    fun load() {
+        mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
+        viewModelScope.launch {
+            recoveryRepository.loadResumableSessions()
+                .onSuccess { list ->
+                    mutableState.value = mutableState.value.copy(
+                        sessions = list.toImmutableList(),
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        errorMessage = error.message,
+                    )
+                }
+        }
+    }
+
+    fun resume(sessionId: String) {
+        if (sessionId in mutableState.value.resumingIds) return
+        mutableState.value = mutableState.value.copy(
+            resumingIds = (mutableState.value.resumingIds + sessionId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            recoveryRepository.resumeSession(sessionId)
+                .onSuccess { result ->
+                    val remaining = mutableState.value.sessions.filterNot { it.id == sessionId }
+                    mutableState.value = mutableState.value.copy(
+                        sessions = remaining.toImmutableList(),
+                        resumingIds = (mutableState.value.resumingIds - sessionId).toImmutableSet(),
+                        errorMessage = null,
+                    )
+                    effectChannel.trySend(
+                        if (result.alreadyQueued) "이미 대기열에 등록되어 있습니다" else "중단된 대화를 다시 시작했습니다",
+                    )
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "대화를 다시 시작하지 못했습니다"
+                    mutableState.value = mutableState.value.copy(
+                        resumingIds = (mutableState.value.resumingIds - sessionId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    fun clear() {
+        mutableState.value = SessionRecoveryUiState()
     }
 }

@@ -806,3 +806,88 @@ public struct QaPushNotificationPayload: Sendable, Equatable, Hashable {
         return value
     }
 }
+
+/// Discovered simulator or device descriptor reported by `GET /api/qa/nodes` (`O7`).
+public struct QaNodeSimulator: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let name: String
+    public let platform: String
+    public let udidOrAvd: String
+    public let state: String
+
+    public var id: String { "\(platform):\(udidOrAvd):\(name)" }
+
+    public init(name: String, platform: String, udidOrAvd: String, state: String) {
+        self.name = name
+        self.platform = platform
+        self.udidOrAvd = udidOrAvd
+        self.state = state
+    }
+
+    public var platformDisplayName: String {
+        switch platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "ios": return "iOS"
+        case "android": return "Android"
+        default: return platform
+        }
+    }
+
+    public var stateLabelKo: String {
+        switch state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "booted", "running", "online":
+            return "실행 중"
+        case "ready", "available", "idle":
+            return "준비됨"
+        case "shutdown", "offline", "stopped":
+            return "꺼짐"
+        default:
+            return state.isEmpty ? "미확인" : state
+        }
+    }
+
+    public var isReadyOrBooted: Bool {
+        let lower = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "booted" || lower == "running" || lower == "online" || lower == "ready" || lower == "available"
+    }
+}
+
+/// Registered Mac QA runner node summary with discovered simulators (`GET /api/qa/nodes`, `O7`).
+public struct QaNodeSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let nodeId: String
+    public let label: String
+    public let platforms: [String]
+    public let projectIds: [String]
+    public let state: String
+    public let online: Bool
+    public let simulators: [QaNodeSimulator]
+
+    public var id: String { nodeId }
+
+    public init(
+        nodeId: String,
+        label: String,
+        platforms: [String] = [],
+        projectIds: [String] = [],
+        state: String = "active",
+        online: Bool = true,
+        simulators: [QaNodeSimulator] = []
+    ) {
+        self.nodeId = nodeId
+        self.label = label
+        self.platforms = platforms
+        self.projectIds = projectIds
+        self.state = state
+        self.online = online
+        self.simulators = simulators
+    }
+}
+
+/// Snapshot of all registered QA nodes (`GET /api/qa/nodes`, `O7`).
+public struct QaNodesSnapshot: Codable, Sendable, Equatable, Hashable {
+    public let nodes: [QaNodeSummary]
+    public let anyOnline: Bool
+
+    public init(nodes: [QaNodeSummary] = [], anyOnline: Bool = true) {
+        self.nodes = nodes
+        self.anyOnline = anyOnline
+    }
+}

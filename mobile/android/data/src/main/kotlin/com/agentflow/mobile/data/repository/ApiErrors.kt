@@ -11,3 +11,13 @@ internal fun parseApiError(rawBody: String?): ApiErrorDetailDto? {
     if (rawBody.isNullOrBlank()) return null
     return runCatching { errorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody).error }.getOrNull()
 }
+
+internal fun mapInvalidDateTimeError(code: String?, serverMessage: String?): String? {
+    if (!code.equals("invalid_datetime", ignoreCase = true)) return null
+    val detail = serverMessage?.trim()?.takeIf { it.isNotEmpty() }
+    return if (detail != null) {
+        "날짜 또는 시각이 올바르지 않습니다: $detail ($code)"
+    } else {
+        "날짜 또는 시각이 올바르지 않습니다 ($code)"
+    }
+}

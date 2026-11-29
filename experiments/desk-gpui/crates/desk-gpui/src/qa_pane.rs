@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use desk_protocol::{QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict};
+use desk_protocol::{
+    QaAttempt, QaJobState, QaNodeRecord, QaNodesResponse, QaPlatform, QaRequest, QaRequestState,
+    QaVerdict,
+};
 use gpui::{
     Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
@@ -41,6 +44,7 @@ pub struct QaPane {
     pub capability: QaSessionCapability,
     pub connected: bool,
     pub node_online: bool,
+    pub nodes: Vec<QaNodeRecord>,
     pub requests: Vec<QaRequest>,
     pub selected_request_id: Option<String>,
     pub selected_attempts: HashMap<(String, QaPlatform), u32>,
@@ -60,6 +64,7 @@ impl QaPane {
             capability: QaSessionCapability::Owner,
             connected: true,
             node_online: true,
+            nodes: Vec::new(),
             requests: Vec::new(),
             selected_request_id: None,
             selected_attempts: HashMap::new(),
@@ -80,6 +85,12 @@ impl QaPane {
         self.project_id = project_id;
         self.active_af_run = af_run;
         self.available_pr_sha = pr_sha;
+        cx.notify();
+    }
+
+    pub fn set_nodes(&mut self, resp: QaNodesResponse, cx: &mut Context<Self>) {
+        self.node_online = resp.any_online || resp.nodes.iter().any(|n| n.online);
+        self.nodes = resp.nodes;
         cx.notify();
     }
 
@@ -606,7 +617,7 @@ impl Render for QaPane {
             )
         };
 
-        let node_strip_card = div()
+        let mut node_strip_card = div()
             .relative()
             .w_full()
             .px(px(14.0))
@@ -617,67 +628,125 @@ impl Render for QaPane {
             .border_color(node_border)
             .shadow(palette.lift_1())
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
+            .flex_col()
+            .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.0))
-                    .min_w_0()
-                    .flex_1()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(node_fg)
-                            .child(node_glyph),
-                    )
-                    .child(
-                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
                             .min_w_0()
                             .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(node_title),
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(node_fg)
+                                    .child(node_glyph),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(node_sub),
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(node_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(node_sub),
+                                    ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("qa-refresh-btn")
+                            .relative()
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                            .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .shadow(palette.lift_1())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                on_refresh(pid_refresh.clone(), run_refresh.clone());
+                            })
+                            .child("새로고침"),
                     ),
-            )
-            .child(
-                div()
-                    .id("qa-refresh-btn")
-                    .relative()
-                    .px(px(11.0))
-                    .py(px(5.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .shadow(palette.lift_1())
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg2))
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| {
-                        on_refresh(pid_refresh.clone(), run_refresh.clone());
-                    })
-                    .child("새로고침"),
             );
+
+        let discovered_sims: Vec<_> = self
+            .nodes
+            .iter()
+            .flat_map(|node| node.simulators.iter())
+            .collect();
+        if !discovered_sims.is_empty() {
+            let mut sims_row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("연결된 기기"),
+                );
+            for (ix, sim) in discovered_sims.into_iter().take(6).enumerate() {
+                let tone = if sim.state.eq_ignore_ascii_case("booted")
+                    || sim.state.eq_ignore_ascii_case("online")
+                    || sim.state.eq_ignore_ascii_case("ready")
+                {
+                    StatusTone::Done
+                } else {
+                    StatusTone::Idle
+                };
+                let short_id = if sim.udid_or_avd.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " · {}",
+                        crate::ui_components::truncate_utf8_chars(sim.udid_or_avd.trim(), 8)
+                    )
+                };
+                let label = format!(
+                    "{} · {}{}",
+                    sim.platform_label(),
+                    sim.name.trim(),
+                    short_id
+                );
+                sims_row = sims_row.child(
+                    div()
+                        .id(("qa-node-sim", ix))
+                        .child(status_pill(palette, "◉", label, tone)),
+                );
+            }
+            node_strip_card = node_strip_card.child(sims_row);
+        }
 
         let mut content = div()
             .w_full()
@@ -1131,10 +1200,5 @@ fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemeP
 }
 
 fn short_sha(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= 12 {
-        trimmed.to_string()
-    } else {
-        trimmed.chars().take(12).collect()
-    }
+    crate::ui_components::truncate_utf8_chars(raw.trim(), 12).to_string()
 }

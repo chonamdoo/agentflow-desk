@@ -531,6 +531,67 @@ impl DeskDb {
         })
     }
 
+    pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
+        let sid = session_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let session = get_session_on_conn(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
+                let active_turn_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM turns
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')
+                         ORDER BY started_at DESC, rowid DESC
+                         LIMIT 1",
+                        [&sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(turn_id) = active_turn_id {
+                    return Ok(json!({
+                        "ok": true,
+                        "sessionId": sid,
+                        "alreadyQueued": true,
+                        "turnId": turn_id,
+                    }));
+                }
+                let turn_id = new_uuid();
+                let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
+                tx.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind)
+                     VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
+                    params![sid, turn_id, thread_id, now],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
+                    params![sid, now],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.resume_recovery",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "sessionId": sid,
+                    "alreadyQueued": false,
+                    "turnId": turn_id,
+                }))
+            })
+        })
+    }
+
     pub fn fork_session(
         &self,
         source_id: &str,

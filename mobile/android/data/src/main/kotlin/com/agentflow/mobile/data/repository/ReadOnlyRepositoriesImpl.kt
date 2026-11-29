@@ -4,17 +4,23 @@ import android.content.Context
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.DateTimeValidationResult
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ResumableSession
+import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDoneFacts
+import com.agentflow.mobile.core.model.StrictDateTimeValidator
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
@@ -25,6 +31,8 @@ import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UsageRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.LocalDate
@@ -113,10 +121,19 @@ class UsageRepositoryImpl @Inject constructor(
         hostRepository.requireHost()
         val to = LocalDate.now(ZoneOffset.UTC)
         val from = to.minusDays(29)
-        val report = api.getUsageReport(from.toString(), to.toString())
+        val fromIso = from.toString()
+        val toIso = to.toString()
+        val rangeValidation = StrictDateTimeValidator.validateDateRange(fromIso, toIso)
+        if (rangeValidation is DateTimeValidationResult.Invalid) {
+            throw IllegalArgumentException(rangeValidation.reasonKo)
+        }
+        val report = api.getUsageReport(fromIso, toIso)
+        if (report.code() == 401) throw UnauthorizedSessionException()
         val body = report.body()
         if (!report.isSuccessful || body == null) {
-            throw IllegalStateException("사용량 조회 실패 (HTTP ${report.code()})")
+            val err = parseApiError(report.errorBody()?.string())
+            val invalidDate = mapInvalidDateTimeError(err?.code, err?.message)
+            throw IllegalStateException(invalidDate ?: "사용량 조회 실패 (HTTP ${report.code()})")
         }
         val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()
         val budgets = runCatching { api.getUsageBudgets() }.getOrNull()?.body()
@@ -173,5 +190,55 @@ class SharedPrefsNotificationReadStore @Inject constructor(
 
     private companion object {
         const val KEY = "last_read_epoch_ms"
+    }
+}
+
+@Singleton
+class SessionRecoveryRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : SessionRecoveryRepository {
+
+    override suspend fun loadResumableSessions(): Result<List<ResumableSession>> = runCatching {
+        hostRepository.requireHost()
+        val response = api.getResumableSessions()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapInvalidDateTimeError(err?.code, err?.message)
+                    ?: err?.message?.takeIf { it.isNotBlank() }
+                    ?: "중단된 대화 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        body.sessions.filter { it.id.isNotBlank() }.map(DeskMappers::mapResumableSession)
+    }
+
+    override suspend fun resumeSession(sessionId: String): Result<ResumeRecoveryResult> = runCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("거부 — 보기만 권한에서는 대화를 재개할 수 없습니다 (mobile_readonly)")
+        }
+        val response = api.resumeSessionRecovery(sessionId, EmptyJsonBodyDto())
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            val code = err?.code
+            throw IllegalStateException(
+                mapInvalidDateTimeError(code, err?.message)
+                    ?: when (code) {
+                        "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
+                            "거부 — 보기만 권한에서는 대화를 재개할 수 없습니다 ($code)"
+                        "session_not_found" -> "재개할 대화를 찾을 수 없습니다 ($code)"
+                        "host_boot_hold" -> "재개 대기 중에는 대화를 다시 시작할 수 없습니다 ($code)"
+                        else -> err?.message?.takeIf { it.isNotBlank() }
+                            ?: "대화 복구를 시작하지 못했습니다 (HTTP ${response.code()})"
+                    },
+            )
+        }
+        DeskMappers.mapResumeRecovery(body, sessionId)
     }
 }
