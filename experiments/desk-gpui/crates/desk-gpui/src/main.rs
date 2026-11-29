@@ -1917,6 +1917,18 @@ impl DeskApp {
         self.sync_thread_model_picker(cx);
     }
 
+    fn is_provider_disabled(&self, id: &str) -> bool {
+        self.provider_accounts_state.is_provider_disabled(id)
+    }
+
+    fn enabled_picker_providers(&self) -> Vec<PickerProvider> {
+        self.picker_providers
+            .iter()
+            .filter(|p| !self.is_provider_disabled(&p.id))
+            .cloned()
+            .collect()
+    }
+
     fn resolve_role_default(&self, role: &str) -> Option<ModelSelection> {
         let key = if role == "pm" {
             "pm"
@@ -1925,14 +1937,16 @@ impl DeskApp {
         } else {
             "orchestrator"
         };
+        let enabled_providers = self.enabled_picker_providers();
         let entry = self.settings_providers.get(key);
         let provider = entry
             .and_then(|v| v.get("provider"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .filter(|s| !self.is_provider_disabled(s))
             .map(ToOwned::to_owned)
-            .or_else(|| self.picker_providers.first().map(|p| p.id.clone()))?;
+            .or_else(|| enabled_providers.first().map(|p| p.id.clone()))?;
         let model = entry
             .and_then(|v| v.get("model"))
             .and_then(|v| v.as_str())
@@ -1945,7 +1959,7 @@ impl DeskApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
+        let provider_info = enabled_providers.iter().find(|p| p.id == provider);
         let resolved_model = model.or_else(|| {
             provider_info
                 .and_then(|p| resolve_selected_model(p, None))
@@ -1962,6 +1976,7 @@ impl DeskApp {
     }
 
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
+        let enabled_providers = self.enabled_picker_providers();
         let (selection, lock_provider_for_session) =
             if let Some(sid) = self.active_session_id.as_deref()
                 && let Some(meta) = self.sessions_meta.get(sid)
@@ -2015,6 +2030,7 @@ impl DeskApp {
                     .lock()
                     .expect("draft_models_by_project")
                     .get(pid)
+                    .filter(|saved| !self.is_provider_disabled(&saved.provider))
                     .cloned();
                 if let Some(saved) = saved_project_draft {
                     (Some(saved), false)
@@ -2023,10 +2039,11 @@ impl DeskApp {
                     let proj_def = self.project_defaults.get(pid);
                     let provider = proj_def
                         .and_then(|d| d.provider.clone())
+                        .filter(|p| !self.is_provider_disabled(p))
                         .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
-                        .or_else(|| self.picker_providers.first().map(|p| p.id.clone()));
+                        .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
                     let sel = provider.map(|prov| {
-                        let provider_info = self.picker_providers.iter().find(|p| p.id == prov);
+                        let provider_info = enabled_providers.iter().find(|p| p.id == prov);
                         let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
                         let model = proj_def
                             .and_then(|d| d.model.clone())
@@ -2056,7 +2073,11 @@ impl DeskApp {
         if !lock_provider_for_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
-        let providers = self.picker_providers.clone();
+        let providers = if lock_provider_for_session {
+            self.picker_providers.clone()
+        } else {
+            enabled_providers
+        };
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_model_picker_state(providers, selection, lock_provider_for_session, cx);
         });
@@ -4395,8 +4416,7 @@ impl DeskApp {
                 .unwrap_or(serde_json::Value::Null);
             self.af_workflow_defaults =
                 crate::af_workflow_codec::parse_workflow_defaults_from_settings(&snap.settings);
-            self.provider_accounts_state
-                .sync_from_settings(&snap.settings);
+            self.provider_accounts_state.sync_from_snapshot(snap);
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
@@ -4690,7 +4710,9 @@ impl DeskApp {
             .expect("bench")
             .set_inbox_open_count(actionable_confirm_count);
 
+        let disabled_providers = self.provider_accounts_state.disabled_providers.clone();
         self.new_session_modal.update(cx, |modal, _| {
+            modal.state.sync_disabled_providers(disabled_providers);
             modal.state.sync_options(project_options, provider_ids);
         });
 
@@ -6941,6 +6963,9 @@ impl DeskApp {
                 match action {
                     ProviderSettingsAction::OpenAddAccount => {
                         let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal);
+                    }
+                    ProviderSettingsAction::ToggleProviderEnabled { id, enabled } => {
+                        backend.set_provider_enabled(id, enabled);
                     }
                     ProviderSettingsAction::ToggleAccountEnabled { id, enabled } => {
                         backend.toggle_provider_account(id, enabled);

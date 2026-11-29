@@ -6,7 +6,9 @@ import UIKit
 #endif
 
 public struct RootView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var keyboardVisible = false
     private let stores: AppStores
@@ -17,110 +19,132 @@ public struct RootView: View {
     }
 
     public var body: some View {
-        Group {
-            switch router.selectedTab {
-            case .home:
-                NavigationStack(path: $router.homePath) {
-                    BriefingView(
-                        board: stores.board,
-                        orchestrator: stores.orchestrator,
-                        connection: stores.connection,
-                        unreadCount: stores.notifications.state.unreadCount,
-                        estopActive: stores.halt.state.estop.active,
-                        onOpenCard: open,
-                        onOpenConfirmations: { router.selectedTab = .confirmations },
-                        onOpenNotifications: { router.push(.notifications) },
-                        onOpenHalt: { router.push(.halt) },
-                        onOpenSettings: { router.push(.settings) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .confirmations:
-                NavigationStack(path: $router.confirmationsPath) {
-                    BoardView(
-                        board: stores.board,
-                        connection: stores.connection,
-                        unreadCount: stores.notifications.state.unreadCount,
-                        estopActive: stores.halt.state.estop.active,
-                        onOpenCard: open,
-                        onOpenNotifications: { router.push(.notifications) },
-                        onOpenHalt: { router.push(.halt) },
-                        onOpenSettings: { router.push(.settings) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .projects:
-                NavigationStack(path: $router.projectsPath) {
-                    EvidenceListView(
-                        board: stores.board,
-                        projects: stores.projects,
-                        connection: stores.connection,
-                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                        onOpen: open,
-                        onOpenQa: { router.push(.qaList) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .bots:
-                NavigationStack(path: $router.botsPath) {
-                    ThreadsView(
-                        bots: stores.bots,
-                        connection: stores.connection,
-                        onOpenBot: { bot in
-                            stores.bots.send(.selectBot(bot.id))
-                            router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
-                        },
-                        onOpenCatalog: {
-                            router.botsPath.append(.botCatalog)
-                        },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if stores.connection.state.requiresRepair {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("세션 인증이 만료되었습니다")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
-                                .font(AgentFlowFont.xxxs)
-                                .opacity(0.85)
-                        }
-                        Spacer(minLength: 0)
-                        Button("다시 연결") {
-                            router.isPairingPresented = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+
+        VStack(spacing: 0) {
+            Group {
+                switch router.selectedTab {
+                case .home:
+                    NavigationStack(path: $router.homePath) {
+                        BriefingView(
+                            board: stores.board,
+                            orchestrator: stores.orchestrator,
+                            connection: stores.connection,
+                            unreadCount: stores.notifications.state.unreadCount,
+                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                            estopActive: stores.halt.state.estop.active,
+                            onOpenCard: open,
+                            onOpenConfirmations: { router.selectedTab = .confirmations },
+                            onOpenProjects: { router.selectedTab = .projects },
+                            onOpenQa: { router.push(.qaList) },
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenHalt: { router.push(.halt) },
+                            onOpenSettings: { router.push(.settings) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2)
-                    .background(.ultraThinMaterial)
+                case .confirmations:
+                    NavigationStack(path: $router.confirmationsPath) {
+                        BoardView(
+                            board: stores.board,
+                            connection: stores.connection,
+                            unreadCount: stores.notifications.state.unreadCount,
+                            estopActive: stores.halt.state.estop.active,
+                            onOpenCard: open,
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenHalt: { router.push(.halt) },
+                            onOpenSettings: { router.push(.settings) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
+                case .projects:
+                    NavigationStack(path: $router.projectsPath) {
+                        EvidenceListView(
+                            board: stores.board,
+                            projects: stores.projects,
+                            connection: stores.connection,
+                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                            onOpen: open,
+                            onOpenQa: { router.push(.qaList) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
+                case .bots:
+                    NavigationStack(path: $router.botsPath) {
+                        ThreadsView(
+                            bots: stores.bots,
+                            connection: stores.connection,
+                            onOpenBot: { bot in
+                                stores.bots.send(.selectBot(bot.id))
+                                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                            },
+                            onOpenCatalog: {
+                                router.botsPath.append(.botCatalog)
+                            },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
                 }
-                HostModeBannerView(
-                    state: stores.hostMode.state,
-                    onResume: { stores.hostMode.send(.resume) },
-                    onOpenDetail: { router.push(.hostModeResume) }
-                )
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !keyboardVisible && !isBotThreadActive {
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if RootShellVisibility.shouldShowTabBar(
+                keyboardVisible: keyboardVisible,
+                selectedTab: router.selectedTab,
+                botsPath: router.botsPath
+            ) {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     confirmationsBadgeCount: stores.board.state.titleCount
                 ) { router.selectedTab = $0 }
             }
         }
+        .screenBackground(palette)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if hasTopShellBanner {
+                VStack(spacing: 0) {
+                    if stores.connection.state.requiresRepair {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("세션 인증이 만료되었습니다")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                                    .font(AgentFlowFont.xxxs)
+                                    .opacity(0.85)
+                            }
+                            Spacer(minLength: 0)
+                            Button("다시 연결") {
+                                router.isPairingPresented = true
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                        .background(.ultraThinMaterial)
+                    }
+                    HostModeBannerView(
+                        state: stores.hostMode.state,
+                        onResume: { stores.hostMode.send(.resume) },
+                        onOpenDetail: { router.push(.hostModeResume) }
+                    )
+                }
+            }
+        }
         #if canImport(UIKit)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
+                keyboardVisible = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
+                keyboardVisible = false
+            }
+        }
         #endif
         .sheet(isPresented: $router.isPairingPresented, onDismiss: {
             stores.connection.send(.cancelPendingPairing)
@@ -168,11 +192,10 @@ public struct RootView: View {
         }
     }
 
-    private var isBotThreadActive: Bool {
-        if router.selectedTab == .bots, case .botThread = router.botsPath.last {
-            return true
-        }
-        return false
+    private var hasTopShellBanner: Bool {
+        stores.connection.state.requiresRepair
+            || stores.hostMode.state.showsBootHoldBanner
+            || stores.hostMode.state.showsQuarantineNotice
     }
 
     private func open(_ card: BoardCard) {

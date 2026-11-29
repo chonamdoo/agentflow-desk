@@ -1431,6 +1431,25 @@ impl BackendController {
         });
     }
 
+    pub fn set_provider_enabled(&self, provider_id: String, enabled: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_provider_enabled(&provider_id, enabled)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
     pub fn refresh_factory_settings(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;

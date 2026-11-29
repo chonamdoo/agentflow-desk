@@ -92,147 +92,240 @@ fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
+const SESSION_NO_OPEN_WORK_SQL: &str = "\
+    archived_at IS NULL \
+    AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
+    AND NOT EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+    AND NOT EXISTS ( \
+        SELECT 1 FROM inbox_items \
+        WHERE inbox_items.session_id = sessions.id \
+          AND (inbox_items.status = 'open' \
+               OR (inbox_items.resolved_at IS NULL \
+                   AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
+    )";
+
+/// Repairs non-archived sessions stuck in `"waiting"` without turns, items, or open inbox items.
+pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    let sql = format!(
+        "UPDATE sessions SET status = 'idle' WHERE status = 'waiting' AND {SESSION_NO_OPEN_WORK_SQL}"
+    );
+    conn.execute(&sql, [])
+}
+
+/// Archives duplicate empty non-archived `pm`/`orchestrator` sessions, keeping the newest active one per scope.
+pub fn repair_duplicate_empty_role_sessions_on_conn(
+    conn: &Connection,
+) -> Result<usize, rusqlite::Error> {
+    let mut group_stmt = conn.prepare(
+        "SELECT role, project_id FROM sessions \
+         WHERE role IN ('pm', 'orchestrator') AND archived_at IS NULL \
+         GROUP BY role, project_id HAVING COUNT(*) > 1",
+    )?;
+    let groups: Vec<(String, Option<String>)> = group_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(group_stmt);
+
+    let now = now_iso();
+    let mut archived_count = 0usize;
+    let update_sql = format!(
+        "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
+         status = 'archived', updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_SQL}"
+    );
+    let mut update_stmt = conn.prepare(&update_sql)?;
+    let mut member_stmt = conn.prepare(
+        "SELECT id FROM sessions \
+         WHERE role = ?1 AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+           AND archived_at IS NULL \
+         ORDER BY \
+           (CASE WHEN EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
+                      OR EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+                      OR EXISTS (SELECT 1 FROM inbox_items WHERE inbox_items.session_id = sessions.id AND inbox_items.status = 'open') \
+                 THEN 1 ELSE 0 END) DESC, \
+           updated_at DESC, created_at DESC, id DESC",
+    )?;
+    for (role, project_id) in groups {
+        let ids: Vec<String> = member_stmt
+            .query_map(params![role, project_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for dup_id in ids.into_iter().skip(1) {
+            let changed = update_stmt.execute(params![dup_id, now])?;
+            if changed > 0 {
+                archived_count += changed;
+                if let Ok(updated) = get_session_on_conn(conn, &dup_id) {
+                    let _ = append_event_on_conn(
+                        conn,
+                        Some(&dup_id),
+                        "session.updated",
+                        &json!({ "session": updated, "archived": true }),
+                    );
+                }
+            }
+        }
+    }
+    Ok(archived_count)
+}
+
+fn active_role_session_id_on_conn(
+    conn: &Connection,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT id FROM sessions WHERE role = ?1 \
+         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+         AND archived_at IS NULL \
+         ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+        params![role, project_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(crate) fn create_session_on_conn(
+    tx: &Connection,
+    input: &Value,
+) -> Result<(SessionRecord, i64), DbError> {
+    let project_id = input
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let role = input
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("worker")
+        .to_string();
+    let parent_session_id = input
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let started_by = match input.get("startedBy") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if !v.is_null() => serde_json::to_string(v)?,
+        _ => "human".to_string(),
+    };
+    let purpose = input
+        .get("purpose")
+        .or_else(|| input.get("prompt"))
+        .or_else(|| input.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Session")
+        .to_string();
+    let work_key = input
+        .get("workKey")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("work-{}", &new_uuid()[..8]));
+    let scope = match input.get("scope") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if !v.is_null() => serde_json::to_string(v)?,
+        _ => "project".to_string(),
+    };
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let provider = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("codex")
+        .to_string();
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let effort = input
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let autonomy = input
+        .get("autonomy")
+        .and_then(Value::as_str)
+        .unwrap_or("supervised")
+        .to_string();
+    let status = input
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("idle")
+        .to_string();
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| ".".to_string());
+    let plan_mode = input
+        .get("planMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let forked_from = input
+        .get("forkedFrom")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let account_id = input
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let issue_json = json_text(input.get("issue"));
+
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let root_thread_id = input
+        .get("rootThreadId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let now = now_iso();
+
+    tx.execute(
+        "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
+         purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
+         cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21)",
+        params![
+            id,
+            project_id,
+            role,
+            parent_session_id,
+            started_by,
+            purpose,
+            work_key,
+            scope,
+            title,
+            provider,
+            model,
+            effort,
+            autonomy,
+            status,
+            cwd,
+            root_thread_id,
+            now,
+            i64::from(plan_mode),
+            forked_from,
+            account_id,
+            issue_json
+        ],
+    )?;
+    let created = get_session_on_conn(tx, &id)?;
+    let seq = append_event_on_conn(
+        tx,
+        Some(&id),
+        "session.created",
+        &json!({ "session": created }),
+    )?;
+    Ok((created, seq))
+}
+
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
-        let project_id = input
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let role = input
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("worker")
-            .to_string();
-        let parent_session_id = input
-            .get("parentSessionId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let started_by = input
-            .get("startedBy")
-            .and_then(Value::as_str)
-            .unwrap_or("human")
-            .to_string();
-        let purpose = input
-            .get("purpose")
-            .or_else(|| input.get("prompt"))
-            .or_else(|| input.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("Session")
-            .to_string();
-        let work_key = input
-            .get("workKey")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("work-{}", &new_uuid()[..8]));
-        let scope = input
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("project")
-            .to_string();
-        let title = input
-            .get("title")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let provider = input
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("codex")
-            .to_string();
-        let model = input
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let effort = input
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let autonomy = input
-            .get("autonomy")
-            .and_then(Value::as_str)
-            .unwrap_or("supervised")
-            .to_string();
-        let status = input
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("waiting")
-            .to_string();
-        let cwd = input
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| ".".to_string());
-        let plan_mode = input
-            .get("planMode")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let forked_from = input
-            .get("forkedFrom")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let account_id = input
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let root_thread_id = input
-            .get("rootThreadId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let now = now_iso();
-
-        let sid = id.clone();
-        let seq = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
-                     purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-                     cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20)",
-                    params![
-                        sid,
-                        project_id,
-                        role,
-                        parent_session_id,
-                        started_by,
-                        purpose,
-                        work_key,
-                        scope,
-                        title,
-                        provider,
-                        model,
-                        effort,
-                        autonomy,
-                        status,
-                        cwd,
-                        root_thread_id,
-                        now,
-                        i64::from(plan_mode),
-                        forked_from,
-                        account_id
-                    ],
-                )?;
-                let created = get_session_on_conn(tx, &sid)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.created",
-                    &json!({ "session": created }),
-                )
-            })
-        })?;
-        let record = self.get_session(&id)?;
-        Ok((record, seq))
+        self.with_conn(|conn| with_write_tx(conn, |tx| create_session_on_conn(tx, input)))
     }
 
     pub fn update_session(&self, id: &str, patch: &Value) -> Result<(SessionRecord, i64), DbError> {
@@ -325,7 +418,7 @@ impl DeskDb {
                 }
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
-                let status = if archived { "archived" } else { "waiting" };
+                let status = if archived { "archived" } else { "idle" };
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = ?5 WHERE id = ?1",
@@ -370,8 +463,9 @@ impl DeskDb {
                     "running"
                 };
                 let new_status = match act.as_str() {
-                    "stop" | "interrupt" => "waiting",
-                    "compact" => "waiting",
+                    "stop" => "stopped",
+                    "interrupt" => "interrupted",
+                    "compact" => "idle",
                     _ => "running",
                 };
                 tx.execute(
@@ -443,7 +537,7 @@ impl DeskDb {
             "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
             "effort": source.effort,
             "autonomy": source.autonomy,
-            "status": "waiting",
+            "status": "idle",
             "cwd": source.cwd,
             "forkedFrom": source_id,
             "accountId": source.account_id
@@ -630,6 +724,14 @@ impl DeskDb {
         self.get_inbox_item(id)
     }
 
+    pub fn active_role_session_id(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| Ok(active_role_session_id_on_conn(conn, role, project_id)?))
+    }
+
     pub fn ensure_role_session(
         &self,
         role: &str,
@@ -637,24 +739,6 @@ impl DeskDb {
         force_new: bool,
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
-        let existing_id: Option<String> = if !force_new {
-            self.with_conn(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT id FROM sessions WHERE role = ?1 \
-                         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                         AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1",
-                        params![role, project_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })?
-        } else {
-            None
-        };
-        if let Some(id) = existing_id {
-            return Ok((self.get_session(&id)?, 0));
-        }
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("role".to_string(), Value::String(role.to_string()));
@@ -664,7 +748,48 @@ impl DeskDb {
             obj.entry("purpose".to_string())
                 .or_insert_with(|| Value::String(format!("{role} session")));
         }
-        self.create_session(&payload)
+        let role_owned = role.to_string();
+        let pid_owned = project_id.map(ToString::to_string);
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if !force_new {
+                    repair_empty_waiting_sessions_on_conn(tx)?;
+                    repair_duplicate_empty_role_sessions_on_conn(tx)?;
+                    if let Some(id) =
+                        active_role_session_id_on_conn(tx, &role_owned, pid_owned.as_deref())?
+                    {
+                        let existing = get_session_on_conn(tx, &id)?;
+                        return Ok((existing, 0));
+                    }
+                    return create_session_on_conn(tx, &payload);
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM sessions WHERE role = ?1 \
+                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+                     AND archived_at IS NULL",
+                )?;
+                let stale_ids: Vec<String> = stmt
+                    .query_map(params![role_owned, pid_owned], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for sid in stale_ids {
+                    tx.execute(
+                        "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
+                         status = 'archived', updated_at = ?2 WHERE id = ?1",
+                        params![sid, now],
+                    )?;
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated, "archived": true }),
+                    )?;
+                }
+                create_session_on_conn(tx, &payload)
+            })
+        })
     }
 
     pub fn list_notices(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {

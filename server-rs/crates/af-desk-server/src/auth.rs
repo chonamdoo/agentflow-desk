@@ -38,6 +38,7 @@ const AUTH_PATHS: &[&str] = &[
     "/api/auth/status",
     "/api/auth/sign-in",
     "/api/auth/sign-out",
+    "/api/auth/pair/exchange",
 ];
 
 const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>AgentFlow</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
@@ -189,13 +190,28 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
     }
 }
 
+pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
+pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+
+#[derive(Default, Clone, Copy)]
+pub struct AuthVerifiers<'a> {
+    pub ws_ticket: Option<WsTicketVerifier<'a>>,
+    pub cds_bearer: Option<CdsBearerVerifier<'a>>,
+}
+
 pub fn authorize_request(
     parts: &Parts,
     peer_ip: IpAddr,
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
-    authorize_request_with_ticket(parts, peer_ip, config, has_upstream, None)
+    authorize_request_with_verifiers(
+        parts,
+        peer_ip,
+        config,
+        has_upstream,
+        AuthVerifiers::default(),
+    )
 }
 
 pub fn authorize_request_with_ticket(
@@ -204,6 +220,25 @@ pub fn authorize_request_with_ticket(
     config: &AuthConfig,
     has_upstream: bool,
     ticket_verifier: Option<&dyn Fn(&str) -> bool>,
+) -> AuthDecision {
+    authorize_request_with_verifiers(
+        parts,
+        peer_ip,
+        config,
+        has_upstream,
+        AuthVerifiers {
+            ws_ticket: ticket_verifier,
+            cds_bearer: None,
+        },
+    )
+}
+
+pub fn authorize_request_with_verifiers(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+    verifiers: AuthVerifiers<'_>,
 ) -> AuthDecision {
     let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
     let raw_host_owned = if is_ws_upgrade {
@@ -289,7 +324,7 @@ pub fn authorize_request_with_ticket(
                 resolved_path,
             };
         }
-        if ticket_verifier.is_some_and(|verify| verify(&ticket)) {
+        if verifiers.ws_ticket.is_some_and(|verify| verify(&ticket)) {
             return AuthDecision::Allow {
                 set_cookie: None,
                 strip_query_token: true,
@@ -376,6 +411,27 @@ pub fn authorize_request_with_ticket(
                 resolved_path,
             };
         }
+        if let BearerHeader::Present(Some(ref bearer)) = bearer_header
+            && let Some(scope) = verifiers
+                .cds_bearer
+                .and_then(|verify| verify(bearer, &normalized_host))
+        {
+            if is_cds_denied_path(&parts.method, &decoded_path, &scope) {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "This endpoint is not permitted for this mobile session.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+            return AuthDecision::Allow {
+                set_cookie: None,
+                strip_query_token: false,
+                resolved_path,
+                decoded_path,
+            };
+        }
         return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
     }
 
@@ -406,6 +462,31 @@ pub fn authorize_request_with_ticket(
     }
 
     AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
+}
+
+fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+    if matches_path_prefix(path, "/api/qa-node")
+        || matches_path_prefix(path, "/api/network")
+        || matches_path_prefix(path, "/api/secrets")
+        || matches_path_prefix(path, "/api/shutdown")
+    {
+        return true;
+    }
+    let is_read = *method == Method::GET || *method == Method::HEAD;
+    if scope == "mobile:readonly"
+        && !is_read
+        && !matches!(
+            path,
+            "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
+        )
+    {
+        return true;
+    }
+    scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn matches_path_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
 fn unauthorized_response(

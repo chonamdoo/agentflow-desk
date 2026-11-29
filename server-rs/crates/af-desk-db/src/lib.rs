@@ -5,10 +5,12 @@ pub mod bot_policy;
 pub mod bot_turn_context;
 pub mod migrate;
 pub mod models;
+pub mod project_config;
 pub mod projection;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
 pub mod write;
@@ -21,4 +23,8 @@ pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
-pub use settings::{SettingsData, read_settings_json};
+pub use settings::{
+    KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
+    normalize_provider_id, read_disabled_providers, read_settings_json, resolve_enabled_provider,
+    resolve_session_body_with_enabled_provider,
+};

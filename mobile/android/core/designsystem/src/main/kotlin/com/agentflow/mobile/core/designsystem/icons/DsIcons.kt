@@ -85,6 +85,9 @@ object DsIcons {
         line("M8.9 14.6l2.4 2.4 4.1-4.6"),
     )
     val Back = build("back", line("M20 12H4.6"), line("M10.8 5.2 4 12l6.8 6.8"))
+    val DrawerMenu = build("drawer-menu", line("M4.8 9.2h14.4"), line("M4.8 14.8h10.4"))
+    val Plus = build("plus", line("M12 5.2v13.6"), line("M5.2 12h13.6"))
+    val ArrowUp = build("arrow-up", line("M12 19V5.4"), line("M6.4 11 12 5.4 17.6 11"))
     val Chevron = build("chevron", line("M9 4.8 16.2 12 9 19.2"))
     val ChevronDown = build("chevron-down", line("M4.8 9 12 16.2 19.2 9"))
     val ChevronUp = build("chevron-up", line("M4.8 15 12 7.8 19.2 15"))

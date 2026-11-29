@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
-    HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountWithStatus, RateLimitWindow,
+    HostDeploymentKind, KNOWN_PROVIDER_IDS, ProviderAccountAuthMode, ProviderAccountWithStatus,
+    ProviderInfo, RateLimitWindow, Snapshot,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px, rgb,
@@ -25,9 +26,50 @@ pub struct StatusBarQuotaMeter {
     pub is_limited: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderToggleRow {
+    pub id: String,
+    pub display_name: String,
+    pub model_count: usize,
+    pub is_disabled: bool,
+    pub can_toggle: bool,
+}
+
+pub fn normalize_provider_id(id: &str) -> &str {
+    match id.trim() {
+        "claude-code" => "claude",
+        other => other,
+    }
+}
+
+pub fn is_provider_in_disabled_list(id: &str, disabled: &[String]) -> bool {
+    let norm = normalize_provider_id(id);
+    !norm.is_empty()
+        && disabled
+            .iter()
+            .any(|entry| normalize_provider_id(entry) == norm)
+}
+
+pub fn extract_disabled_providers_from_settings(settings: &Value) -> Vec<String> {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("disabled"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderSettingsAction {
     OpenAddAccount,
+    ToggleProviderEnabled { id: String, enabled: bool },
     ToggleAccountEnabled { id: String, enabled: bool },
     ReorderAccounts(Vec<String>),
     ProbeAccount(String),
@@ -39,6 +81,8 @@ pub enum ProviderSettingsAction {
 
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
+    pub installed_providers: Vec<ProviderInfo>,
+    pub disabled_providers: Vec<String>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub host_kind: HostDeploymentKind,
     pub is_b_off: bool,
@@ -56,6 +100,8 @@ pub struct ProviderAccountsViewState {
 impl Default for ProviderAccountsViewState {
     fn default() -> Self {
         Self {
+            installed_providers: Vec::new(),
+            disabled_providers: Vec::new(),
             accounts: Vec::new(),
             host_kind: HostDeploymentKind::LocalOther,
             is_b_off: false,
@@ -73,7 +119,13 @@ impl Default for ProviderAccountsViewState {
 }
 
 impl ProviderAccountsViewState {
+    pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
+        self.installed_providers = snap.runner.providers.clone();
+        self.sync_from_settings(&snap.settings);
+    }
+
     pub fn sync_from_settings(&mut self, settings: &Value) {
+        self.disabled_providers = extract_disabled_providers_from_settings(settings);
         let Some(providers) = settings.get("providers") else {
             return;
         };
@@ -95,11 +147,62 @@ impl ProviderAccountsViewState {
         }
     }
 
+    pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
+        is_provider_in_disabled_list(provider_id, &self.disabled_providers)
+    }
+
+    pub fn provider_toggle_rows(&self) -> Vec<ProviderToggleRow> {
+        let mut rows: Vec<ProviderToggleRow> = Vec::new();
+        if self.installed_providers.is_empty() {
+            for id in KNOWN_PROVIDER_IDS {
+                rows.push(ProviderToggleRow {
+                    id: (*id).to_string(),
+                    display_name: display_provider_name(id).to_string(),
+                    model_count: 0,
+                    is_disabled: self.is_provider_disabled(id),
+                    can_toggle: true,
+                });
+            }
+        } else {
+            for p in &self.installed_providers {
+                let norm = normalize_provider_id(&p.id);
+                let display_name = if p.display_name.trim().is_empty() {
+                    display_provider_name(norm).to_string()
+                } else {
+                    p.display_name.clone()
+                };
+                rows.push(ProviderToggleRow {
+                    id: norm.to_string(),
+                    display_name,
+                    model_count: p.models.len(),
+                    is_disabled: self.is_provider_disabled(norm),
+                    can_toggle: KNOWN_PROVIDER_IDS.contains(&norm),
+                });
+            }
+        }
+        for disabled_id in &self.disabled_providers {
+            let norm = normalize_provider_id(disabled_id);
+            if !norm.is_empty() && !rows.iter().any(|r| r.id == norm) {
+                rows.push(ProviderToggleRow {
+                    id: norm.to_string(),
+                    display_name: display_provider_name(norm).to_string(),
+                    model_count: 0,
+                    is_disabled: true,
+                    can_toggle: KNOWN_PROVIDER_IDS.contains(&norm),
+                });
+            }
+        }
+        rows
+    }
+
     pub fn eligible_chain_candidates(&self) -> Vec<&ProviderAccountWithStatus> {
         self.accounts
             .iter()
             .filter(|item| {
-                if !item.account.enabled || item.account.archived_at.is_some() {
+                if !item.account.enabled
+                    || item.account.archived_at.is_some()
+                    || self.is_provider_disabled(&item.account.provider_kind)
+                {
                     return false;
                 }
                 if matches!(
@@ -928,12 +1031,120 @@ pub fn render_provider_accounts_settings(
         failover_card = failover_card.child(add_row);
     }
 
+    let mut providers_card = div()
+        .relative()
+        .w_full()
+        .max_w(px(760.0))
+        .flex_shrink_0()
+        .p(px(16.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child("설치된 프로바이더"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("새 작업과 자동 선택에 사용할 프로바이더를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
+                ),
+        );
+
+    for (idx, item) in state.provider_toggle_rows().into_iter().enumerate() {
+        let mut row = div()
+            .id(("provider-toggle-row", idx))
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if item.is_disabled {
+                                palette.text_disabled
+                            } else {
+                                palette.text_primary
+                            }))
+                            .child(item.display_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .text_size(px(10.0))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(if item.model_count > 0 {
+                                format!("{} · 모델 {}개", item.id, item.model_count)
+                            } else {
+                                item.id.clone()
+                            }),
+                    )
+                    .child(if item.is_disabled {
+                        status_pill(palette, "○", "꺼짐", StatusTone::Idle)
+                    } else {
+                        status_pill(palette, "●", "사용 가능", StatusTone::Done)
+                    }),
+            );
+        if item.can_toggle {
+            let cb = on_action.clone();
+            let pid = item.id.clone();
+            let next_enabled = item.is_disabled;
+            let toggle_label = if item.is_disabled { "OFF" } else { "ON" };
+            row = row.child(toggle_chip(
+                palette,
+                ("provider-toggle-btn", idx),
+                toggle_label,
+                !item.is_disabled,
+                move || {
+                    cb(ProviderSettingsAction::ToggleProviderEnabled {
+                        id: pid.clone(),
+                        enabled: next_enabled,
+                    });
+                },
+            ));
+        }
+        providers_card = providers_card.child(row);
+    }
+
     div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(14.0))
+        .child(providers_card)
         .child(accounts_card)
         .child(failover_card)
 }
@@ -1336,5 +1547,64 @@ mod tests {
             status_bar_auth_copy(AccountAuthState::NotConnected),
             ("연결 안 함", false)
         );
+    }
+
+    #[test]
+    fn provider_toggle_rows_and_chain_candidates_respect_disabled_settings() {
+        let mut state = ProviderAccountsViewState {
+            installed_providers: vec![
+                ProviderInfo {
+                    id: "claude".to_string(),
+                    display_name: "Claude".to_string(),
+                    capabilities: Value::Null,
+                    models: vec![json!({ "id": "opus" })],
+                },
+                ProviderInfo {
+                    id: "codex".to_string(),
+                    display_name: "Codex".to_string(),
+                    capabilities: Value::Null,
+                    models: Vec::new(),
+                },
+            ],
+            accounts: vec![
+                mk_acct(
+                    "a-claude",
+                    "claude",
+                    "Claude",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct("a-codex", "codex", "Codex", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
+
+        state.sync_from_settings(&json!({
+            "providers": {
+                "disabled": ["claude", "gemini"]
+            }
+        }));
+
+        assert!(state.is_provider_disabled("claude"));
+        assert!(state.is_provider_disabled("claude-code"));
+        assert!(!state.is_provider_disabled("codex"));
+        assert!(state.is_provider_disabled("gemini"));
+
+        let rows = state.provider_toggle_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, "claude");
+        assert!(rows[0].is_disabled);
+        assert_eq!(rows[0].model_count, 1);
+        assert_eq!(rows[1].id, "codex");
+        assert!(!rows[1].is_disabled);
+        assert_eq!(rows[2].id, "gemini");
+        assert!(rows[2].is_disabled);
+
+        let eligible: Vec<&str> = state
+            .eligible_chain_candidates()
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(eligible, vec!["a-codex"]);
     }
 }

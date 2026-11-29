@@ -10,7 +10,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
+use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -175,6 +175,140 @@ pub async fn handle(
     None
 }
 
+async fn handle_triage_route(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if path == "/automations/triage/report" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(project_id) = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "projectId is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let Some(issue_number) = body
+            .get("issueNumber")
+            .or_else(|| body.get("issue").and_then(|i| i.get("number")))
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+        else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "issueNumber is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let decision = body
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("ready");
+        if decision != "ready" {
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "status": "recorded" }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let title = body
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                body.get("issue")
+                    .and_then(|i| i.get("title"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let allow_start = body
+                .get("policyAllowStart")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let resolved_body = if allow_start || body.get("provider").is_some() {
+                af_desk_db::resolve_session_body_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "task",
+                    Some(&project_id),
+                    None,
+                    &body,
+                )?
+            } else {
+                body
+            };
+            db.report_triage_ready(&project_id, issue_number, &title, &resolved_body)
+        })
+        .await;
+        return Some(match res {
+            Ok((mut val, seq)) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("seq").or_insert_with(|| json!(seq));
+                }
+                json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/automations/triage/")
+        && let Some(item_id) = rest.strip_suffix("/accept")
+        && !item_id.is_empty()
+        && !item_id.contains('/')
+        && *method == Method::POST
+    {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let id = item_id.to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let project_id = db
+                .get_inbox_item(&id)
+                .ok()
+                .and_then(|item| item.project_id);
+            let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
+                db,
+                &data_dir,
+                "task",
+                project_id.as_deref(),
+                None,
+                &body,
+            )?;
+            db.accept_triage_inbox_item(&id, &resolved)
+        })
+        .await;
+        return Some(match res {
+            Ok((mut val, seq)) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("seq").or_insert_with(|| json!(seq));
+                }
+                json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    None
+}
+
 async fn handle_automations(
     method: &Method,
     path: &str,
@@ -268,6 +402,9 @@ async fn handle_automations(
             ctx.csp_host,
             ctx.skip_csp,
         ));
+    }
+    if path.starts_with("/automations/triage") {
+        return handle_triage_route(method, path, ctx).await;
     }
     if let Some(rest) = path.strip_prefix("/automations/runs/") {
         if let Some(rid) = rest.strip_suffix("/cancel")
@@ -567,6 +704,21 @@ async fn handle_github(
     None
 }
 
+fn parse_qa_attempt_segment(
+    raw: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<i64, Box<Response<Full<Bytes>>>> {
+    raw.parse::<i64>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+        Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Attempt must be a positive integer",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))
+    })
+}
+
 async fn handle_qa(
     method: &Method,
     path: &str,
@@ -576,14 +728,29 @@ async fn handle_qa(
     if path == "/qa/requests" {
         return match *method {
             Method::GET => {
+                let query = parse_query_map(ctx.raw_query);
+                let project_id = query.get("projectId").filter(|s| !s.is_empty()).cloned();
+                let af_run = query.get("afRun").filter(|s| !s.is_empty()).cloned();
                 let res = run_db(ctx.db, |db| db.list_qa_requests()).await;
                 Some(match res {
-                    Ok(list) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "requests": list }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(mut list) => {
+                        if let Some(pid) = project_id.as_deref() {
+                            list.retain(|item| {
+                                item.get("projectId").and_then(Value::as_str) == Some(pid)
+                            });
+                        }
+                        if let Some(run) = af_run.as_deref() {
+                            list.retain(|item| {
+                                item.get("afRun").and_then(Value::as_str) == Some(run)
+                            });
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "requests": list }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -606,16 +773,36 @@ async fn handle_qa(
 
     if let Some(rest) = path.strip_prefix("/qa/requests/") {
         if let Some(rid) = rest.strip_suffix("/approve")
+            && !rid.contains('/')
             && *method == Method::POST
         {
-            let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
             let approver = body
                 .get("approvedBy")
                 .and_then(Value::as_str)
                 .unwrap_or("local-human")
                 .to_string();
+            let expected_sha = match body.get("expectedPayloadSha256") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "expectedPayloadSha256 must be a string",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
             let req_id = rid.to_string();
-            let res = run_db(ctx.db, move |db| db.approve_qa_request(&req_id, &approver)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.approve_qa_request(&req_id, &approver, expected_sha.as_deref())
+            })
+            .await;
             return Some(match res {
                 Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -632,10 +819,13 @@ async fn handle_qa(
         let segs: Vec<&str> = rest.split('/').collect();
         if segs.len() == 6 && segs[1] == "jobs" && segs[4] == "artifacts" && *method == Method::GET
         {
-            let (rid, plat, att, aid) = (
+            let att = match parse_qa_attempt_segment(segs[3], ctx) {
+                Ok(n) => n,
+                Err(r) => return Some(*r),
+            };
+            let (rid, plat, aid) = (
                 segs[0].to_string(),
                 segs[2].to_string(),
-                segs[3].parse::<i64>().unwrap_or(1),
                 segs[5].to_string(),
             );
             let res = run_db(ctx.db, move |db| {
@@ -675,18 +865,33 @@ async fn handle_qa(
                     .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
             );
         }
-        if segs.len() == 5 && segs[1] == "jobs" && segs[4] == "cancel" && *method == Method::POST {
-            let (rid, plat, att) = (
-                segs[0].to_string(),
-                segs[2].to_string(),
-                segs[3].parse::<i64>().unwrap_or(1),
-            );
-            let res = run_db(ctx.db, move |db| {
-                db.update_qa_attempt_state(&rid, &plat, att, "cancelled", None)
-            })
-            .await;
+        if segs.len() == 4 && segs[1] == "jobs" && segs[3] == "rerun" && *method == Method::POST {
+            if let Err(r) = parse_json_body_or_empty_obj(ctx.body, ctx) {
+                return Some(*r);
+            }
+            let (rid, plat) = (segs[0].to_string(), segs[2].to_string());
+            let res = run_db(ctx.db, move |db| db.rerun_qa_job(&rid, &plat)).await;
             return Some(match res {
-                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Ok(attempt) => {
+                    json_response_opts(StatusCode::CREATED, &attempt, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if segs.len() == 5 && segs[1] == "jobs" && segs[4] == "cancel" && *method == Method::POST {
+            if let Err(r) = parse_json_body_or_empty_obj(ctx.body, ctx) {
+                return Some(*r);
+            }
+            let att = match parse_qa_attempt_segment(segs[3], ctx) {
+                Ok(n) => n,
+                Err(r) => return Some(*r),
+            };
+            let (rid, plat) = (segs[0].to_string(), segs[2].to_string());
+            let res = run_db(ctx.db, move |db| db.cancel_qa_attempt(&rid, &plat, att)).await;
+            return Some(match res {
+                Ok(attempt) => {
+                    json_response_opts(StatusCode::OK, &attempt, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -696,10 +901,13 @@ async fn handle_qa(
         if rest.starts_with("jobs/") {
             let segs: Vec<&str> = rest.trim_start_matches("jobs/").split('/').collect();
             if segs.len() == 5 && segs[3] == "artifacts" && *method == Method::PUT {
-                let (rid, plat, att, aid) = (
+                let att = match parse_qa_attempt_segment(segs[2], ctx) {
+                    Ok(n) => n,
+                    Err(r) => return Some(*r),
+                };
+                let (rid, plat, aid) = (
                     segs[0].to_string(),
                     segs[1].to_string(),
-                    segs[2].parse::<i64>().unwrap_or(1),
                     segs[4].to_string(),
                 );
                 let qa_root = ctx.data_dir.join("qa-artifacts");
@@ -746,30 +954,58 @@ async fn handle_qa(
                 });
             }
             if segs.len() == 4 && *method == Method::POST {
-                let (rid, plat, att, action) = (
-                    segs[0].to_string(),
-                    segs[1].to_string(),
-                    segs[2].parse::<i64>().unwrap_or(1),
-                    segs[3],
-                );
-                let new_state = match action {
-                    "started" => "running",
-                    "report" => "reported",
-                    "cancel-ack" => "cancelled",
-                    "release" => "queued",
-                    _ => "running",
+                let att = match parse_qa_attempt_segment(segs[2], ctx) {
+                    Ok(n) => n,
+                    Err(r) => return Some(*r),
                 };
-                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
-                let verdict = body
-                    .get("verdict")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let res = run_db(ctx.db, move |db| {
-                    db.update_qa_attempt_state(&rid, &plat, att, new_state, verdict.as_deref())
-                })
-                .await;
+                let (rid, plat, action) = (segs[0].to_string(), segs[1].to_string(), segs[3]);
+                let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let verdict = match body.get("verdict").or_else(|| body.get("status")) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_verdict",
+                            "verdict must be a string",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+                let res = match action {
+                    "report" => {
+                        run_db(ctx.db, move |db| {
+                            db.report_qa_attempt(&rid, &plat, att, verdict.as_deref())
+                        })
+                        .await
+                    }
+                    "cancel-ack" => {
+                        run_db(ctx.db, move |db| db.cancel_qa_attempt(&rid, &plat, att)).await
+                    }
+                    other => {
+                        let new_state = match other {
+                            "started" => "running",
+                            "release" => "queued",
+                            _ => "running",
+                        };
+                        run_db(ctx.db, move |db| {
+                            db.update_qa_attempt_state(
+                                &rid,
+                                &plat,
+                                att,
+                                new_state,
+                                verdict.as_deref(),
+                            )
+                        })
+                        .await
+                    }
+                };
                 return Some(match res {
-                    Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                    Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
                 });
             }

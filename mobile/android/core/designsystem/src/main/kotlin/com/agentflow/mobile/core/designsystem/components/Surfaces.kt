@@ -1,7 +1,13 @@
 package com.agentflow.mobile.core.designsystem.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,8 +18,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -23,10 +32,6 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarDefaults
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
@@ -60,7 +65,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -565,63 +573,124 @@ fun AgentFlowTabBar(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    visible: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(modifier = modifier.background(tokens.s1)) {
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
-        NavigationBar(
-            modifier = Modifier.padding(bottom = 4.dp),
-            containerColor = tokens.s1,
-            contentColor = tokens.fg,
-            tonalElevation = 0.dp,
-            windowInsets = NavigationBarDefaults.windowInsets,
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val showDock = visible && !imeVisible
+
+    AnimatedVisibility(
+        visible = showDock,
+        enter = fadeIn(tween(150)) + expandVertically(expandFrom = Alignment.Bottom),
+        exit = fadeOut(tween(100)) + shrinkVertically(shrinkTowards = Alignment.Bottom),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        val capsuleShape = RoundedCornerShape(AgentFlowRadius.pill)
+        val containerColor = if (tokens.isDark) tokens.s2 else tokens.s1
+        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF12151B).copy(alpha = 0.16f)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            tabs.forEachIndexed { index, tab ->
-                NavigationBarItem(
-                    selected = index == selectedIndex,
-                    onClick = { onSelect(index) },
-                    icon = {
-                        if (tab.badgeCount > 0) {
-                            BadgedBox(
-                                badge = {
-                                    Badge(
-                                        containerColor = tokens.needs,
-                                        contentColor = tokens.emberInk,
-                                    ) {
-                                        Text(
-                                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    }
-                                },
-                            ) {
-                                Icon(tab.icon, contentDescription = null, modifier = Modifier.size(23.dp))
-                            }
-                        } else {
-                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(23.dp))
-                        }
-                    },
-                    label = {
-                        Text(
-                            tab.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = tokens.fg,
-                        selectedTextColor = tokens.fg,
-                        unselectedIconColor = tokens.fg4,
-                        unselectedTextColor = tokens.fg3,
-                        indicatorColor = tokens.fg.copy(alpha = 0.13f),
-                    ),
-                )
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .shadow(elevation = 12.dp, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
+                    .clip(capsuleShape)
+                    .background(containerColor, capsuleShape)
+                    .innerTopHighlight(highlightColor = tokens.hl2, shape = capsuleShape, borderColor = tokens.line2)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    FloatingDockTabItem(
+                        tab = tab,
+                        selected = index == selectedIndex,
+                        onClick = { onSelect(index) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun FloatingDockTabItem(
+    tab: TabSpec,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val itemShape = RoundedCornerShape(AgentFlowRadius.pill)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "dock-tab-scale",
+    )
+    val contentColor = if (selected) tokens.fg else tokens.fg3
+    val indicatorColor = if (selected) tokens.fg.copy(alpha = if (tokens.isDark) 0.14f else 0.09f) else Color.Transparent
+
+    Column(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .heightIn(min = 50.dp)
+            .clip(itemShape)
+            .background(indicatorColor, itemShape)
+            .semantics { this.selected = selected }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+    ) {
+        if (tab.badgeCount > 0) {
+            BadgedBox(
+                badge = {
+                    Badge(
+                        containerColor = tokens.needs,
+                        contentColor = tokens.emberInk,
+                    ) {
+                        Text(
+                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                },
+            ) {
+                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(21.dp))
+            }
+        } else {
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(21.dp))
+        }
+        Text(
+            text = tab.label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            ),
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

@@ -1,0 +1,775 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use futures_util::{SinkExt, StreamExt};
+use http::StatusCode;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use url::Url;
+
+const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-mobile-pair-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-pair".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-pair-e2e".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.to_path_buf(),
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    }
+}
+
+async fn send_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    bearer: Option<&str>,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = match json_body {
+        Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode")),
+        None => bytes::Bytes::new(),
+    };
+    let host_val = host_header
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, host_val);
+    if let Some(tok) = bearer {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if json_body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder.body(Full::new(bytes)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn connect_ws(
+    url: &str,
+    bearer: Option<&str>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    StatusCode,
+> {
+    let mut req = url.into_client_request().expect("ws client request");
+    if let Some(tok) = bearer {
+        req.headers_mut().insert(
+            AUTHORIZATION,
+            format!("Bearer {tok}").parse().expect("auth header"),
+        );
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status()),
+        Err(err) => panic!("unexpected ws error: {err}"),
+    }
+}
+
+async fn shutdown_server(srv: RunningServer) {
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_pair_e2e_flow_and_revocation() {
+    let root = temp_dir("flow");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, env_json) = send_http(
+        port,
+        "GET",
+        "/.well-known/afdesk/environment",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let env_id = env_json["environmentId"]
+        .as_str()
+        .expect("environmentId")
+        .to_string();
+    assert!(!env_id.is_empty());
+    assert_eq!(
+        env_json["serverVersion"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert!(env_json.get("afVersion").is_some());
+
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "version": "0.9.4-test" } }).to_string(),
+    )
+    .expect("write tools.lock.json");
+    let (st, env_with_af) = send_http(
+        port,
+        "GET",
+        "/.well-known/afdesk/environment",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(env_with_af["environmentId"].as_str(), Some(env_id.as_str()));
+    assert_eq!(env_with_af["afVersion"].as_str(), Some("0.9.4-test"));
+
+    let (st, unauth_pair) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        None,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth_pair["error"]["code"], "unauthorized");
+
+    let (st, pair_get) = send_http(
+        port,
+        "GET",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let get_code = pair_get["code"].as_str().expect("get pair code");
+    assert!(get_code.starts_with("afp_"));
+
+    let (st, pair_post) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let expected_base = format!("http://127.0.0.1:{port}");
+    assert_eq!(pair_post["recommendedBaseUrl"], expected_base);
+    assert_eq!(pair_post["environmentId"], env_id);
+    let code = pair_post["code"].as_str().expect("code").to_string();
+    assert!(code.starts_with("afp_"));
+    assert!(pair_post["expiresAt"].as_str().is_some());
+    assert_eq!(
+        pair_post["candidates"],
+        json!([{ "kind": "local", "baseUrl": expected_base }])
+    );
+
+    let pair_uri_str = pair_post["pairUri"].as_str().expect("pairUri");
+    let parsed_uri = Url::parse(pair_uri_str).expect("parse pairUri");
+    assert_eq!(parsed_uri.scheme(), "agentflow");
+    assert_eq!(parsed_uri.host_str(), Some("pair"));
+    let query_map: HashMap<String, String> = parsed_uri.query_pairs().into_owned().collect();
+    assert_eq!(
+        query_map.get("host").map(String::as_str),
+        Some(expected_base.as_str())
+    );
+    assert_eq!(
+        query_map.get("code").map(String::as_str),
+        Some(code.as_str())
+    );
+    assert_eq!(
+        query_map.get("env").map(String::as_str),
+        Some(env_id.as_str())
+    );
+    assert_eq!(
+        query_map.get("version").map(String::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    let (st, bad_env_exchange) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": get_code,
+            "deviceName": "Wrong Env Phone",
+            "env": "wrong-env",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_env_exchange["error"]["code"], "invalid_pair_code");
+
+    let (st, exchange) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code,
+            "deviceName": "Pixel 9 Test",
+            "platform": "android",
+            "env": env_id,
+            "host": format!("127.0.0.1:{port}"),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let session_id = exchange["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let session_token = exchange["sessionToken"]
+        .as_str()
+        .expect("sessionToken")
+        .to_string();
+    assert!(!session_id.is_empty());
+    assert!(session_token.starts_with("cds_"));
+    assert_eq!(exchange["scope"], "mobile:standard");
+    assert_eq!(exchange["boundHost"], format!("127.0.0.1:{port}"));
+    assert!(exchange["expiresAt"].as_str().is_some());
+    assert_eq!(exchange["hostId"], env_id);
+    assert_eq!(exchange["serverVersion"], env!("CARGO_PKG_VERSION"));
+
+    let persisted_raw =
+        fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access.json");
+    assert!(!persisted_raw.contains(&session_token));
+    assert!(!persisted_raw.contains(&code));
+    assert!(persisted_raw.contains("tokenHash"));
+    assert!(persisted_raw.contains(&session_id));
+
+    let (st, replay) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code,
+            "deviceName": "Replay Phone",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay["error"]["code"], "invalid_pair_code");
+
+    let (st, missing_code) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({ "deviceName": "No Code" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_code["error"]["code"], "invalid_pair_code");
+
+    let (st, snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&session_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(snap.get("seq").is_some());
+
+    let (st, emu_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        Some(&format!("10.0.2.2:{port}")),
+        Some(&session_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(emu_snap.get("seq").is_some());
+
+    let (st, devices_resp) = send_http(
+        port,
+        "GET",
+        "/api/mobile/devices",
+        None,
+        Some(&session_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let devices_str = devices_resp.to_string();
+    assert!(!devices_str.contains("tokenHash"));
+    assert!(devices_str.contains(&session_id));
+
+    let (st, unverified_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some("cds_unverified"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unverified_snap["error"]["code"], "unauthorized");
+
+    let (st, unverified_ticket) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some("cds_unverified"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(unverified_ticket["error"]["code"], "unauthorized");
+
+    let ws_unverified_status =
+        connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some("cds_unverified"))
+            .await
+            .expect_err("cds_unverified must fail ws upgrade");
+    assert_eq!(ws_unverified_status, StatusCode::UNAUTHORIZED);
+
+    let (st, ticket_resp) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&session_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_ticket = ticket_resp["ticket"].as_str().expect("ws ticket");
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/ws?ticket={ws_ticket}"),
+        None,
+    )
+    .await
+    .expect("ws ticket connect");
+    let hello_msg = ws.next().await.expect("hello frame").expect("hello ok");
+    let hello_json: Value =
+        serde_json::from_str(hello_msg.to_text().expect("hello text")).expect("hello json");
+    assert_eq!(hello_json["type"], "hello");
+    ws.send(Message::Text(
+        json!({ "type": "ping", "id": "pair-ws-1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send ping");
+    let pong_msg = ws.next().await.expect("pong frame").expect("pong ok");
+    let pong_json: Value =
+        serde_json::from_str(pong_msg.to_text().expect("pong text")).expect("pong json");
+    assert_eq!(pong_json["type"], "pong");
+    assert_eq!(pong_json["id"], "pair-ws-1");
+    let _ = ws.close(None).await;
+
+    let mut ws_direct = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(&session_token))
+        .await
+        .expect("direct cds_ ws connect");
+    let direct_hello = ws_direct
+        .next()
+        .await
+        .expect("direct hello")
+        .expect("direct ok");
+    let direct_json: Value =
+        serde_json::from_str(direct_hello.to_text().expect("text")).expect("json");
+    assert_eq!(direct_json["type"], "hello");
+    let _ = ws_direct.close(None).await;
+
+    let (st, del_resp) = send_http(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{session_id}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_resp["ok"], true);
+    assert_eq!(del_resp["revoked"], true);
+
+    let (st, post_revoke_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&session_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_revoke_snap["error"]["code"], "unauthorized");
+
+    let (st, post_revoke_ticket) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&session_token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_revoke_ticket["error"]["code"], "unauthorized");
+
+    let post_revoke_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(&session_token))
+        .await
+        .expect_err("revoked cds_ must fail ws upgrade");
+    assert_eq!(post_revoke_ws, StatusCode::UNAUTHORIZED);
+
+    let (st, pair_2) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_2 = pair_2["code"].as_str().expect("code_2").to_string();
+
+    let (st, pair_3) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_3 = pair_3["code"].as_str().expect("code_3").to_string();
+    let (st, scope_escalate) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code_3,
+            "deviceName": "Escalator",
+            "scope": "mobile:standard",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(scope_escalate["error"]["code"], "mobile_scope_denied");
+
+    let (st, ex_2) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({ "code": code_2, "deviceName": "iPhone RO" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ex_2["scope"], "mobile:readonly");
+    let token_2 = ex_2["sessionToken"].as_str().expect("token_2").to_string();
+
+    let (st, ro_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ro_snap.get("seq").is_some());
+
+    let (st, ro_ticket) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ro_ticket["ticket"].as_str().is_some());
+
+    let (st, ro_post_denied) = send_http(
+        port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(&token_2),
+        Some(&json!({ "role": "worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(ro_post_denied["error"]["code"], "forbidden");
+
+    let (st, qa_node_denied) = send_http(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-1/android/1/report",
+        None,
+        Some(&token_2),
+        Some(&json!({ "verdict": "PASS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(qa_node_denied["error"]["code"], "forbidden");
+
+    let (st, net_cds_denied) = send_http(
+        port,
+        "GET",
+        "/api/network",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(net_cds_denied["error"]["code"], "forbidden");
+
+    let (st, bad_put_net) = send_http(
+        port,
+        "PUT",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "devices": [], "passwordHash": "deadbeef" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_put_net["error"]["code"], "invalid_network_field");
+
+    let (st, get_net) = send_http(
+        port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(get_net.get("passwordHash").is_none());
+
+    let (st, bad_did_1) = send_http(
+        port,
+        "DELETE",
+        "/api/network/devices/bad.id",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_did_1["error"]["code"], "invalid_device_id");
+
+    let (st, bad_did_2) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/bad%20id",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_did_2["error"]["code"], "invalid_device_id");
+
+    let (st, pair_keep) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_keep = pair_keep["code"].as_str().expect("code_keep").to_string();
+
+    let (st, bad_host_ex) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code_keep,
+            "deviceName": "Mismatch",
+            "host": "evil.example:9999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_host_ex["error"]["code"], "invalid_pair_code");
+
+    let (st, good_after_mismatch) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code_keep,
+            "deviceName": "Matched After Retry"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(good_after_mismatch["sessionToken"].as_str().is_some());
+
+    let (st, wrong_port_host) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        Some(&format!("127.0.0.1:{}", port.saturating_add(1))),
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong_port_host["error"]["code"], "unauthorized");
+
+    shutdown_server(srv).await;
+
+    let mut restarted_cfg = test_config(&data_dir, &lock_dir);
+    restarted_cfg.port = port;
+    restarted_cfg.instance_id = "inst-pair-restarted".to_string();
+    let srv_restarted = spawn_server(restarted_cfg, None)
+        .await
+        .expect("respawn server");
+    let restarted_port = srv_restarted.port();
+    assert_eq!(restarted_port, port);
+
+    let (st, env_restarted) = send_http(
+        restarted_port,
+        "GET",
+        "/.well-known/afdesk/environment",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(env_restarted["environmentId"], env_id);
+
+    let (st, snap_after_restart) = send_http(
+        restarted_port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(snap_after_restart.get("seq").is_some());
+
+    let (st, clear_all) = send_http(
+        restarted_port,
+        "DELETE",
+        "/api/network/devices",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clear_all["ok"], true);
+
+    let (st, after_clear_all) = send_http(
+        restarted_port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(after_clear_all["error"]["code"], "unauthorized");
+
+    shutdown_server(srv_restarted).await;
+    let _ = fs::remove_dir_all(&root);
+}

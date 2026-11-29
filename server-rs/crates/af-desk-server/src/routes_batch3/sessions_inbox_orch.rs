@@ -1,3 +1,8 @@
+use std::path::Path;
+
+use af_desk_db::{
+    DbError, DeskDb, SessionRecord, resolve_session_body_with_enabled_provider,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -7,6 +12,22 @@ use serde_json::{Value, json};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
+
+fn ensure_role_session_with_enabled_provider(
+    db: &DeskDb,
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+    force_new: bool,
+    body: &Value,
+) -> Result<(SessionRecord, i64), DbError> {
+    if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
+        return db.ensure_role_session(role, project_id, false, body);
+    }
+    let resolved =
+        resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, None, body)?;
+    db.ensure_role_session(role, project_id, force_new, &resolved)
+}
 
 pub async fn handle(
     method: &Method,
@@ -19,7 +40,25 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let res = run_db(ctx.db, move |db| db.create_session(&body)).await;
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let role = body
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("worker");
+            let project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved = resolve_session_body_with_enabled_provider(
+                db, &data_dir, role, project_id, None, &body,
+            )?;
+            db.create_session(&resolved)
+        })
+        .await;
         return Some(match res {
             Ok((session, seq)) => json_response_opts(
                 StatusCode::CREATED,
@@ -95,7 +134,20 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let res = run_db(ctx.db, move |db| db.fork_session(&sid, &body)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let source = db.get_session(&sid)?;
+                    let resolved = resolve_session_body_with_enabled_provider(
+                        db,
+                        &data_dir,
+                        &source.role,
+                        source.project_id.as_deref(),
+                        Some(&source.provider),
+                        &body,
+                    )?;
+                    db.fork_session(&sid, &resolved)
+                })
+                .await;
                 return Some(match res {
                     Ok((session, seq)) => json_response_opts(
                         StatusCode::CREATED,
@@ -324,8 +376,16 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.ensure_role_session("orchestrator", None, force_new, &body)
+            ensure_role_session_with_enabled_provider(
+                db,
+                &data_dir,
+                "orchestrator",
+                None,
+                force_new,
+                &body,
+            )
         })
         .await;
         return Some(match res {
@@ -344,8 +404,16 @@ async fn handle_orchestration(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let (session, _) = db.ensure_role_session("orchestrator", None, false, &json!({}))?;
+            let (session, _) = ensure_role_session_with_enabled_provider(
+                db,
+                &data_dir,
+                "orchestrator",
+                None,
+                false,
+                &json!({}),
+            )?;
             db.append_session_turn_message(&session.id, "messages", &body)
         })
         .await;
@@ -381,9 +449,17 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let _ = db.get_project(&project_id)?;
-                db.ensure_role_session("pm", Some(&project_id), force_new, &body)
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "pm",
+                    Some(&project_id),
+                    force_new,
+                    &body,
+                )
             })
             .await;
             return Some(match res {
@@ -401,9 +477,16 @@ async fn handle_orchestration(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
-                let (session, _) =
-                    db.ensure_role_session("pm", Some(&project_id), false, &json!({}))?;
+                let (session, _) = ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "pm",
+                    Some(&project_id),
+                    false,
+                    &json!({}),
+                )?;
                 db.append_session_turn_message(&session.id, "messages", &body)
             })
             .await;

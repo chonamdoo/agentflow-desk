@@ -1,16 +1,22 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use af_desk_db::write::{new_uuid, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
+use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
+use crate::routes_batch2::{
+    Batch2Context, PairExchangeError, PairExchangeInput, SCOPE_MOBILE_STANDARD,
+    is_valid_mobile_scope, parse_json_body, parse_json_body_or_empty_obj,
+};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::static_web::resolve_environment_id;
 
 pub async fn handle(
     method: &Method,
@@ -22,7 +28,7 @@ pub async fn handle(
     if path == "/network" {
         return match *method {
             Method::GET => {
-                let net = read_network_json(ctx.data_dir, ctx.port);
+                let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
                 Some(json_response_opts(
                     StatusCode::OK,
                     &net,
@@ -35,16 +41,37 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let Some(src) = body.as_object() else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_network_payload",
+                        "Expected a JSON object for network settings.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                for k in src.keys() {
+                    if !is_allowed_network_put_key(k) {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_network_field",
+                            &format!("Field `{k}` cannot be updated via /network."),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
                 let mut net = read_network_json(ctx.data_dir, ctx.port);
-                if let (Some(dst), Some(src)) = (net.as_object_mut(), body.as_object()) {
+                if let Some(dst) = net.as_object_mut() {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
                     }
                 }
-                let _ = write_json_atomic(&ctx.data_dir.join("remote-access.json"), &net);
+                persist_network_json(ctx.data_dir, &net);
+                let safe_net = sanitize_network_response(net);
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &net,
+                    &safe_net,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
@@ -76,7 +103,7 @@ pub async fn handle(
                 json!(sha256_lower_hex(pw.as_bytes())),
             );
         }
-        let _ = write_json_atomic(&ctx.data_dir.join("remote-access.json"), &net);
+        persist_network_json(ctx.data_dir, &net);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "hasPassword": true }),
@@ -86,20 +113,7 @@ pub async fn handle(
     }
 
     if path == "/network/mobile-pair" {
-        let base_url = format!("http://127.0.0.1:{}", ctx.port);
-        return match *method {
-            Method::GET | Method::POST => Some(json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "recommendedBaseUrl": base_url,
-                    "pairUri": format!("{base_url}/pair?code={}", &new_uuid()[..8]),
-                    "candidates": [{ "kind": "local", "baseUrl": base_url }],
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )),
-            _ => None,
-        };
+        return handle_mobile_pair(method, ctx);
     }
 
     if path == "/network/tailscale" && *method == Method::GET {
@@ -132,11 +146,12 @@ pub async fn handle(
     }
 
     if path == "/network/devices" && *method == Method::DELETE {
+        ctx.state.revoke_all_devices();
         let mut net = read_network_json(ctx.data_dir, ctx.port);
         if let Some(obj) = net.as_object_mut() {
             obj.insert("devices".to_string(), json!([]));
         }
-        let _ = write_json_atomic(&ctx.data_dir.join("remote-access.json"), &net);
+        persist_network_json(ctx.data_dir, &net);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -148,17 +163,7 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/network/devices/")
         && *method == Method::DELETE
     {
-        let mut net = read_network_json(ctx.data_dir, ctx.port);
-        if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-            arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
-        }
-        let _ = write_json_atomic(&ctx.data_dir.join("remote-access.json"), &net);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(revoke_single_device(did, ctx));
     }
 
     if path == "/auth/status" && *method == Method::GET {
@@ -171,20 +176,21 @@ pub async fn handle(
     }
     if path == "/auth/ws-ticket" && *method == Method::POST {
         let ticket = ctx.state.issue_ws_ticket();
+        let expires_at = (Utc::now() + chrono::Duration::seconds(60))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "ticket": ticket, "expiresInSec": 60 }),
+            &json!({ "ticket": ticket, "expiresInSec": 60, "expiresAt": expires_at }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
     }
+    if path == "/auth/pair/exchange" && *method == Method::POST {
+        return Some(handle_pair_exchange(ctx));
+    }
     if matches!(
         path,
-        "/auth/sign-in"
-            | "/auth/pair/exchange"
-            | "/auth/device/issue"
-            | "/auth/device/exchange"
-            | "/auth/sign-out"
+        "/auth/sign-in" | "/auth/device/issue" | "/auth/device/exchange" | "/auth/sign-out"
     ) && *method == Method::POST
     {
         return Some(json_response_opts(
@@ -196,7 +202,7 @@ pub async fn handle(
     }
 
     if path == "/mobile/devices" && *method == Method::GET {
-        let net = read_network_json(ctx.data_dir, ctx.port);
+        let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "devices": net["devices"] }),
@@ -207,17 +213,7 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
-        let mut net = read_network_json(ctx.data_dir, ctx.port);
-        if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-            arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
-        }
-        let _ = write_json_atomic(&ctx.data_dir.join("remote-access.json"), &net);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(revoke_single_device(did, ctx));
     }
     if matches!(path, "/mobile/biometric-key" | "/mobile/push-token")
         && matches!(*method, Method::POST | Method::DELETE)
@@ -644,6 +640,277 @@ async fn handle_mcp_marketplace(
     }
 
     None
+}
+
+fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+    if !matches!(*method, Method::GET | Method::POST) {
+        return None;
+    }
+    let scope_opt = if *method == Method::POST {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        body.get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        parse_query_map(ctx.raw_query)
+            .get("scope")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let scope = match scope_opt {
+        Some(s) if is_valid_mobile_scope(&s) => s,
+        Some(_) => {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                "Scope must be mobile:standard or mobile:readonly",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        None => SCOPE_MOBILE_STANDARD.to_string(),
+    };
+
+    let bound_host = format!("127.0.0.1:{}", ctx.port);
+    let base_url = format!("http://{bound_host}");
+    let env_id = resolve_environment_id(Some(ctx.data_dir), "");
+    let server_version = env!("CARGO_PKG_VERSION");
+    let issued = ctx
+        .state
+        .issue_pair_code(bound_host, env_id.clone(), scope.clone());
+
+    let Ok(mut uri) = Url::parse("agentflow://pair") else {
+        return Some(json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Failed to construct pairing URI",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    };
+    {
+        let mut pairs = uri.query_pairs_mut();
+        pairs
+            .append_pair("host", &base_url)
+            .append_pair("code", &issued.code)
+            .append_pair("env", &env_id)
+            .append_pair("version", server_version);
+        if scope != SCOPE_MOBILE_STANDARD {
+            pairs.append_pair("scope", &scope);
+        }
+    }
+
+    Some(json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "recommendedBaseUrl": base_url,
+            "pairUri": uri.to_string(),
+            "code": issued.code,
+            "expiresAt": issued.expires_at,
+            "environmentId": env_id,
+            "candidates": [{ "kind": "local", "baseUrl": base_url }],
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
+fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let body = match parse_json_body(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(code) = body
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pair_code",
+            "Invalid or expired pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    let requested_scope = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref scope) = requested_scope
+        && !is_valid_mobile_scope(scope)
+    {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "Scope must be mobile:standard or mobile:readonly",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let device_name = body
+        .get("deviceName")
+        .or_else(|| body.get("deviceLabel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Mobile Device")
+        .to_string();
+    let platform = body
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let env = body
+        .get("env")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let host = body
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let biometric_public_key = body
+        .get("biometricPublicKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let output = match ctx.state.exchange_pair_code(PairExchangeInput {
+        code,
+        device_name,
+        platform,
+        requested_scope,
+        env,
+        host,
+        biometric_public_key,
+    }) {
+        Ok(out) => out,
+        Err(PairExchangeError::InvalidCode) => {
+            return json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "invalid_pair_code",
+                "Invalid or expired pairing code.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(PairExchangeError::ScopeDenied) => {
+            return json_error_opts(
+                StatusCode::FORBIDDEN,
+                "mobile_scope_denied",
+                "Requested scope exceeds pairing grant.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+
+    let mut net = read_network_json(ctx.data_dir, ctx.port);
+    if !net.get("devices").is_some_and(Value::is_array)
+        && let Some(obj) = net.as_object_mut()
+    {
+        obj.insert("devices".to_string(), json!([]));
+    }
+    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+        arr.push(output.device_record);
+    }
+    persist_network_json(ctx.data_dir, &net);
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "sessionId": output.session_id,
+            "sessionToken": output.session_token,
+            "scope": output.scope,
+            "boundHost": output.bound_host,
+            "expiresAt": output.expires_at,
+            "hostId": output.host_id,
+            "serverVersion": output.server_version,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if !is_valid_device_id(did) {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_device_id",
+            "Device ID contains invalid characters.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let revoked = ctx.state.revoke_device(did);
+    let mut net = read_network_json(ctx.data_dir, ctx.port);
+    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+        arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
+    }
+    persist_network_json(ctx.data_dir, &net);
+    json_response_opts(
+        StatusCode::OK,
+        &json!({ "ok": true, "revoked": revoked, "id": did }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn is_allowed_network_put_key(key: &str) -> bool {
+    matches!(key, "enabled" | "port" | "bindHost" | "mode" | "tailscale")
+}
+
+fn is_valid_device_id(did: &str) -> bool {
+    !did.is_empty()
+        && did != "."
+        && did != ".."
+        && did.len() <= 128
+        && did
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn sanitize_network_response(mut net: Value) -> Value {
+    if let Some(obj) = net.as_object_mut() {
+        obj.remove("passwordHash");
+    }
+    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+        for dev in arr {
+            if let Some(obj) = dev.as_object_mut() {
+                obj.remove("tokenHash");
+                obj.entry("is_current").or_insert_with(|| json!(false));
+            }
+        }
+    }
+    net
+}
+
+fn persist_network_json(data_dir: &Path, net: &Value) {
+    let file = data_dir.join("remote-access.json");
+    if write_json_atomic(&file, net).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 fn read_network_json(data_dir: &Path, port: u16) -> Value {
