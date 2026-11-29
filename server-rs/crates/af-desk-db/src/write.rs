@@ -431,12 +431,35 @@ impl DeskDb {
 
     pub fn patch_settings_json(&self, data_dir: &Path, patch: &Value) -> Result<Value, DbError> {
         crate::settings::validate_settings_patch(patch)?;
-        let mut base = read_settings_json(data_dir);
-        merge_settings_value(&mut base, patch);
-        crate::settings::dedup_disabled_providers(&mut base);
-        write_json_atomic(&data_dir.join("settings.json"), &base)?;
-        let _ = self.append_event(None, "settings.updated", &json!({ "settings": base }))?;
-        Ok(base)
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| apply_settings_patch_on_conn(tx, data_dir, patch))
+        })
+    }
+
+    /// Enables or disables a known provider atomically under the database write transaction.
+    pub fn toggle_provider_disabled(
+        &self,
+        data_dir: &Path,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<Value, DbError> {
+        let canonical = crate::settings::normalize_provider_id(provider_id).to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut disabled = crate::settings::read_disabled_providers(data_dir);
+                if enabled {
+                    disabled.retain(|x| x != &canonical);
+                } else if !disabled.contains(&canonical) {
+                    disabled.push(canonical.clone());
+                }
+                let updated = apply_settings_patch_on_conn(
+                    tx,
+                    data_dir,
+                    &json!({ "providers": { "disabled": disabled } }),
+                )?;
+                Ok(updated["providers"]["disabled"].clone())
+            })
+        })
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
@@ -1806,31 +1829,21 @@ fn load_qa_artifacts_grouped(
         });
         Ok(((plat, att), val))
     };
-    match target {
-        Some((plat, att)) => {
-            let mut stmt = conn.prepare(
-                "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
-                 FROM qa_artifacts
-                 WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3
-                 ORDER BY created_at ASC",
-            )?;
-            for row in stmt.query_map(params![request_id, plat, att], map_row)? {
-                let (key, artifact) = row?;
-                grouped.entry(key).or_default().push(artifact);
-            }
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
-                 FROM qa_artifacts
-                 WHERE request_id = ?1
-                 ORDER BY created_at ASC",
-            )?;
-            for row in stmt.query_map([request_id], map_row)? {
-                let (key, artifact) = row?;
-                grouped.entry(key).or_default().push(artifact);
-            }
-        }
+    let (plat_filter, att_filter) = match target {
+        Some((plat, att)) => (Some(plat), Some(att)),
+        None => (None, None),
+    };
+    let mut stmt = conn.prepare(
+        "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
+         FROM qa_artifacts
+         WHERE request_id = ?1
+           AND (?2 IS NULL OR platform = ?2)
+           AND (?3 IS NULL OR attempt = ?3)
+         ORDER BY created_at ASC",
+    )?;
+    for row in stmt.query_map(params![request_id, plat_filter, att_filter], map_row)? {
+        let (key, artifact) = row?;
+        grouped.entry(key).or_default().push(artifact);
     }
     Ok(grouped)
 }
@@ -1995,6 +2008,24 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "createdAt": r.get::<_, String>(14)?,
         "updatedAt": r.get::<_, String>(15)?,
     }))
+}
+
+fn apply_settings_patch_on_conn(
+    tx: &rusqlite::Connection,
+    data_dir: &Path,
+    patch: &Value,
+) -> Result<Value, DbError> {
+    let mut base = read_settings_json(data_dir);
+    merge_settings_value(&mut base, patch);
+    crate::settings::dedup_disabled_providers(&mut base);
+    write_json_atomic(&data_dir.join("settings.json"), &base)?;
+    append_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &json!({ "settings": base }),
+    )?;
+    Ok(base)
 }
 
 fn merge_settings_value(base: &mut Value, patch: &Value) {

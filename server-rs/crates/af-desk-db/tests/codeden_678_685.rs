@@ -14,15 +14,15 @@ fn migrations_dir() -> PathBuf {
 fn find_active_session_by_work_key_filters_active_and_project() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 
-    let (idle_sess, _) = db
+    let (completed_sess, _) = db
         .create_session(&json!({
             "projectId": "proj-a",
             "role": "agent",
             "workKey": "issue:10",
-            "status": "idle"
+            "status": "completed"
         }))
-        .expect("create idle session");
-    assert_eq!(idle_sess.status, "idle");
+        .expect("create completed session");
+    assert_eq!(completed_sess.status, "completed");
 
     let (active_a, _) = db
         .create_session(&json!({
@@ -311,4 +311,30 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
         .expect("unknown sessionId")
         .is_none()
     );
+}
+
+#[test]
+fn triage_treats_idle_non_archived_session_as_active_work() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (project, _) = db
+        .create_project(&json!({ "name": "IdleDedup", "path": "/tmp/idle-dedup" }))
+        .expect("create project");
+    let (idle_session, _) = db
+        .create_session(&json!({
+            "projectId": project.id,
+            "role": "agent",
+            "status": "idle",
+            "workKey": "issue:91"
+        }))
+        .expect("create idle session");
+    let (report, _) = db
+        .report_triage_ready(
+            &project.id,
+            91,
+            "Idle issue still active",
+            &json!({ "issue": { "number": 91, "title": "Idle issue still active" } }),
+        )
+        .expect("report triage ready");
+    assert_eq!(report["status"], "already_running");
+    assert_eq!(report["existing"]["id"], idle_session.id);
 }

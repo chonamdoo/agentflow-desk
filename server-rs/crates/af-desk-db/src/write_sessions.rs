@@ -149,10 +149,37 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
             .query_map(params![role, project_id], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         for dup_id in ids.into_iter().skip(1) {
-            archived_count += update_stmt.execute(params![dup_id, now])?;
+            let changed = update_stmt.execute(params![dup_id, now])?;
+            if changed > 0 {
+                archived_count += changed;
+                if let Ok(updated) = get_session_on_conn(conn, &dup_id) {
+                    let _ = append_event_on_conn(
+                        conn,
+                        Some(&dup_id),
+                        "session.updated",
+                        &json!({ "session": updated, "archived": true }),
+                    );
+                }
+            }
         }
     }
     Ok(archived_count)
+}
+
+fn active_role_session_id_on_conn(
+    conn: &Connection,
+    role: &str,
+    project_id: Option<&str>,
+) -> Result<Option<String>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT id FROM sessions WHERE role = ?1 \
+         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+         AND archived_at IS NULL \
+         ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+        params![role, project_id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub(crate) fn create_session_on_conn(
@@ -702,17 +729,7 @@ impl DeskDb {
         role: &str,
         project_id: Option<&str>,
     ) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id FROM sessions WHERE role = ?1 \
-                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                     AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1",
-                    params![role, project_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        self.with_conn(|conn| Ok(active_role_session_id_on_conn(conn, role, project_id)?))
     }
 
     pub fn ensure_role_session(
@@ -722,19 +739,6 @@ impl DeskDb {
         force_new: bool,
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
-        let existing_id = if !force_new {
-            self.with_conn(|conn| {
-                repair_empty_waiting_sessions_on_conn(conn)?;
-                repair_duplicate_empty_role_sessions_on_conn(conn)?;
-                Ok(())
-            })?;
-            self.active_role_session_id(role, project_id)?
-        } else {
-            None
-        };
-        if let Some(id) = existing_id {
-            return Ok((self.get_session(&id)?, 0));
-        }
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("role".to_string(), Value::String(role.to_string()));
@@ -744,14 +748,22 @@ impl DeskDb {
             obj.entry("purpose".to_string())
                 .or_insert_with(|| Value::String(format!("{role} session")));
         }
-        if !force_new {
-            return self.create_session(&payload);
-        }
         let role_owned = role.to_string();
         let pid_owned = project_id.map(ToString::to_string);
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if !force_new {
+                    repair_empty_waiting_sessions_on_conn(tx)?;
+                    repair_duplicate_empty_role_sessions_on_conn(tx)?;
+                    if let Some(id) =
+                        active_role_session_id_on_conn(tx, &role_owned, pid_owned.as_deref())?
+                    {
+                        let existing = get_session_on_conn(tx, &id)?;
+                        return Ok((existing, 0));
+                    }
+                    return create_session_on_conn(tx, &payload);
+                }
                 let mut stmt = tx.prepare(
                     "SELECT id FROM sessions WHERE role = ?1 \
                      AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \

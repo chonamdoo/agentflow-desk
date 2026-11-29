@@ -133,6 +133,71 @@ pub fn resolve_enabled_provider(
     })
 }
 
+/// Resolves an enabled provider into `body["provider"]` using explicit override, preference, project, role, default, and known fallbacks.
+pub fn resolve_session_body_with_enabled_provider(
+    db: &crate::DeskDb,
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+    preferred_provider: Option<&str>,
+    body: &Value,
+) -> Result<Value, DbError> {
+    let settings = read_settings_json(data_dir);
+    let disabled = read_disabled_providers(data_dir);
+    let requested = body.get("provider").and_then(Value::as_str);
+
+    let mut fallback: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !fallback.iter().any(|existing| existing == trimmed) {
+            fallback.push(trimmed.to_string());
+        }
+    };
+    if let Some(pref) = preferred_provider {
+        push_unique(pref);
+    }
+    if let Some(pid) = project_id
+        && let Ok(project) = db.get_project(pid)
+        && let Some(def) = project.default_provider
+    {
+        push_unique(&def);
+    }
+    if let Some(role_prov) = settings
+        .get("providers")
+        .and_then(|p| {
+            p.get("roles")
+                .and_then(|r| r.get(role))
+                .or_else(|| p.get(role))
+        })
+        .and_then(|r| r.get("provider"))
+        .and_then(Value::as_str)
+    {
+        push_unique(role_prov);
+    }
+    if let Some(default_prov) = settings
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+    {
+        push_unique(default_prov);
+    }
+    for id in KNOWN_PROVIDER_IDS {
+        push_unique(id);
+    }
+    let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
+    let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
+
+    let mut out = if body.is_object() {
+        body.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("provider".to_string(), Value::String(chosen));
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsData {

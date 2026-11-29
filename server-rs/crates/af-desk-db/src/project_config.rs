@@ -1,7 +1,8 @@
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path};
 
+use af_skill_bundle::SkillBundleError;
+use af_skill_bundle::fs_no_follow::read_opened_regular_no_follow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -367,26 +368,35 @@ fn read_bounded_config_file(project_path: &Path, dir_name: &str, rel_path: &str)
         return ProbeResult::Error(too_large_diag(rel_path, file_meta.len()));
     }
 
-    let file = match File::open(&file_path) {
-        Ok(f) => f,
+    let buf = match read_opened_regular_no_follow(&file_path, MAX_PROJECT_CONFIG_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(SkillBundleError::Rejected {
+            code: "file_too_large",
+            ..
+        }) => {
+            return ProbeResult::Error(too_large_diag(rel_path, MAX_PROJECT_CONFIG_BYTES as u64 + 1));
+        }
+        Err(SkillBundleError::Rejected {
+            code: "non_regular_file",
+            ..
+        }) => {
+            return ProbeResult::Error(ProjectConfigDiagnostic {
+                path: rel_path.to_string(),
+                code: "not_a_file".to_string(),
+                message: format!("Expected '{rel_path}' to be a regular file"),
+                line: None,
+                column: None,
+                expected: Some("regular file".to_string()),
+                suggestion: None,
+            });
+        }
         Err(err) => {
             return ProbeResult::Error(io_error_diag(
                 rel_path,
-                &format!("Cannot open '{rel_path}': {err}"),
+                &format!("Cannot read '{rel_path}': {err}"),
             ));
         }
     };
-    let mut buf = Vec::new();
-    let limit = (MAX_PROJECT_CONFIG_BYTES + 1) as u64;
-    if let Err(err) = file.take(limit).read_to_end(&mut buf) {
-        return ProbeResult::Error(io_error_diag(
-            rel_path,
-            &format!("Cannot read '{rel_path}': {err}"),
-        ));
-    }
-    if buf.len() > MAX_PROJECT_CONFIG_BYTES {
-        return ProbeResult::Error(too_large_diag(rel_path, buf.len() as u64));
-    }
 
     match String::from_utf8(buf) {
         Ok(text) => ProbeResult::Ready(text),
@@ -454,7 +464,7 @@ fn validate_setup(val: &Value, errors: &mut Vec<ProjectConfigDiagnostic>) -> Vec
     for (idx, item) in items.iter().enumerate() {
         let item_path = format!("setup[{idx}]");
         match item.as_str() {
-            Some(s) if !s.is_empty() => out.push(s.to_string()),
+            Some(s) if !s.trim().is_empty() => out.push(s.to_string()),
             Some(_) => errors.push(value_error(
                 &item_path,
                 &format!("Field '{item_path}' must be a non-empty string"),
@@ -477,7 +487,7 @@ fn validate_dev_server(
     warnings: &mut Vec<ProjectConfigDiagnostic>,
 ) -> Option<DevServerConfig> {
     if let Some(s) = val.as_str() {
-        if s.is_empty() {
+        if s.trim().is_empty() {
             errors.push(value_error(
                 "devServer",
                 "Field 'devServer' must be a non-empty string or an object",
@@ -512,7 +522,32 @@ fn validate_dev_server(
     let command = validate_required_non_empty_string(obj, "devServer.command", "command", errors);
     let port = validate_optional_bounded_u64(obj, "port", "devServer.port", 65535, errors)
         .and_then(|n| u16::try_from(n).ok());
-    let cwd = validate_optional_string(obj, "devServer.cwd", "cwd", errors);
+    let cwd = validate_optional_string(obj, "devServer.cwd", "cwd", errors).and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            errors.push(value_error(
+                "devServer.cwd",
+                "Field 'devServer.cwd' must be a non-empty relative path",
+                "relative path inside project",
+            ));
+            return None;
+        }
+        if raw.starts_with('/')
+            || raw.starts_with('\\')
+            || Path::new(trimmed).is_absolute()
+            || Path::new(trimmed)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            errors.push(value_error(
+                "devServer.cwd",
+                "Field 'devServer.cwd' must be a relative path inside the project without '..'",
+                "relative path without '..'",
+            ));
+            return None;
+        }
+        Some(trimmed.to_string())
+    });
 
     command.map(|cmd| {
         DevServerConfig::Spec(DevServerSpec {
@@ -683,7 +718,7 @@ fn validate_required_non_empty_string(
 ) -> Option<String> {
     match obj.get(key) {
         Some(v) => match v.as_str() {
-            Some(s) if !s.is_empty() => Some(s.to_string()),
+            Some(s) if !s.trim().is_empty() => Some(s.to_string()),
             Some(_) => {
                 errors.push(value_error(
                     path,

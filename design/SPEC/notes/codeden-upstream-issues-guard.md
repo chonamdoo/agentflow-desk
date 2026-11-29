@@ -1,7 +1,7 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#678`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#687`) 전수 확인 및 예방 가드 명세
 
-- **최종 갱신일**: 2026-11-27
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`), **`#678`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#679`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#645`, `#667`, `#668`, `#669`, `#670`, `#671`, `#672`, `#674`, `#675`, `#676`, `#677`, `#678`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **최종 갱신일**: 2026-11-29
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`), **`#687`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#688`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#645`, `#667`, `#668`, `#669`, `#670`, `#671`, `#672`, `#674`, `#675`, `#676`, `#677`, `#678`, `#679`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
 - **포크 동기화 브랜치**: `swarm-upstream-677-676-6905e32f` (`app/UPSTREAM`: `upstream-commit: b0b2a5a8a5e938efe1675dad2889507155fc2b3a`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`, `#676 @84cbe672`, `#677 @1b3421ff`; `#646`은 `#664` 병합 완료로 `upstream-unmerged`에서 제거)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
 - **upstream 기준선**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`) `[이슈 확인]`
@@ -557,7 +557,7 @@
     - **`#672` (`203dae46193d7f909693f4b111582689f97d7c28`, OPEN)**: `REJECT` — Factory 보류 이슈 및 병합 체크 수정. `DEFAULT_AFDESK_FLAGS.factory = false`(`T9`)로 Factory 비활성.
     - **`#673` (이슈, OPEN)** / **`#674` (`b875741c2fc97bc80f630f0cd5424dd782570c35`, OPEN)**: `REJECT` — Factory 트리아지 결정 자동 종료 및 PM 인박스 해결 도구. Factory 비활성(`T9`) 및 `af` 단일 코어(`S-1`–`S-4`) 경계로 제외.
   - **T9 선결 가드 (`SKIP / DEFER` — Automations `T9` 비활성)**:
-    - **`#678` (`fec1319c2ff1af23d78d8878316ee13777fe7572`, OPEN)**: `T9 선결 가드` — `TriageService.act()`/`accept()`가 `workKey: issue:<n>`의 활성 작업 존재를 확인하지 않아 이미 작업 중인 이슈의 인박스 결정을 `open`으로 방치하던 충돌 수정(`TriageReportResult` `already_running`, `activeWork` 주입 + `inbox.settle()` 종료, `TriageCard` `"Already being worked on"` + Open session 안내). 현재 `app/apps/server/src/afdesk-flags.ts`에서 `automations: false`(`T9`)로 `/api/automations/*` 및 `report_triage` MCP가 차단되어 런타임 도달 불가하므로 포크 이식을 보류하며, 향후 M3+에서 Automations/Triage 활성화 시 `triage.ts`의 직접 `sessions.start()`를 `af` 단일 코어(`S-1`–`S-4`) 경계로 재설계하는 선결 요건으로 함께 반영한다. `[이슈 확인]` `[PR diff 확인]`
+    - **`#678` (`fec1319c2ff1af23d78d8878316ee13777fe7572`, OPEN)**: `T9 선결 가드 -> 순수 Rust 선별 이식 (2026-11-29)` — `TriageService.act()`/`accept()`가 `workKey: issue:<n>`의 활성 작업 존재를 확인하지 않아 이미 작업 중인 이슈의 인박스 결정을 `open`으로 방치하던 충돌 수정(`TriageReportResult` `already_running`, `activeWork` 주입 + `inbox.settle()` 종료, `TriageCard` `"Already being worked on"` + Open session 안내). 레거시 `app/`(`T9`)은 무변경을 유지하고, 2026-11-29 순수 Rust 웨이브(`server-rs/crates/af-desk-db/src/session_lifecycle.rs`, `routes_batch2/automations_github_qa.rs`)에 `report_triage_ready`/`accept_triage_inbox_item` 중복 차단 로직으로 이식했다. `[이슈 확인]` `[PR diff 확인]`
 
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)

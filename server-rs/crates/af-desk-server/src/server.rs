@@ -1362,8 +1362,9 @@ async fn handle_http_request(
     }
 
     let ticket_check = |ticket: &str| state.batch2_state.take_ws_ticket(ticket);
-    let cds_check =
-        |token: &str, host: &str| state.batch2_state.verify_cds_token_for_host(token, host);
+    let cds_check = |token: &str, host: &str| -> Option<String> {
+        state.batch2_state.verify_cds_token_for_host(token, host)
+    };
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
             ws_ticket: Some(&ticket_check),

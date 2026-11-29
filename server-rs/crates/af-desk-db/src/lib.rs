@@ -26,4 +26,5 @@ pub use rusqlite;
 pub use settings::{
     KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
     normalize_provider_id, read_disabled_providers, read_settings_json, resolve_enabled_provider,
+    resolve_session_body_with_enabled_provider,
 };

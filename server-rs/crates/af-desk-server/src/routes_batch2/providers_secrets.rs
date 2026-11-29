@@ -234,17 +234,8 @@ pub async fn handle(
                 let data_dir = ctx.data_dir.to_path_buf();
                 let pid = id.clone();
                 let res = run_db(ctx.db, move |db| {
-                    let mut disabled = read_disabled_providers(&data_dir);
-                    if enabled {
-                        disabled.retain(|x| x != &pid);
-                    } else if !disabled.contains(&pid) {
-                        disabled.push(pid.clone());
-                    }
-                    let updated = db.patch_settings_json(
-                        &data_dir,
-                        &json!({ "providers": { "disabled": disabled } }),
-                    )?;
-                    Ok((pid, enabled, updated["providers"]["disabled"].clone()))
+                    let disabled = db.toggle_provider_disabled(&data_dir, &pid, enabled)?;
+                    Ok((pid, enabled, disabled))
                 })
                 .await;
                 return Some(match res {

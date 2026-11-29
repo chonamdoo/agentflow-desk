@@ -283,3 +283,38 @@ fn schema_summary_documents_fields_and_example() {
     assert!(summary["fields"]["checks"].is_object());
     assert!(summary["example"].is_object());
 }
+
+#[test]
+fn whitespace_only_fields_and_unsafe_dev_server_cwd_are_rejected() {
+    let root = temp_dir("whitespace-cwd");
+    let codeden_dir = root.join(".codeden");
+    fs::create_dir_all(&codeden_dir).expect("mkdir .codeden");
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{
+            "setup": ["   "],
+            "devServer": {
+                "command": "   ",
+                "cwd": "/etc/passwd"
+            }
+        }"#,
+    )
+    .expect("write invalid config");
+
+    let diag = diagnose_project_config(&root);
+    assert!(!diag.valid);
+    assert!(diag.errors.iter().any(|e| e.path == "setup[0]"));
+    assert!(diag.errors.iter().any(|e| e.path == "devServer.command"));
+    assert!(diag.errors.iter().any(|e| e.path == "devServer.cwd"));
+
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{ "devServer": { "command": "pnpm dev", "cwd": "../escape" } }"#,
+    )
+    .expect("write traversal cwd");
+    let esc = diagnose_project_config(&root);
+    assert!(!esc.valid);
+    assert!(esc.errors.iter().any(|e| e.path == "devServer.cwd"));
+
+    let _ = fs::remove_dir_all(&root);
+}

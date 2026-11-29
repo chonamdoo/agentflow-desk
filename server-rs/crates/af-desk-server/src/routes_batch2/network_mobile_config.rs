@@ -41,8 +41,28 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let Some(src) = body.as_object() else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_network_payload",
+                        "Expected a JSON object for network settings.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                for k in src.keys() {
+                    if !is_allowed_network_put_key(k) {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_network_field",
+                            &format!("Field `{k}` cannot be updated via /network."),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
                 let mut net = read_network_json(ctx.data_dir, ctx.port);
-                if let (Some(dst), Some(src)) = (net.as_object_mut(), body.as_object()) {
+                if let Some(dst) = net.as_object_mut() {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
                     }
@@ -830,6 +850,15 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 }
 
 fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if !is_valid_device_id(did) {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_device_id",
+            "Device ID contains invalid characters.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let revoked = ctx.state.revoke_device(did);
     let mut net = read_network_json(ctx.data_dir, ctx.port);
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
@@ -844,7 +873,24 @@ fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Byt
     )
 }
 
+fn is_allowed_network_put_key(key: &str) -> bool {
+    matches!(key, "enabled" | "port" | "bindHost" | "mode" | "tailscale")
+}
+
+fn is_valid_device_id(did: &str) -> bool {
+    !did.is_empty()
+        && did != "."
+        && did != ".."
+        && did.len() <= 128
+        && did
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn sanitize_network_response(mut net: Value) -> Value {
+    if let Some(obj) = net.as_object_mut() {
+        obj.remove("passwordHash");
+    }
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
             if let Some(obj) = dev.as_object_mut() {

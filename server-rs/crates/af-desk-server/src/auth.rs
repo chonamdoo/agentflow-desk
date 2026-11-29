@@ -191,7 +191,7 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 }
 
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
-pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> bool;
+pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
 #[derive(Default, Clone, Copy)]
 pub struct AuthVerifiers<'a> {
@@ -412,10 +412,19 @@ pub fn authorize_request_with_verifiers(
             };
         }
         if let BearerHeader::Present(Some(ref bearer)) = bearer_header
-            && verifiers
+            && let Some(scope) = verifiers
                 .cds_bearer
-                .is_some_and(|verify| verify(bearer, &normalized_host))
+                .and_then(|verify| verify(bearer, &normalized_host))
         {
+            if is_cds_denied_path(&parts.method, &decoded_path, &scope) {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "This endpoint is not permitted for this mobile session.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
             return AuthDecision::Allow {
                 set_cookie: None,
                 strip_query_token: false,
@@ -453,6 +462,31 @@ pub fn authorize_request_with_verifiers(
     }
 
     AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
+}
+
+fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+    if matches_path_prefix(path, "/api/qa-node")
+        || matches_path_prefix(path, "/api/network")
+        || matches_path_prefix(path, "/api/secrets")
+        || matches_path_prefix(path, "/api/shutdown")
+    {
+        return true;
+    }
+    let is_read = *method == Method::GET || *method == Method::HEAD;
+    if scope == "mobile:readonly"
+        && !is_read
+        && !matches!(
+            path,
+            "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
+        )
+    {
+        return true;
+    }
+    scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn matches_path_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
 fn unauthorized_response(

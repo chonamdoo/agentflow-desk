@@ -237,8 +237,25 @@ async fn handle_triage_route(
             })
             .unwrap_or("")
             .to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.report_triage_ready(&project_id, issue_number, &title, &body)
+            let allow_start = body
+                .get("policyAllowStart")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let resolved_body = if allow_start || body.get("provider").is_some() {
+                af_desk_db::resolve_session_body_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "task",
+                    Some(&project_id),
+                    None,
+                    &body,
+                )?
+            } else {
+                body
+            };
+            db.report_triage_ready(&project_id, issue_number, &title, &resolved_body)
         })
         .await;
         return Some(match res {
@@ -262,7 +279,23 @@ async fn handle_triage_route(
             Err(r) => return Some(*r),
         };
         let id = item_id.to_string();
-        let res = run_db(ctx.db, move |db| db.accept_triage_inbox_item(&id, &body)).await;
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let project_id = db
+                .get_inbox_item(&id)
+                .ok()
+                .and_then(|item| item.project_id);
+            let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
+                db,
+                &data_dir,
+                "task",
+                project_id.as_deref(),
+                None,
+                &body,
+            )?;
+            db.accept_triage_inbox_item(&id, &resolved)
+        })
+        .await;
         return Some(match res {
             Ok((mut val, seq)) => {
                 if let Some(obj) = val.as_object_mut() {

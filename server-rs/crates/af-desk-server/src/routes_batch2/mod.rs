@@ -197,9 +197,14 @@ impl Batch2State {
         if !trimmed_code.starts_with("afp_") || trimmed_code.len() <= 4 {
             return Err(PairExchangeError::InvalidCode);
         }
+        if let Some(ref req_scope) = input.requested_scope
+            && !is_valid_mobile_scope(req_scope)
+        {
+            return Err(PairExchangeError::ScopeDenied);
+        }
         let candidate_digest = sha256_digest(trimmed_code.as_bytes());
         let now = Instant::now();
-        let grant = {
+        let (grant, effective_scope) = {
             let Ok(mut map) = self.pair_codes.lock() else {
                 return Err(PairExchangeError::InvalidCode);
             };
@@ -211,27 +216,30 @@ impl Batch2State {
             let Some(key) = matched_key else {
                 return Err(PairExchangeError::InvalidCode);
             };
-            map.remove(&key).ok_or(PairExchangeError::InvalidCode)?
-        };
-
-        if let Some(ref env) = input.env
-            && env != &grant.environment_id
-        {
-            return Err(PairExchangeError::InvalidCode);
-        }
-        if let Some(ref host) = input.host
-            && !hosts_match(&grant.bound_host, host)
-        {
-            return Err(PairExchangeError::InvalidCode);
-        }
-        let effective_scope = match input.requested_scope {
-            Some(ref req_scope) => {
-                if grant.scope == SCOPE_MOBILE_READONLY && req_scope != SCOPE_MOBILE_READONLY {
-                    return Err(PairExchangeError::ScopeDenied);
-                }
-                req_scope.clone()
+            let Some(grant) = map.get(&key) else {
+                return Err(PairExchangeError::InvalidCode);
+            };
+            if let Some(ref env) = input.env
+                && env != &grant.environment_id
+            {
+                return Err(PairExchangeError::InvalidCode);
             }
-            None => grant.scope.clone(),
+            if let Some(ref host) = input.host
+                && !hosts_match(&grant.bound_host, host)
+            {
+                return Err(PairExchangeError::InvalidCode);
+            }
+            let effective_scope = match input.requested_scope {
+                Some(ref req_scope) => {
+                    if grant.scope == SCOPE_MOBILE_READONLY && req_scope != SCOPE_MOBILE_READONLY {
+                        return Err(PairExchangeError::ScopeDenied);
+                    }
+                    req_scope.clone()
+                }
+                None => grant.scope.clone(),
+            };
+            let grant = map.remove(&key).ok_or(PairExchangeError::InvalidCode)?;
+            (grant, effective_scope)
         };
 
         let session_id = new_uuid();
@@ -245,6 +253,9 @@ impl Batch2State {
         let expires_instant =
             now + Duration::from_secs((MOBILE_SESSION_DAYS as u64) * 24 * 60 * 60);
 
+        let bounded_biometric_key = input
+            .biometric_public_key
+            .filter(|k| k.len() <= 4096);
         let device_record = json!({
             "id": session_id,
             "tokenHash": token_hash_hex,
@@ -255,7 +266,8 @@ impl Batch2State {
             "createdAt": created_at,
             "last_seen_at": now_iso(),
             "expiresAt": expires_at,
-            "biometricKeyRegistered": input.biometric_public_key.is_some(),
+            "biometricKeyRegistered": bounded_biometric_key.is_some(),
+            "biometricPublicKey": bounded_biometric_key,
         });
 
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
@@ -305,11 +317,13 @@ impl Batch2State {
         })
     }
 
-    pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> bool {
-        let Some(session) = self.verify_cds_token(token) else {
-            return false;
-        };
-        hosts_match(&session.bound_host, request_host)
+    pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {
+        let session = self.verify_cds_token(token)?;
+        if hosts_match(&session.bound_host, request_host) {
+            Some(session.scope)
+        } else {
+            None
+        }
     }
 
     pub fn revoke_device(&self, device_id: &str) -> bool {
@@ -368,12 +382,14 @@ impl Batch2State {
             let Ok(rem) = (exp_utc - now_utc).to_std() else {
                 continue;
             };
-            let scope = item
+            let Some(scope) = item
                 .get("scope")
                 .and_then(Value::as_str)
                 .filter(|s| is_valid_mobile_scope(s))
-                .unwrap_or(SCOPE_MOBILE_STANDARD)
-                .to_string();
+                .map(ToString::to_string)
+            else {
+                continue;
+            };
             let bound_host = item
                 .get("boundHost")
                 .and_then(Value::as_str)

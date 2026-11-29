@@ -8,7 +8,7 @@ use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 use crate::write_sessions::create_session_on_conn;
 
 const ACTIVE_SESSION_STATUS_PREDICATE: &str =
-    "status IN ('created', 'queued', 'starting', 'running', 'waiting')";
+    "status IN ('created', 'queued', 'starting', 'running', 'waiting', 'idle')";
 
 fn already_running_summary(existing: &SessionRecord) -> String {
     let label = existing

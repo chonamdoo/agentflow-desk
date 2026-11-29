@@ -379,6 +379,70 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fresh_orch["session"]["provider"], "claude");
 
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        "/api/providers/codex",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, fork_explicit_disabled) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{existing_sid}/fork"),
+        Some(json!({ "provider": "codex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(fork_explicit_disabled["error"]["code"], "provider_disabled");
+
+    let (st, codex_src) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        "/api/providers/codex",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = codex_src;
+
+    let (st, forked_base) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "worker", "provider": "codex", "cwd": repo_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let codex_sid = forked_base["session"]["id"].as_str().expect("codex_sid");
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        "/api/providers/codex",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, fork_fallback) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{codex_sid}/fork"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_ne!(fork_fallback["session"]["provider"], "codex");
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }

@@ -548,6 +548,157 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(ex_2["scope"], "mobile:readonly");
     let token_2 = ex_2["sessionToken"].as_str().expect("token_2").to_string();
 
+    let (st, ro_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ro_snap.get("seq").is_some());
+
+    let (st, ro_ticket) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ro_ticket["ticket"].as_str().is_some());
+
+    let (st, ro_post_denied) = send_http(
+        port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(&token_2),
+        Some(&json!({ "role": "worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(ro_post_denied["error"]["code"], "forbidden");
+
+    let (st, qa_node_denied) = send_http(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-1/android/1/report",
+        None,
+        Some(&token_2),
+        Some(&json!({ "verdict": "PASS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(qa_node_denied["error"]["code"], "forbidden");
+
+    let (st, net_cds_denied) = send_http(
+        port,
+        "GET",
+        "/api/network",
+        None,
+        Some(&token_2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(net_cds_denied["error"]["code"], "forbidden");
+
+    let (st, bad_put_net) = send_http(
+        port,
+        "PUT",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "devices": [], "passwordHash": "deadbeef" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_put_net["error"]["code"], "invalid_network_field");
+
+    let (st, get_net) = send_http(
+        port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(get_net.get("passwordHash").is_none());
+
+    let (st, bad_did_1) = send_http(
+        port,
+        "DELETE",
+        "/api/network/devices/bad.id",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_did_1["error"]["code"], "invalid_device_id");
+
+    let (st, bad_did_2) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/bad%20id",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_did_2["error"]["code"], "invalid_device_id");
+
+    let (st, pair_keep) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_keep = pair_keep["code"].as_str().expect("code_keep").to_string();
+
+    let (st, bad_host_ex) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code_keep,
+            "deviceName": "Mismatch",
+            "host": "evil.example:9999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_host_ex["error"]["code"], "invalid_pair_code");
+
+    let (st, good_after_mismatch) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": code_keep,
+            "deviceName": "Matched After Retry"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(good_after_mismatch["sessionToken"].as_str().is_some());
+
     let (st, wrong_port_host) = send_http(
         port,
         "GET",
