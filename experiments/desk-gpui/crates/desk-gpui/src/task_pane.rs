@@ -357,6 +357,7 @@ pub struct SidebarCallbacks {
     pub on_discard_draft: ProjectSelectHandler,
     pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
+    pub on_delete_bot: BotSelectHandler,
     pub on_select_room: RoomSelectHandler,
     pub on_add_bot: NavClickHandler,
     pub on_select_home: NavClickHandler,
@@ -443,6 +444,11 @@ impl TaskListPane {
         cx: &mut Context<Self>,
     ) {
         (self.callbacks.on_delete_project_task)(project_id.to_string(), session_id.to_string());
+        cx.notify();
+    }
+
+    fn handle_bot_delete_click(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        (self.callbacks.on_delete_bot)(bot_id.to_string());
         cx.notify();
     }
 
@@ -1627,6 +1633,7 @@ impl Render for TaskListPane {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
                 let live_badge = bot_live_status_badge(bot);
                 let bot_id = bot.bot_id.clone();
+                let del_bot_id = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
                 let pip_hex = Some(
                     palette.tone_hex(
@@ -1638,6 +1645,7 @@ impl Render for TaskListPane {
                 );
                 flat_nav = flat_nav.child(render_sidebar_bot_row(
                     ("sidebar-bot", ix),
+                    ("sidebar-bot-del", ix),
                     &bot.bot_id,
                     bot.avatar_seed.as_deref(),
                     pip_hex,
@@ -1646,6 +1654,10 @@ impl Render for TaskListPane {
                     live_badge,
                     palette,
                     move || on_bot(bot_id.clone()),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.handle_bot_delete_click(&del_bot_id, cx);
+                    }),
                 ));
             }
         }
@@ -1897,6 +1909,7 @@ fn render_sidebar_room_row(
 #[allow(clippy::too_many_arguments)]
 fn render_sidebar_bot_row(
     id: (&'static str, usize),
+    delete_id: (&'static str, usize),
     bot_id: &str,
     avatar_seed: Option<&str>,
     pip_hex: Option<u32>,
@@ -1905,7 +1918,9 @@ fn render_sidebar_bot_row(
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
+    on_delete: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let (_, danger_bg, _) = danger_pill_colors(palette);
     let ground_hex = if active {
         match palette.mode {
             ThemeMode::Dark => palette.s2,
@@ -1979,9 +1994,15 @@ fn render_sidebar_bot_row(
                 ),
         );
 
+    let mut trailing = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0();
+
     if let Some(pill) = badge {
         let (fg, bg, border) = palette.badge_colors(pill.tone);
-        row = row.child(
+        trailing = trailing.child(
             div()
                 .flex_shrink_0()
                 .px(px(6.0))
@@ -1998,6 +2019,30 @@ fn render_sidebar_bot_row(
         );
     }
 
+    trailing = trailing.child(
+        div()
+            .id(delete_id)
+            .size(px(22.0))
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .hover(|s| s.bg(danger_bg))
+            .active(|s| s.bg(rgb(palette.s2)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(on_delete)
+            .child(icon_svg(
+                IconName::Trash,
+                12.0,
+                Hsla::from(rgb(palette.fg4)),
+            )),
+    );
+
+    row = row.child(trailing);
     row
 }
 

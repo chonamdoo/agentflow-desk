@@ -1245,7 +1245,10 @@ impl ThreadPane {
         let count = self.visible_item_count();
         self.list_state.reset(count);
         if count > 0 {
-            self.list_state.scroll_to_reveal_item(count - 1);
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.0),
+            });
         }
     }
 
@@ -1298,7 +1301,10 @@ impl ThreadPane {
         if should_scroll || self.is_search_filtering() {
             self.list_state.reset(count);
             if self.force_scroll_to_bottom && count > 0 {
-                self.list_state.scroll_to_reveal_item(count - 1);
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: count,
+                    offset_in_item: px(0.0),
+                });
             }
             if items_changed && self.force_scroll_to_bottom {
                 self.force_scroll_to_bottom = false;
@@ -3932,6 +3938,7 @@ fn render_assistant_message(
     let copy_body = item.body.clone();
     let pane_for_copy = pane.clone();
     let mut footer = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(8.0))

@@ -329,6 +329,7 @@ pub struct BotsPaneCallbacks {
     pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_model: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
+    pub on_delete_bot: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
     pub on_approve_qa_request: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_discard_qa_request: Arc<dyn Fn(String) + Send + Sync>,
@@ -1171,6 +1172,23 @@ enum BotInlineA2UiAction {
     },
 }
 
+pub fn remove_bot_from_roster(
+    bots: &mut Vec<BotListItemView>,
+    selected_bot_id: &mut Option<String>,
+    bot_id: &str,
+) -> bool {
+    bots.retain(|b| b.bot_id != bot_id);
+    let was_selected = selected_bot_id.as_deref() == Some(bot_id);
+    if was_selected {
+        *selected_bot_id = bots
+            .iter()
+            .find(|b| b.is_primary)
+            .or_else(|| bots.first())
+            .map(|b| b.bot_id.clone());
+    }
+    was_selected
+}
+
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     theme_mode: ThemeMode,
@@ -1502,6 +1520,50 @@ impl BotsPane {
         self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
         cx.notify();
+    }
+
+    pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
+        let was_selected = remove_bot_from_roster(&mut self.bots, &mut self.selected_bot_id, bot_id);
+        self.mention_candidates.retain(|c| c.bot_id != bot_id);
+        self.runs_by_bot.remove(bot_id);
+        self.messages_by_bot.remove(bot_id);
+        self.message_snapshot_at.remove(bot_id);
+        self.chat_done_at.retain(|(bid, _), _| bid != bot_id);
+        self.chat_passes_by_bot.remove(bot_id);
+        self.finished_chat_messages_by_bot.remove(bot_id);
+        self.settings_by_bot.remove(bot_id);
+        self.updating_execution_modes.remove(bot_id);
+        self.walkthrough_by_bot.remove(bot_id);
+        self.genui_blocks_by_bot.remove(bot_id);
+        self.browser_state_by_bot.remove(bot_id);
+        self.routines_by_bot.remove(bot_id);
+        self.workflows_by_bot.remove(bot_id);
+        self.workflow_runs_by_bot.remove(bot_id);
+        self.bindings_by_bot.remove(bot_id);
+        self.integrations_by_bot.remove(bot_id);
+        self.automations_by_bot.remove(bot_id);
+        self.mcp_preview_by_bot.remove(bot_id);
+        self.approval_cards_by_bot.remove(bot_id);
+        self.last_delta_seq_by_msg.retain(|(bid, _), _| bid != bot_id);
+        self.stream_cleaners_by_msg.retain(|(bid, _), _| bid != bot_id);
+        self.quiet_watchers.remove(bot_id);
+        self.working_turns_by_bot.remove(bot_id);
+        self.recovery_policies.remove(bot_id);
+        self.bot_model_pref_by_bot.remove(bot_id);
+        self.optimistic_bot_models.remove(bot_id);
+        if was_selected {
+            self.selected_run_id = None;
+            self.selected_node_id = None;
+            self.context_menu = None;
+            self.pending_scroll_to_bottom = false;
+            self.follow_submitted_scroll_bot_id = None;
+            self.inspector_open = false;
+            self.text_selection.borrow_mut().clear();
+        }
+        self.sync_liveness_watchers(cx);
+        self.sync_auto_fill();
+        cx.notify();
+        was_selected
     }
 
     fn scroll_chat_to_bottom(&self) {
@@ -1922,6 +1984,17 @@ impl BotsPane {
         let room = self.rooms.iter().find(|r| r.room_id == rid)?.clone();
         let msgs = room.messages.clone();
         Some((room, msgs))
+    }
+
+    pub fn bots(&self) -> &[BotListItemView] {
+        &self.bots
+    }
+
+    pub fn bot_display_name(&self, bot_id: &str) -> Option<String> {
+        self.bots
+            .iter()
+            .find(|b| b.bot_id == bot_id)
+            .map(|b| display_bot_title(b).to_string())
     }
 
     pub fn active_bot_title(&self) -> Option<String> {
@@ -4779,16 +4852,17 @@ impl BotsPane {
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
                                     .child(display_title),
                             )
                             .when(bot.is_primary, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px(px(7.0))
                                         .py(px(1.0))
                                         .rounded_full()
@@ -4805,10 +4879,10 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg3))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
                             .child(subtitle),
                     ),
             );
@@ -5613,19 +5687,13 @@ impl BotsPane {
             }
         }
 
-        let body_col = div()
-            .w_full()
-            .px(px(24.0))
-            .py(px(spacing::CHAT_TAIL_BREATHING_PX))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(feed_inner);
-
-        let feed = crate::ui_components::render_block_scroll_viewport(
+        let feed = crate::ui_components::render_centered_block_scroll_viewport(
             "bots-runs-scroll",
             &self.runs_scroll,
-            body_col,
+            24.0,
+            spacing::CHAT_TAIL_BREATHING_PX,
+            spacing::CHAT_TAIL_BREATHING_PX,
+            feed_inner,
         );
 
         let mut section = div()
@@ -6355,10 +6423,11 @@ impl BotsPane {
         let mut feed_inner = div()
             .w_full()
             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .pb(px(spacing::CHAT_TAIL_BREATHING_PX));
+            .gap(px(12.0));
 
         if messages.is_empty() && room_qas.is_empty() {
             feed_inner = feed_inner.child(
@@ -6431,6 +6500,7 @@ impl BotsPane {
             let room_media = extract_chat_media_references(&msg.content);
             let mut room_card = div()
                 .id(("room-msg", ix))
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
                 .px(px(16.0))
@@ -6492,18 +6562,14 @@ impl BotsPane {
             ));
         }
 
-        let feed = div()
-            .id("room-feed-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.runs_scroll)
-            .px(px(24.0))
-            .pt(px(18.0))
-            .flex()
-            .justify_center()
-            .child(feed_inner);
+        let feed = crate::ui_components::render_centered_block_scroll_viewport(
+            "room-feed-scroll",
+            &self.runs_scroll,
+            24.0,
+            18.0,
+            spacing::CHAT_TAIL_BREATHING_PX,
+            feed_inner,
+        );
 
         let current_text = self.composer.text().to_string();
         let can_submit = !disabled
@@ -7312,7 +7378,8 @@ impl BotsPane {
                 .child(self.render_workflows_card(bot, palette))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
                 .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
-                .child(self.render_diagnostics_card(bot, runs, palette, cx)),
+                .child(self.render_diagnostics_card(bot, runs, palette, cx))
+                .child(self.render_delete_bot_card(bot, palette)),
             BotsInspectorTab::Permissions => body_col
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_browser_capability_card(bot, palette, cx))
@@ -7346,6 +7413,72 @@ impl BotsPane {
                     this.w(px(INSPECTOR_WIDTH_PX * (0.72 + 0.28 * delta)))
                         .opacity(0.35 + 0.65 * delta)
                 },
+            )
+    }
+
+    fn render_delete_bot_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let busy = self.busy;
+        let bot_id = bot.bot_id.clone();
+        let on_delete_bot = self.callbacks.on_delete_bot.clone();
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .p(px(12.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(danger_border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(danger_fg)
+                    .child("위험 영역"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(17.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("이 봇을 삭제하면 활성 봇 목록과 멘션 후보에서 제거됩니다."),
+            )
+            .child(
+                div()
+                    .id("bots-inspector-delete-btn")
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .hover(|s| if busy { s } else { s.shadow(palette.lift_2()) })
+                    .active(|s| if busy { s } else { s.shadow(palette.lift_1()) })
+                    .shadow(palette.lift_1())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(danger_fg)
+                    .when(busy, |d| d.opacity(0.45))
+                    .when(!busy, |d| {
+                        d.cursor_pointer().on_click(move |_, _, _| {
+                            on_delete_bot(bot_id.clone());
+                        })
+                    })
+                    .child(icon_svg(IconName::Trash, 12.0, danger_fg.into()))
+                    .child("봇 삭제"),
             )
     }
 
@@ -9188,6 +9321,8 @@ impl BotsPane {
         let bot_id = bot.bot_id.clone();
 
         div()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -9218,6 +9353,8 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg2))
                             .truncate()
@@ -9255,6 +9392,8 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         div()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -9281,10 +9420,11 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg2))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .child("이 봇은 외부에 남기는 동작마다 실행 전에 확인을 요청합니다."),
                     ),
             )
@@ -9722,6 +9862,7 @@ fn render_chat_message_bubble(
         let pane_for_ctx = pane_entity.clone();
 
         let mut footer = div()
+            .flex_shrink_0()
             .mt(px(4.0))
             .pr(px(4.0))
             .flex()
@@ -9978,6 +10119,7 @@ fn render_chat_message_bubble(
     }
 
     let mut footer = div()
+        .flex_shrink_0()
         .pt(px(2.0))
         .flex()
         .items_center()
@@ -12687,5 +12829,44 @@ mod tests {
             BotChatProgressOutcome::Ignored
         );
         assert!(!passes.contains_key("bot-dd"));
+    }
+
+    #[test]
+    fn remove_bot_from_roster_updates_selection_and_handles_empty_roster() {
+        let make_bot = |id: &str, primary: bool| BotListItemView {
+            bot_id: id.to_string(),
+            slug: id.to_string(),
+            execution_mode: None,
+            name: id.to_string(),
+            role: "research".to_string(),
+            origin_template_id: None,
+            avatar_seed: None,
+            state: "active".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            is_primary: primary,
+        };
+
+        let mut bots = vec![
+            make_bot("bot-primary", true),
+            make_bot("bot-deep-drill", false),
+            make_bot("bot-design", false),
+        ];
+        let mut selected = Some("bot-deep-drill".to_string());
+
+        assert!(!remove_bot_from_roster(&mut bots, &mut selected, "bot-design"));
+        assert_eq!(selected.as_deref(), Some("bot-deep-drill"));
+        assert_eq!(bots.len(), 2);
+
+        assert!(remove_bot_from_roster(&mut bots, &mut selected, "bot-deep-drill"));
+        assert_eq!(selected.as_deref(), Some("bot-primary"));
+        assert_eq!(bots.len(), 1);
+
+        assert!(remove_bot_from_roster(&mut bots, &mut selected, "bot-primary"));
+        assert_eq!(selected, None);
+        assert!(bots.is_empty());
     }
 }
