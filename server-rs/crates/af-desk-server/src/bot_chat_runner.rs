@@ -1,0 +1,767 @@
+use std::future::pending;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::read_bots::REWRITE_AND_EXECUTE;
+use af_desk_db::{
+    DbError, DeskDb, is_provider_disabled, normalize_provider_id, read_disabled_providers,
+    resolve_enabled_provider,
+};
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
+    redacted_marker,
+};
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::agy_account::resolve_user_home_dir;
+use crate::routes_batch1::run_db;
+use crate::routes_batch3::Batch3State;
+use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+use crate::session_runner::{
+    CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS, ProviderCli,
+    build_cli_turn_invocation, format_conversation_handoff, resolve_agy_env_for_session,
+};
+
+pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow.";
+
+const RESPONSE_GUIDANCE: &str =
+    "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow.";
+const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
+const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
+const SINGLE_PASS_PENDING: &str = "생각 중…";
+const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub fn extract_rewritten_prompt(pass1_output: &str) -> String {
+    const OPEN: &str = "<rewritten_prompt>";
+    const CLOSE: &str = "</rewritten_prompt>";
+    if let Some(rewritten) = pass1_output.match_indices(OPEN).find_map(|(index, _)| {
+        let (text, _) = pass1_output[index + OPEN.len()..].split_once(CLOSE)?;
+        let text = text.trim();
+        (!text.is_empty()).then_some(text)
+    }) {
+        return rewritten.to_owned();
+    }
+
+    let mut fence_parts = pass1_output.split("```").skip(1);
+    let mut last_fence = None;
+    while let (Some(block), Some(_)) = (fence_parts.next(), fence_parts.next()) {
+        let text = block
+            .split_once('\n')
+            .filter(|(opening, _)| !opening.trim().contains(char::is_whitespace))
+            .map_or(block, |(_, text)| text);
+        last_fence = Some(text.trim());
+    }
+    last_fence
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| pass1_output.trim())
+        .to_owned()
+}
+
+pub fn resolve_mentioned_bot<'a>(prompt: &str, bots: &'a [Value]) -> Option<(&'a Value, String)> {
+    match_bot_mention(prompt, bots, "active")
+}
+
+pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
+    match_bot_mention(prompt, bots, "estopped").is_some()
+}
+
+fn match_bot_mention<'a>(
+    prompt: &str,
+    bots: &'a [Value],
+    state: &str,
+) -> Option<(&'a Value, String)> {
+    let mut names: Vec<_> = bots
+        .iter()
+        .filter(|bot| bot["state"].as_str() == Some(state))
+        .flat_map(|bot| ["slug", "displayName"].map(|field| (bot, bot[field].as_str())))
+        .filter_map(|(bot, name)| name.filter(|name| !name.is_empty()).map(|name| (bot, name)))
+        .collect();
+    names.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
+
+    for (index, _) in prompt.match_indices('@') {
+        let before = &prompt[..index];
+        if before.ends_with(|ch: char| !ch.is_whitespace()) {
+            continue;
+        }
+        let suffix = &prompt[index + 1..];
+        if let Some((bot, after)) = names.iter().find_map(|(bot, name)| {
+            let after = suffix.strip_prefix(name)?;
+            after
+                .chars()
+                .next()
+                .is_none_or(mention_boundary)
+                .then_some((*bot, after))
+        }) {
+            let task = if after.starts_with(char::is_whitespace) {
+                format!("{} {}", before.trim_end(), after.trim_start())
+            } else {
+                format!("{before}{after}")
+            };
+            let task = task.trim();
+            return Some((bot, if task.is_empty() { prompt } else { task }.to_owned()));
+        }
+    }
+    None
+}
+
+fn mention_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || (ch.is_ascii_punctuation() && !matches!(ch, '_' | '-' | '@'))
+        || matches!(
+            ch,
+            '。' | '、'
+                | '，'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | '…'
+                | '—'
+                | '–'
+                | '·'
+                | '”'
+                | '’'
+                | '）'
+                | '」'
+                | '』'
+                | '〉'
+                | '》'
+        )
+}
+
+pub fn resolve_bot_provider(
+    db: &DeskDb,
+    bot_id: &str,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+    let disabled = db
+        .data_dir()
+        .map(read_disabled_providers)
+        .unwrap_or_default();
+    let requested = pref
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|harness| !harness.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(harness) = requested.as_deref().map(normalize_provider_id)
+        && PROVIDERS.contains(&harness)
+        && !is_provider_disabled(harness, &disabled)
+    {
+        return Ok((harness.to_owned(), pref.model, pref.account_id));
+    }
+    let fallback = resolve_enabled_provider(None, &disabled, PROVIDERS)?;
+    let model = if requested.is_none() {
+        pref.model
+    } else {
+        None
+    };
+    Ok((fallback, model, None))
+}
+
+pub(crate) struct BotChatRuntime {
+    pub(crate) db: Arc<DeskDb>,
+    pub(crate) state: Arc<Batch3State>,
+    pub(crate) realtime: Arc<Batch4State>,
+    pub(crate) data_dir: PathBuf,
+}
+
+pub(crate) enum BotChatOrigin {
+    Direct,
+    Session {
+        cwd: PathBuf,
+        context: Option<String>,
+    },
+}
+
+pub(crate) struct BotChatTurn {
+    bot: Value,
+    conversation_id: String,
+    message_id: String,
+    user_seq: i64,
+    prompt: String,
+    estop_updated_at: i64,
+    origin: BotChatOrigin,
+}
+
+impl BotChatTurn {
+    fn is_deep_drill(&self) -> bool {
+        self.bot["executionMode"] == REWRITE_AND_EXECUTE
+    }
+
+    fn bot_id(&self) -> &str {
+        self.bot["botId"].as_str().expect("stored bot id")
+    }
+}
+
+pub(crate) fn prepare_bot_chat_turn(
+    db: &DeskDb,
+    bot_id: &str,
+    body: &Value,
+    origin: BotChatOrigin,
+) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let (_, estop_updated_at) = db.get_estop()?;
+    let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {
+        PASS1_PENDING
+    } else {
+        SINGLE_PASS_PENDING
+    };
+    let result = db.upsert_bot_chat_turn_with_initial_content(bot_id, body, Some(placeholder))?;
+    if result["duplicate"] == true {
+        return Ok((result, None));
+    }
+    let turn = BotChatTurn {
+        bot,
+        conversation_id: result["conversationId"]
+            .as_str()
+            .expect("stored conversation id")
+            .to_owned(),
+        message_id: result["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("stored message id")
+            .to_owned(),
+        user_seq: result["userMessage"]["seq"]
+            .as_i64()
+            .expect("stored message sequence"),
+        prompt: result["userMessage"]["content"]
+            .as_str()
+            .expect("stored prompt")
+            .to_owned(),
+        estop_updated_at,
+        origin,
+    };
+    Ok((result, Some(turn)))
+}
+
+pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
+    match err {
+        DbError::Conflict { code, message }
+        | DbError::Forbidden { code, message }
+        | DbError::InvalidInput { code, message }
+        | DbError::NotFound { code, message } => CliTurnError::new(code, message),
+        _ => CliTurnError::new("bot_chat_db_error", "봇 대화 기록을 처리할 수 없습니다."),
+    }
+}
+
+async fn publish_phase(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    phase: &'static str,
+    content: String,
+) -> Result<(), CliTurnError> {
+    let message_id = turn.message_id.clone();
+    run_db(&runtime.db, move |db| {
+        db.update_bot_chat_message_content_with_phase(&message_id, &content, phase)
+    })
+    .await
+    .map_err(bot_db_error)?;
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    Ok(())
+}
+
+async fn check_bot_active(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+) -> Result<(), CliTurnError> {
+    let bot_id = turn.bot_id().to_owned();
+    let policy_epoch = turn.bot["policyEpoch"].clone();
+    let estop_updated_at = turn.estop_updated_at;
+    run_db(&runtime.db, move |db| {
+        let (estop, updated_at) = db.get_estop()?;
+        if estop || updated_at != estop_updated_at {
+            return Err(DbError::Forbidden {
+                code: "estop_active",
+                message: "Desk emergency stop interrupted the bot turn".to_string(),
+            });
+        }
+        let bot = db.get_bot(&bot_id)?;
+        if bot["state"] != "active" || bot["policyEpoch"] != policy_epoch {
+            return Err(DbError::Conflict {
+                code: "bot_not_active",
+                message: "Bot state or policy changed during the turn".to_string(),
+            });
+        }
+        Ok(())
+    })
+    .await
+    .map_err(bot_db_error)
+}
+
+async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliTurnError {
+    loop {
+        tokio::time::sleep(ESTOP_POLL_INTERVAL).await;
+        if let Err(error) = check_bot_active(runtime, turn).await {
+            return error;
+        }
+    }
+}
+
+async fn load_turn_context(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+) -> Result<Option<String>, CliTurnError> {
+    if let BotChatOrigin::Session { context, .. } = &turn.origin {
+        return Ok(context.clone());
+    }
+    let bot_id = turn.bot_id().to_owned();
+    let conversation_id = turn.conversation_id.clone();
+    let user_seq = turn.user_seq;
+    run_db(&runtime.db, move |db| {
+        let messages = db.list_prior_bot_chat_messages(
+            &bot_id,
+            &conversation_id,
+            user_seq,
+            MAX_HANDOFF_TURNS as i64 * 2,
+        )?;
+        Ok(format_conversation_handoff(messages.iter().filter_map(
+            |message| {
+                let seq = message["seq"].as_i64()?;
+                let speaker = match message["role"].as_str()? {
+                    "user" => "User",
+                    "assistant" => "Assistant",
+                    _ => return None,
+                };
+                let text = message["content"].as_str()?.trim();
+                (!text.is_empty()).then_some(((seq + 1) / 2, speaker, text))
+            },
+        )))
+    })
+    .await
+    .map_err(bot_db_error)
+}
+
+struct BotCliTurn {
+    cli: ProviderCli,
+    provider: String,
+    model: Option<String>,
+    agy_env: Option<std::collections::BTreeMap<String, String>>,
+    context: Option<String>,
+    instructions: Option<String>,
+}
+
+impl BotCliTurn {
+    async fn resolve(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<Self, CliTurnError> {
+        let bot_id = turn.bot_id().to_owned();
+        let (provider, model, account_id, instructions) = run_db(&runtime.db, move |db| {
+            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id)?;
+            Ok((
+                provider,
+                model,
+                account_id,
+                db.get_bot_instructions_md(&bot_id)?,
+            ))
+        })
+        .await
+        .map_err(bot_db_error)?;
+        let cwd = match &turn.origin {
+            BotChatOrigin::Direct => runtime.data_dir.as_path(),
+            BotChatOrigin::Session { cwd, .. } => cwd.as_path(),
+        };
+        let cli = ProviderCli::resolve(&runtime.state, &provider, &runtime.data_dir, cwd)?;
+        let agy_env = if provider == "agy" {
+            let home = resolve_user_home_dir(&runtime.data_dir);
+            Some(
+                resolve_agy_env_for_session(
+                    &runtime.db,
+                    &runtime.data_dir,
+                    &home,
+                    account_id.as_deref(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            cli,
+            provider,
+            model,
+            agy_env,
+            context: load_turn_context(runtime, turn).await?,
+            instructions,
+        })
+    }
+
+    async fn run_pass(&self, prompt: &str, role_prompt: &str) -> Result<String, CliTurnError> {
+        let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: &self.provider,
+            prompt,
+            resume_token: None,
+            model: self.model.as_deref(),
+            effort: None,
+            agy_env: self.agy_env.as_ref(),
+            role_prompt: Some(role_prompt),
+            handoff_context: self.context.as_deref(),
+        });
+        match self.provider.as_str() {
+            "codex" => {
+                let args = [
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "-c",
+                    "mcp_servers={}",
+                    "--",
+                ];
+                invocation.args.splice(
+                    invocation.args.len() - 1..invocation.args.len() - 1,
+                    args.map(str::to_owned),
+                );
+            }
+            "claude" => invocation.args.extend(
+                [
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--setting-sources",
+                    "",
+                    "--no-session-persistence",
+                ]
+                .map(str::to_owned),
+            ),
+            "agy" => invocation.args.extend(
+                ["--mode", "plan", "--sandbox", "--disable-slash-commands"].map(str::to_owned),
+            ),
+            _ => {}
+        }
+        let output = self.cli.run(&self.provider, &invocation).await?;
+        if output.machine_fallback || output.parsed.text.trim().is_empty() {
+            return Err(CliTurnError::new(
+                "empty_cli_response",
+                "모델이 답변을 반환하지 않았습니다.",
+            ));
+        }
+        Ok(output.parsed.text)
+    }
+}
+
+async fn run_pass(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+    cli_pass: impl Future<Output = Result<String, CliTurnError>>,
+) -> Result<String, CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let cancelled = async {
+        if let Some(receiver) = cancel {
+            let _ = receiver.await;
+        } else {
+            pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        error = wait_for_bot_stop(runtime, turn) => Err(error),
+        result = cli_pass => result,
+    }
+}
+
+fn combine_passes(pass1: &str, pass2: &str) -> String {
+    format!(
+        "### 1단계 · 심화 분석 및 재작성 프롬프트\n{pass1}\n\n---\n\n### 2단계 · 자동 실행 결과\n{pass2}"
+    )
+}
+
+async fn run_bot_passes(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+    pass1: &mut Option<String>,
+) -> Result<String, CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let cli = BotCliTurn::resolve(runtime, turn).await?;
+    let display_name = turn.bot["displayName"].as_str().unwrap_or("Bot");
+    let role = turn.bot["role"].as_str().unwrap_or("assistant");
+    let identity = format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}");
+    let mut cancel = cancel;
+    if !turn.is_deep_drill() {
+        let instructions = cli.instructions.as_deref().unwrap_or_default();
+        let role_prompt = format!("{identity}\n\n{instructions}");
+        return run_pass(
+            runtime,
+            turn,
+            cancel,
+            cli.run_pass(&turn.prompt, &role_prompt),
+        )
+        .await
+        .map(|text| redact_bot_response(&text));
+    }
+
+    publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
+    let rewrite_prompt = match cli.instructions.as_deref() {
+        Some(instructions) => format!(
+            "{identity}\n\n{instructions}\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags."
+        ),
+        None => format!("{identity}\n\n{DEEP_DRILL_PASS1_PROMPT}"),
+    };
+    let analysis = run_pass(
+        runtime,
+        turn,
+        cancel.as_deref_mut(),
+        cli.run_pass(&turn.prompt, &rewrite_prompt),
+    )
+    .await?;
+    let (rewritten, analysis) = prepare_rewrite(&analysis);
+    *pass1 = Some(analysis);
+    let analysis = pass1.as_deref().expect("completed rewrite");
+    publish_phase(runtime, turn, "pass2", combine_passes(analysis, "실행 중…")).await?;
+    let result = run_pass(runtime, turn, cancel, cli.run_pass(&rewritten, &identity)).await?;
+    Ok(combine_passes(analysis, &redact_bot_response(&result)))
+}
+
+fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
+    (
+        redact_bot_response(&extract_rewritten_prompt(raw_analysis)),
+        redact_bot_response(raw_analysis),
+    )
+}
+
+fn redact_bot_response(text: &str) -> String {
+    if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
+        return text.to_owned();
+    }
+    let redacted = redact_sensitive_text_untruncated(text);
+    if inspect_chat_markdown_for_persistence(&redacted) == SecretVerdict::Clean {
+        return redacted;
+    }
+    redacted_marker(text)
+}
+
+fn sanitize_cli_failure(message: &str) -> String {
+    if message.contains(['{', '[']) || serde_json::from_str::<Value>(message).is_ok() {
+        return "모델 제공자 CLI 실행 중 오류가 발생했습니다.".to_string();
+    }
+    redact_sensitive_text_untruncated(message)
+}
+
+pub(crate) async fn execute_bot_turn(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<String, CliTurnError> {
+    let mut pass1 = None;
+    let mut result: Result<_, CliTurnError> = async {
+        let text = run_bot_passes(runtime, turn, cancel, &mut pass1).await?;
+        check_bot_active(runtime, turn).await?;
+        publish_phase(runtime, turn, "done", text.clone()).await?;
+        Ok(text)
+    }
+    .await;
+    if let Err(error) = &mut result {
+        error.message = sanitize_cli_failure(&error.message);
+        let message = &error.message;
+        let content = pass1.as_deref().map_or_else(
+            || format!("실행 실패 · {message}"),
+            |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
+        );
+        let persisted = match publish_phase(runtime, turn, "failed", content).await {
+            Err(error)
+                if matches!(
+                    error.code,
+                    "secret_detected" | "secret_inspection_indeterminate"
+                ) =>
+            {
+                publish_phase(
+                    runtime,
+                    turn,
+                    "failed",
+                    "실행 실패 · 결과를 안전하게 저장할 수 없습니다.".to_string(),
+                )
+                .await
+            }
+            other => other,
+        };
+        if let Err(error) = persisted {
+            eprintln!("Failed to record bot chat failure: {}", error.code);
+        }
+    }
+    result
+}
+
+pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
+    tokio::spawn(async move {
+        let _ = execute_bot_turn(&runtime, &turn, None).await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rewritten_prompt_prioritizes_nonempty_tags_then_the_last_complete_fence() {
+        assert_eq!(
+            extract_rewritten_prompt(
+                "notes <rewritten_prompt> </rewritten_prompt><rewritten_prompt>\n한글 작업\n</rewritten_prompt>\n```\nother\n```"
+            ),
+            "한글 작업"
+        );
+        assert_eq!(
+            extract_rewritten_prompt(
+                "notes\n```\nfirst\n```\n```markdown\nlast\n```\n```unfinished"
+            ),
+            "last"
+        );
+        assert_eq!(
+            extract_rewritten_prompt("notes ```inline prompt```"),
+            "inline prompt"
+        );
+        assert_eq!(
+            extract_rewritten_prompt("  plain without tags  "),
+            "plain without tags"
+        );
+        assert_eq!(
+            extract_rewritten_prompt(" notes\n```\n  \n``` "),
+            "notes\n```\n  \n```"
+        );
+    }
+
+    #[test]
+    fn mentions_require_boundaries_and_choose_the_longest_matching_name() {
+        let short = json!({"botId": "1", "state": "active", "slug": "deep", "displayName": "딥"});
+        let drill = json!({"botId": "2", "state": "active", "slug": "deep-drill", "displayName": "딥 드릴"});
+        let archived = json!({"botId": "3", "state": "archived", "slug": "archived", "displayName": "Archived"});
+        let paused =
+            json!({"botId": "4", "state": "paused", "slug": "paused", "displayName": "Paused"});
+        let bots = [short, drill, archived, paused];
+
+        assert_eq!(
+            resolve_mentioned_bot("먼저 @딥 드릴 조사해 줘", &bots),
+            Some((&bots[1], "먼저 조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill: 원자료 확인", &bots),
+            Some((&bots[1], ": 원자료 확인".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill", &bots),
+            Some((&bots[1], "@deep-drill".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill—원자료 확인", &bots),
+            Some((&bots[1], "—원자료 확인".to_string()))
+        );
+        for unmatched in [
+            "user@deep-drill.com",
+            "user@example.com",
+            "(@deep-drill",
+            "@deep-driller",
+            "@deep-drill_test",
+            "@archived",
+            "@paused",
+        ] {
+            assert_eq!(resolve_mentioned_bot(unmatched, &bots), None, "{unmatched}");
+        }
+    }
+
+    #[test]
+    fn embedded_json_is_preserved_in_the_extracted_prompt_and_both_displayed_passes() {
+        let output = "Analysis with {\"count\":2}.\n<rewritten_prompt>Verify {\"count\":2} against the source.</rewritten_prompt>";
+        let (rewrite, stored_analysis) = prepare_rewrite(output);
+        assert_eq!(rewrite, r#"Verify {"count":2} against the source."#);
+        assert_eq!(stored_analysis, output);
+        let answer = "Validated {\"count\":2} records.";
+        let stored_answer = redact_bot_response(answer);
+        assert_eq!(stored_answer, answer);
+        let combined = combine_passes(&stored_analysis, &stored_answer);
+        assert_eq!(
+            inspect_chat_markdown_for_persistence(&combined),
+            SecretVerdict::Clean
+        );
+    }
+
+    #[test]
+    fn cli_failure_drops_machine_diagnostics_and_redacts_human_text() {
+        let raw = r#"CLI exited with [{"type":"error","message":"machine-only"},{"code":"other"}]"#;
+        assert!(!sanitize_cli_failure(raw).contains("machine-only"));
+        assert!(
+            !sanitize_cli_failure("request failed: Bearer synthetic-handoff-secret")
+                .contains("synthetic-handoff-secret")
+        );
+        assert_eq!(
+            sanitize_cli_failure("Daily quota exhausted"),
+            "Daily quota exhausted"
+        );
+    }
+
+    #[test]
+    fn provider_resolution_keeps_explicit_enabled_preferences_and_skips_disabled_providers() {
+        let dir = std::env::temp_dir().join(format!("bot-provider-{}", uuid::Uuid::new_v4()));
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("database");
+        db.create_bot(&json!({"botId": "drill"})).expect("bot");
+        assert_eq!(
+            resolve_bot_provider(&db, "drill").ok(),
+            Some(("codex".to_string(), None, None))
+        );
+
+        assert_eq!(
+            db.get_bot_execution_mode("drill").expect("mode"),
+            "single_pass"
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_pref:drill', ?1, 0)",
+                [r#"{"harness":"agy","model":"legacy-model"}"#],
+            )?;
+            Ok(())
+        })
+        .expect("legacy preference");
+        assert_eq!(
+            resolve_bot_provider(&db, "drill").ok(),
+            Some(("agy".to_string(), Some("legacy-model".to_string()), None))
+        );
+        db.update_bot("drill", &json!({"agentHarness": null, "model": null}))
+            .expect("clear legacy preference");
+        assert!(
+            db.get_bot_provider_preference("drill")
+                .expect("preference")
+                .is_none()
+        );
+
+        db.update_bot(
+            "drill",
+            &json!({"agentHarness": "claude-code", "model": "chosen-model"}),
+        )
+        .expect("provider preference");
+        assert_eq!(
+            resolve_bot_provider(&db, "drill").ok(),
+            Some(("claude".to_string(), Some("chosen-model".to_string()), None))
+        );
+
+        db.patch_settings_json(
+            &dir,
+            &json!({"providers": {"disabled": ["claude", "codex"]}}),
+        )
+        .expect("disable providers");
+        assert_eq!(
+            resolve_bot_provider(&db, "drill").ok(),
+            Some(("agy".to_string(), None, None))
+        );
+
+        db.patch_settings_json(
+            &dir,
+            &json!({"providers": {"disabled": ["claude", "codex", "agy"]}}),
+        )
+        .expect("disable all bot providers");
+        assert!(matches!(
+            resolve_bot_provider(&db, "drill"),
+            Err(DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            })
+        ));
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

@@ -4,6 +4,7 @@ pub mod agy_account;
 pub mod auth;
 pub mod body_limit;
 pub mod boot_hold;
+pub mod bot_chat_runner;
 pub mod config;
 pub mod http1;
 pub mod lock;

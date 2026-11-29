@@ -1,0 +1,571 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use af_desk_server::bot_chat_runner::DEEP_DRILL_PASS1_PROMPT;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+const TOKEN: &str = "deep-drill-test-token-0123456789abcdef";
+const BOT: &str = "/api/bots/deep-drill";
+const CHAT: &str = "/api/bots/deep-drill/messages";
+const REWRITTEN: &str = "Validate source records exactly.";
+const DELIVERABLE: &str = "Verified the source records.";
+const TIMEOUT: Duration = Duration::from_secs(5);
+type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Fixture {
+    server: RunningServer,
+    root: PathBuf,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let root = std::env::temp_dir().join(format!("deep-drill-{}", uuid::Uuid::new_v4()));
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&lock_home).expect("create server lock directory");
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(root.join("data")),
+                web_dir: None,
+                migrations_dir: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../app/apps/server/drizzle"),
+                ),
+                version: "deep-drill-test".to_string(),
+                instance_id: "deep-drill-test".to_string(),
+                headless_host: false,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("start server");
+        let cli = root.join("fake-provider.sh");
+        write_fake_provider(&cli);
+        server.set_test_provider_bin(Some(cli));
+        Self { server, root }
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let port = self.server.port();
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("HTTP handshake");
+        tokio::spawn(conn);
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Full::new(Bytes::from(body.to_string())))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("HTTP response");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read response")
+            .to_bytes();
+        let value = serde_json::from_slice(&body).expect("JSON response");
+        (status, value)
+    }
+
+    async fn create_bot(&self) {
+        let (status, body) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": "drill-id",
+                    "slug": "deep-drill",
+                    "displayName": "딥 드릴",
+                    "executionMode": "rewrite_and_execute"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["bot"]["executionMode"], "rewrite_and_execute");
+    }
+
+    async fn ws(&self) -> TestSocket {
+        let url = self.server.url().replacen("http", "ws", 1);
+        let mut req = format!("{url}/ws")
+            .into_client_request()
+            .expect("WS request");
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {TOKEN}").parse().expect("auth header"),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("WS connect");
+        let hello = ws.next().await.expect("hello").expect("WS frame");
+        let hello: Value =
+            serde_json::from_str(hello.to_text().expect("hello text")).expect("hello JSON");
+        assert_eq!(hello["type"], "hello");
+        ws
+    }
+
+    fn release_rewrite(&self) {
+        fs::write(self.root.join("release-pass1"), "").expect("release the fake rewrite");
+    }
+
+    fn invocation(&self, number: u32, suffix: &str) -> String {
+        fs::read_to_string(self.root.join(format!("call-{number}.{suffix}")))
+            .expect("CLI invocation log")
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        fs::remove_dir_all(self.root).expect("cleanup");
+    }
+
+    async fn session_after_turn(&self, path: &str, turn_count: usize) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (status, detail) = self.request(Method::GET, path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK);
+                let assistants = detail["items"]
+                    .as_array()
+                    .expect("session timeline")
+                    .iter()
+                    .filter(|record| record["item"]["kind"] == "assistant_message")
+                    .count();
+                if detail["session"]["status"] == "idle" && assistants == turn_count {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("session turn completed")
+    }
+}
+
+fn write_fake_provider(path: &Path) {
+    fs::write(path, r#"#!/bin/sh
+set -eu
+root=${0%/*}
+count=0
+if [ -f "$root/count" ]; then
+    read -r count < "$root/count"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$root/count"
+printf '%s\n' "$@" > "$root/call-$count.argv"
+pwd -P > "$root/call-$count.cwd"
+for arg do prompt=$arg; done
+printf '%s' "$prompt" > "$root/call-$count.prompt"
+case "$prompt" in
+    *"I want a deeper version of this task"*)
+        while [ ! -f "$root/release-pass1" ]; do /bin/sleep 0.02; done
+        printf '%s\n' '{"thread_id":"bot-only-thread","last_agent_message":"Professional analysis.\n<rewritten_prompt>Validate source records exactly.</rewritten_prompt>"}'
+        ;;
+    *"Validate source records exactly.")
+        if [ -f "$root/rate-limit" ]; then
+            printf '%s\n' '{"type":"error","error":{"code":"usage_limit_reached","message":"Daily quota exhausted","status":429,"internal":"raw-cli-marker"}}'
+            exit 1
+        fi
+        printf '%s\n' '{"thread_id":"bot-only-thread","last_agent_message":"Verified the source records."}'
+        ;;
+    *"native question one"*)
+        printf '%s\n' '{"thread_id":"native-thread","last_agent_message":"native answer one"}'
+        ;;
+    *"native question two"*)
+        printf '%s\n' '{"thread_id":"native-thread","last_agent_message":"native answer two"}'
+        ;;
+    *)
+        echo 'Unexpected fake provider prompt' >&2
+        exit 7
+        ;;
+esac
+"#).expect("write fake provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+}
+
+async fn read_chat_phases(ws: &mut TestSocket, message_id: &Value, terminal: &str) -> Vec<String> {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut phases = Vec::new();
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let data: Value = serde_json::from_str(&text).expect("WS event JSON");
+            for event in data["events"].as_array().into_iter().flatten() {
+                let payload = &event["payload"];
+                if event["type"] == "bot.chat.message" && &payload["messageId"] == message_id {
+                    assert_eq!(payload["botId"], "drill-id");
+                    assert_eq!(payload["conversationId"], "conv-drill-id");
+                    let phase = payload["phase"].as_str().expect("assistant phase");
+                    if phases.last().is_none_or(|prev| prev != phase) {
+                        phases.push(phase.to_string());
+                    }
+                    if phase == terminal {
+                        return phases;
+                    }
+                }
+            }
+        }
+        panic!("WS closed before terminal chat phase");
+    })
+    .await
+    .expect("WS chat events")
+}
+
+#[tokio::test]
+async fn bot_configuration_is_persisted_and_validated() {
+    let fixture = Fixture::start().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "slug": "deep-drill",
+                "instructionsMd": "# Rewrite with primary sources",
+                "executionMode": "rewrite_and_execute",
+                "agentHarness": "codex",
+                "model": "test-model",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, before) = fixture.request(Method::GET, BOT, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["bot"]["botId"], created["bot"]["botId"]);
+    assert_eq!(before["bot"]["executionMode"], "rewrite_and_execute");
+    assert_eq!(before["executionMode"], "rewrite_and_execute");
+    assert_eq!(before["instructionsMd"], "# Rewrite with primary sources");
+    assert_eq!(
+        before["providerPreference"],
+        json!({"harness":"codex","model":"test-model","accountId":null})
+    );
+
+    let (status, _) = fixture
+        .request(
+            Method::PATCH,
+            BOT,
+            json!({
+                "instructionsMd": "# Verify with direct observations",
+                "executionMode": "single_pass",
+                "agentHarness": null,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after) = fixture.request(Method::GET, BOT, Value::Null).await;
+    assert_eq!(after["executionMode"], "single_pass");
+    assert_eq!(after["instructionsMd"], "# Verify with direct observations");
+    assert_eq!(
+        after["providerPreference"],
+        json!({"harness":null,"model":"test-model","accountId":null})
+    );
+    let (_, list) = fixture.request(Method::GET, "/api/bots", Value::Null).await;
+    assert_eq!(list["bots"][0]["executionMode"], "single_pass");
+
+    for (method, path) in [(Method::POST, "/api/bots"), (Method::PATCH, BOT)] {
+        let (status, error) = fixture
+            .request(method, path, json!({"executionMode": "three_pass"}))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+    let (status, _) = fixture
+        .request(
+            Method::PATCH,
+            BOT,
+            json!({"instructionsMd": "", "model": null}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, cleared) = fixture.request(Method::GET, BOT, Value::Null).await;
+    assert!(cleared["instructionsMd"].is_null());
+    assert!(cleared["providerPreference"].is_null());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn direct_chat_returns_placeholder_then_runs_two_passes_and_publishes_phases() {
+    let fixture = Fixture::start().await;
+    fixture.create_bot().await;
+    let mut ws = fixture.ws().await;
+    let body =
+        json!({"clientMessageId": "direct-1", "content": "Audit the original delivery ledger"});
+    let (status, created) =
+        tokio::time::timeout(TIMEOUT, fixture.request(Method::POST, CHAT, body.clone()))
+            .await
+            .expect("POST must return while the first fake CLI pass is blocked");
+    assert_eq!(status, StatusCode::CREATED);
+    let message_id = &created["assistantMessage"]["messageId"];
+    assert_eq!(
+        created["assistantMessage"]["content"],
+        "1단계 심화 프롬프트 재작성 중…"
+    );
+    let (status, duplicate) = fixture.request(Method::POST, CHAT, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["assistantMessage"]["messageId"], *message_id);
+
+    fixture.release_rewrite();
+    assert_eq!(
+        read_chat_phases(&mut ws, message_id, "done").await,
+        ["pass1", "pass2", "done"]
+    );
+    let (_, history) = fixture.request(Method::GET, CHAT, Value::Null).await;
+    assert_eq!(
+        history["messages"].as_array().expect("chat history").len(),
+        2
+    );
+    assert_eq!(history["messages"][1]["messageId"], *message_id);
+    let assistant = history["messages"][1]["content"]
+        .as_str()
+        .expect("assistant text");
+    assert!(
+        assistant.starts_with("### 1단계 · 심화 분석 및 재작성 프롬프트\nProfessional analysis.")
+    );
+    assert!(assistant.ends_with("### 2단계 · 자동 실행 결과\nVerified the source records."));
+
+    let pass1 = fixture.invocation(1, "prompt");
+    assert!(pass1.contains(DEEP_DRILL_PASS1_PROMPT));
+    assert!(pass1.ends_with("Audit the original delivery ledger"));
+    let pass2 = fixture.invocation(2, "prompt");
+    assert_eq!(
+        pass2
+            .rsplit_once("[User Message]\n")
+            .expect("user message")
+            .1,
+        REWRITTEN
+    );
+    for excluded in [
+        "Audit the original delivery ledger",
+        "Professional analysis.",
+        "<rewritten_prompt>",
+    ] {
+        assert!(!pass2.contains(excluded), "{pass2}");
+    }
+    assert!(
+        !fixture
+            .invocation(2, "argv")
+            .lines()
+            .any(|arg| arg == "resume")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("count"))
+            .expect("invocations")
+            .trim(),
+        "2"
+    );
+    drop(ws);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn session_mention_uses_redacted_context_and_preserves_native_resume() {
+    let fixture = Fixture::start().await;
+    fixture.create_bot().await;
+    fixture.release_rewrite();
+    let cwd = fixture.root.join("workspace");
+    fs::create_dir(&cwd).expect("session cwd");
+    let (status, session) = fixture
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "provider": "codex",
+                "cwd": cwd,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let path = format!(
+        "/api/sessions/{}",
+        session["sessionId"].as_str().expect("session id")
+    );
+
+    for (index, text) in [
+        r#"native question one with {"token":"synthetic-handoff-secret"}"#,
+        "native question two",
+        "@deep-drill Check the handoff",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, response) = fixture
+            .request(
+                Method::POST,
+                &format!("{path}/messages"),
+                json!({"text": text}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let detail = fixture.session_after_turn(&path, index + 1).await;
+        assert_eq!(detail["session"]["resumeToken"], "native-thread");
+        if index == 2 {
+            let reply = detail["items"]
+                .as_array()
+                .expect("timeline")
+                .iter()
+                .find_map(|record| {
+                    record["item"]["text"]
+                        .as_str()
+                        .filter(|text| text.starts_with("**[딥 드릴]**\n\n"))
+                })
+                .expect("bot result in session timeline");
+            assert!(reply.contains(DELIVERABLE));
+        }
+    }
+
+    for number in [3, 4] {
+        let prompt = fixture.invocation(number, "prompt");
+        for prior in [
+            "native question one",
+            "native answer one",
+            "native question two",
+            "native answer two",
+        ] {
+            assert!(prompt.contains(prior), "{prior}: {prompt}");
+        }
+        assert!(!prompt.contains("synthetic-handoff-secret"), "{prompt}");
+        assert_eq!(
+            fixture.invocation(number, "cwd").trim(),
+            cwd.canonicalize().expect("canonical cwd").to_str().unwrap()
+        );
+        assert!(
+            !fixture
+                .invocation(number, "argv")
+                .lines()
+                .any(|arg| arg == "resume" || arg == "native-thread")
+        );
+    }
+    assert!(
+        fixture
+            .invocation(3, "prompt")
+            .ends_with("Check the handoff")
+    );
+    assert!(fixture.invocation(4, "prompt").ends_with(REWRITTEN));
+
+    let (status, history) = fixture.request(Method::GET, CHAT, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        history["messages"].as_array().expect("bot history").len(),
+        2
+    );
+    assert_eq!(history["messages"][0]["content"], "Check the handoff");
+    assert!(
+        history["messages"][1]["content"]
+            .as_str()
+            .expect("bot reply")
+            .contains(DELIVERABLE)
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pass_two_rate_limit_preserves_the_rewrite_without_leaking_cli_envelope() {
+    let fixture = Fixture::start().await;
+    fixture.create_bot().await;
+    fixture.release_rewrite();
+    fs::write(fixture.root.join("rate-limit"), "").expect("configure fake failure");
+    let mut ws = fixture.ws().await;
+    let (status, created) = fixture
+        .request(Method::POST, CHAT, json!({"content":"Audit the sources"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let message_id = &created["assistantMessage"]["messageId"];
+    assert_eq!(
+        read_chat_phases(&mut ws, message_id, "failed").await,
+        ["pass1", "pass2", "failed"]
+    );
+    let (_, history) = fixture.request(Method::GET, CHAT, Value::Null).await;
+    let assistant = history["messages"][1]["content"]
+        .as_str()
+        .expect("assistant message");
+    assert!(assistant.contains("Professional analysis."));
+    assert!(assistant.contains(REWRITTEN));
+    assert!(assistant.contains("Daily quota exhausted"), "{assistant}");
+    assert!(assistant.contains("실행 실패"));
+    assert!(!assistant.contains("raw-cli-marker"));
+    assert!(!assistant.contains(r#""type":"error""#));
+    assert!(!assistant.contains(r#""status":429"#));
+    drop(ws);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn emergency_stop_blocks_bot_messages_and_session_mentions() {
+    let fixture = Fixture::start().await;
+    fixture.create_bot().await;
+    let (status, _) = fixture
+        .request(Method::POST, "/api/bots/estop", json!({"active":true}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = fixture
+        .request(Method::POST, CHAT, json!({"content":"Stopped task"}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, session) = fixture
+        .request(Method::POST, "/api/sessions", json!({"provider":"codex"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = session["sessionId"].as_str().expect("session ID");
+    let mut ws = fixture.ws().await;
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({"text":"@deep-drill Stopped task"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let failure = tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let body: Value = serde_json::from_str(&text).expect("WS event JSON");
+            for event in body["events"].as_array().into_iter().flatten() {
+                if event["type"] == "agent.turn.failed"
+                    && event["payload"]["sessionId"] == session_id
+                {
+                    return event["payload"]["error"].clone();
+                }
+            }
+        }
+        panic!("WS closed before E-Stop rejected the turn");
+    })
+    .await
+    .expect("session turn failed");
+    assert_eq!(failure["code"], "estop_active");
+    assert!(
+        !fixture.root.join("count").exists(),
+        "the test CLI must not run"
+    );
+    drop(ws);
+    fixture.finish().await;
+}

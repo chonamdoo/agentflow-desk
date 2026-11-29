@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -9,11 +10,14 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::bot_chat_runner::{
+    BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot, prepare_bot_chat_turn,
+    resolve_mentioned_bot,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
@@ -21,7 +25,7 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
-const MAX_HANDOFF_TURNS: usize = 12;
+pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
 
@@ -401,15 +405,29 @@ fn prior_conversation_messages<'a>(
     })
 }
 
-fn build_conversation_handoff_context(items: &[Value], exclude_turn_id: &str) -> Option<String> {
+pub(crate) fn build_conversation_handoff_context(
+    items: &[Value],
+    exclude_turn_id: &str,
+) -> Option<String> {
     let mut prior_messages: Vec<_> = prior_conversation_messages(items, exclude_turn_id).collect();
     prior_messages.sort_unstable_by_key(|message| message.0);
 
+    format_conversation_handoff(
+        prior_messages
+            .into_iter()
+            .rev()
+            .map(|(_, turn_id, speaker, text)| (turn_id, speaker, text)),
+    )
+}
+
+pub(crate) fn format_conversation_handoff<'a, T: Eq + Hash>(
+    recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+) -> Option<String> {
     let mut remaining = MAX_HANDOFF_CHARS - HANDOFF_HEADER.len();
     let mut turns = HashSet::new();
     let mut lines = Vec::new();
-    for (_, turn_id, speaker, text) in prior_messages.into_iter().rev() {
-        if turns.len() == MAX_HANDOFF_TURNS && !turns.contains(turn_id) {
+    for (turn_id, speaker, text) in recent_messages {
+        if turns.len() == MAX_HANDOFF_TURNS && !turns.contains(&turn_id) {
             continue;
         }
         turns.insert(turn_id);
@@ -1198,13 +1216,21 @@ fn structured_reset_hint(error: &Value) -> Option<String> {
         .find_map(reset_hint)
 }
 
-struct CliTurnError {
-    code: &'static str,
-    message: String,
-    resets_at: Option<String>,
+pub(crate) struct CliTurnError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) resets_at: Option<String>,
 }
 
 impl CliTurnError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            resets_at: None,
+        }
+    }
+
     fn with_reset_hint(mut self, resets_at: Option<String>) -> Self {
         if self.code == "usage_limit_reached" {
             self.resets_at = resets_at.or(self.resets_at);
@@ -1391,13 +1417,94 @@ fn turn_timeout_duration() -> Duration {
     Duration::from_secs(secs)
 }
 
-async fn read_pipe_to_string(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
-    let Some(mut reader) = pipe else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf).await;
-    String::from_utf8_lossy(&buf).into_owned()
+pub(crate) struct ProviderCliOutput {
+    pub(crate) parsed: ParsedCliOutput,
+    pub(crate) machine_fallback: bool,
+}
+
+pub(crate) struct ProviderCli {
+    binary: PathBuf,
+    path: String,
+    cwd: PathBuf,
+}
+
+impl ProviderCli {
+    pub(crate) fn resolve(
+        state: &Batch3State,
+        provider: &str,
+        data_dir: &Path,
+        cwd: &Path,
+    ) -> Result<Self, CliTurnError> {
+        let home_dir = resolve_user_home_dir(data_dir);
+        let env_path = std::env::var("PATH").ok();
+        let binary = resolve_test_or_system_binary(state, provider, &home_dir, env_path.as_deref())
+            .ok_or_else(|| CliTurnError::new(
+                "binary_not_found",
+                format!("Provider CLI '{provider}' was not found in PATH or standard installation paths"),
+            ))?;
+        Ok(Self {
+            binary,
+            path: build_enriched_path(Some(&home_dir), env_path.as_deref()),
+            cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
+        })
+    }
+
+    pub(crate) async fn run(
+        &self,
+        provider: &str,
+        invocation: &CliInvocation,
+    ) -> Result<ProviderCliOutput, CliTurnError> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&invocation.args)
+            .env("PATH", &self.path)
+            .envs(&invocation.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if self.cwd.is_dir() {
+            cmd.current_dir(&self.cwd);
+        }
+
+        let child = cmd.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start {}: {err}", self.binary.display()),
+            )
+        })?;
+        let timeout = turn_timeout_duration();
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                CliTurnError::new(
+                    "turn_timeout",
+                    format!("Turn timed out after {}s", timeout.as_secs()),
+                )
+            })?
+            .map_err(|err| {
+                CliTurnError::new(
+                    "cli_wait_failed",
+                    format!("Failed waiting on provider CLI: {err}"),
+                )
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() && !is_cli_error_output(provider, &stdout) {
+            let parsed = parse_cli_output(provider, &stdout);
+            let machine_fallback =
+                parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
+            return Ok(ProviderCliOutput {
+                parsed,
+                machine_fallback,
+            });
+        }
+        Err(classify_cli_turn_error(
+            provider,
+            &stdout,
+            &String::from_utf8_lossy(&output.stderr),
+            output.status.code(),
+        ))
+    }
 }
 
 fn finish_active_turn_handle(
@@ -1435,7 +1542,7 @@ fn resolve_test_or_system_binary(
     resolve_provider_binary(provider, Some(home_dir), env_path)
 }
 
-async fn resolve_agy_env_for_session(
+pub(crate) async fn resolve_agy_env_for_session(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     home_dir: &Path,
@@ -1506,7 +1613,15 @@ async fn resolve_handoff_context_for_session(
     if session.resume_token.is_some() {
         return Ok(None);
     }
-    let session_id = session.id.clone();
+    load_session_handoff_context(db, &session.id, turn_id).await
+}
+
+async fn load_session_handoff_context(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    let session_id = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
     run_db(db, move |d| {
         let items: Vec<_> = d
@@ -1519,9 +1634,6 @@ async fn resolve_handoff_context_for_session(
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
-        if prior_conversation_messages(&items, &exclude_turn_id).next().is_none() {
-            return Ok(None);
-        }
         Ok(build_conversation_handoff_context(&items, &exclude_turn_id))
     })
     .await
@@ -1532,6 +1644,7 @@ struct SessionTurn<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
+    emit_native_provider_limit: bool,
 }
 
 impl SessionTurn<'_> {
@@ -1562,7 +1675,7 @@ async fn fail_turn_and_notify(
     let trid = turn.turn_id.to_string();
     let code_owned = code.to_string();
     let msg_owned = truncate_utf8_chars(message.trim(), MAX_ERROR_MESSAGE_CHARS).to_string();
-    let limit_payload = (code == "usage_limit_reached")
+    let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, resets_at));
     if let Err(err) = run_db(db, move |d| {
         let failed = d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned)?;
@@ -1576,6 +1689,133 @@ async fn fail_turn_and_notify(
         eprintln!("Failed to record session turn failure: {err}");
     }
     sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn complete_turn_and_notify(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    turn: &SessionTurn<'_>,
+    text: String,
+    resume_token: Option<String>,
+) {
+    let sid = turn.session.id.clone();
+    let tid = turn.thread_id.to_string();
+    let trid = turn.turn_id.to_string();
+    if let Err(err) = run_db(db, move |d| {
+        d.complete_session_turn(&sid, &tid, &trid, &text, resume_token.as_deref())
+    })
+    .await
+    {
+        fail_turn_and_notify(
+            db,
+            realtime,
+            turn,
+            "turn_commit_failed",
+            &err.to_string(),
+            None,
+        )
+        .await;
+        return;
+    }
+    sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn run_session_bot_handoff(
+    runtime: &BotChatRuntime,
+    turn: &SessionTurn<'_>,
+    bot: &Value,
+    task: String,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<String, CliTurnError> {
+    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id)
+        .await
+        .map_err(|_| {
+            CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
+        })?;
+    if cancel.try_recv().is_ok() {
+        return Err(CliTurnError::new(
+            "turn_cancelled",
+            "봇 실행이 취소되었습니다.",
+        ));
+    }
+    let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
+    let display_name = bot["displayName"].as_str().unwrap_or("Bot");
+    let cwd = PathBuf::from(&turn.session.cwd);
+    let body = json!({
+        "content": task,
+        "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
+    });
+    let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+        prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Session { cwd, context })
+    })
+    .await
+    .map_err(crate::bot_chat_runner::bot_db_error)?;
+    let text = match bot_turn {
+        Some(bot_turn) => execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?,
+        None => payload["assistantMessage"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    Ok(format!(
+        "**[{display_name}]**
+
+{text}"
+    ))
+}
+
+async fn route_session_bot_mention(
+    runtime: &BotChatRuntime,
+    turn: &SessionTurn<'_>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> bool {
+    if !turn
+        .prompt
+        .split_whitespace()
+        .any(|word| word.starts_with('@'))
+    {
+        return false;
+    }
+    let result = match run_db(&runtime.db, DeskDb::list_bots).await {
+        Ok(bots) => {
+            if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
+                run_session_bot_handoff(runtime, turn, bot, task, cancel).await
+            } else if mentions_estopped_bot(turn.prompt, &bots) {
+                Err(CliTurnError::new(
+                    "estop_active",
+                    "Desk emergency stop is active",
+                ))
+            } else {
+                return false;
+            }
+        }
+        Err(_) => Err(CliTurnError::new("bot_lookup_failed", "봇 목록을 읽을 수 없습니다.")),
+    };
+    if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
+        return true;
+    }
+    match result {
+        Ok(text) => {
+            complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None).await
+        }
+        Err(error) if error.code == "turn_cancelled" => {}
+        Err(error) => {
+            let bot_handoff = SessionTurn {
+                emit_native_provider_limit: false,
+                ..*turn
+            };
+            fail_turn_and_notify(
+                &runtime.db,
+                &runtime.realtime,
+                &bot_handoff,
+                error.code,
+                &error.message,
+                error.resets_at.as_deref(),
+            )
+            .await;
+        }
+    }
+    true
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
@@ -1611,6 +1851,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             thread_id: &thread_id,
             turn_id: &turn_id,
             prompt: &prompt,
+            emit_native_provider_limit: true,
         };
 
         if is_queued_recovery {
@@ -1631,28 +1872,36 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             return;
         }
 
-        let home_dir = resolve_user_home_dir(&data_dir);
-        let env_path = std::env::var("PATH").ok();
-        let enriched_path = build_enriched_path(Some(&home_dir), env_path.as_deref());
-        let Some(binary) =
-            resolve_test_or_system_binary(&state, &session.provider, &home_dir, env_path.as_deref())
-        else {
-            if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let bot_runtime = BotChatRuntime {
+            db: db.clone(),
+            state: state.clone(),
+            realtime: realtime.clone(),
+            data_dir: data_dir.clone(),
+        };
+        if route_session_bot_mention(&bot_runtime, &turn, &mut cancel_rx).await {
+            return;
+        }
+
+        let preferred_cwd = session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(session.cwd.as_str());
+        let cli = match ProviderCli::resolve(
+            &state,
+            &session.provider,
+            &data_dir,
+            Path::new(preferred_cwd),
+        ) {
+            Ok(cli) => cli,
+            Err(error) => {
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None)
+                        .await;
+                }
                 return;
             }
-            fail_turn_and_notify(
-                &db,
-                &realtime,
-                &turn,
-                "binary_not_found",
-                &format!(
-                    "Provider CLI '{}' was not found in PATH or standard installation paths",
-                    session.provider
-                ),
-                None,
-            )
-            .await;
-            return;
         };
 
         let is_agy = matches!(
@@ -1664,7 +1913,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 resolve_agy_env_for_session(
                     &db,
                     &data_dir,
-                    &home_dir,
+                    &resolve_user_home_dir(&data_dir),
                     session.account_id.as_deref(),
                 )
                 .await,
@@ -1673,26 +1922,26 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             None
         };
 
-        let preferred_cwd = session
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session.cwd.as_str());
         let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
-        let handoff_context = match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
-            Ok(context) => context,
-            Err(err) => {
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+        let handoff_context =
+            match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
+                Ok(context) => context,
+                Err(err) => {
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "turn_context_failed",
+                        &err.to_string(),
+                        None,
+                    )
+                    .await;
                     return;
                 }
-                fail_turn_and_notify(
-                    &db, &realtime, &turn, "turn_context_failed", &err.to_string(), None,
-                )
-                .await;
-                return;
-            }
-        };
+            };
 
         let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
@@ -1705,155 +1954,38 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             handoff_context: handoff_context.as_deref(),
         });
 
-        let mut cmd = Command::new(&binary);
-        cmd.args(&invocation.args)
-            .env("PATH", &enriched_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for (k, v) in &invocation.env {
-            cmd.env(k, v);
-        }
-
-        let cwd_path = Path::new(preferred_cwd);
-        if cwd_path.is_dir() {
-            cmd.current_dir(cwd_path);
-        } else if data_dir.is_dir() {
-            cmd.current_dir(&data_dir);
-        }
-
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    return;
-                }
-                fail_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    "cli_spawn_failed",
-                    &format!("Failed to start {}: {err}", binary.display()),
-                    None,
-                )
-                .await;
-                return;
-            }
-        };
-
-        let stdout_task = tokio::spawn(read_pipe_to_string(child.stdout.take()));
-        let stderr_task = tokio::spawn(read_pipe_to_string(child.stderr.take()));
-        let timeout = turn_timeout_duration();
-
-        enum WaitOutcome {
-            Exited(std::io::Result<std::process::ExitStatus>),
-            Cancelled,
-            TimedOut,
-        }
-
         let outcome = tokio::select! {
-            res = child.wait() => WaitOutcome::Exited(res),
-            _ = &mut cancel_rx => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                WaitOutcome::Cancelled
-            }
-            _ = tokio::time::sleep(timeout) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                WaitOutcome::TimedOut
-            }
+            biased;
+            _ = &mut cancel_rx => return,
+            result = cli.run(&session.provider, &invocation) => result,
         };
-
+        if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            return;
+        }
         match outcome {
-            WaitOutcome::Cancelled => {
-                stdout_task.abort();
-                stderr_task.abort();
+            Ok(output) => {
+                complete_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    output.parsed.text,
+                    output.parsed.resume_token,
+                )
+                .await;
             }
-            WaitOutcome::TimedOut => {
-                stdout_task.abort();
-                stderr_task.abort();
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    return;
-                }
+            Err(error) => {
                 fail_turn_and_notify(
                     &db,
                     &realtime,
                     &turn,
-                    "turn_timeout",
-                    &format!("Turn timed out after {}s", timeout.as_secs()),
-                    None,
+                    error.code,
+                    &error.message,
+                    error.resets_at.as_deref(),
                 )
                 .await;
-            }
-            WaitOutcome::Exited(wait_res) => {
-                let stdout_str = stdout_task.await.unwrap_or_default();
-                let stderr_str = stderr_task.await.unwrap_or_default();
-                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    return;
-                }
-                match wait_res {
-                    Ok(status)
-                        if status.success() && !is_cli_error_output(&session.provider, &stdout_str) =>
-                    {
-                        let parsed = parse_cli_output(&session.provider, &stdout_str);
-                        let sid = session.id.clone();
-                        let tid = thread_id.clone();
-                        let trid = turn_id.clone();
-                        let text = parsed.text;
-                        let resume = parsed.resume_token;
-                        if let Err(err) = run_db(&db, move |d| {
-                            d.complete_session_turn(&sid, &tid, &trid, &text, resume.as_deref())
-                        })
-                        .await
-                        {
-                            fail_turn_and_notify(
-                                &db,
-                                &realtime,
-                                &turn,
-                                "turn_commit_failed",
-                                &err.to_string(),
-                                None,
-                            )
-                            .await;
-                            return;
-                        }
-                        sync_db_events_and_notify(&db, &realtime).await;
-                    }
-                    Ok(status) => {
-                        let error = classify_cli_turn_error(
-                            &session.provider,
-                            &stdout_str,
-                            &stderr_str,
-                            status.code(),
-                        );
-                        fail_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            error.code,
-                            &error.message,
-                            error.resets_at.as_deref(),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        fail_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            "cli_wait_failed",
-                            &format!("Failed waiting on provider CLI: {err}"),
-                            None,
-                        )
-                        .await;
-                    }
-                }
             }
         }
     });
@@ -1963,6 +2095,7 @@ mod tests {
     #[test]
     fn agy_embedded_effort_detection_and_invocation_omission() {
         assert!(agy_model_has_embedded_effort("gemini-4-neon-high"));
+
         assert!(agy_model_has_embedded_effort("gemini-5-pro-xhigh"));
         assert!(agy_model_has_embedded_effort("claude-sonnet-5-5-medium"));
         assert!(agy_model_has_embedded_effort("MODEL-MAX"));
@@ -2094,7 +2227,6 @@ mod tests {
 
     #[test]
     fn cli_invocation_handles_default_model_and_codex_effort() {
-
         let claude_default =
             build_cli_invocation("claude", "hello", None, Some("Default"), Some("high"), None);
         assert!(!claude_default.args.iter().any(|a| a == "--model"));

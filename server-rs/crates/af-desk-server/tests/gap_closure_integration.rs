@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -373,6 +374,16 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
     let srv = spawn_server(config.clone(), None)
         .await
         .expect("spawn server");
+    let fake_cli = data_dir.join("fake-bot-chat.sh");
+    fs::write(
+        &fake_cli,
+        r#"#!/bin/sh
+printf '%s\n' '{"result":"Fixture bot reply"}'
+"#,
+    )
+    .expect("write fake CLI");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod fake CLI");
+    srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
     for group_by in ["provider", "model", "project", "day"] {

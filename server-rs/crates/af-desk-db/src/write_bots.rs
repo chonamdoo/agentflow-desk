@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
-use af_redact::{SecretVerdict, inspect_json_for_persistence, inspect_text_for_persistence};
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, inspect_json_for_persistence,
+    inspect_text_for_persistence,
+};
 use af_skill_bundle::qa_summary::assert_safe_qa_request_id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -11,6 +14,9 @@ use crate::bot_policy::{
     HIGH_RISK_APPROVAL_TTL_SEC, PolicySnapshot, RegisteredTool, ToolEnvelopeV1, ToolRoute, decide,
 };
 use crate::migrate::{DbError, DeskDb};
+use crate::read_bots::{
+    BotProviderPreference, REWRITE_AND_EXECUTE, SINGLE_PASS, bot_provider_preference_on_conn,
+};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
@@ -859,6 +865,116 @@ fn load_policy_snapshot_on_conn(
     Ok((snapshot, policy_epoch, binding_generation))
 }
 
+fn update_bot_chat_message_on_conn(
+    conn: &Connection,
+    message_id: &str,
+    content: &str,
+) -> Result<(String, String), DbError> {
+    check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
+    conn.query_row(
+        "UPDATE bot_chat_messages SET content = ?2
+         WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
+        params![message_id, content],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "bot_chat_message_not_found",
+        message: "Assistant message not found".to_string(),
+    })
+}
+
+struct BotChatSettingsPatch<'a> {
+    instructions: Option<&'a str>,
+    execution_mode: Option<&'a str>,
+    harness: Option<Option<&'a str>>,
+    model: Option<Option<&'a str>>,
+}
+
+impl<'a> BotChatSettingsPatch<'a> {
+    fn parse(input: &'a Value) -> Result<Self, DbError> {
+        fn optional_text<'a>(
+            input: &'a Value,
+            key: &str,
+        ) -> Result<Option<Option<&'a str>>, DbError> {
+            match input.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::String(text)) => Ok(Some(Some(text))),
+                _ => Err(DbError::InvalidInput {
+                    code: "invalid_bot_settings",
+                    message: format!("{key} must be a string or null"),
+                }),
+            }
+        }
+
+        let instructions = optional_text(input, "instructionsMd")?.flatten();
+        let execution_mode = optional_text(input, "executionMode")?.flatten();
+        if execution_mode.is_some_and(|mode| !matches!(mode, SINGLE_PASS | REWRITE_AND_EXECUTE)) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_execution_mode",
+                message: "executionMode must be single_pass or rewrite_and_execute".to_string(),
+            });
+        }
+        let harness = optional_text(input, "agentHarness")?;
+        let model = optional_text(input, "model")?;
+        for value in [instructions, harness.flatten(), model.flatten()] {
+            inspect_opt_text_clean(value)?;
+        }
+        Ok(Self {
+            instructions,
+            execution_mode,
+            harness,
+            model,
+        })
+    }
+
+    fn persist(&self, conn: &Connection, bot_id: &str, now: i64) -> Result<(), DbError> {
+        let write_flag = |prefix: &str, value: &str| -> Result<(), DbError> {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![format!("{prefix}:{bot_id}"), value, now],
+            )?;
+            Ok(())
+        };
+        let delete_flag = |prefix: &str| -> Result<(), DbError> {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("{prefix}:{bot_id}")],
+            )?;
+            Ok(())
+        };
+        if let Some(instructions) = self.instructions {
+            if instructions.trim().is_empty() {
+                delete_flag("bot_soul")?;
+            } else {
+                write_flag("bot_soul", instructions)?;
+            }
+        }
+        if let Some(mode) = self.execution_mode {
+            write_flag("bot_exec_mode", mode)?;
+        }
+        if self.harness.is_none() && self.model.is_none() {
+            return Ok(());
+        }
+        let mut pref = bot_provider_preference_on_conn(conn, bot_id)?.unwrap_or_default();
+        if let Some(harness) = self.harness {
+            pref.harness = harness.map(str::to_owned);
+        }
+        if let Some(model) = self.model {
+            pref.model = model.map(str::to_owned);
+        }
+        if pref == BotProviderPreference::default() {
+            delete_flag("bot_provider_pref")?;
+            delete_flag("bot_pref")?;
+        } else {
+            write_flag("bot_provider_pref", &serde_json::to_string(&pref)?)?;
+        }
+        Ok(())
+    }
+}
+
 impl DeskDb {
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
         self.with_conn(|conn| {
@@ -924,92 +1040,9 @@ impl DeskDb {
         })
     }
 
-    pub fn list_bots(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, \
-                 exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, \
-                 created_at, updated_at, exec_host_id, origin_template_id, avatar_seed, \
-                 binding_generation, memory_generation, memory_token_cap \
-                 FROM bots ORDER BY created_at DESC",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "botId": r.get::<_, String>(0)?,
-                        "slug": r.get::<_, String>(1)?,
-                        "displayName": r.get::<_, String>(2)?,
-                        "kind": r.get::<_, String>(3)?,
-                        "role": r.get::<_, String>(4)?,
-                        "soulSha256": r.get::<_, String>(5)?,
-                        "autonomyLevel": r.get::<_, i64>(6)?,
-                        "execTier": r.get::<_, i64>(7)?,
-                        "bindingId": r.get::<_, Option<String>>(8)?,
-                        "policyEpoch": r.get::<_, i64>(9)?,
-                        "state": r.get::<_, String>(10)?,
-                        "parentBotId": r.get::<_, Option<String>>(11)?,
-                        "expiresAt": r.get::<_, Option<i64>>(12)?,
-                        "createdAt": r.get::<_, i64>(13)?,
-                        "updatedAt": r.get::<_, i64>(14)?,
-                        "execHostId": r.get::<_, Option<String>>(15)?,
-                        "originTemplateId": r.get::<_, Option<String>>(16)?,
-                        "avatarSeed": r.get::<_, Option<String>>(17)?,
-                        "bindingGeneration": r.get::<_, i64>(18)?,
-                        "memoryGeneration": r.get::<_, i64>(19)?,
-                        "memoryTokenCap": r.get::<_, Option<i64>>(20)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-    }
-
-    pub fn get_bot(&self, bot_id: &str) -> Result<Value, DbError> {
-        let bid = bot_id.to_string();
-        self.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, \
-                     exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, \
-                     created_at, updated_at, exec_host_id, origin_template_id, avatar_seed, \
-                     binding_generation, memory_generation, memory_token_cap \
-                     FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
-                    [&bid],
-                    |r| {
-                        Ok(json!({
-                            "botId": r.get::<_, String>(0)?,
-                            "slug": r.get::<_, String>(1)?,
-                            "displayName": r.get::<_, String>(2)?,
-                            "kind": r.get::<_, String>(3)?,
-                            "role": r.get::<_, String>(4)?,
-                            "soulSha256": r.get::<_, String>(5)?,
-                            "autonomyLevel": r.get::<_, i64>(6)?,
-                            "execTier": r.get::<_, i64>(7)?,
-                            "bindingId": r.get::<_, Option<String>>(8)?,
-                            "policyEpoch": r.get::<_, i64>(9)?,
-                            "state": r.get::<_, String>(10)?,
-                            "parentBotId": r.get::<_, Option<String>>(11)?,
-                            "expiresAt": r.get::<_, Option<i64>>(12)?,
-                            "createdAt": r.get::<_, i64>(13)?,
-                            "updatedAt": r.get::<_, i64>(14)?,
-                            "execHostId": r.get::<_, Option<String>>(15)?,
-                            "originTemplateId": r.get::<_, Option<String>>(16)?,
-                            "avatarSeed": r.get::<_, Option<String>>(17)?,
-                            "bindingGeneration": r.get::<_, i64>(18)?,
-                            "memoryGeneration": r.get::<_, i64>(19)?,
-                            "memoryTokenCap": r.get::<_, Option<i64>>(20)?
-                        }))
-                    },
-                )
-                .optional()?;
-            row.ok_or_else(|| DbError::NotFound {
-                code: "bot_not_found",
-                message: format!("Bot {bid} not found"),
-            })
-        })
-    }
-
     pub fn create_bot(&self, input: &Value) -> Result<Value, DbError> {
+        let mut settings = BotChatSettingsPatch::parse(input)?;
+        settings.execution_mode = settings.execution_mode.or(Some(SINGLE_PASS));
         let bot_id = input
             .get("botId")
             .and_then(Value::as_str)
@@ -1098,6 +1131,7 @@ impl DeskDb {
                         input.get("avatarSeed").and_then(Value::as_str)
                     ],
                 )?;
+                settings.persist(tx, &bid, now)?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -1111,6 +1145,7 @@ impl DeskDb {
     }
 
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
+        let settings = BotChatSettingsPatch::parse(patch)?;
         let current = self.get_bot(bot_id)?;
         let bid = current
             .get("botId")
@@ -1202,6 +1237,7 @@ impl DeskDb {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                settings.persist(tx, &bid, now)?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -1934,6 +1970,15 @@ impl DeskDb {
     }
 
     pub fn upsert_bot_chat_turn(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
+        self.upsert_bot_chat_turn_with_initial_content(bot_id, body, None)
+    }
+
+    pub fn upsert_bot_chat_turn_with_initial_content(
+        &self,
+        bot_id: &str,
+        body: &Value,
+        initial_assistant_content: Option<&str>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -1996,12 +2041,19 @@ impl DeskDb {
                         }));
                     }
                 }
-                tx.execute(
+                let changed = tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
+                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
+                     WHERE bot_conversations.bot_id = excluded.bot_id",
                     params![conv_id, bid, body.get("title").and_then(Value::as_str), now],
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_string(),
+                    });
+                }
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [&conv_id],
@@ -2014,7 +2066,10 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7)",
                     params![user_mid, conv_id, bid, next_seq, content, client_msg_id, now],
                 )?;
-                let reply = format!("Queued for bot {bid}: {content}");
+                let reply = initial_assistant_content.map_or_else(
+                    || format!("Queued for bot {bid}: {content}"),
+                    str::to_owned,
+                );
                 tx.execute(
                     "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at) \
                      VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6)",
@@ -2035,6 +2090,45 @@ impl DeskDb {
                     "pendingApprovals": [],
                     "toolEvents": []
                 }))
+            })
+        })
+    }
+
+    pub fn update_bot_chat_message_content(
+        &self,
+        message_id: &str,
+        content: &str,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            update_bot_chat_message_on_conn(conn, message_id, content).map(|_| ())
+        })
+    }
+
+    pub fn update_bot_chat_message_content_with_phase(
+        &self,
+        message_id: &str,
+        content: &str,
+        phase: &str,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if phase != "failed" {
+                    ensure_not_estopped_on_conn(tx)?;
+                }
+                let (bot_id, conversation_id) =
+                    update_bot_chat_message_on_conn(tx, message_id, content)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.chat.message",
+                    &json!({
+                        "botId": bot_id,
+                        "conversationId": conversation_id,
+                        "messageId": message_id,
+                        "phase": phase,
+                    }),
+                )?;
+                Ok(())
             })
         })
     }

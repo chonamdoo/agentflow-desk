@@ -16,6 +16,9 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::bot_chat_runner::{
+    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::qa_summary_turn::{
     QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
@@ -728,14 +731,11 @@ pub async fn handle(
         }
 
         if *method == Method::GET {
-            let res = run_db(ctx.db, move |db| db.get_bot(&bot_id)).await;
+            let res = run_db(ctx.db, move |db| db.get_bot_detail_payload(&bot_id)).await;
             return Some(match res {
-                Ok(bot) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "bot": bot }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1046,8 +1046,9 @@ async fn handle_bot_subroute(
             let conv_resp = conv_id.clone();
             let bid = bot_id.clone();
             let res = run_db(ctx.db, move |db| {
-                let _ = db.get_bot(&bid)?;
-                db.list_bot_chat_messages(&bid, conv_id.as_deref())
+                let bot = db.get_bot(&bid)?;
+                let id = bot["botId"].as_str().unwrap_or(&bid);
+                db.list_bot_chat_messages(id, conv_id.as_deref())
             })
             .await;
             return Some(match res {
@@ -1162,15 +1163,25 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
-            let res = run_db(ctx.db, move |db| db.upsert_bot_chat_turn(&bot_id, &body)).await;
+            let res = run_db(ctx.db, move |db| {
+                prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)
+            })
+            .await;
             return Some(match res {
-                Ok(v) => {
-                    let status = if v.get("duplicate").and_then(Value::as_bool) == Some(true) {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::CREATED
-                    };
-                    json_response_opts(status, &v, ctx.csp_host, ctx.skip_csp)
+                Ok((payload, Some(turn))) => {
+                    spawn_bot_chat_turn(
+                        BotChatRuntime {
+                            db: ctx.db.clone(),
+                            state: ctx.state.clone(),
+                            realtime: ctx.realtime.clone(),
+                            data_dir: ctx.data_dir.to_path_buf(),
+                        },
+                        turn,
+                    );
+                    json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Ok((payload, None)) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
