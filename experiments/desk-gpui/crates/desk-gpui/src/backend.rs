@@ -244,8 +244,13 @@ pub enum BackendMsg {
         bot_id: String,
         message: String,
     },
+    SessionModelPatched {
+        session_id: String,
+        patch_gen: u64,
+    },
     SessionModelPatchFailed {
         session_id: String,
+        patch_gen: u64,
         message: String,
     },
     OpenRoutineModal {
@@ -1241,6 +1246,7 @@ impl BackendController {
     pub fn update_session_model(
         &self,
         session_id: String,
+        patch_gen: u64,
         provider: Option<String>,
         model: Option<String>,
         effort: Option<String>,
@@ -1262,12 +1268,19 @@ impl BackendController {
                 let _ = tx
                     .send(BackendMsg::SessionModelPatchFailed {
                         session_id,
+                        patch_gen,
                         message: err.to_string(),
                     })
                     .await;
                 return;
             }
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::SessionModelPatched {
+                    session_id,
+                    patch_gen,
+                })
+                .await;
         });
     }
 

@@ -315,6 +315,112 @@ enum A2UiThreadAction {
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
 
+#[derive(Default)]
+struct ThreadModelPickerController {
+    on_change_model: Option<ModelChangeHandler>,
+    picker_providers: Vec<PickerProvider>,
+    model_selection: Option<ModelSelection>,
+    model_picker_open: bool,
+    model_picker_tab_provider: Option<String>,
+    lock_provider_for_session: bool,
+}
+
+impl ThreadModelPickerController {
+    fn set_state(
+        &mut self,
+        providers: Vec<PickerProvider>,
+        selection: Option<ModelSelection>,
+        lock_provider_for_session: bool,
+    ) -> bool {
+        let normalized = selection.and_then(|sel| {
+            normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
+        });
+        let selection_changed = self.model_selection != normalized;
+        let tab_valid = self.model_picker_tab_provider.as_deref().is_some_and(|tab| {
+            if providers.is_empty() {
+                true
+            } else {
+                providers.iter().any(|p| p.id == tab)
+            }
+        });
+        let needs_tab_sync = !providers.is_empty() && (selection_changed || !tab_valid);
+        let unchanged = self.picker_providers == providers
+            && !selection_changed
+            && self.lock_provider_for_session == lock_provider_for_session
+            && !needs_tab_sync;
+        if unchanged {
+            return false;
+        }
+        self.picker_providers = providers;
+        self.model_selection = normalized;
+        self.lock_provider_for_session = lock_provider_for_session;
+        if !self.picker_providers.is_empty() {
+            if selection_changed || !tab_valid || lock_provider_for_session {
+                self.model_picker_tab_provider = self
+                    .model_selection
+                    .as_ref()
+                    .map(|sel| sel.provider.clone())
+                    .filter(|pid| self.picker_providers.iter().any(|p| &p.id == pid))
+                    .or_else(|| self.picker_providers.first().map(|p| p.id.clone()));
+            }
+        } else if let Some(sel) = &self.model_selection {
+            self.model_picker_tab_provider = Some(sel.provider.clone());
+        }
+        true
+    }
+
+    fn toggle(&mut self) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+        } else {
+            self.model_picker_open = true;
+            self.model_picker_tab_provider = self
+                .model_selection
+                .as_ref()
+                .map(|sel| sel.provider.clone())
+                .filter(|pid| self.picker_providers.iter().any(|p| &p.id == pid))
+                .or_else(|| self.picker_providers.first().map(|p| p.id.clone()))
+                .or_else(|| self.model_selection.as_ref().map(|sel| sel.provider.clone()));
+        }
+    }
+
+    fn close(&mut self) -> bool {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn switch_tab(&mut self, provider_id: String) -> bool {
+        if self.lock_provider_for_session {
+            return false;
+        }
+        self.model_picker_tab_provider = Some(provider_id);
+        true
+    }
+
+    fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
+        let Some(normalized) = normalize_selection(
+            &self.picker_providers,
+            &next,
+            true,
+            self.lock_provider_for_session,
+        )
+        .or_else(|| (!self.lock_provider_for_session).then_some(next)) else {
+            self.model_picker_open = false;
+            return;
+        };
+        self.model_selection = Some(normalized.clone());
+        self.model_picker_tab_provider = Some(normalized.provider.clone());
+        self.model_picker_open = false;
+        if let Some(cb) = &self.on_change_model {
+            cb(session_id, normalized);
+        }
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -359,13 +465,8 @@ pub struct ThreadPane {
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
-    on_change_model: Option<ModelChangeHandler>,
-    picker_providers: Vec<PickerProvider>,
-    model_selection: Option<ModelSelection>,
-    model_picker_open: bool,
-    model_picker_tab_provider: Option<String>,
+    model_picker: ThreadModelPickerController,
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
-    lock_provider_for_session: bool,
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
@@ -454,13 +555,8 @@ impl ThreadPane {
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
-            on_change_model: None,
-            picker_providers: Vec::new(),
-            model_selection: None,
-            model_picker_open: false,
-            model_picker_tab_provider: None,
+            model_picker: ThreadModelPickerController::default(),
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
-            lock_provider_for_session: false,
             mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
@@ -546,7 +642,7 @@ impl ThreadPane {
     }
 
     pub fn set_on_change_model(&mut self, handler: ModelChangeHandler) {
-        self.on_change_model = Some(handler);
+        self.model_picker.on_change_model = Some(handler);
     }
 
     pub fn set_mention_candidates(
@@ -612,74 +708,34 @@ impl ThreadPane {
         lock_provider_for_session: bool,
         cx: &mut Context<Self>,
     ) {
-        let normalized = selection.and_then(|sel| {
-            normalize_selection(
-                &providers,
-                &sel,
-                true,
-                lock_provider_for_session || self.session_id.is_some(),
-            )
-            .or(Some(sel))
-        });
-        let unchanged = self.picker_providers == providers
-            && self.model_selection == normalized
-            && self.lock_provider_for_session == lock_provider_for_session;
-        if unchanged {
-            return;
+        if self
+            .model_picker
+            .set_state(providers, selection, lock_provider_for_session)
+        {
+            cx.notify();
         }
-        self.picker_providers = providers;
-        self.model_selection = normalized;
-        self.lock_provider_for_session = lock_provider_for_session;
-        if let Some(sel) = &self.model_selection {
-            self.model_picker_tab_provider = Some(sel.provider.clone());
-        }
-        cx.notify();
     }
 
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
-        if self.model_picker_open {
-            self.model_picker_open = false;
-        } else {
-            self.model_picker_open = true;
-            if let Some(sel) = &self.model_selection {
-                self.model_picker_tab_provider = Some(sel.provider.clone());
-            } else if let Some(first) = self.picker_providers.first() {
-                self.model_picker_tab_provider = Some(first.id.clone());
-            }
-        }
+        self.model_picker.toggle();
         cx.notify();
     }
 
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
-        if self.model_picker_open {
-            self.model_picker_open = false;
+        if self.model_picker.close() {
             cx.notify();
         }
     }
 
     fn switch_model_picker_tab(&mut self, provider_id: String, cx: &mut Context<Self>) {
-        if self.lock_provider_for_session {
-            return;
+        if self.model_picker.switch_tab(provider_id) {
+            cx.notify();
         }
-        self.model_picker_tab_provider = Some(provider_id);
-        cx.notify();
     }
 
     fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
-        let Some(normalized) =
-            normalize_selection(&self.picker_providers, &next, true, self.lock_provider_for_session)
-                .or_else(|| (!self.lock_provider_for_session).then_some(next))
-        else {
-            self.model_picker_open = false;
-            cx.notify();
-            return;
-        };
-        self.model_selection = Some(normalized.clone());
-        self.model_picker_tab_provider = Some(normalized.provider.clone());
-        self.model_picker_open = false;
-        if let Some(cb) = &self.on_change_model {
-            cb(self.session_id.clone(), normalized);
-        }
+        self.model_picker
+            .select_option(self.session_id.clone(), next);
         cx.notify();
     }
 
@@ -693,10 +749,10 @@ impl ThreadPane {
         let pane_for_sel = cx.entity().clone();
         render_model_picker_popover(
             "thread-model-popover",
-            &self.picker_providers,
-            self.model_selection.as_ref(),
-            self.model_picker_tab_provider.as_deref(),
-            self.lock_provider_for_session,
+            &self.model_picker.picker_providers,
+            self.model_picker.model_selection.as_ref(),
+            self.model_picker.model_picker_tab_provider.as_deref(),
+            self.model_picker.lock_provider_for_session,
             true,
             palette,
             self.model_picker_trigger_bounds.clone(),
@@ -834,6 +890,7 @@ impl ThreadPane {
         self.list_state.reset(0);
         self.selected_item_id = None;
         self.context_menu = None;
+        self.model_picker.close();
         self.text_selection.borrow_mut().clear();
         self.session_title = "새 작업".to_string();
         self.session_status = "draft".to_string();
@@ -1041,6 +1098,7 @@ impl ThreadPane {
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.model_picker.close();
         self.search_focused = false;
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -1063,6 +1121,7 @@ impl ThreadPane {
             self.list_state.reset(0);
             self.selected_item_id = None;
             self.context_menu = None;
+            self.model_picker.close();
             self.text_selection.borrow_mut().clear();
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
@@ -1277,6 +1336,7 @@ impl ThreadPane {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.model_picker.close();
         self.search_open = true;
         self.search_focused = true;
         self.focus_handle.focus(window);
@@ -1298,6 +1358,7 @@ impl ThreadPane {
             return;
         }
         self.context_menu = None;
+        self.model_picker.close();
         self.search_focused = false;
         self.composer.replace_text_in_range(None, &excerpt);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -1542,7 +1603,7 @@ impl ThreadPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                if self.model_picker_open {
+                if self.model_picker.model_picker_open {
                     self.close_model_picker(cx);
                     cx.stop_propagation();
                     return;
@@ -1652,6 +1713,7 @@ impl ThreadPane {
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.model_picker.close();
         self.search_focused = false;
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -2794,47 +2856,54 @@ impl Render for ThreadPane {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when(!self.picker_providers.is_empty() || self.model_selection.is_some(), |d| {
-                                let label = format_picker_trigger_label(
-                                    &self.picker_providers,
-                                    self.model_selection.as_ref(),
-                                    true,
-                                );
-                                let pane_for_picker = cx.entity().clone();
-                                let trigger_bounds = self.model_picker_trigger_bounds.clone();
-                                d.child(
-                                    div()
-                                        .relative()
-                                        .child(render_model_picker_trigger(
-                                            "thread-model-picker-btn",
-                                            label,
-                                            self.model_picker_open,
-                                            false,
-                                            palette,
-                                            trigger_bounds,
-                                            move |_, _, cx| {
-                                                pane_for_picker.update(cx, |this, cx| {
-                                                    this.toggle_model_picker(cx);
-                                                });
-                                            },
-                                        ))
-                                        .when(
-                                            self.model_picker_open
-                                                && !self.picker_providers.is_empty()
-                                                && self
-                                                    .model_picker_trigger_bounds
-                                                    .lock()
-                                                    .ok()
-                                                    .and_then(|g| *g)
-                                                    .is_none(),
-                                            |wrap| {
-                                                wrap.child(render_model_picker_fallback_overlay(
-                                                    self.build_model_picker_popover(palette, cx),
-                                                ))
-                                            },
-                                        ),
-                                )
-                            })
+                            .when(
+                                !self.model_picker.picker_providers.is_empty()
+                                    || self.model_picker.model_selection.is_some(),
+                                |d| {
+                                    let label = format_picker_trigger_label(
+                                        &self.model_picker.picker_providers,
+                                        self.model_picker.model_selection.as_ref(),
+                                        true,
+                                    );
+                                    let pane_for_picker = cx.entity().clone();
+                                    let trigger_bounds = self.model_picker_trigger_bounds.clone();
+                                    d.child(
+                                        div()
+                                            .relative()
+                                            .child(render_model_picker_trigger(
+                                                "thread-model-picker-btn",
+                                                label,
+                                                self.model_picker.model_picker_open,
+                                                false,
+                                                palette,
+                                                trigger_bounds,
+                                                move |_, _, cx| {
+                                                    pane_for_picker.update(cx, |this, cx| {
+                                                        this.toggle_model_picker(cx);
+                                                    });
+                                                },
+                                            ))
+                                            .when(
+                                                self.model_picker.model_picker_open
+                                                    && !self
+                                                        .model_picker
+                                                        .picker_providers
+                                                        .is_empty()
+                                                    && self
+                                                        .model_picker_trigger_bounds
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|g| *g)
+                                                        .is_none(),
+                                                |wrap| {
+                                                    wrap.child(render_model_picker_fallback_overlay(
+                                                        self.build_model_picker_popover(palette, cx),
+                                                    ))
+                                                },
+                                            ),
+                                    )
+                                },
+                            )
                             .child(if self.can_stop_composer_turn() {
                                 render_composer_stop_button(
                                     "thread-send-btn",
@@ -3229,8 +3298,8 @@ impl Render for ThreadPane {
             );
         }
 
-        if self.model_picker_open
-            && !self.picker_providers.is_empty()
+        if self.model_picker.model_picker_open
+            && !self.model_picker.picker_providers.is_empty()
             && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
         {
             out = out.child(render_model_picker_anchored_overlay(
@@ -5318,6 +5387,149 @@ mod tests {
                 },
                 MessageBlock::Prose("  마무리\n".to_string()),
             ]
+        );
+    }
+
+    fn sample_picker_providers_for_thread() -> Vec<PickerProvider> {
+        use crate::model_picker::PickerModelOption;
+        vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                models: vec![PickerModelOption {
+                    id: "opus".to_string(),
+                    label: "Claude Opus".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("medium".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                supports_effort: true,
+                models: vec![PickerModelOption {
+                    id: "gpt-5.4".to_string(),
+                    label: "GPT-5.4".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("medium".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "AGY".to_string(),
+                supports_effort: false,
+                models: vec![PickerModelOption {
+                    id: "gemini-4-carbon-medium".to_string(),
+                    label: "Gemini 4 Carbon Medium".to_string(),
+                    resolved_id: None,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    is_default: true,
+                }],
+            },
+        ]
+    }
+
+    type RecordedModelChanges = Arc<Mutex<Vec<(Option<String>, ModelSelection)>>>;
+
+    fn controller_with_recorder() -> (ThreadModelPickerController, RecordedModelChanges) {
+        let recorded: RecordedModelChanges = Arc::new(Mutex::new(Vec::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let controller = ThreadModelPickerController {
+            on_change_model: Some(Arc::new(move |sid, sel| {
+                recorded_cb.lock().expect("recorded").push((sid, sel));
+            })),
+            ..Default::default()
+        };
+        (controller, recorded)
+    }
+
+    #[test]
+    fn active_session_switches_provider_without_relocking_on_state_sync() {
+        let (mut controller, recorded) = controller_with_recorder();
+
+        let providers = sample_picker_providers_for_thread();
+        assert!(controller.set_state(
+            providers.clone(),
+            Some(ModelSelection {
+                provider: "claude".to_string(),
+                model: Some("opus".to_string()),
+                effort: Some("medium".to_string()),
+            }),
+            false,
+        ));
+        assert!(!controller.lock_provider_for_session);
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some("claude")
+        );
+
+        controller.toggle();
+        assert!(controller.model_picker_open);
+        assert!(controller.switch_tab("codex".to_string()));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some("codex")
+        );
+
+        let next = ModelSelection {
+            provider: "codex".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
+        };
+        controller.select_option(Some("s1".to_string()), next.clone());
+        assert!(!controller.model_picker_open);
+        assert_eq!(controller.model_selection.as_ref(), Some(&next));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            recorded.lock().expect("recorded").as_slice(),
+            &[(Some("s1".to_string()), next.clone())]
+        );
+
+        assert!(!controller.set_state(providers.clone(), Some(next.clone()), false));
+        assert!(!controller.lock_provider_for_session);
+        assert_eq!(controller.model_selection.as_ref(), Some(&next));
+        assert!(controller.switch_tab("claude".to_string()));
+    }
+
+    #[test]
+    fn new_draft_picks_agy_model_and_keeps_tab_provider_valid() {
+        let (mut controller, recorded) = controller_with_recorder();
+
+        let providers = sample_picker_providers_for_thread();
+        assert!(controller.set_state(providers.clone(), None, false));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some("claude")
+        );
+
+        controller.toggle();
+        assert!(controller.switch_tab("agy".to_string()));
+        let picked = ModelSelection {
+            provider: "agy".to_string(),
+            model: Some("gemini-4-carbon-medium".to_string()),
+            effort: None,
+        };
+        controller.select_option(None, picked.clone());
+        assert_eq!(controller.model_selection.as_ref(), Some(&picked));
+        assert_eq!(
+            recorded.lock().expect("recorded").as_slice(),
+            &[(None, picked)]
+        );
+
+        let without_agy = vec![providers[0].clone(), providers[1].clone()];
+        assert!(controller.set_state(without_agy, None, false));
+        assert_eq!(
+            controller.model_picker_tab_provider.as_deref(),
+            Some("claude")
         );
     }
 }
