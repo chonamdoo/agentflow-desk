@@ -136,16 +136,21 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
         .collect()
 }
 
-pub fn effort_label_ko(effort: &str) -> &'static str {
-    match effort.trim() {
-        "minimal" => "최소",
-        "low" => "낮음",
-        "medium" => "중간",
-        "high" => "높음",
-        "xhigh" => "매우 높음",
-        "max" => "최대",
-        "ultra" => "울트라",
-        _ => "기본",
+/// Maps known reasoning-effort tiers to Korean labels while preserving any future unknown tier verbatim.
+pub fn effort_label_ko(effort: &str) -> String {
+    let trimmed = effort.trim();
+    if trimmed.is_empty() {
+        return "기본".to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "minimal" => "최소".to_string(),
+        "low" => "낮음".to_string(),
+        "medium" => "중간".to_string(),
+        "high" => "높음".to_string(),
+        "xhigh" => "매우 높음".to_string(),
+        "max" => "최대".to_string(),
+        "ultra" => "울트라".to_string(),
+        _ => trimmed.to_string(),
     }
 }
 
@@ -344,6 +349,40 @@ pub type ModelTabSwitchHandler = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui
 pub type ModelSelectHandler = Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
 pub type ModelPickerCloseHandler = Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
 
+fn resolve_active_popover_provider<'a>(
+    providers: &'a [PickerProvider],
+    selection: Option<&'a ModelSelection>,
+    active_tab_provider: Option<&'a str>,
+    lock_provider_for_session: bool,
+) -> Option<&'a PickerProvider> {
+    let resolved_tab_id = if lock_provider_for_session {
+        selection
+            .map(|s| s.provider.as_str())
+            .or(active_tab_provider)
+    } else {
+        active_tab_provider
+            .filter(|id| providers.iter().any(|p| p.id == *id))
+            .or_else(|| selection.map(|s| s.provider.as_str()))
+            .or_else(|| providers.first().map(|p| p.id.as_str()))
+    };
+
+    if lock_provider_for_session {
+        resolved_tab_id.and_then(|id| providers.iter().find(|p| p.id == id))
+    } else {
+        resolved_tab_id
+            .and_then(|id| providers.iter().find(|p| p.id == id))
+            .or_else(|| providers.first())
+    }
+}
+
+fn should_render_popover_header(
+    provider_count: usize,
+    has_refresh: bool,
+    has_active_provider: bool,
+) -> bool {
+    provider_count > 1 || (has_refresh && has_active_provider)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_picker_popover(
     id_prefix: &'static str,
@@ -357,25 +396,14 @@ pub fn render_model_picker_popover(
     on_switch_tab: ModelTabSwitchHandler,
     on_select: ModelSelectHandler,
     on_close: ModelPickerCloseHandler,
+    on_refresh: Option<ModelTabSwitchHandler>,
 ) -> AnyElement {
-    let resolved_tab_id = if lock_provider_for_session {
-        selection
-            .map(|s| s.provider.as_str())
-            .or(active_tab_provider)
-    } else {
-        active_tab_provider
-            .filter(|id| providers.iter().any(|p| p.id == *id))
-            .or_else(|| selection.map(|s| s.provider.as_str()))
-            .or_else(|| providers.first().map(|p| p.id.as_str()))
-    };
-
-    let active_provider = if lock_provider_for_session {
-        resolved_tab_id.and_then(|id| providers.iter().find(|p| p.id == id))
-    } else {
-        resolved_tab_id
-            .and_then(|id| providers.iter().find(|p| p.id == id))
-            .or_else(|| providers.first())
-    };
+    let active_provider = resolve_active_popover_provider(
+        providers,
+        selection,
+        active_tab_provider,
+        lock_provider_for_session,
+    );
 
     let selected_provider_id = selection.map(|s| s.provider.as_str());
     let selected_model_id = selection.and_then(|s| s.model.as_deref());
@@ -408,63 +436,119 @@ pub fn render_model_picker_popover(
         .flex_col()
         .gap(px(8.0));
 
-    if providers.len() > 1 {
-        let mut tabs = div()
+    if should_render_popover_header(
+        providers.len(),
+        on_refresh.is_some(),
+        active_provider.is_some(),
+    ) {
+        let mut header_row = div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .justify_between()
+            .gap(px(6.0))
             .pb(px(6.0))
             .border_b_1()
             .border_color(rgba(palette.line));
-        for (ix, provider) in providers.iter().enumerate() {
-            let is_active = active_provider.is_some_and(|p| p.id == provider.id);
-            let is_locked_other = lock_provider_for_session && !is_active;
-            let pid = provider.id.clone();
-            let switch_cb = Arc::clone(&on_switch_tab);
-            tabs = tabs.child(
-                div()
-                    .id((id_prefix, 100 + ix))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(radius::SM))
-                    .bg(if is_active {
-                        rgb(palette.s2)
-                    } else {
-                        rgb(palette.surface_popover)
-                    })
-                    .when(!is_active && !is_locked_other, |d| {
-                        d.hover(|s| s.bg(rgb(palette.s2)))
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(11.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_locked_other {
-                        rgb(palette.fg4)
-                    } else if is_active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .when(!is_locked_other, |d| {
-                        d.cursor_pointer().on_click(move |_, win, app| {
-                            switch_cb(pid.clone(), win, app);
+
+        if providers.len() > 1 {
+            let mut tabs = div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0));
+            for (ix, provider) in providers.iter().enumerate() {
+                let is_active = active_provider.is_some_and(|p| p.id == provider.id);
+                let is_locked_other = lock_provider_for_session && !is_active;
+                let pid = provider.id.clone();
+                let switch_cb = Arc::clone(&on_switch_tab);
+                tabs = tabs.child(
+                    div()
+                        .id((id_prefix, 100 + ix))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(radius::SM))
+                        .bg(if is_active {
+                            rgb(palette.s2)
+                        } else {
+                            rgb(palette.surface_popover)
                         })
-                    })
+                        .when(!is_active && !is_locked_other, |d| {
+                            d.hover(|s| s.bg(rgb(palette.s2)))
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_locked_other {
+                            rgb(palette.fg4)
+                        } else if is_active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .when(!is_locked_other, |d| {
+                            d.cursor_pointer().on_click(move |_, win, app| {
+                                switch_cb(pid.clone(), win, app);
+                            })
+                        })
+                        .child(provider.display_name.clone()),
+                );
+            }
+            header_row = header_row.child(tabs);
+        } else if let Some(provider) = active_provider {
+            header_row = header_row.child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
                     .child(provider.display_name.clone()),
             );
         }
-        card = card.child(tabs);
+
+        if let (Some(refresh_cb), Some(provider)) = (on_refresh.as_ref(), active_provider) {
+            let pid = provider.id.clone();
+            let cb = Arc::clone(refresh_cb);
+            header_row = header_row.child(
+                div()
+                    .id((id_prefix, 99usize))
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .cursor_pointer()
+                    .on_click(move |_, win, app| {
+                        cb(pid.clone(), win, app);
+                    })
+                    .child(icon_svg(
+                        IconName::Refresh,
+                        11.5,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            );
+        }
+
+        card = card.child(header_row);
     }
 
     if lock_provider_for_session && providers.len() > 1 {
@@ -920,5 +1004,118 @@ mod tests {
         assert_eq!(parsed[1].discovery_status.as_deref(), Some("failed"));
         assert_eq!(parsed[1].discovery_error.as_deref(), Some("binary not found"));
         assert!(parsed[1].models.is_empty());
+    }
+
+    #[test]
+    fn effort_label_ko_maps_known_tiers_and_preserves_unknown_future_tiers() {
+        assert_eq!(effort_label_ko("minimal"), "최소");
+        assert_eq!(effort_label_ko("low"), "낮음");
+        assert_eq!(effort_label_ko("medium"), "중간");
+        assert_eq!(effort_label_ko("high"), "높음");
+        assert_eq!(effort_label_ko("xhigh"), "매우 높음");
+        assert_eq!(effort_label_ko("max"), "최대");
+        assert_eq!(effort_label_ko("ultra"), "울트라");
+        assert_eq!(effort_label_ko(" HIGH "), "높음");
+        assert_eq!(effort_label_ko(""), "기본");
+        assert_eq!(effort_label_ko("   "), "기본");
+
+        assert_eq!(effort_label_ko("extreme"), "extreme");
+        assert_eq!(effort_label_ko("xlow"), "xlow");
+        assert_eq!(effort_label_ko("deep-think"), "deep-think");
+
+        let future_providers = parse_picker_providers(&[ProviderInfo {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![json!({
+                "id": "gpt-7-frontier",
+                "label": "GPT-7 Frontier",
+                "efforts": ["xlow", "medium", "extreme"],
+                "defaultEffort": "medium",
+                "isDefault": true
+            })],
+        }]);
+        let sel = ModelSelection {
+            provider: "codex".to_string(),
+            model: Some("gpt-7-frontier".to_string()),
+            effort: Some("extreme".to_string()),
+        };
+        assert_eq!(
+            format_picker_trigger_label(&future_providers, Some(&sel), true),
+            "GPT-7 Frontier · extreme"
+        );
+    }
+
+    #[test]
+    fn popover_refresh_header_resolves_active_provider_in_dark_and_light_themes() {
+        let providers = parse_picker_providers(&sample_providers());
+        let active = resolve_active_popover_provider(&providers, None, Some("codex"), false)
+            .expect("codex active");
+        assert_eq!(active.id, "codex");
+
+        let locked_sel = ModelSelection {
+            provider: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+        };
+        let locked = resolve_active_popover_provider(
+            &providers,
+            Some(&locked_sel),
+            Some("codex"),
+            true,
+        )
+        .expect("locked to claude");
+        assert_eq!(locked.id, "claude");
+
+        assert!(should_render_popover_header(2, false, true));
+        assert!(should_render_popover_header(1, true, true));
+        assert!(!should_render_popover_header(1, false, true));
+        assert!(!should_render_popover_header(1, true, false));
+
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let _with_refresh = render_model_picker_popover(
+                "test-picker",
+                &providers,
+                Some(&locked_sel),
+                Some("codex"),
+                false,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                Some(Arc::new(|_, _, _| {})),
+            );
+            let _single_provider_refresh = render_model_picker_popover(
+                "test-picker-single",
+                &providers[..1],
+                Some(&locked_sel),
+                None,
+                false,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                Some(Arc::new(|_, _, _| {})),
+            );
+            let _without_refresh = render_model_picker_popover(
+                "test-picker-no-refresh",
+                &providers,
+                Some(&locked_sel),
+                Some("claude"),
+                true,
+                true,
+                palette,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                None,
+            );
+        }
     }
 }

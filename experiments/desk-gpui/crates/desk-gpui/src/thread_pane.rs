@@ -489,6 +489,7 @@ pub struct ThreadPane {
     recovery_timer: Option<HoverPausableTimer>,
     on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl ThreadPane {
@@ -579,6 +580,7 @@ impl ThreadPane {
             recovery_timer: None,
             on_resume_recovery: None,
             on_dismiss_recovery: None,
+            on_refresh_models: None,
         }
     }
 
@@ -747,6 +749,11 @@ impl ThreadPane {
         let pane_for_close = cx.entity().clone();
         let pane_for_tab = cx.entity().clone();
         let pane_for_sel = cx.entity().clone();
+        let on_refresh = self.on_refresh_models.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
         render_model_picker_popover(
             "thread-model-popover",
             &self.model_picker.picker_providers,
@@ -771,6 +778,7 @@ impl ThreadPane {
                     this.close_model_picker(cx);
                 });
             }),
+            on_refresh,
         )
     }
 
