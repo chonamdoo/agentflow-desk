@@ -1049,7 +1049,7 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(new_uuid);
-        let display_name = input
+        let requested_display_name = input
             .get("displayName")
             .or_else(|| input.get("name"))
             .and_then(Value::as_str)
@@ -1057,7 +1057,7 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .unwrap_or("Bot")
             .to_string();
-        let slug = input
+        let requested_slug = input
             .get("slug")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1076,10 +1076,7 @@ impl DeskDb {
             .filter(|s| !s.is_empty())
             .unwrap_or("assistant")
             .to_string();
-        let soul_sha = ensure_sha256(
-            input.get("soulSha256").and_then(Value::as_str),
-            &format!("{bot_id}:{display_name}:{role}"),
-        );
+        let requested_soul_sha = input.get("soulSha256").and_then(Value::as_str);
         let autonomy_level = input
             .get("autonomyLevel")
             .and_then(Value::as_i64)
@@ -1109,6 +1106,13 @@ impl DeskDb {
         let bid = bot_id.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let display_name =
+                    unique_bot_display_name(tx, &requested_display_name)?;
+                let slug = unique_bot_slug(tx, &requested_slug)?;
+                let soul_sha = ensure_sha256(
+                    requested_soul_sha,
+                    &format!("{bid}:{display_name}:{role}"),
+                );
                 tx.execute(
                     "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
                      autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
@@ -5643,4 +5647,138 @@ fn ensure_tool_step_on_conn(
         ],
     )?;
     Ok(sid)
+}
+
+fn deduplicate_bot_label(requested: &str, existing_lower: &HashSet<String>, separator: &str) -> String {
+    let base = requested.trim();
+    if !existing_lower.contains(&base.to_lowercase()) {
+        return base.to_string();
+    }
+    for number in 2usize.. {
+        let candidate = format!("{base}{separator}{number}");
+        if !existing_lower.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn collect_existing_bot_column(conn: &Connection, sql: &str) -> Result<HashSet<String>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut existing = HashSet::new();
+    for row in rows {
+        let value = row?;
+        let normalized = value.trim().to_lowercase();
+        if !normalized.is_empty() {
+            existing.insert(normalized);
+        }
+    }
+    Ok(existing)
+}
+
+fn unique_bot_display_name(conn: &Connection, requested: &str) -> Result<String, DbError> {
+    let existing = collect_existing_bot_column(
+        conn,
+        "SELECT display_name FROM bots WHERE state != 'archived'",
+    )?;
+    Ok(deduplicate_bot_label(requested, &existing, " "))
+}
+
+fn unique_bot_slug(conn: &Connection, requested: &str) -> Result<String, DbError> {
+    let existing = collect_existing_bot_column(conn, "SELECT slug FROM bots")?;
+    Ok(deduplicate_bot_label(requested, &existing, "-"))
+}
+
+#[cfg(test)]
+mod bot_name_dedup_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use crate::DeskDb;
+
+    fn open_temp_db() -> (PathBuf, DeskDb) {
+        let dir = std::env::temp_dir().join(format!("af-bot-dedup-{}", uuid::Uuid::new_v4()));
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open test db");
+        (dir, db)
+    }
+
+    #[test]
+    fn create_bot_auto_numbers_duplicate_display_names_and_slugs() {
+        let (dir, db) = open_temp_db();
+
+        let first = db
+            .create_bot(&json!({
+                "displayName": "딥 드릴",
+                "slug": "deep-drill",
+                "executionMode": "rewrite_and_execute"
+            }))
+            .expect("create first bot");
+        assert_eq!(first["displayName"], "딥 드릴");
+        assert_eq!(first["slug"], "deep-drill");
+
+        let second = db
+            .create_bot(&json!({
+                "displayName": "딥 드릴",
+                "slug": "deep-drill",
+                "executionMode": "rewrite_and_execute"
+            }))
+            .expect("create second bot");
+        assert_eq!(second["displayName"], "딥 드릴 2");
+        assert_eq!(second["slug"], "deep-drill-2");
+
+        let third = db
+            .create_bot(&json!({
+                "displayName": "딥 드릴",
+                "slug": "deep-drill",
+                "executionMode": "rewrite_and_execute"
+            }))
+            .expect("create third bot");
+        assert_eq!(third["displayName"], "딥 드릴 3");
+        assert_eq!(third["slug"], "deep-drill-3");
+
+        let second_id = second["botId"].as_str().expect("second bot id");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'archived' WHERE bot_id = ?1",
+                [second_id],
+            )?;
+            Ok(())
+        })
+        .expect("archive second bot");
+
+        let fourth = db
+            .create_bot(&json!({
+                "displayName": "딥 드릴",
+                "slug": "deep-drill"
+            }))
+            .expect("reuse archived display name slot while keeping unique slug");
+        assert_eq!(fourth["displayName"], "딥 드릴 2");
+        assert_eq!(fourth["slug"], "deep-drill-4");
+
+        let ci_first = db
+            .create_bot(&json!({
+                "displayName": "Deep Drill",
+                "slug": "custom-drill"
+            }))
+            .expect("create ascii bot");
+        assert_eq!(ci_first["displayName"], "Deep Drill");
+        assert_eq!(ci_first["slug"], "custom-drill");
+
+        let ci_second = db
+            .create_bot(&json!({
+                "displayName": "  deep drill  ",
+                "slug": "CUSTOM-DRILL"
+            }))
+            .expect("case-insensitive duplicate");
+        assert_eq!(ci_second["displayName"], "deep drill 2");
+        assert_eq!(ci_second["slug"], "CUSTOM-DRILL-2");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
 }

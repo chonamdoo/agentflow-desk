@@ -25,6 +25,16 @@ use crate::routes_wave0::json_error_opts;
 
 pub type NativeWsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Lightweight in-memory WebSocket event delivered without writing to SQLite `events`.
+#[derive(Debug, Clone)]
+pub struct EphemeralEvent {
+    pub event_type: String,
+    pub bot_id: Option<String>,
+    pub session_id: Option<String>,
+    pub payload: Value,
+    pub ts: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RealtimeEvent {
     pub seq: i64,
@@ -36,6 +46,7 @@ pub struct RealtimeEvent {
 
 pub struct Batch4State {
     pub events_tx: broadcast::Sender<RealtimeEvent>,
+    pub ephemeral_tx: broadcast::Sender<EphemeralEvent>,
     pub db_notify_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
@@ -44,10 +55,12 @@ pub struct Batch4State {
 impl Default for Batch4State {
     fn default() -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let (ephemeral_tx, _) = broadcast::channel(256);
         let (db_notify_tx, _) = broadcast::channel(256);
         let (browser_relay_tx, _) = broadcast::channel(128);
         Self {
             events_tx,
+            ephemeral_tx,
             db_notify_tx,
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
@@ -70,6 +83,23 @@ impl Batch4State {
             bot_id,
             session_id,
             payload,
+        });
+    }
+
+    /// Broadcasts a transient WebSocket progress event without persisting a row in SQLite `events`.
+    pub fn publish_ephemeral_event(
+        &self,
+        event_type: &str,
+        bot_id: Option<String>,
+        session_id: Option<String>,
+        payload: Value,
+    ) {
+        let _ = self.ephemeral_tx.send(EphemeralEvent {
+            event_type: event_type.to_string(),
+            bot_id,
+            session_id,
+            payload,
+            ts: chrono::Utc::now().to_rfc3339(),
         });
     }
 
@@ -98,6 +128,11 @@ impl Batch4State {
 
     pub fn subscribe(&self) -> broadcast::Receiver<RealtimeEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribes to transient in-memory WebSocket events broadcast via `publish_ephemeral_event`.
+    pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
+        self.ephemeral_tx.subscribe()
     }
 }
 

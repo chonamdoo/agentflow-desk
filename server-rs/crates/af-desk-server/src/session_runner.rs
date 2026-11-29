@@ -10,6 +10,7 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
@@ -24,6 +25,9 @@ use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const MIN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
+const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
@@ -1216,6 +1220,7 @@ fn structured_reset_hint(error: &Value) -> Option<String> {
         .find_map(reset_hint)
 }
 
+#[derive(Debug)]
 pub(crate) struct CliTurnError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
@@ -1422,10 +1427,107 @@ pub(crate) struct ProviderCliOutput {
     pub(crate) machine_fallback: bool,
 }
 
+/// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CliProgressSignal {
+    pub(crate) heartbeat: bool,
+    pub(crate) has_output: bool,
+}
+
+impl CliProgressSignal {
+    pub(crate) const PHASE_START: Self = Self {
+        heartbeat: false,
+        has_output: false,
+    };
+}
+
 pub(crate) struct ProviderCli {
     binary: PathBuf,
     path: String,
     cwd: PathBuf,
+}
+
+async fn collect_child_output<F>(
+    mut child: tokio::process::Child,
+    heartbeat_interval: Duration,
+    mut on_progress: F,
+) -> Result<(std::process::ExitStatus, String, Vec<u8>), std::io::Error>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let effective_interval = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+    let stdout_throttle = (effective_interval / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+
+    let stderr_fut = async move {
+        let mut buf = Vec::new();
+        if let Some(mut err_pipe) = stderr {
+            let _ = err_pipe.read_to_end(&mut buf).await;
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+
+    let stdout_and_wait_fut = async move {
+        let mut stdout_buf = String::new();
+        let mut heartbeat = tokio::time::interval(effective_interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        let mut last_progress = tokio::time::Instant::now();
+        let mut saw_line = false;
+
+        if let Some(out_pipe) = stdout {
+            let mut lines = BufReader::new(out_pipe).lines();
+            loop {
+                tokio::select! {
+                    next = lines.next_line() => {
+                        match next? {
+                            Some(line) => {
+                                if saw_line {
+                                    stdout_buf.push('\n');
+                                }
+                                saw_line = true;
+                                stdout_buf.push_str(&line);
+                                if last_progress.elapsed() >= stdout_throttle {
+                                    on_progress(CliProgressSignal {
+                                        heartbeat: false,
+                                        has_output: true,
+                                    });
+                                    last_progress = tokio::time::Instant::now();
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        on_progress(CliProgressSignal {
+                            heartbeat: true,
+                            has_output: saw_line,
+                        });
+                        last_progress = tokio::time::Instant::now();
+                    }
+                }
+            }
+        }
+
+        let status = loop {
+            tokio::select! {
+                res = child.wait() => break res?,
+                _ = heartbeat.tick() => {
+                    on_progress(CliProgressSignal {
+                        heartbeat: true,
+                        has_output: saw_line,
+                    });
+                }
+            }
+        };
+
+        Ok::<(std::process::ExitStatus, String), std::io::Error>((status, stdout_buf))
+    };
+
+    let ((status, stdout_text), stderr_bytes) =
+        tokio::try_join!(stdout_and_wait_fut, stderr_fut)?;
+    Ok((status, stdout_text, stderr_bytes))
 }
 
 impl ProviderCli {
@@ -1449,11 +1551,16 @@ impl ProviderCli {
         })
     }
 
-    pub(crate) async fn run(
+    pub(crate) async fn run_with_progress<F>(
         &self,
         provider: &str,
         invocation: &CliInvocation,
-    ) -> Result<ProviderCliOutput, CliTurnError> {
+        heartbeat_interval: Duration,
+        on_progress: F,
+    ) -> Result<ProviderCliOutput, CliTurnError>
+    where
+        F: FnMut(CliProgressSignal),
+    {
         let mut cmd = Command::new(&self.binary);
         cmd.args(&invocation.args)
             .env("PATH", &self.path)
@@ -1473,23 +1580,25 @@ impl ProviderCli {
             )
         })?;
         let timeout = turn_timeout_duration();
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                CliTurnError::new(
-                    "turn_timeout",
-                    format!("Turn timed out after {}s", timeout.as_secs()),
-                )
-            })?
-            .map_err(|err| {
-                CliTurnError::new(
-                    "cli_wait_failed",
-                    format!("Failed waiting on provider CLI: {err}"),
-                )
-            })?;
+        let (status, stdout, stderr_bytes) = tokio::time::timeout(
+            timeout,
+            collect_child_output(child, heartbeat_interval, on_progress),
+        )
+        .await
+        .map_err(|_| {
+            CliTurnError::new(
+                "turn_timeout",
+                format!("Turn timed out after {}s", timeout.as_secs()),
+            )
+        })?
+        .map_err(|err| {
+            CliTurnError::new(
+                "cli_wait_failed",
+                format!("Failed waiting on provider CLI: {err}"),
+            )
+        })?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if output.status.success() && !is_cli_error_output(provider, &stdout) {
+        if status.success() && !is_cli_error_output(provider, &stdout) {
             let parsed = parse_cli_output(provider, &stdout);
             let machine_fallback =
                 parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
@@ -1501,10 +1610,33 @@ impl ProviderCli {
         Err(classify_cli_turn_error(
             provider,
             &stdout,
-            &String::from_utf8_lossy(&output.stderr),
-            output.status.code(),
+            &String::from_utf8_lossy(&stderr_bytes),
+            status.code(),
         ))
     }
+}
+
+pub(crate) fn emit_turn_progress(
+    realtime: &Batch4State,
+    session_id: &str,
+    turn_id: &str,
+    label: &str,
+    phase: Option<&str>,
+    signal: CliProgressSignal,
+) {
+    realtime.publish_ephemeral_event(
+        "agent.turn.progress",
+        None,
+        Some(session_id.to_string()),
+        json!({
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "label": label,
+            "phase": phase,
+            "heartbeat": signal.heartbeat,
+            "hasOutput": signal.has_output,
+        }),
+    );
 }
 
 fn finish_active_turn_handle(
@@ -1740,13 +1872,25 @@ async fn run_session_bot_handoff(
     }
     let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
     let display_name = bot["displayName"].as_str().unwrap_or("Bot");
+    let session_id = turn.session.id.clone();
+    let turn_id = turn.turn_id.to_string();
     let cwd = PathBuf::from(&turn.session.cwd);
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
     });
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
-        prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Session { cwd, context })
+        prepare_bot_chat_turn(
+            db,
+            &bot_id,
+            &body,
+            BotChatOrigin::Session {
+                session_id,
+                turn_id,
+                cwd,
+                context,
+            },
+        )
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
@@ -1957,10 +2101,28 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
         if cancel_rx.try_recv().is_ok() {
             return;
         }
+        let heartbeat_interval = state.progress_heartbeat_interval();
+        emit_turn_progress(
+            &realtime,
+            &session.id,
+            &turn_id,
+            NORMAL_TURN_PROGRESS_LABEL,
+            Some("running"),
+            CliProgressSignal::PHASE_START,
+        );
         let outcome = tokio::select! {
             biased;
             _ = &mut cancel_rx => return,
-            result = cli.run(&session.provider, &invocation) => result,
+            result = cli.run_with_progress(&session.provider, &invocation, heartbeat_interval, |signal| {
+                emit_turn_progress(
+                    &realtime,
+                    &session.id,
+                    &turn_id,
+                    NORMAL_TURN_PROGRESS_LABEL,
+                    Some("running"),
+                    signal,
+                );
+            }) => result,
         };
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
             return;
@@ -2703,6 +2865,149 @@ mod tests {
         assert_eq!(
             fallback_inv.args,
             vec!["-p", "run plan", "--output-format", "json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_cli_streaming_preserves_stdout_and_fires_periodic_heartbeats() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("af-stream-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("slow-codex.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+set -eu\n\
+/bin/sleep 0.08\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"stream-thread-42\"}'\n\
+echo 'diagnostic stderr line' >&2\n\
+/bin/sleep 0.09\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"streaming answer ok\"}}'\n",
+        )
+        .expect("write mock cli");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock cli");
+
+        let cli = super::ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let invocation = build_cli_invocation("codex", "ping", None, None, None, None);
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&signals);
+        let output = cli
+            .run_with_progress(
+                "codex",
+                &invocation,
+                std::time::Duration::from_millis(30),
+                move |signal| {
+                    sink.lock().expect("signals lock").push(signal);
+                },
+            )
+            .await
+            .expect("streaming cli output");
+
+        let count_at_completion = signals.lock().expect("signals lock").len();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let recorded = signals.lock().expect("signals lock").clone();
+        assert_eq!(
+            recorded.len(),
+            count_at_completion,
+            "zero progress signals may fire after completion"
+        );
+        assert_eq!(output.parsed.text, "streaming answer ok");
+        assert_eq!(
+            output.parsed.resume_token.as_deref(),
+            Some("stream-thread-42")
+        );
+        assert!(!output.machine_fallback);
+        assert!(
+            recorded.iter().any(|s| s.heartbeat && !s.has_output),
+            "expected silent alive heartbeat before first stdout line: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|s| s.has_output),
+            "expected output-bearing progress signal after stdout arrives: {recorded:?}"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn provider_cli_cancellation_stops_heartbeats_immediately() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("af-cancel-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("hanging-codex.sh");
+        std::fs::write(&script, "#!/bin/sh\n/bin/sleep 10\n").expect("write mock cli");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock cli");
+
+        let cli = super::ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let invocation = build_cli_invocation("codex", "hang", None, None, None, None);
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let sink = std::sync::Arc::clone(&ticks);
+
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {}
+            _ = cli.run_with_progress(
+                "codex",
+                &invocation,
+                std::time::Duration::from_millis(25),
+                move |_| {
+                    sink.fetch_add(1, Ordering::Relaxed);
+                },
+            ) => panic!("mock hanging cli should have been cancelled"),
+        }
+
+        let count_at_cancel = ticks.load(Ordering::Relaxed);
+        assert!(count_at_cancel >= 1, "expected at least one heartbeat before cancel");
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert_eq!(
+            ticks.load(Ordering::Relaxed),
+            count_at_cancel,
+            "zero heartbeats may fire after cancellation"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn emit_turn_progress_broadcasts_exact_camel_case_schema() {
+        let realtime = crate::routes_batch4::Batch4State::default();
+        let mut rx = realtime.subscribe_ephemeral();
+        super::emit_turn_progress(
+            &realtime,
+            "sess-1",
+            "turn-9",
+            "응답 생성 중…",
+            Some("running"),
+            super::CliProgressSignal {
+                heartbeat: true,
+                has_output: false,
+            },
+        );
+        let ev = rx.try_recv().expect("ephemeral event");
+        assert_eq!(ev.event_type, "agent.turn.progress");
+        assert_eq!(ev.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(ev.bot_id, None);
+        assert_eq!(
+            ev.payload,
+            json!({
+                "sessionId": "sess-1",
+                "turnId": "turn-9",
+                "label": "응답 생성 중…",
+                "phase": "running",
+                "heartbeat": true,
+                "hasOutput": false,
+            })
         );
     }
 }

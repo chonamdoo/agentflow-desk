@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use bytes::Bytes;
@@ -46,6 +47,7 @@ pub struct Batch3State {
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
+    pub progress_heartbeat_interval: Mutex<Option<Duration>>,
 }
 
 impl Batch3State {
@@ -60,6 +62,16 @@ impl Batch3State {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Returns the active progress heartbeat interval, falling back to the 5-second default.
+    pub fn progress_heartbeat_interval(&self) -> Duration {
+        self.progress_heartbeat_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .unwrap_or(crate::session_runner::DEFAULT_PROGRESS_HEARTBEAT_INTERVAL)
+            .max(crate::session_runner::MIN_PROGRESS_HEARTBEAT_INTERVAL)
     }
 }
 
