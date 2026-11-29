@@ -34,6 +34,12 @@ public protocol AgUiStreamingClient: Sendable {
     func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput>
 }
 
+/// Streams ephemeral progress and terminal events (`agent.turn.progress`, `bot.chat.progress`,
+/// `agent.turn.completed`, `bot.chat.message`) from Desk `/ws` for a bot live view.
+public protocol DeskProgressStreamingClient: Sendable {
+    func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent>
+}
+
 public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
     private let session: URLSession
     private let reconnectPolicy: AgUiReconnectPolicy

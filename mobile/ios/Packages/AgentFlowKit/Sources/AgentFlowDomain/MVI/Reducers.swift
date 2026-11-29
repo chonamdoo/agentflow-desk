@@ -175,6 +175,12 @@ public struct BotsState: Sendable, Equatable {
     public var botIntegrationsError: String?
     public var automationsByBotId: [String: [BotAutomationSummary]]
     public var automationsError: String?
+    public var deletingBotIds: Set<String>
+    public var botDeleteError: String?
+    public var lastDeletedBotId: String?
+    public var isCreatingRoom: Bool
+    public var roomActionError: String?
+    public var lastCreatedRoom: RoomSummary?
     public var isLoading: Bool
     public var errorMessage: String?
 
@@ -218,6 +224,12 @@ public struct BotsState: Sendable, Equatable {
         botIntegrationsError: String? = nil,
         automationsByBotId: [String: [BotAutomationSummary]] = [:],
         automationsError: String? = nil,
+        deletingBotIds: Set<String> = [],
+        botDeleteError: String? = nil,
+        lastDeletedBotId: String? = nil,
+        isCreatingRoom: Bool = false,
+        roomActionError: String? = nil,
+        lastCreatedRoom: RoomSummary? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
@@ -260,6 +272,12 @@ public struct BotsState: Sendable, Equatable {
         self.botIntegrationsError = botIntegrationsError
         self.automationsByBotId = automationsByBotId
         self.automationsError = automationsError
+        self.deletingBotIds = deletingBotIds
+        self.botDeleteError = botDeleteError
+        self.lastDeletedBotId = lastDeletedBotId
+        self.isCreatingRoom = isCreatingRoom
+        self.roomActionError = roomActionError
+        self.lastCreatedRoom = lastCreatedRoom
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
@@ -322,6 +340,22 @@ public enum BotsIntent: Sendable, Equatable {
     case loadBotAutomations(botId: String)
     case botAutomationsLoaded(botId: String, items: [BotAutomationSummary])
     case botAutomationsFailed(String)
+    case deleteBot(botId: String)
+    case botDeleted(botId: String)
+    case botDeleteFailed(botId: String, message: String)
+    case clearDeletedBotNotice
+    case createRoom(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?
+    )
+    case roomCreated(RoomSummary)
+    case roomUpserted(RoomSummary)
+    case roomCreationFailed(String)
+    case clearRoomCreationNotice
 }
 
 public enum BotsEffect: Sendable, Equatable {
@@ -347,6 +381,15 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchMcpPreview(projectId: String?, botId: String)
     case fetchBotIntegrations(botId: String)
     case fetchBotAutomations(botId: String)
+    case deleteBot(botId: String)
+    case createRoom(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?
+    )
 }
 
 public struct BotsReducer: MviReducer {
@@ -683,6 +726,94 @@ public struct BotsReducer: MviReducer {
 
         case .botAutomationsFailed(let message):
             next.automationsError = message
+            return ReduceResult(state: next)
+
+        case .deleteBot(let botId):
+            guard !next.deletingBotIds.contains(botId) else {
+                return ReduceResult(state: next)
+            }
+            next.deletingBotIds.insert(botId)
+            next.botDeleteError = nil
+            return ReduceResult(state: next, effects: [.deleteBot(botId: botId)])
+
+        case .botDeleted(let botId):
+            next.deletingBotIds.remove(botId)
+            next.botDeleteError = nil
+            next.bots.removeAll { $0.id == botId }
+            next.queuedRunIds[botId] = nil
+            next.promptErrors[botId] = nil
+            next.routinesByBotId[botId] = nil
+            next.browserCapabilitiesByBotId[botId] = nil
+            next.mcpPreviewByBotId[botId] = nil
+            next.botIntegrationsByBotId[botId] = nil
+            next.automationsByBotId[botId] = nil
+            next.workflowRuns.removeAll { $0.botId == botId }
+            if next.selectedBotId == botId {
+                next.selectedBotId = nil
+                next.deliverables = []
+                next.diffFiles = []
+            }
+            next.lastDeletedBotId = botId
+            return ReduceResult(state: next)
+
+        case .botDeleteFailed(let botId, let message):
+            next.deletingBotIds.remove(botId)
+            next.botDeleteError = message
+            return ReduceResult(state: next)
+
+        case .clearDeletedBotNotice:
+            next.lastDeletedBotId = nil
+            next.botDeleteError = nil
+            return ReduceResult(state: next)
+
+        case .createRoom(let name, let mode, let botIds, let maxHops, let coordinatorBotId, let starterPrompt):
+            guard !next.isCreatingRoom else {
+                return ReduceResult(state: next)
+            }
+            next.isCreatingRoom = true
+            next.roomActionError = nil
+            next.lastCreatedRoom = nil
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .createRoom(
+                        name: name,
+                        mode: mode,
+                        botIds: botIds,
+                        maxHops: maxHops,
+                        coordinatorBotId: coordinatorBotId,
+                        starterPrompt: starterPrompt
+                    )
+                ]
+            )
+
+        case .roomCreated(let room):
+            next.isCreatingRoom = false
+            next.roomActionError = nil
+            if let idx = next.rooms.firstIndex(where: { $0.id == room.id }) {
+                next.rooms[idx] = room
+            } else {
+                next.rooms.insert(room, at: 0)
+            }
+            next.lastCreatedRoom = room
+            return ReduceResult(state: next)
+
+        case .roomUpserted(let room):
+            if let idx = next.rooms.firstIndex(where: { $0.id == room.id }) {
+                next.rooms[idx] = room
+            } else {
+                next.rooms.insert(room, at: 0)
+            }
+            return ReduceResult(state: next)
+
+        case .roomCreationFailed(let message):
+            next.isCreatingRoom = false
+            next.roomActionError = message
+            return ReduceResult(state: next)
+
+        case .clearRoomCreationNotice:
+            next.lastCreatedRoom = nil
+            next.roomActionError = nil
             return ReduceResult(state: next)
         }
     }

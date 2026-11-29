@@ -77,12 +77,19 @@ public struct RootView: View {
                         ThreadsView(
                             bots: stores.bots,
                             connection: stores.connection,
+                            estopActive: stores.halt.state.estop.active,
                             onOpenBot: { bot in
                                 stores.bots.send(.selectBot(bot.id))
                                 router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                             },
+                            onOpenRoom: { room in
+                                router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
+                            },
                             onOpenCatalog: {
                                 router.botsPath.append(.botCatalog)
+                            },
+                            onDeleteBot: { botId in
+                                stores.bots.send(.deleteBot(botId: botId))
                             },
                             onPair: { router.isPairingPresented = true }
                         )
@@ -190,6 +197,16 @@ public struct RootView: View {
         .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
             stores.refreshData()
         }
+        .onChange(of: stores.bots.state.lastDeletedBotId) { _, deletedBotId in
+            guard let deletedBotId else { return }
+            router.botsPath.removeAll { route in
+                if case .botThread(let id, _, _) = route {
+                    return id == deletedBotId
+                }
+                return false
+            }
+            stores.bots.send(.clearDeletedBotNotice)
+        }
     }
 
     private var hasTopShellBanner: Bool {
@@ -267,6 +284,8 @@ public struct RootView: View {
                 routineError: stores.bots.state.routineError,
                 botToggleBusy: stores.bots.state.botToggleBusyIds.contains(botId),
                 botToggleError: stores.bots.state.botToggleError,
+                botDeleteBusy: stores.bots.state.deletingBotIds.contains(botId),
+                botDeleteError: stores.bots.state.botDeleteError,
                 workflowRuns: stores.bots.state.workflowRuns,
                 handoffsByRunId: stores.bots.state.handoffsByRunId,
                 workflowBusyRunIds: stores.bots.state.workflowBusyRunIds,
@@ -290,6 +309,9 @@ public struct RootView: View {
                 },
                 onToggleBotState: { nextActive in
                     stores.bots.send(.toggleBotState(botId: botId, active: nextActive))
+                },
+                onDeleteBot: {
+                    stores.bots.send(.deleteBot(botId: botId))
                 },
                 onToggleRoutine: { routineId, paused in
                     stores.bots.send(.toggleRoutine(botId: botId, routineId: routineId, paused: paused))
@@ -322,8 +344,25 @@ public struct RootView: View {
                     router.selectedTab = .confirmations
                 }
             )
+        case .roomDetail(let roomId, let roomName):
+            RoomDetailView(
+                roomId: roomId,
+                initialRoomName: roomName,
+                store: stores.roomDetail,
+                allBots: stores.bots.state.bots,
+                realtimeClient: stores.roomRealtimeClient,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active
+            )
         case .botCatalog:
-            BotCatalogView(bots: stores.bots)
+            BotCatalogView(
+                bots: stores.bots,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                onDeleteBot: { botId in
+                    stores.bots.send(.deleteBot(botId: botId))
+                }
+            )
         case .qaList:
             QaRequestListView(
                 qa: stores.qa,

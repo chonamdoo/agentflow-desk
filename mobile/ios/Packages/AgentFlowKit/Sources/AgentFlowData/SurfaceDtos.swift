@@ -168,17 +168,277 @@ public struct IncidentsOverviewDTO: Decodable, Sendable {
 
 // MARK: - Rooms, network devices, evidence
 
+public struct RoomMemberDetailDTO: Decodable, Sendable {
+    public let botId: String
+    public let ordinal: Int?
+    public let displayName: String?
+    public let slug: String?
+    public let role: String?
+    public let provider: String?
+    public let model: String?
+    public let state: String?
+}
+
+public struct RoomMessageDTO: Decodable, Sendable {
+    public let messageId: String
+    public let roomId: String?
+    public let senderRole: String
+    public let senderBotId: String?
+    public let content: String
+    public let hop: Int?
+    public let turnSeq: Int?
+    public let handoffTo: String?
+    public let handoffSummary: String?
+    public let inRoomHandoff: Bool?
+    public let qaRequestId: String?
+    public let provider: String?
+    public let model: String?
+    public let status: String?
+    public let createdAt: FlexibleTimestamp?
+
+    private enum CodingKeys: String, CodingKey {
+        case messageId
+        case msgId
+        case roomId
+        case senderRole
+        case originClass
+        case senderBotId
+        case authorRef
+        case content
+        case bodyText
+        case hop
+        case turnSeq
+        case seqOrder
+        case handoffTo
+        case handoffSummary
+        case inRoomHandoff
+        case qaRequestId
+        case provider
+        case model
+        case status
+        case createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let resolvedId = try container.decodeIfPresent(String.self, forKey: .messageId)
+            ?? container.decodeIfPresent(String.self, forKey: .msgId)
+            ?? UUID().uuidString
+        self.messageId = resolvedId
+        self.roomId = try container.decodeIfPresent(String.self, forKey: .roomId)
+        let explicitRole = try container.decodeIfPresent(String.self, forKey: .senderRole)
+        let legacyOrigin = try container.decodeIfPresent(String.self, forKey: .originClass)
+        let resolvedRole: String
+        if let explicitRole, !explicitRole.isEmpty {
+            resolvedRole = explicitRole
+        } else if let legacyOrigin, !legacyOrigin.isEmpty {
+            switch legacyOrigin.lowercased() {
+            case "owner", "user": resolvedRole = "user"
+            case "bot", "assistant": resolvedRole = "assistant"
+            case "system": resolvedRole = "system"
+            default: resolvedRole = legacyOrigin
+            }
+        } else {
+            resolvedRole = "assistant"
+        }
+        self.senderRole = resolvedRole
+        let explicitBotId = try container.decodeIfPresent(String.self, forKey: .senderBotId)
+        let legacyAuthor = try container.decodeIfPresent(String.self, forKey: .authorRef)
+        if let explicitBotId, !explicitBotId.isEmpty {
+            self.senderBotId = explicitBotId
+        } else if let legacyAuthor, !legacyAuthor.isEmpty,
+                  legacyAuthor.lowercased() != "owner",
+                  legacyAuthor.lowercased() != "user",
+                  legacyAuthor.lowercased() != "system" {
+            self.senderBotId = legacyAuthor
+        } else {
+            self.senderBotId = nil
+        }
+        self.content = try container.decodeIfPresent(String.self, forKey: .content)
+            ?? container.decodeIfPresent(String.self, forKey: .bodyText)
+            ?? ""
+        self.hop = try container.decodeIfPresent(Int.self, forKey: .hop)
+        self.turnSeq = try container.decodeIfPresent(Int.self, forKey: .turnSeq)
+            ?? container.decodeIfPresent(Int.self, forKey: .seqOrder)
+        self.handoffTo = try container.decodeIfPresent(String.self, forKey: .handoffTo)
+        self.handoffSummary = try container.decodeIfPresent(String.self, forKey: .handoffSummary)
+        self.inRoomHandoff = try container.decodeIfPresent(Bool.self, forKey: .inRoomHandoff)
+        self.qaRequestId = try container.decodeIfPresent(String.self, forKey: .qaRequestId)
+        self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        self.model = try container.decodeIfPresent(String.self, forKey: .model)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.createdAt = try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
+    }
+}
+
 public struct RoomsResponseDTO: Decodable, Sendable {
     public struct Room: Decodable, Sendable {
         public let roomId: String
         public let name: String
         public let mode: String
+        public let coordinatorBotId: String?
         public let state: String
-        public let memberCount: Int
+        public let turnOwner: String?
+        public let turnSeq: Int?
+        public let hopCount: Int?
+        public let hops: Int?
         public let maxHops: Int
+        public let standupNextIndex: Int?
+        public let policyEpoch: Int?
+        public let taint: Int?
+        public let starterPrompt: String?
+        public let haltReason: String?
+        public let haltedReason: String?
+        public let activeChainId: String?
+        public let interruptRequested: Bool?
+        public let inRoomHandoff: Bool?
+        public let memberCount: Int?
+        public let members: [String]?
+        public let memberDetails: [RoomMemberDetailDTO]?
+        public let messages: [RoomMessageDTO]?
+
+        private enum CodingKeys: String, CodingKey {
+            case roomId
+            case name
+            case title
+            case mode
+            case coordinatorBotId
+            case state
+            case turnOwner
+            case turnSeq
+            case hopCount
+            case hops
+            case maxHops
+            case standupNextIndex
+            case policyEpoch
+            case taint
+            case starterPrompt
+            case haltReason
+            case haltedReason
+            case activeChainId
+            case interruptRequested
+            case inRoomHandoff
+            case memberCount
+            case members
+            case memberDetails
+            case messages
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.roomId = try container.decode(String.self, forKey: .roomId)
+            self.name = try container.decodeIfPresent(String.self, forKey: .name)
+                ?? container.decodeIfPresent(String.self, forKey: .title)
+                ?? self.roomId
+            self.mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "coordinator"
+            self.coordinatorBotId = try container.decodeIfPresent(String.self, forKey: .coordinatorBotId)
+            self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "IDLE"
+            self.turnOwner = try container.decodeIfPresent(String.self, forKey: .turnOwner)
+            self.turnSeq = try container.decodeIfPresent(Int.self, forKey: .turnSeq)
+            self.hopCount = try container.decodeIfPresent(Int.self, forKey: .hopCount)
+            self.hops = try container.decodeIfPresent(Int.self, forKey: .hops)
+            self.maxHops = try container.decodeIfPresent(Int.self, forKey: .maxHops) ?? 6
+            self.standupNextIndex = try container.decodeIfPresent(Int.self, forKey: .standupNextIndex)
+            self.policyEpoch = try container.decodeIfPresent(Int.self, forKey: .policyEpoch)
+            self.taint = try container.decodeIfPresent(Int.self, forKey: .taint)
+            self.starterPrompt = try container.decodeIfPresent(String.self, forKey: .starterPrompt)
+            self.haltReason = try container.decodeIfPresent(String.self, forKey: .haltReason)
+            self.haltedReason = try container.decodeIfPresent(String.self, forKey: .haltedReason)
+            self.activeChainId = try container.decodeIfPresent(String.self, forKey: .activeChainId)
+            self.interruptRequested = try container.decodeIfPresent(Bool.self, forKey: .interruptRequested)
+            self.inRoomHandoff = try container.decodeIfPresent(Bool.self, forKey: .inRoomHandoff)
+            self.memberCount = try container.decodeIfPresent(Int.self, forKey: .memberCount)
+            self.members = try container.decodeIfPresent([String].self, forKey: .members)
+            self.memberDetails = try container.decodeIfPresent([RoomMemberDetailDTO].self, forKey: .memberDetails)
+            self.messages = try container.decodeIfPresent([RoomMessageDTO].self, forKey: .messages)
+        }
     }
 
     public let rooms: [Room]
+}
+
+public struct RoomEnvelopeDTO: Decodable, Sendable {
+    public let room: RoomsResponseDTO.Room
+
+    private enum CodingKeys: String, CodingKey {
+        case room
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let wrapped = try container.decodeIfPresent(RoomsResponseDTO.Room.self, forKey: .room) {
+            self.room = wrapped
+            return
+        }
+        self.room = try RoomsResponseDTO.Room(from: decoder)
+    }
+}
+
+public struct CreateRoomRequestDTO: Encodable, Sendable {
+    public let name: String
+    public let mode: String
+    public let botIds: [String]
+    public let memberBotIds: [String]
+    public let members: [String]
+    public let maxHops: Int?
+    public let coordinatorBotId: String?
+    public let starterPrompt: String?
+
+    public init(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int? = nil,
+        coordinatorBotId: String? = nil,
+        starterPrompt: String? = nil
+    ) {
+        self.name = name
+        self.mode = mode
+        self.botIds = botIds
+        self.memberBotIds = botIds
+        self.members = botIds
+        self.maxHops = maxHops
+        self.coordinatorBotId = coordinatorBotId
+        self.starterPrompt = starterPrompt
+    }
+}
+
+public struct PatchRoomRequestDTO: Encodable, Sendable {
+    public let name: String?
+    public let botIds: [String]?
+    public let memberBotIds: [String]?
+    public let members: [String]?
+    public let mode: String?
+    public let maxHops: Int?
+    public let coordinatorBotId: String?
+
+    public init(
+        name: String? = nil,
+        botIds: [String]? = nil,
+        mode: String? = nil,
+        maxHops: Int? = nil,
+        coordinatorBotId: String? = nil
+    ) {
+        self.name = name
+        self.botIds = botIds
+        self.memberBotIds = botIds
+        self.members = botIds
+        self.mode = mode
+        self.maxHops = maxHops
+        self.coordinatorBotId = coordinatorBotId
+    }
+}
+
+public struct SendRoomMessageRequestDTO: Encodable, Sendable {
+    public let content: String
+    public let turnSeq: Int?
+    public let toBotId: String?
+
+    public init(content: String, turnSeq: Int? = nil, toBotId: String? = nil) {
+        self.content = content
+        self.turnSeq = turnSeq
+        self.toBotId = toBotId
+    }
 }
 
 public struct QaEvidenceListDTO: Decodable, Sendable {
@@ -422,6 +682,80 @@ enum SurfaceMapper {
             privateDrafts: dto.privateDrafts.map { row($0, isPrivate: true) },
             unobservedCount: dto.unobserved.count,
             envOnlyCount: dto.envOnly.count
+        )
+    }
+
+    static func roomMemberDetail(_ dto: RoomMemberDetailDTO, fallbackOrdinal: Int) -> RoomMemberDetail {
+        RoomMemberDetail(
+            botId: dto.botId,
+            ordinal: dto.ordinal ?? fallbackOrdinal,
+            displayName: dto.displayName,
+            slug: dto.slug,
+            role: dto.role,
+            provider: dto.provider,
+            model: dto.model,
+            state: dto.state
+        )
+    }
+
+    static func roomMessage(_ dto: RoomMessageDTO, fallbackRoomId: String) -> RoomMessage {
+        RoomMessage(
+            messageId: dto.messageId,
+            roomId: dto.roomId ?? fallbackRoomId,
+            senderRole: RoomSenderRole(rawValue: dto.senderRole),
+            senderBotId: dto.senderBotId,
+            content: dto.content,
+            hop: dto.hop ?? 0,
+            turnSeq: dto.turnSeq ?? 0,
+            handoffTo: dto.handoffTo,
+            handoffSummary: dto.handoffSummary,
+            inRoomHandoff: dto.inRoomHandoff ?? false,
+            qaRequestId: dto.qaRequestId,
+            provider: dto.provider,
+            model: dto.model,
+            status: dto.status ?? "done",
+            createdAt: dto.createdAt?.date
+        )
+    }
+
+    static func room(_ dto: RoomsResponseDTO.Room) -> RoomSummary {
+        let memberIds = dto.members ?? (dto.memberDetails ?? []).map(\.botId)
+        let details: [RoomMemberDetail]
+        if let rawDetails = dto.memberDetails {
+            details = rawDetails.enumerated().map { idx, item in
+                roomMemberDetail(item, fallbackOrdinal: idx)
+            }
+        } else {
+            details = memberIds.enumerated().map { idx, botId in
+                RoomMemberDetail(botId: botId, ordinal: idx)
+            }
+        }
+        let messages = (dto.messages ?? []).map { roomMessage($0, fallbackRoomId: dto.roomId) }
+        let resolvedCount = dto.memberCount ?? max(memberIds.count, details.count)
+        let resolvedHops = dto.hopCount ?? dto.hops ?? 0
+        let resolvedHaltReason = dto.haltReason ?? dto.haltedReason
+        return RoomSummary(
+            id: dto.roomId,
+            name: dto.name,
+            mode: dto.mode,
+            state: dto.state,
+            memberCount: resolvedCount,
+            maxHops: dto.maxHops,
+            coordinatorBotId: dto.coordinatorBotId,
+            turnOwner: dto.turnOwner,
+            turnSeq: dto.turnSeq ?? 0,
+            hopCount: resolvedHops,
+            standupNextIndex: dto.standupNextIndex ?? 0,
+            policyEpoch: dto.policyEpoch ?? 1,
+            taint: dto.taint ?? 0,
+            starterPrompt: dto.starterPrompt,
+            haltReason: resolvedHaltReason,
+            activeChainId: dto.activeChainId,
+            interruptRequested: dto.interruptRequested ?? false,
+            inRoomHandoff: dto.inRoomHandoff ?? false,
+            members: memberIds,
+            memberDetails: details,
+            messages: messages
         )
     }
 }

@@ -192,7 +192,7 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             path: "/api/bots",
             bearerToken: token
         )
-        return dto.bots.map(DtoMapper.mapBot)
+        return dto.bots.map { DtoMapper.mapBot($0) }
     }
 
     public func fetchRooms() async throws -> [RoomSummary] {
@@ -202,9 +202,122 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             path: "/api/bots/rooms",
             bearerToken: token
         )
-        return dto.rooms.map {
-            RoomSummary(id: $0.roomId, name: $0.name, mode: $0.mode, state: $0.state, memberCount: $0.memberCount, maxHops: $0.maxHops)
+        return dto.rooms.map(SurfaceMapper.room)
+    }
+
+    public func fetchRoomDetail(roomId: String) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)",
+            bearerToken: token
+        )
+        return SurfaceMapper.room(dto.room)
+    }
+
+    public func createRoom(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?
+    ) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 만들 수 없습니다.")
         }
+        let dto: RoomEnvelopeDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms",
+            body: CreateRoomRequestDTO(
+                name: name,
+                mode: mode,
+                botIds: botIds,
+                maxHops: maxHops,
+                coordinatorBotId: coordinatorBotId,
+                starterPrompt: starterPrompt
+            ),
+            bearerToken: token
+        )
+        return SurfaceMapper.room(dto.room)
+    }
+
+    public func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?
+    ) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 수정할 수 없습니다.")
+        }
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)",
+            body: PatchRoomRequestDTO(
+                name: name,
+                botIds: botIds,
+                mode: mode,
+                maxHops: maxHops,
+                coordinatorBotId: coordinatorBotId
+            ),
+            bearerToken: token
+        )
+        return SurfaceMapper.room(dto.room)
+    }
+
+    public func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?
+    ) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+        }
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)/messages",
+            body: SendRoomMessageRequestDTO(content: content, turnSeq: turnSeq, toBotId: targetBotId),
+            bearerToken: token
+        )
+        return SurfaceMapper.room(dto.room)
+    }
+
+    public func stopRoom(roomId: String) async throws -> RoomSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
+        }
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let dto: RoomEnvelopeDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)/stop",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return SurfaceMapper.room(dto.room)
+    }
+
+    public func deleteBot(botId: String) async throws {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 봇을 삭제할 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        try await apiClient.delete(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)",
+            bearerToken: token
+        )
     }
 
     public func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] {
@@ -928,5 +1041,17 @@ public extension Container {
 
     var agUiStreamClient: Factory<any AgUiStreamingClient> {
         self { URLSessionAgUiStreamClient() }.singleton
+    }
+
+    var deskRealtimeClient: Factory<LiveDeskRoomRealtimeClient> {
+        self { LiveDeskRoomRealtimeClient(profileStore: self.remoteProfileStore()) }.singleton
+    }
+
+    var roomRealtimeClient: Factory<any RoomRealtimeClient> {
+        self { self.deskRealtimeClient() }.singleton
+    }
+
+    var deskProgressStreamClient: Factory<any DeskProgressStreamingClient> {
+        self { self.deskRealtimeClient() }.singleton
     }
 }

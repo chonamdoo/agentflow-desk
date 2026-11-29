@@ -1,0 +1,335 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Foundation
+
+/// Parses Desk `/ws` JSON frames into typed `DeskRoomEvent` and `AgUiEvent` values.
+public enum DeskRealtimeFrameParser {
+    private struct WsEventsFrame: Decodable {
+        let type: String?
+        let seq: Int64?
+        let events: [WsEventEnvelope]?
+    }
+
+    private struct WsEventEnvelope: Decodable {
+        let seq: Int64?
+        let type: String
+        let payload: JsonValue?
+        let ts: Int64?
+    }
+
+    private struct RoomMessageEventPayload: Decodable {
+        let roomId: String
+        let chainId: String?
+        let state: String?
+        let turnSeq: Int?
+        let message: RoomMessageDTO
+    }
+
+    private struct RoomUpdatedEventPayload: Decodable {
+        let roomId: String
+        let name: String?
+        let mode: String?
+        let state: String?
+        let turnOwner: String?
+        let turnSeq: Int?
+        let hopCount: Int?
+        let hops: Int?
+        let maxHops: Int?
+        let activeChainId: String?
+        let haltReason: String?
+        let haltedReason: String?
+        let members: [String]?
+    }
+
+    private struct RoomCompletedEventPayload: Decodable {
+        let roomId: String
+        let chainId: String?
+        let state: String?
+        let turnSeq: Int?
+        let hopCount: Int?
+        let hops: Int?
+    }
+
+    private struct RoomHaltedEventPayload: Decodable {
+        let roomId: String
+        let state: String?
+        let chainId: String?
+        let reason: String?
+        let haltReason: String?
+    }
+
+    public static func helloSequence(from data: Data) -> Int64? {
+        guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data),
+              frame.type == "hello" else {
+            return nil
+        }
+        return frame.seq
+    }
+
+    public static func parseRoomEvents(from data: Data) -> [DeskRoomEvent] {
+        let decoder = JSONDecoder()
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
+           let events = frame.events {
+            return events.compactMap { decodeRoomEvent(type: $0.type, payload: $0.payload, decoder: decoder) }
+        }
+        if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            if let event = decodeRoomEvent(type: single.type, payload: single.payload, decoder: decoder) {
+                return [event]
+            }
+        }
+        return []
+    }
+
+    public static func parseAgUiEvents(from data: Data) -> [AgUiEvent] {
+        let decoder = JSONDecoder()
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
+           let events = frame.events {
+            return events.compactMap { decodeAgUiEnvelope($0, decoder: decoder) }
+        }
+        if let single = try? decoder.decode(WsEventEnvelope.self, from: data),
+           let decoded = decodeAgUiEnvelope(single, decoder: decoder) {
+            return [decoded]
+        }
+        return []
+    }
+
+    private static func decodeAgUiEnvelope(
+        _ envelope: WsEventEnvelope,
+        decoder: JSONDecoder
+    ) -> AgUiEvent? {
+        let timestamp = envelope.ts ?? 0
+        switch envelope.type {
+        case "agent.turn.progress":
+            guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .agentTurnProgress(payload, timestamp: timestamp)
+        case "bot.chat.progress":
+            guard let payload = decodePayload(BotChatProgressEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .botChatProgress(payload, timestamp: timestamp)
+        case "room.progress":
+            guard let payload = decodePayload(RoomProgressEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomProgress(payload, timestamp: timestamp)
+        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
+            return .custom(name: envelope.type, value: envelope.payload ?? .null, timestamp: timestamp)
+        default:
+            return nil
+        }
+    }
+
+    private static func decodeRoomEvent(
+        type: String,
+        payload: JsonValue?,
+        decoder: JSONDecoder
+    ) -> DeskRoomEvent? {
+        switch type {
+        case "room.message":
+            guard let body = decodePayload(RoomMessageEventPayload.self, from: payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomMessage(
+                roomId: body.roomId,
+                chainId: body.chainId,
+                state: body.state,
+                turnSeq: body.turnSeq,
+                message: SurfaceMapper.roomMessage(body.message, fallbackRoomId: body.roomId)
+            )
+        case "room.updated":
+            guard let body = decodePayload(RoomUpdatedEventPayload.self, from: payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomUpdated(
+                RoomSummaryPatch(
+                    roomId: body.roomId,
+                    name: body.name,
+                    mode: body.mode,
+                    state: body.state,
+                    turnOwner: body.turnOwner,
+                    turnSeq: body.turnSeq,
+                    hopCount: body.hopCount ?? body.hops,
+                    maxHops: body.maxHops,
+                    activeChainId: body.activeChainId,
+                    haltReason: body.haltReason ?? body.haltedReason,
+                    members: body.members
+                )
+            )
+        case "room.completed":
+            guard let body = decodePayload(RoomCompletedEventPayload.self, from: payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomCompleted(
+                roomId: body.roomId,
+                chainId: body.chainId,
+                state: body.state ?? "COMPLETED",
+                turnSeq: body.turnSeq,
+                hopCount: body.hopCount ?? body.hops
+            )
+        case "room.halted", "room.halted_loop":
+            guard let body = decodePayload(RoomHaltedEventPayload.self, from: payload, decoder: decoder) else {
+                return nil
+            }
+            let defaultState = type == "room.halted_loop" ? "HALTED_LOOP" : "HALTED"
+            return .roomHalted(
+                roomId: body.roomId,
+                state: body.state ?? defaultState,
+                chainId: body.chainId,
+                reason: body.haltReason ?? body.reason
+            )
+        case "room.progress":
+            guard let body = decodePayload(RoomProgressEvent.self, from: payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomProgress(body)
+        default:
+            return nil
+        }
+    }
+
+    private static func decodePayload<T: Decodable>(
+        _ type: T.Type,
+        from value: JsonValue?,
+        decoder: JSONDecoder
+    ) -> T? {
+        guard let value, let data = try? JSONEncoder().encode(value) else {
+            return nil
+        }
+        return try? decoder.decode(T.self, from: data)
+    }
+}
+
+/// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
+public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
+    private let profileStore: RemoteProfileStore
+    private let session: URLSession
+
+    public init(
+        profileStore: RemoteProfileStore,
+        session: URLSession = URLSessionAgUiStreamClient.makeStreamSession()
+    ) {
+        self.profileStore = profileStore
+        self.session = session
+    }
+
+    public static func webSocketURL(for profile: RemoteHostProfile) -> URL? {
+        guard var components = URLComponents(url: profile.baseURL, resolvingAgainstBaseURL: true),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let transport = TailscaleAddressClassifier.classify(host: host)
+        guard transport != .external else { return nil }
+        let scheme = (components.scheme ?? "").lowercased()
+        if scheme == "https" {
+            components.scheme = "wss"
+        } else if scheme == "http" && (transport == .loopback || transport == .lan) {
+            components.scheme = "ws"
+        } else {
+            return nil
+        }
+        components.percentEncodedPath = "/ws"
+        components.queryItems = nil
+        return components.url
+    }
+
+    public func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseRoomEvents(from: data).filter { $0.roomId == roomId }
+        }
+    }
+
+    public func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseAgUiEvents(from: data).filter { event in
+                Self.matchesBotScope(event: event, botId: botId, runId: runId)
+            }
+        }
+    }
+
+    public static func matchesBotScope(event: AgUiEvent, botId: String, runId: String?) -> Bool {
+        switch event {
+        case .botChatProgress(let progress, _):
+            return progress.botId.isEmpty || progress.botId == botId
+        case .custom(let name, let value, _) where name == "bot.chat.message":
+            guard let eventBotId = value.objectValue?["botId"]?.stringValue, !eventBotId.isEmpty else {
+                return true
+            }
+            return eventBotId == botId
+        case .agentTurnProgress:
+            return true
+        case .custom(let name, _, _)
+            where name == "agent.turn.completed" || name == "agent.turn.failed" || name == "agent.turn.cancelled":
+            return true
+        case .roomProgress:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private func streamWebSocketFrames<Element: Sendable>(
+        decode: @escaping @Sendable (Data) -> [Element]
+    ) -> AsyncStream<Element> {
+        let profileStore = self.profileStore
+        let session = self.session
+        return AsyncStream { continuation in
+            let task = Task {
+                var attempt = 0
+                while !Task.isCancelled {
+                    guard let profile = await profileStore.activeProfile(),
+                          let wsURL = Self.webSocketURL(for: profile) else {
+                        break
+                    }
+                    let rawToken = await profileStore.bearerToken(for: profile.id)
+                    let isSecure = profile.transport == .loopback || wsURL.scheme == "wss"
+                    var request = URLRequest(url: wsURL)
+                    request.timeoutInterval = .infinity
+                    if isSecure, let token = rawToken, !token.isEmpty {
+                        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    }
+                    let socket = session.webSocketTask(with: request)
+                    socket.resume()
+                    attempt = 0
+
+                    do {
+                        while !Task.isCancelled {
+                            let message = try await socket.receive()
+                            let data: Data
+                            switch message {
+                            case .string(let text):
+                                data = Data(text.utf8)
+                            case .data(let raw):
+                                data = raw
+                            @unknown default:
+                                continue
+                            }
+                            if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
+                                let subscribePayload = #"{"type":"subscribe","fromSeq":\#(headSeq)}"#
+                                try? await socket.send(.string(subscribePayload))
+                                continue
+                            }
+                            for item in decode(data) {
+                                continuation.yield(item)
+                            }
+                        }
+                    } catch {
+                        socket.cancel(with: .goingAway, reason: nil)
+                    }
+
+                    socket.cancel(with: .normalClosure, reason: nil)
+                    if Task.isCancelled { break }
+                    attempt += 1
+                    let delaySeconds = min(15.0, 0.75 * pow(2.0, Double(max(0, attempt - 1))))
+                    try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+}

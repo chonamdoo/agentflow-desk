@@ -1,5 +1,34 @@
 import Foundation
 
+/// Server execution pipeline mode for a bot (`single_pass` or `rewrite_and_execute`).
+public enum BotExecutionMode: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case singlePass = "single_pass"
+    case rewriteAndExecute = "rewrite_and_execute"
+
+    public init(rawOptional: String?) {
+        let normalized = rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case Self.rewriteAndExecute.rawValue:
+            self = .rewriteAndExecute
+        default:
+            self = .singlePass
+        }
+    }
+
+    public var isDeepDrill: Bool {
+        self == .rewriteAndExecute
+    }
+
+    public var badgeLabelKo: String? {
+        switch self {
+        case .rewriteAndExecute:
+            return UserFacingCopy.executionModeDeepDrillBadge
+        case .singlePass:
+            return nil
+        }
+    }
+}
+
 public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let slug: String
@@ -12,6 +41,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let pendingApprovals: Int
     public let activeRunId: String?
     public let avatarURL: URL?
+    public let executionMode: BotExecutionMode
 
     public init(
         id: String,
@@ -24,7 +54,8 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         policyEpoch: Int,
         pendingApprovals: Int,
         activeRunId: String? = nil,
-        avatarURL: URL? = nil
+        avatarURL: URL? = nil,
+        executionMode: BotExecutionMode = .singlePass
     ) {
         self.id = id
         self.slug = slug
@@ -37,6 +68,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.pendingApprovals = pendingApprovals
         self.activeRunId = activeRunId
         self.avatarURL = avatarURL
+        self.executionMode = executionMode
     }
 
     public var visualIdentity: BotVisualIdentity {
@@ -891,6 +923,7 @@ public struct BotTemplateSummary: Identifiable, Codable, Sendable, Equatable, Ha
     public let defaultTriggerWhenKo: String?
     public let integrations: [BotTemplateIntegrationSummary]
     public let needsSetup: Bool
+    public let executionMode: BotExecutionMode
 
     public var id: String { templateId }
 
@@ -906,7 +939,8 @@ public struct BotTemplateSummary: Identifiable, Codable, Sendable, Equatable, Ha
         bundledSkillNamesKo: [String] = [],
         defaultTriggerWhenKo: String? = nil,
         integrations: [BotTemplateIntegrationSummary] = [],
-        needsSetup: Bool = false
+        needsSetup: Bool = false,
+        executionMode: BotExecutionMode = .singlePass
     ) {
         self.templateId = templateId
         self.packId = packId
@@ -920,6 +954,7 @@ public struct BotTemplateSummary: Identifiable, Codable, Sendable, Equatable, Ha
         self.defaultTriggerWhenKo = defaultTriggerWhenKo
         self.integrations = integrations
         self.needsSetup = needsSetup
+        self.executionMode = executionMode
     }
 
     public var categoryLabelKo: String {
@@ -1015,6 +1050,14 @@ public enum MobileBotActionGate {
         hostMode: HostMode?
     ) -> Bool {
         scope == .standard && !estopActive && !isHostBlocked(hostMode)
+    }
+
+    public static func canDeleteBot(scope: MobileScope?, estopActive: Bool) -> Bool {
+        scope == .standard && !estopActive
+    }
+
+    public static func canMutateRoom(scope: MobileScope?, estopActive: Bool) -> Bool {
+        scope == .standard && !estopActive
     }
 }
 

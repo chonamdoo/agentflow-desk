@@ -198,6 +198,9 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
     case botBrowserStep(BotBrowserStep, timestamp: Int64)
     case botBrowserScreenshot(BotBrowserScreenshot, timestamp: Int64)
     case botBrowserWall(BotBrowserWallAlert, timestamp: Int64)
+    case agentTurnProgress(AgentTurnProgressEvent, timestamp: Int64)
+    case botChatProgress(BotChatProgressEvent, timestamp: Int64)
+    case roomProgress(RoomProgressEvent, timestamp: Int64)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -361,6 +364,29 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             } else {
                 self = .botBrowserWall(try BotBrowserWallAlert(from: decoder), timestamp: timestamp)
             }
+        case "agent.turn.progress":
+            if let wrapped = try container.decodeIfPresent(AgentTurnProgressEvent.self, forKey: .payload) {
+                self = .agentTurnProgress(wrapped, timestamp: timestamp)
+            } else {
+                self = .agentTurnProgress(try AgentTurnProgressEvent(from: decoder), timestamp: timestamp)
+            }
+        case "bot.chat.progress":
+            if let wrapped = try container.decodeIfPresent(BotChatProgressEvent.self, forKey: .payload) {
+                self = .botChatProgress(wrapped, timestamp: timestamp)
+            } else {
+                self = .botChatProgress(try BotChatProgressEvent(from: decoder), timestamp: timestamp)
+            }
+        case "room.progress":
+            if let wrapped = try container.decodeIfPresent(RoomProgressEvent.self, forKey: .payload) {
+                self = .roomProgress(wrapped, timestamp: timestamp)
+            } else {
+                self = .roomProgress(try RoomProgressEvent(from: decoder), timestamp: timestamp)
+            }
+        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
+            let payloadValue = try container.decodeIfPresent(JsonValue.self, forKey: .payload)
+                ?? (try? JsonValue(from: decoder))
+                ?? .null
+            self = .custom(name: type, value: payloadValue, timestamp: timestamp)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -478,6 +504,18 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         case .botBrowserWall(let wall, let timestamp):
             try container.encode("bot.browser.wall", forKey: .type)
             try container.encode(wall, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .agentTurnProgress(let progress, let timestamp):
+            try container.encode("agent.turn.progress", forKey: .type)
+            try container.encode(progress, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .botChatProgress(let progress, let timestamp):
+            try container.encode("bot.chat.progress", forKey: .type)
+            try container.encode(progress, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .roomProgress(let progress, let timestamp):
+            try container.encode("room.progress", forKey: .type)
+            try container.encode(progress, forKey: .payload)
             try container.encode(timestamp, forKey: .timestamp)
         }
     }

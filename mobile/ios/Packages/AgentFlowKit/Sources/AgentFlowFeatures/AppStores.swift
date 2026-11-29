@@ -20,12 +20,14 @@ public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, Inci
 public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
 public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostModeEffect>
 public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
+public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
 
 @MainActor
 public final class AppStores {
     public let board: BoardStore
     public let inbox: InboxStore
     public let bots: BotsStore
+    public let roomDetail: RoomDetailStore
     public let projects: ProjectsStore
     public let connection: ConnectionStore
     public let halt: HaltStore
@@ -39,6 +41,7 @@ public final class AppStores {
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
+    public let roomRealtimeClient: any RoomRealtimeClient
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     private let botRepo: any BotRepository
@@ -67,6 +70,8 @@ public final class AppStores {
         let hostModeRepo = container.hostModeRepository()
         let qaRepo = container.qaRepository()
         let signer = container.biometricSigner()
+        let roomRealtimeClient = container.roomRealtimeClient()
+        self.roomRealtimeClient = roomRealtimeClient
         self.biometrics = biometrics
         self.signer = signer
         self.botRepo = botRepo
@@ -81,6 +86,8 @@ public final class AppStores {
         let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
         let pairRemoteHost = PairRemoteHostUseCase(repository: connectionRepo)
         let haltUseCase = GlobalHaltUseCase(repository: estopRepo, signer: signer)
+        let createRoomUseCase = CreateRoomUseCase(repository: botRepo)
+        let deleteBotUseCase = DeleteBotUseCase(repository: botRepo)
 
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
             Task {
@@ -387,6 +394,85 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.botAutomationsFailed(Self.errorMessage(error)))
+                    }
+                case .deleteBot(let botId):
+                    do {
+                        try await deleteBotUseCase.execute(botId: botId)
+                        dispatch(.botDeleted(botId: botId))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.botDeleteFailed(botId: botId, message: Self.errorMessage(error)))
+                    }
+                case .createRoom(let name, let mode, let botIds, let maxHops, let coordinatorBotId, let starterPrompt):
+                    do {
+                        let room = try await createRoomUseCase.execute(
+                            name: name,
+                            mode: mode,
+                            botIds: botIds,
+                            maxHops: maxHops,
+                            coordinatorBotId: coordinatorBotId,
+                            starterPrompt: starterPrompt
+                        )
+                        dispatch(.roomCreated(room))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.roomCreationFailed(Self.errorMessage(error)))
+                    }
+                }
+            }
+        }
+
+        let botsStore = self.bots
+        self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchRoom(let roomId):
+                    do {
+                        let room = try await botRepo.fetchRoomDetail(roomId: roomId)
+                        dispatch(.loaded(room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId):
+                    do {
+                        let room = try await botRepo.sendRoomMessage(
+                            roomId: roomId,
+                            content: content,
+                            turnSeq: turnSeq,
+                            targetBotId: targetBotId
+                        )
+                        dispatch(.messageSent(room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(Self.errorMessage(error)))
+                    }
+                case .postStop(let roomId):
+                    do {
+                        let room = try await botRepo.stopRoom(roomId: roomId)
+                        dispatch(.roomStopped(room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.stopFailed(Self.errorMessage(error)))
+                    }
+                case .patchRoom(let roomId, let name, let botIds, let mode):
+                    do {
+                        let room = try await botRepo.updateRoom(
+                            roomId: roomId,
+                            name: name,
+                            botIds: botIds,
+                            mode: mode,
+                            maxHops: nil,
+                            coordinatorBotId: botIds.first
+                        )
+                        dispatch(.roomUpdated(room))
+                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.updateFailed(Self.errorMessage(error)))
                     }
                 }
             }

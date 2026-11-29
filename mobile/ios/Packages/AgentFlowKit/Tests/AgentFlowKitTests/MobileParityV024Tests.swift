@@ -1,0 +1,800 @@
+import AgentFlowAGUI
+@testable import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import XCTest
+
+private final class ParityV024MockURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) private static var recorded: [URLRequest] = []
+
+    static func configure(_ block: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        lock.lock()
+        handler = block
+        recorded = []
+        lock.unlock()
+    }
+
+    static func requests() -> [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.recorded.append(request)
+        let active = Self.handler
+        Self.lock.unlock()
+
+        guard let active else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try active(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private final class ParityV024TokenStore: SecureTokenStore, @unchecked Sendable {
+    private var storage: [String: String] = [:]
+    func saveToken(_ token: String, forKey key: String) throws { storage[key] = token }
+    func loadToken(forKey key: String) -> String? { storage[key] }
+    func deleteToken(forKey key: String) { storage.removeValue(forKey: key) }
+}
+
+private final class ParityV024Signer: BiometricSigner, @unchecked Sendable {
+    func existingPublicKey() -> String? { "pub" }
+    func createKeyIfNeeded() throws -> String { "pub" }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("sig") }
+}
+
+private struct StubRoomRealtimeClient: RoomRealtimeClient {
+    func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+}
+
+private final class ScriptedAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AgUiStreamOutput>.Continuation?
+
+    func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
+        AsyncStream { continuation in
+            self.lock.lock()
+            self.continuation = continuation
+            self.lock.unlock()
+            continuation.yield(.status(.connected))
+        }
+    }
+
+    func emit(_ output: AgUiStreamOutput) {
+        lock.lock()
+        let active = continuation
+        lock.unlock()
+        active?.yield(output)
+    }
+
+    func finish() {
+        lock.lock()
+        let active = continuation
+        continuation = nil
+        lock.unlock()
+        active?.finish()
+    }
+}
+
+private final class ScriptedDeskProgressClient: DeskProgressStreamingClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AgUiEvent>.Continuation?
+    private var lastBotId: String?
+    private var cancelledCount = 0
+
+    func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        AsyncStream { continuation in
+            self.lock.lock()
+            self.lastBotId = botId
+            self.continuation = continuation
+            self.lock.unlock()
+            continuation.onTermination = { _ in
+                self.lock.lock()
+                self.cancelledCount += 1
+                self.lock.unlock()
+            }
+        }
+    }
+
+    func emitRawWsFrame(_ json: String) {
+        lock.lock()
+        let active = continuation
+        let botId = lastBotId ?? ""
+        lock.unlock()
+        let parsed = DeskRealtimeFrameParser.parseAgUiEvents(from: Data(json.utf8))
+            .filter { LiveDeskRoomRealtimeClient.matchesBotScope(event: $0, botId: botId, runId: nil) }
+        for event in parsed {
+            active?.yield(event)
+        }
+    }
+
+    func terminationCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledCount
+    }
+}
+
+final class MobileParityV024Tests: XCTestCase {
+    private func makeRepo(scope: MobileScope = .standard) async throws -> LiveAgentFlowRepository {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ParityV024MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let apiClient = AgentFlowAPIClient(session: session)
+        let profileStore = RemoteProfileStore(tokenStore: ParityV024TokenStore(), apiClient: apiClient)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")),
+            scope: scope
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "tok_v024")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        return LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: ParityV024Signer())
+    }
+
+    private func readBody(_ request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 { data.append(buffer, count: count) } else { break }
+        }
+        return data
+    }
+
+    func testProgressHeartbeatsRefreshLivenessAndPreventFalseStallOnLongRuns() throws {
+        let startJson = #"{"type":"RUN_STARTED","threadId":"t1","runId":"run-1","timestamp":1000}"#
+        let turnBeat1 = #"{"type":"agent.turn.progress","payload":{"sessionId":"s1","turnId":"turn-1","label":"심층 분석 진행 중…","phase":"pass1","heartbeat":true,"hasOutput":false},"timestamp":11000}"#
+        let botBeat2 = #"{"type":"bot.chat.progress","payload":{"botId":"bot-1","conversationId":"c1","messageId":"msg-1","phase":"pass2","label":"2단계: 재작성된 프롬프트 자동 실행 중…","heartbeat":true,"hasOutput":true},"timestamp":150000}"#
+
+        var state = AgUiSessionState()
+        state = AgUiStateReducer.apply(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: startJson)), to: state)
+        let seqAfterStart = state.lastHeartbeatSequence
+
+        state = AgUiStateReducer.apply(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: turnBeat1)), to: state)
+        XCTAssertEqual(state.liveProgressLabel, "심층 분석 진행 중…")
+        XCTAssertEqual(state.liveProgressPhase, "pass1")
+        XCTAssertEqual(state.lastHeartbeatSequence, seqAfterStart + 1)
+
+        state = AgUiStateReducer.apply(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: botBeat2)), to: state)
+        XCTAssertEqual(state.liveProgressLabel, "2단계: 재작성된 프롬프트 자동 실행 중…")
+        XCTAssertEqual(state.liveProgressPhase, "pass2")
+        XCTAssertEqual(state.lastHeartbeatSequence, seqAfterStart + 2)
+
+        let workingModel = WorkingCardMapper.from(
+            sessionState: state,
+            botId: "bot-1",
+            botName: "Deep Drill",
+            elapsedSeconds: 150,
+            silenceSeconds: 8
+        )
+        XCTAssertEqual(workingModel?.state, .running)
+        XCTAssertEqual(workingModel?.stage, .usingTools)
+        XCTAssertNil(workingModel?.note)
+        XCTAssertEqual(workingModel?.effectiveLiveHeartbeatLabel, "2단계: 재작성된 프롬프트 자동 실행 중…")
+        XCTAssertTrue(workingModel?.showsLiveHeartbeat ?? false)
+    }
+
+    func testLateProgressHeartbeatsAreStrictlyRejectedAfterCompletionAndFailure() throws {
+        var state = AgUiSessionState()
+        let start = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"RUN_STARTED","threadId":"t1","runId":"run-1","timestamp":1000}"#)
+        )
+        state = AgUiStateReducer.apply(start, to: state)
+
+        let completedTurn = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"agent.turn.completed","payload":{"turnId":"turn-9"},"timestamp":2000}"#)
+        )
+        state = AgUiStateReducer.apply(completedTurn, to: state)
+        let seqBeforeLateTurn = state.lastHeartbeatSequence
+
+        let lateTurnHeartbeat = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"agent.turn.progress","payload":{"sessionId":"s1","turnId":"turn-9","label":"늦게 도착한 진행 표시","phase":"pass1","heartbeat":true,"hasOutput":false},"timestamp":3000}"#)
+        )
+        state = AgUiStateReducer.apply(lateTurnHeartbeat, to: state)
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertEqual(state.lastHeartbeatSequence, seqBeforeLateTurn)
+
+        let doneBotMessage = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"bot.chat.message","payload":{"messageId":"msg-9","phase":"done"},"timestamp":4000}"#)
+        )
+        state = AgUiStateReducer.apply(doneBotMessage, to: state)
+        let seqBeforeLateBot = state.lastHeartbeatSequence
+
+        let lateBotHeartbeat = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"bot.chat.progress","payload":{"botId":"bot-1","conversationId":"c1","messageId":"msg-9","phase":"pass2","label":"이미 끝난 메시지 하트비트","heartbeat":true,"hasOutput":false},"timestamp":5000}"#)
+        )
+        state = AgUiStateReducer.apply(lateBotHeartbeat, to: state)
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertEqual(state.lastHeartbeatSequence, seqBeforeLateBot)
+
+        let finish = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"RUN_FINISHED","threadId":"t1","runId":"run-1","outcome":"success","timestamp":6000}"#)
+        )
+        state = AgUiStateReducer.apply(finish, to: state)
+        let seqAfterFinish = state.lastHeartbeatSequence
+
+        let postFinishHeartbeat = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"agent.turn.progress","payload":{"sessionId":"s1","turnId":"turn-fresh","label":"종료 후 하트비트","phase":"pass1","heartbeat":true,"hasOutput":false},"timestamp":7000}"#)
+        )
+        state = AgUiStateReducer.apply(postFinishHeartbeat, to: state)
+        XCTAssertFalse(state.isRunning)
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertEqual(state.lastHeartbeatSequence, seqAfterFinish)
+    }
+
+    func testRoomDtoDecodesCanonicalContractLegacyAliasesAndUnknownMode() throws {
+        let json = """
+        {
+          "roomId": "room_r1",
+          "name": "릴리스 검토방",
+          "mode": "custom_debate_v2",
+          "coordinatorBotId": "bot-a",
+          "state": "COMPLETED",
+          "turnOwner": "bot-b",
+          "turnSeq": 5,
+          "hopCount": 2,
+          "maxHops": 6,
+          "standupNextIndex": 1,
+          "policyEpoch": 3,
+          "taint": 0,
+          "starterPrompt": "v0.2.4 배포 전 리스크 점검",
+          "haltReason": null,
+          "activeChainId": "chain-1",
+          "interruptRequested": false,
+          "inRoomHandoff": true,
+          "members": ["bot-a", "bot-b"],
+          "memberDetails": [
+            { "botId": "bot-a", "ordinal": 0, "displayName": "아키텍트", "slug": "architect", "provider": "anthropic", "model": "claude-sonnet-4" },
+            { "botId": "bot-b", "ordinal": 1, "displayName": "검증봇", "slug": "verifier", "provider": "openai", "model": "gpt-5" }
+          ],
+          "messages": [
+            {
+              "messageId": "m-1",
+              "roomId": "room_r1",
+              "senderRole": "assistant",
+              "senderBotId": "bot-a",
+              "content": "계약 점검 완료했습니다.",
+              "hop": 1,
+              "turnSeq": 2,
+              "handoffTo": "bot-b",
+              "handoffSummary": "테스트 확인 요청",
+              "inRoomHandoff": true,
+              "provider": "anthropic",
+              "model": "claude-sonnet-4",
+              "status": "done",
+              "createdAt": 1764200000000
+            },
+            {
+              "msgId": "m-legacy",
+              "originClass": "owner",
+              "authorRef": "owner",
+              "bodyText": "추가로 보안 체크도 부탁해요",
+              "seqOrder": 3,
+              "createdAt": 1764200005000
+            }
+          ]
+        }
+        """
+        let envelope = try JSONDecoder().decode(RoomEnvelopeDTO.self, from: Data(json.utf8))
+        let room = SurfaceMapper.room(envelope.room)
+
+        XCTAssertEqual(room.id, "room_r1")
+        XCTAssertEqual(room.name, "릴리스 검토방")
+        XCTAssertEqual(room.roomMode, .unknown("custom_debate_v2"))
+        XCTAssertEqual(room.roomMode.rawValue, "custom_debate_v2")
+        XCTAssertEqual(room.roomMode.labelKo, "custom_debate_v2")
+        XCTAssertEqual(room.starterPrompt, "v0.2.4 배포 전 리스크 점검")
+        XCTAssertEqual(room.members, ["bot-a", "bot-b"])
+        XCTAssertEqual(room.memberCount, 2)
+        XCTAssertEqual(room.memberDetails.count, 2)
+        XCTAssertEqual(room.memberDetails[0].providerModelBadge, "anthropic · claude-sonnet-4")
+        XCTAssertEqual(room.messages.count, 2)
+        XCTAssertEqual(room.messages[0].messageId, "m-1")
+        XCTAssertEqual(room.messages[0].senderRole, .assistant)
+        XCTAssertEqual(room.messages[0].senderBotId, "bot-a")
+        XCTAssertEqual(room.messages[0].providerModelBadge, "anthropic · claude-sonnet-4")
+        XCTAssertEqual(room.messages[1].messageId, "m-legacy")
+        XCTAssertEqual(room.messages[1].senderRole, .user)
+        XCTAssertEqual(room.messages[1].content, "추가로 보안 체크도 부탁해요")
+        XCTAssertTrue(room.isCompleted)
+        XCTAssertTrue(room.canSendMessage)
+    }
+
+    func testRoomRepositoryCreatePatchMessageAndStopContracts() async throws {
+        let repo = try await makeRepo()
+
+        ParityV024MockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let method = request.httpMethod ?? "GET"
+            let path = url.path
+
+            if method == "POST" && path == "/api/bots/rooms" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual(body["name"] as? String, "기획 회의")
+                XCTAssertEqual(body["botIds"] as? [String], ["bot-1", "bot-2"])
+                let json = #"{"roomId":"room_new","name":"기획 회의","mode":"coordinator","state":"IDLE","maxHops":6,"members":["bot-1","bot-2"]}"#
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if method == "PATCH" && path == "/api/bots/rooms/room_new" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual(body["botIds"] as? [String], ["bot-1", "bot-2", "bot-3"])
+                let json = #"{"roomId":"room_new","name":"기획 회의","mode":"pipeline","state":"IDLE","maxHops":6,"members":["bot-1","bot-2","bot-3"]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if method == "POST" && path == "/api/bots/rooms/room_new/messages" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual(body["content"] as? String, "@bot-2 후속 검토 부탁합니다")
+                XCTAssertEqual(body["toBotId"] as? String, "bot-2")
+                let json = #"{"roomId":"room_new","name":"기획 회의","mode":"pipeline","state":"TURN_ACTIVE","turnSeq":2,"maxHops":6,"members":["bot-1","bot-2","bot-3"],"messages":[{"messageId":"msg-u1","roomId":"room_new","senderRole":"user","content":"@bot-2 후속 검토 부탁합니다","hop":0,"turnSeq":2,"status":"done"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if method == "POST" && path == "/api/bots/rooms/room_new/stop" {
+                let json = #"{"roomId":"room_new","name":"기획 회의","mode":"pipeline","state":"HALTED","haltReason":"stopped_by_owner","maxHops":6,"members":["bot-1","bot-2","bot-3"]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let createUseCase = CreateRoomUseCase(repository: repo)
+        do {
+            _ = try await createUseCase.execute(name: "혼자방", botIds: ["bot-1"])
+            XCTFail("Expected invalidInput when fewer than 2 bots are selected")
+        } catch let error as DomainError {
+            guard case .invalidInput = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        let created = try await createUseCase.execute(name: "기획 회의", mode: "coordinator", botIds: ["bot-1", "bot-2"])
+        XCTAssertEqual(created.id, "room_new")
+        XCTAssertEqual(created.members, ["bot-1", "bot-2"])
+
+        let patched = try await repo.updateRoom(
+            roomId: "room_new",
+            name: "기획 회의",
+            botIds: ["bot-1", "bot-2", "bot-3"],
+            mode: "pipeline",
+            maxHops: nil,
+            coordinatorBotId: "bot-1"
+        )
+        XCTAssertEqual(patched.members.count, 3)
+        XCTAssertEqual(patched.roomMode, .pipeline)
+
+        let afterMessage = try await repo.sendRoomMessage(
+            roomId: "room_new",
+            content: "@bot-2 후속 검토 부탁합니다",
+            turnSeq: 1,
+            targetBotId: "bot-2"
+        )
+        XCTAssertEqual(afterMessage.state, "TURN_ACTIVE")
+        XCTAssertEqual(afterMessage.messages.count, 1)
+
+        let stopped = try await repo.stopRoom(roomId: "room_new")
+        XCTAssertEqual(stopped.state, "HALTED")
+        XCTAssertEqual(stopped.haltReason, "stopped_by_owner")
+    }
+
+    func testRoomDetailReducerHandlesLiveWsEventsFollowUpsAndRejectsLateRoomProgress() throws {
+        let reducer = RoomDetailReducer()
+        let t0 = Date(timeIntervalSince1970: 1_764_200_000)
+
+        var state = RoomDetailState()
+        let openResult = reducer.reduce(state: state, intent: .open(roomId: "room-1"))
+        state = openResult.state
+        XCTAssertEqual(openResult.effects, [.fetchRoom(roomId: "room-1")])
+
+        let initialRoom = RoomSummary(
+            id: "room-1",
+            name: "디자인 검토",
+            mode: "coordinator",
+            state: "TURN_ACTIVE",
+            memberCount: 2,
+            maxHops: 4,
+            activeChainId: "chain-1",
+            members: ["bot-a", "bot-b"],
+            memberDetails: [
+                RoomMemberDetail(botId: "bot-a", ordinal: 0, displayName: "리서처", slug: "researcher"),
+                RoomMemberDetail(botId: "bot-b", ordinal: 1, displayName: "코더", slug: "coder")
+            ]
+        )
+        state = reducer.reduce(state: state, intent: .loaded(initialRoom)).state
+
+        let wsFrameJson = """
+        {
+          "type": "events",
+          "events": [
+            {
+              "seq": 10,
+              "type": "room.progress",
+              "payload": {
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "botId": "bot-a",
+                "displayName": "리서처",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4",
+                "hop": 1,
+                "maxHops": 4,
+                "phase": "pass1",
+                "label": "리서처 · 자료 분석 중…",
+                "heartbeat": true,
+                "hasOutput": false
+              }
+            },
+            {
+              "seq": 11,
+              "type": "room.message",
+              "payload": {
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "state": "TURN_ACTIVE",
+                "turnSeq": 2,
+                "message": {
+                  "messageId": "rm-1",
+                  "roomId": "room-1",
+                  "senderRole": "assistant",
+                  "senderBotId": "bot-a",
+                  "content": "초안 정리 완료",
+                  "hop": 1,
+                  "turnSeq": 2,
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4",
+                  "status": "done"
+                }
+              }
+            },
+            {
+              "seq": 12,
+              "type": "room.completed",
+              "payload": {
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "state": "COMPLETED",
+                "turnSeq": 3,
+                "hopCount": 1
+              }
+            }
+          ]
+        }
+        """
+        let events = DeskRealtimeFrameParser.parseRoomEvents(from: Data(wsFrameJson.utf8))
+        XCTAssertEqual(events.count, 3)
+
+        state = reducer.reduce(state: state, intent: .realtimeEvent(events[0], receivedAt: t0)).state
+        XCTAssertEqual(state.liveProgress?.label, "리서처 · 자료 분석 중…")
+        XCTAssertEqual(state.heartbeatSequence, 1)
+
+        state = reducer.reduce(state: state, intent: .realtimeEvent(events[1], receivedAt: t0.addingTimeInterval(5))).state
+        XCTAssertEqual(state.room?.messages.count, 1)
+        XCTAssertNil(state.liveProgress)
+
+        state = reducer.reduce(state: state, intent: .realtimeEvent(events[2], receivedAt: t0.addingTimeInterval(6))).state
+        XCTAssertEqual(state.room?.state, "COMPLETED")
+        let seqAtComplete = state.heartbeatSequence
+
+        state = reducer.reduce(state: state, intent: .realtimeEvent(events[0], receivedAt: t0.addingTimeInterval(15))).state
+        XCTAssertNil(state.liveProgress)
+        XCTAssertEqual(state.heartbeatSequence, seqAtComplete)
+
+        let candidates = [
+            RoomMentionParser.MentionCandidate(botId: "bot-a", slug: "researcher", displayName: "리서처"),
+            RoomMentionParser.MentionCandidate(botId: "bot-b", slug: "coder", displayName: "코더")
+        ]
+        state = reducer.reduce(state: state, intent: .updateComposer("후속 질문 @co")).state
+        XCTAssertEqual(RoomMentionParser.activeQuery(in: state.composerText), "co")
+        state = reducer.reduce(state: state, intent: .insertMention(token: "coder")).state
+        XCTAssertEqual(state.composerText, "후속 질문 @coder ")
+        state = reducer.reduce(state: state, intent: .updateComposer(state.composerText + "확인해 주세요")).state
+
+        let followUp = reducer.reduce(
+            state: state,
+            intent: .sendMessage(candidates: candidates, now: t0.addingTimeInterval(20))
+        )
+        XCTAssertEqual(
+            followUp.effects,
+            [.postMessage(roomId: "room-1", content: "후속 질문 @coder 확인해 주세요", turnSeq: 3, targetBotId: "bot-b")]
+        )
+    }
+
+    func testDeleteBotRepositoryAndReducerCleanupAndReadonlyGuard() async throws {
+        let repo = try await makeRepo(scope: .standard)
+        ParityV024MockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(url.absoluteString, "https://desk.tail.ts.net/api/bots/bot%20special")
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (response, Data(#"{"ok":true}"#.utf8))
+        }
+
+        let useCase = DeleteBotUseCase(repository: repo)
+        try await useCase.execute(botId: "bot special")
+        XCTAssertEqual(ParityV024MockURLProtocol.requests().count, 1)
+
+        let readonlyRepo = try await makeRepo(scope: .readonly)
+        do {
+            try await readonlyRepo.deleteBot(botId: "bot-1")
+            XCTFail("Expected mobile_readonly refusal")
+        } catch let error as DomainError {
+            guard case .serverRefused(let code, _) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(code, "mobile_readonly")
+        }
+
+        let reducer = BotsReducer()
+        let botA = BotSummary(id: "bot-a", slug: "a", displayName: "A봇", role: "coding", state: .idle, cardState: .idle, autonomyLevel: 1, policyEpoch: 1, pendingApprovals: 0)
+        let botB = BotSummary(id: "bot-b", slug: "b", displayName: "B봇", role: "research", state: .idle, cardState: .idle, autonomyLevel: 1, policyEpoch: 1, pendingApprovals: 0)
+        var botsState = BotsState(
+            bots: [botA, botB],
+            selectedBotId: "bot-a",
+            deliverables: [DeliverableReceipt(id: "d1", runId: "r1", type: "report", artifactSha256: "abc", sealedSha256: nil)],
+            queuedRunIds: ["bot-a": "run-1"],
+            routinesByBotId: ["bot-a": [BotRoutineSummary(routineId: "rt-1")]],
+            workflowRuns: [WorkflowRunSummary(workflowRunId: "wf-1", workflowId: "w", botId: "bot-a", status: .running, stepCount: 2, completedSteps: 0, currentStepIndex: 0)]
+        )
+
+        let req = reducer.reduce(state: botsState, intent: .deleteBot(botId: "bot-a"))
+        botsState = req.state
+        XCTAssertEqual(req.effects, [.deleteBot(botId: "bot-a")])
+        XCTAssertTrue(botsState.deletingBotIds.contains("bot-a"))
+
+        let done = reducer.reduce(state: botsState, intent: .botDeleted(botId: "bot-a"))
+        botsState = done.state
+        XCTAssertEqual(botsState.bots.map(\.id), ["bot-b"])
+        XCTAssertNil(botsState.selectedBotId)
+        XCTAssertTrue(botsState.deliverables.isEmpty)
+        XCTAssertNil(botsState.queuedRunIds["bot-a"])
+        XCTAssertNil(botsState.routinesByBotId["bot-a"])
+        XCTAssertTrue(botsState.workflowRuns.isEmpty)
+        XCTAssertEqual(botsState.lastDeletedBotId, "bot-a")
+        XCTAssertEqual(UserFacingCopy.deleteBotConfirmTitle, "봇을 삭제할까요?")
+    }
+
+    func testExecutionModeDecodingAcrossBotListDetailAndTemplates() throws {
+        let listJson = """
+        {
+          "bots": [
+            { "botId": "b-deep", "slug": "drill", "displayName": "심층 분석 봇", "role": "research", "state": "IDLE", "executionMode": "rewrite_and_execute" },
+            { "botId": "b-std", "slug": "std", "displayName": "일반 봇", "role": "general", "state": "IDLE", "executionMode": "single_pass" },
+            { "botId": "b-legacy", "slug": "legacy", "displayName": "구버전 봇", "role": "general", "state": "IDLE" }
+          ]
+        }
+        """
+        let listDto = try JSONDecoder().decode(BotsListResponseDTO.self, from: Data(listJson.utf8))
+        let bots = listDto.bots.map { DtoMapper.mapBot($0) }
+        XCTAssertEqual(bots[0].executionMode, .rewriteAndExecute)
+        XCTAssertEqual(bots[0].executionMode.badgeLabelKo, "2단계 심화 자동 실행")
+        XCTAssertEqual(bots[1].executionMode, .singlePass)
+        XCTAssertNil(bots[1].executionMode.badgeLabelKo)
+        XCTAssertEqual(bots[2].executionMode, .singlePass)
+
+        let detailJson = """
+        {
+          "bot": { "botId": "b-deep", "slug": "drill", "displayName": "심층 분석 봇", "role": "research", "state": "IDLE" },
+          "executionMode": "rewrite_and_execute"
+        }
+        """
+        let detailDto = try JSONDecoder().decode(BotDetailResponseDTO.self, from: Data(detailJson.utf8))
+        let detail = DtoMapper.mapBotDetail(detailDto)
+        XCTAssertEqual(detail.bot?.executionMode, .rewriteAndExecute)
+
+        let templatesJson = """
+        {
+          "templates": [
+            {
+              "templateId": "tpl-deep",
+              "packId": "pack-1",
+              "galleryCategory": "planning_docs",
+              "titleKo": "기획 심화 봇",
+              "summaryKo": "요구사항을 2단계로 정교화합니다.",
+              "executionMode": "rewrite_and_execute"
+            }
+          ]
+        }
+        """
+        let templatesDto = try JSONDecoder().decode(BotTemplatesResponseDTO.self, from: Data(templatesJson.utf8))
+        let catalog = DtoMapper.mapTemplatesCatalog(templatesDto)
+        XCTAssertEqual(catalog.templates.first?.executionMode, .rewriteAndExecute)
+        XCTAssertEqual(catalog.templates.first?.executionMode.badgeLabelKo, "2단계 심화 자동 실행")
+    }
+
+    @MainActor
+    func testRoomAndCatalogViewsConstructCleanly() {
+        let botsStore = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let roomStore = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { _, _ in }
+        let createSheet = CreateRoomSheetView(bots: [], isCreating: false, errorMessage: nil) { _, _, _, _ in }
+        let roomView = RoomDetailView(
+            roomId: "room-1",
+            initialRoomName: "테스트 그룹",
+            store: roomStore,
+            allBots: [],
+            realtimeClient: StubRoomRealtimeClient()
+        )
+        let catalogView = BotCatalogView(bots: botsStore, onDeleteBot: { _ in })
+
+        XCTAssertTrue(RootShellVisibility.isBotThreadActive(selectedTab: .bots, botsPath: [.roomDetail(roomId: "r1", roomName: "방")]))
+        XCTAssertFalse(RootShellVisibility.shouldShowTabBar(keyboardVisible: false, selectedTab: .bots, botsPath: [.roomDetail(roomId: "r1", roomName: "방")]))
+        _ = createSheet
+        _ = roomView
+        _ = catalogView
+    }
+
+    @MainActor
+    func testBotLiveStreamViewModelSubscribesToWsProgressEventsAndRejectsLateHeartbeats() async throws {
+        let tokenStore = ParityV024TokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "tok_ws")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let sseClient = ScriptedAgUiStreamClient()
+        let wsProgressClient = ScriptedDeskProgressClient()
+        let viewModel = BotLiveStreamViewModel(
+            client: sseClient,
+            progressClient: wsProgressClient,
+            profileStore: profileStore
+        )
+
+        viewModel.connect(botId: "bot-target", runId: "run-42")
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        sseClient.emit(.event(.runStarted(threadId: "t1", runId: "run-42", timestamp: 1000)))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(viewModel.sessionState.isRunning)
+        let seqAfterStart = viewModel.sessionState.lastHeartbeatSequence
+
+        let mismatchedBotFrame = """
+        {
+          "type": "events",
+          "events": [{
+            "seq": 1,
+            "type": "bot.chat.progress",
+            "payload": {
+              "botId": "bot-other",
+              "conversationId": "c2",
+              "messageId": "m-other",
+              "phase": "pass1",
+              "label": "다른 봇 진행 메시지",
+              "heartbeat": true,
+              "hasOutput": false
+            },
+            "ts": 2000
+          }]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(mismatchedBotFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart)
+
+        let matchingBotFrame = """
+        {
+          "type": "events",
+          "events": [{
+            "seq": 2,
+            "type": "bot.chat.progress",
+            "payload": {
+              "botId": "bot-target",
+              "conversationId": "c1",
+              "messageId": "m-1",
+              "phase": "pass1",
+              "label": "1단계: 4항목 분석 중…",
+              "heartbeat": true,
+              "hasOutput": false
+            },
+            "ts": 3000
+          }]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(matchingBotFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(viewModel.sessionState.liveProgressLabel, "1단계: 4항목 분석 중…")
+        XCTAssertEqual(viewModel.sessionState.liveProgressPhase, "pass1")
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 1)
+
+        let singleEnvelopeTurnProgress = """
+        {
+          "seq": 3,
+          "type": "agent.turn.progress",
+          "payload": {
+            "sessionId": "sess-99",
+            "turnId": "turn-distinct-99",
+            "label": "2단계: 재작성된 프롬프트 실행 중…",
+            "phase": "pass2",
+            "heartbeat": true,
+            "hasOutput": true
+          },
+          "ts": 4000
+        }
+        """
+        wsProgressClient.emitRawWsFrame(singleEnvelopeTurnProgress)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(viewModel.sessionState.liveProgressLabel, "2단계: 재작성된 프롬프트 실행 중…")
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        let terminalAndLateFrame = """
+        {
+          "type": "events",
+          "events": [
+            {
+              "seq": 4,
+              "type": "bot.chat.message",
+              "payload": {
+                "botId": "bot-target",
+                "messageId": "m-1",
+                "phase": "done"
+              },
+              "ts": 5000
+            },
+            {
+              "seq": 5,
+              "type": "bot.chat.progress",
+              "payload": {
+                "botId": "bot-target",
+                "conversationId": "c1",
+                "messageId": "m-1",
+                "phase": "pass2",
+                "label": "완료 후 지연 하트비트",
+                "heartbeat": true,
+                "hasOutput": false
+              },
+              "ts": 6000
+            }
+          ]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(terminalAndLateFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        sseClient.emit(.event(.runFinished(threadId: "t1", runId: "run-42", timestamp: 7000, outcome: .success, interrupt: nil, result: nil)))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(viewModel.sessionState.isRunning)
+
+        wsProgressClient.emitRawWsFrame(singleEnvelopeTurnProgress)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(viewModel.sessionState.isRunning)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        viewModel.disconnect()
+        sseClient.finish()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertGreaterThanOrEqual(wsProgressClient.terminationCount(), 1)
+    }
+}

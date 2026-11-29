@@ -60,16 +60,24 @@ public enum UserFacingCopy {
 
     public static func roomStateLabelKo(_ rawState: String) -> String {
         switch rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "active", "running":
+        case "active", "running", "turn_active", "routing":
             return "진행 중"
+        case "awaiting_owner":
+            return "확인 대기"
+        case "completed":
+            return "완료"
+        case "halted", "halted_loop", "halted_budget", "stopped":
+            return "중단됨"
+        case "estopped":
+            return "전체 멈춤"
         case "paused":
             return "멈춤"
         case "idle":
             return "대기 중"
         case "closed", "archived":
-            return "종료됨"
+            return "보관됨"
         default:
-            return "활성"
+            return rawState.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "활성" : rawState
         }
     }
 
@@ -142,6 +150,11 @@ public enum UserFacingCopy {
     public static let scheduleDesktopOnlyNotice = "스케줄 추가·수정은 데스크톱에서만"
     public static let connectorHealthTitle = "연결 상태"
     public static let connectorDesktopOnlyNotice = "연결 추가·수정은 데스크톱에서만"
+    public static let deleteBotConfirmTitle = "봇을 삭제할까요?"
+    public static let deleteBotLabel = "봇 삭제"
+    public static let executionModeDeepDrillBadge = "2단계 심화 자동 실행"
+    public static let createRoomTitle = "새 그룹 대화"
+    public static let editRoomMembersTitle = "구성원 편집"
 
     public static func deliverableActionLabelKo(_ receipt: DeliverableReceipt) -> String {
         let normalizedType = receipt.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -212,6 +225,11 @@ public enum UserFacingCopy {
             scheduleDesktopOnlyNotice,
             connectorHealthTitle,
             connectorDesktopOnlyNotice,
+            deleteBotConfirmTitle,
+            deleteBotLabel,
+            executionModeDeepDrillBadge,
+            createRoomTitle,
+            editRoomMembersTitle,
             BotBrowserWallAlert.canonicalTitleKo
         ])
         labels.append(contentsOf: BotBrowserStepKind.allCases.map(\.labelKo))

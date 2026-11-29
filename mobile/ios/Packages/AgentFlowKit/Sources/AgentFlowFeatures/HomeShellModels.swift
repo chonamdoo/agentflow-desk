@@ -251,10 +251,15 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
 
 public enum RootShellVisibility {
     public static func isBotThreadActive(selectedTab: AppTab, botsPath: [AppRoute]) -> Bool {
-        guard selectedTab == .bots, case .botThread = botsPath.last else {
+        guard selectedTab == .bots, let last = botsPath.last else {
             return false
         }
-        return true
+        switch last {
+        case .botThread, .roomDetail:
+            return true
+        default:
+            return false
+        }
     }
 
     public static func shouldShowTabBar(

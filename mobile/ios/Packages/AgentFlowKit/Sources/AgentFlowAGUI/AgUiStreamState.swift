@@ -77,6 +77,12 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var reviewAlphaReceipt: [String: JsonValue]?
     public var patchFailureCount: Int
     public var browserActivity: BotBrowserActivityState
+    public var liveProgressLabel: String?
+    public var liveProgressPhase: String?
+    public var lastProgressTimestampMs: Int64?
+    public var lastHeartbeatSequence: Int
+    public var roomProgressByRoomId: [String: RoomProgressEvent]
+    public var progressGuard: ProgressLivenessGuard
 
     public init(
         connectionStatus: AgUiStreamConnectionStatus = .disconnected,
@@ -93,7 +99,13 @@ public struct AgUiSessionState: Sendable, Equatable {
         lastCustomEventName: String? = nil,
         reviewAlphaReceipt: [String: JsonValue]? = nil,
         patchFailureCount: Int = 0,
-        browserActivity: BotBrowserActivityState = BotBrowserActivityState()
+        browserActivity: BotBrowserActivityState = BotBrowserActivityState(),
+        liveProgressLabel: String? = nil,
+        liveProgressPhase: String? = nil,
+        lastProgressTimestampMs: Int64? = nil,
+        lastHeartbeatSequence: Int = 0,
+        roomProgressByRoomId: [String: RoomProgressEvent] = [:],
+        progressGuard: ProgressLivenessGuard = ProgressLivenessGuard()
     ) {
         self.connectionStatus = connectionStatus
         self.activeRunId = activeRunId
@@ -110,6 +122,12 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.reviewAlphaReceipt = reviewAlphaReceipt
         self.patchFailureCount = patchFailureCount
         self.browserActivity = browserActivity
+        self.liveProgressLabel = liveProgressLabel
+        self.liveProgressPhase = liveProgressPhase
+        self.lastProgressTimestampMs = lastProgressTimestampMs
+        self.lastHeartbeatSequence = lastHeartbeatSequence
+        self.roomProgressByRoomId = roomProgressByRoomId
+        self.progressGuard = progressGuard
     }
 
     public var estopActive: Bool {
@@ -125,15 +143,22 @@ public enum AgUiStateReducer {
     public static func apply(_ event: AgUiEvent, to state: AgUiSessionState) -> AgUiSessionState {
         var next = state
         switch event {
-        case .runStarted(_, let runId, _):
+        case .runStarted(_, let runId, let timestamp):
             next.activeRunId = runId
             next.isRunning = true
             next.lastRunError = nil
             next.activeInterrupt = nil
+            next.liveProgressLabel = nil
+            next.liveProgressPhase = nil
+            next.lastProgressTimestampMs = timestamp
+            next.lastHeartbeatSequence += 1
 
         case .runFinished(_, let runId, _, let outcome, let interrupt, _):
             next.activeRunId = runId
             next.isRunning = false
+            next.liveProgressLabel = nil
+            next.liveProgressPhase = nil
+            next.progressGuard.markRunTerminal(runId)
             if outcome == .interrupt {
                 next.activeInterrupt = interrupt
             } else {
@@ -143,6 +168,9 @@ public enum AgUiStateReducer {
         case .runError(_, let runId, _, let message, let code):
             next.activeRunId = runId
             next.isRunning = false
+            next.liveProgressLabel = nil
+            next.liveProgressPhase = nil
+            next.progressGuard.markRunTerminal(runId)
             next.lastRunError = code.map { "[\($0)] \(message)" } ?? message
 
         case .stepStarted(_, let runId, let stepName, _):
@@ -194,6 +222,7 @@ public enum AgUiStateReducer {
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
                 next.messages[index].isFinished = true
             }
+            next.progressGuard.markMessageTerminal(messageId)
 
         case .toolCallStart(let toolCallId, let toolCallName, _, _):
             if !next.toolCalls.contains(where: { $0.id == toolCallId }) {
@@ -300,7 +329,7 @@ public enum AgUiStateReducer {
                 }
             }
 
-        case .custom(let name, let value, _):
+        case .custom(let name, let value, let timestamp):
             next.lastCustomEventName = name
             if name == "agentflow.review_alpha", let obj = value.objectValue {
                 next.reviewAlphaReceipt = obj
@@ -313,6 +342,31 @@ public enum AgUiStateReducer {
             } else if name == "bot.browser.wall", let obj = value.objectValue,
                       let wall = decodeFromContent(BotBrowserWallAlert.self, content: obj) {
                 applyBrowserWall(wall, to: &next.browserActivity)
+            } else if name == "agent.turn.progress", let obj = value.objectValue,
+                      let progress = decodeFromContent(AgentTurnProgressEvent.self, content: obj) {
+                applyTurnProgress(progress, timestamp: timestamp, to: &next)
+            } else if name == "bot.chat.progress", let obj = value.objectValue,
+                      let progress = decodeFromContent(BotChatProgressEvent.self, content: obj) {
+                applyBotChatProgress(progress, timestamp: timestamp, to: &next)
+            } else if name == "room.progress", let obj = value.objectValue,
+                      let progress = decodeFromContent(RoomProgressEvent.self, content: obj) {
+                applyRoomProgress(progress, timestamp: timestamp, to: &next)
+            } else if name == "agent.turn.completed" || name == "agent.turn.failed" || name == "agent.turn.cancelled",
+                      let obj = value.objectValue,
+                      let turnId = obj["turnId"]?.stringValue,
+                      !turnId.isEmpty {
+                next.progressGuard.markTurnTerminal(turnId)
+                next.liveProgressLabel = nil
+                next.liveProgressPhase = nil
+            } else if name == "bot.chat.message", let obj = value.objectValue {
+                let phase = obj["phase"]?.stringValue?.lowercased()
+                if (phase == "done" || phase == "failed"),
+                   let messageId = obj["messageId"]?.stringValue,
+                   !messageId.isEmpty {
+                    next.progressGuard.markMessageTerminal(messageId)
+                    next.liveProgressLabel = nil
+                    next.liveProgressPhase = nil
+                }
             }
 
         case .botBrowserStep(let step, _):
@@ -323,8 +377,80 @@ public enum AgUiStateReducer {
 
         case .botBrowserWall(let wall, _):
             applyBrowserWall(wall, to: &next.browserActivity)
+
+        case .agentTurnProgress(let progress, let timestamp):
+            applyTurnProgress(progress, timestamp: timestamp, to: &next)
+
+        case .botChatProgress(let progress, let timestamp):
+            applyBotChatProgress(progress, timestamp: timestamp, to: &next)
+
+        case .roomProgress(let progress, let timestamp):
+            applyRoomProgress(progress, timestamp: timestamp, to: &next)
         }
         return next
+    }
+
+    private static func applyTurnProgress(
+        _ progress: AgentTurnProgressEvent,
+        timestamp: Int64,
+        to state: inout AgUiSessionState
+    ) {
+        guard state.lastRunError == nil,
+              state.progressGuard.canAccept(
+                turnProgress: progress,
+                isRunActive: state.isRunning,
+                activeRunId: state.activeRunId
+              ) else {
+            return
+        }
+        let cleaned = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty {
+            state.liveProgressLabel = cleaned
+        }
+        if let phase = progress.phase, !phase.isEmpty {
+            state.liveProgressPhase = phase
+        }
+        state.lastProgressTimestampMs = timestamp
+        state.lastHeartbeatSequence += 1
+    }
+
+    private static func applyBotChatProgress(
+        _ progress: BotChatProgressEvent,
+        timestamp: Int64,
+        to state: inout AgUiSessionState
+    ) {
+        let finishedMessageIds = Set(state.messages.filter(\.isFinished).map(\.id))
+        guard state.lastRunError == nil,
+              state.progressGuard.canAccept(
+                botChatProgress: progress,
+                isRunActive: state.isRunning,
+                activeRunId: state.activeRunId,
+                finishedMessageIds: finishedMessageIds
+              ) else {
+            return
+        }
+        let cleaned = progress.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty {
+            state.liveProgressLabel = cleaned
+        }
+        if let phase = progress.phase, !phase.isEmpty {
+            state.liveProgressPhase = phase
+        }
+        state.lastProgressTimestampMs = timestamp
+        state.lastHeartbeatSequence += 1
+    }
+
+    private static func applyRoomProgress(
+        _ progress: RoomProgressEvent,
+        timestamp: Int64,
+        to state: inout AgUiSessionState
+    ) {
+        guard !state.progressGuard.isRoomChainTerminal(roomId: progress.roomId, chainId: progress.chainId) else {
+            return
+        }
+        state.roomProgressByRoomId[progress.roomId] = progress
+        state.lastProgressTimestampMs = timestamp
+        state.lastHeartbeatSequence += 1
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {
