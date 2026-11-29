@@ -154,6 +154,7 @@ fn init_connection(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(
 
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
+    crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
     Ok(())
 }
 

@@ -92,24 +92,67 @@ fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
+const SESSION_NO_OPEN_WORK_SQL: &str = "\
+    archived_at IS NULL \
+    AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
+    AND NOT EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+    AND NOT EXISTS ( \
+        SELECT 1 FROM inbox_items \
+        WHERE inbox_items.session_id = sessions.id \
+          AND (inbox_items.status = 'open' \
+               OR (inbox_items.resolved_at IS NULL \
+                   AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
+    )";
+
 /// Repairs non-archived sessions stuck in `"waiting"` without turns, items, or open inbox items.
 pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
-    conn.execute(
-        "UPDATE sessions \
-         SET status = 'idle' \
-         WHERE status = 'waiting' \
+    let sql = format!(
+        "UPDATE sessions SET status = 'idle' WHERE status = 'waiting' AND {SESSION_NO_OPEN_WORK_SQL}"
+    );
+    conn.execute(&sql, [])
+}
+
+/// Archives duplicate empty non-archived `pm`/`orchestrator` sessions, keeping the newest active one per scope.
+pub fn repair_duplicate_empty_role_sessions_on_conn(
+    conn: &Connection,
+) -> Result<usize, rusqlite::Error> {
+    let mut group_stmt = conn.prepare(
+        "SELECT role, project_id FROM sessions \
+         WHERE role IN ('pm', 'orchestrator') AND archived_at IS NULL \
+         GROUP BY role, project_id HAVING COUNT(*) > 1",
+    )?;
+    let groups: Vec<(String, Option<String>)> = group_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(group_stmt);
+
+    let now = now_iso();
+    let mut archived_count = 0usize;
+    let update_sql = format!(
+        "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
+         status = 'archived', updated_at = ?2 WHERE id = ?1 AND {SESSION_NO_OPEN_WORK_SQL}"
+    );
+    let mut update_stmt = conn.prepare(&update_sql)?;
+    let mut member_stmt = conn.prepare(
+        "SELECT id FROM sessions \
+         WHERE role = ?1 AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
            AND archived_at IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
-           AND NOT EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM inbox_items \
-               WHERE inbox_items.session_id = sessions.id \
-                 AND (inbox_items.status = 'open' \
-                      OR (inbox_items.resolved_at IS NULL \
-                          AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
-           )",
-        [],
-    )
+         ORDER BY \
+           (CASE WHEN EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
+                      OR EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+                      OR EXISTS (SELECT 1 FROM inbox_items WHERE inbox_items.session_id = sessions.id AND inbox_items.status = 'open') \
+                 THEN 1 ELSE 0 END) DESC, \
+           updated_at DESC, created_at DESC, id DESC",
+    )?;
+    for (role, project_id) in groups {
+        let ids: Vec<String> = member_stmt
+            .query_map(params![role, project_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for dup_id in ids.into_iter().skip(1) {
+            archived_count += update_stmt.execute(params![dup_id, now])?;
+        }
+    }
+    Ok(archived_count)
 }
 
 pub(crate) fn create_session_on_conn(
@@ -680,7 +723,11 @@ impl DeskDb {
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
         let existing_id = if !force_new {
-            self.with_conn(repair_empty_waiting_sessions_on_conn)?;
+            self.with_conn(|conn| {
+                repair_empty_waiting_sessions_on_conn(conn)?;
+                repair_duplicate_empty_role_sessions_on_conn(conn)?;
+                Ok(())
+            })?;
             self.active_role_session_id(role, project_id)?
         } else {
             None
@@ -697,7 +744,40 @@ impl DeskDb {
             obj.entry("purpose".to_string())
                 .or_insert_with(|| Value::String(format!("{role} session")));
         }
-        self.create_session(&payload)
+        if !force_new {
+            return self.create_session(&payload);
+        }
+        let role_owned = role.to_string();
+        let pid_owned = project_id.map(ToString::to_string);
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM sessions WHERE role = ?1 \
+                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+                     AND archived_at IS NULL",
+                )?;
+                let stale_ids: Vec<String> = stmt
+                    .query_map(params![role_owned, pid_owned], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for sid in stale_ids {
+                    tx.execute(
+                        "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
+                         status = 'archived', updated_at = ?2 WHERE id = ?1",
+                        params![sid, now],
+                    )?;
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated, "archived": true }),
+                    )?;
+                }
+                create_session_on_conn(tx, &payload)
+            })
+        })
     }
 
     pub fn list_notices(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {

@@ -506,3 +506,64 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     drop(reopened);
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn start_fresh_role_session_replaces_previous_and_repairs_empty_duplicates() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let pid = "proj-pm-dedup";
+    db.create_project(&json!({ "id": pid, "name": pid, "path": "/tmp/pm-dedup" }))
+        .expect("create project");
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (pm, _) = db
+            .ensure_role_session("pm", Some(pid), true, &json!({}))
+            .expect("start fresh pm");
+        assert_eq!(pm.status, "idle");
+        ids.push(pm.id);
+    }
+
+    let active = db
+        .list_sessions(Some(pid), None, None, false)
+        .expect("list active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, ids[2]);
+    assert!(
+        db.get_session(&ids[0])
+            .expect("old 0")
+            .archived_at
+            .is_some()
+    );
+    assert!(
+        db.get_session(&ids[1])
+            .expect("old 1")
+            .archived_at
+            .is_some()
+    );
+
+    for _ in 0..3 {
+        db.create_session(&json!({
+            "projectId": pid,
+            "role": "pm",
+            "status": "waiting",
+            "cwd": "/tmp/pm-dedup"
+        }))
+        .expect("inject duplicate empty pm");
+    }
+    assert_eq!(
+        db.list_sessions(Some(pid), None, None, false)
+            .expect("before repair")
+            .len(),
+        4
+    );
+
+    let (ensured, _) = db
+        .ensure_role_session("pm", Some(pid), false, &json!({}))
+        .expect("ensure deduplicates");
+    assert_eq!(ensured.status, "idle");
+    let after = db
+        .list_sessions(Some(pid), None, None, false)
+        .expect("after repair");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, ensured.id);
+}
