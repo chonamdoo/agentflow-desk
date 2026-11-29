@@ -103,8 +103,7 @@ public struct TabNavigationReferenceView: View {
         ReferenceScroll(title: DesignReference.tabNavigation.title) {
             ForEach(AppTab.allCases, id: \.self) { tab in
                 SectionHeading(text: "\(tab.title) 선택")
-                AgentFlowTabBar(selection: tab) { _ in }
-                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
+                AgentFlowTabBar(selection: tab, confirmationsBadgeCount: tab == .confirmations ? 3 : 0) { _ in }
                     .allowsHitTesting(false)
             }
         }

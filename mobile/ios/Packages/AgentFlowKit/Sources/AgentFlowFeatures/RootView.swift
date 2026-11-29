@@ -7,6 +7,7 @@ import UIKit
 
 public struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var keyboardVisible = false
     private let stores: AppStores
@@ -26,9 +27,12 @@ public struct RootView: View {
                         orchestrator: stores.orchestrator,
                         connection: stores.connection,
                         unreadCount: stores.notifications.state.unreadCount,
+                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
                         estopActive: stores.halt.state.estop.active,
                         onOpenCard: open,
                         onOpenConfirmations: { router.selectedTab = .confirmations },
+                        onOpenProjects: { router.selectedTab = .projects },
+                        onOpenQa: { router.push(.qaList) },
                         onOpenNotifications: { router.push(.notifications) },
                         onOpenHalt: { router.push(.halt) },
                         onOpenSettings: { router.push(.settings) },
@@ -83,35 +87,41 @@ public struct RootView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if stores.connection.state.requiresRepair {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("세션 인증이 만료되었습니다")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
-                                .font(AgentFlowFont.xxxs)
-                                .opacity(0.85)
+            if hasTopShellBanner {
+                VStack(spacing: 0) {
+                    if stores.connection.state.requiresRepair {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("세션 인증이 만료되었습니다")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                                    .font(AgentFlowFont.xxxs)
+                                    .opacity(0.85)
+                            }
+                            Spacer(minLength: 0)
+                            Button("다시 연결") {
+                                router.isPairingPresented = true
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                         }
-                        Spacer(minLength: 0)
-                        Button("다시 연결") {
-                            router.isPairingPresented = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                        .background(.ultraThinMaterial)
                     }
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2)
-                    .background(.ultraThinMaterial)
+                    HostModeBannerView(
+                        state: stores.hostMode.state,
+                        onResume: { stores.hostMode.send(.resume) },
+                        onOpenDetail: { router.push(.hostModeResume) }
+                    )
                 }
-                HostModeBannerView(
-                    state: stores.hostMode.state,
-                    onResume: { stores.hostMode.send(.resume) },
-                    onOpenDetail: { router.push(.hostModeResume) }
-                )
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !keyboardVisible && !isBotThreadActive {
+            if RootShellVisibility.shouldShowTabBar(
+                keyboardVisible: keyboardVisible,
+                selectedTab: router.selectedTab,
+                botsPath: router.botsPath
+            ) {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     confirmationsBadgeCount: stores.board.state.titleCount
@@ -119,8 +129,16 @@ public struct RootView: View {
             }
         }
         #if canImport(UIKit)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
+                keyboardVisible = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
+                keyboardVisible = false
+            }
+        }
         #endif
         .sheet(isPresented: $router.isPairingPresented, onDismiss: {
             stores.connection.send(.cancelPendingPairing)
@@ -168,11 +186,10 @@ public struct RootView: View {
         }
     }
 
-    private var isBotThreadActive: Bool {
-        if router.selectedTab == .bots, case .botThread = router.botsPath.last {
-            return true
-        }
-        return false
+    private var hasTopShellBanner: Bool {
+        stores.connection.state.requiresRepair
+            || stores.hostMode.state.showsBootHoldBanner
+            || stores.hostMode.state.showsQuarantineNotice
     }
 
     private func open(_ card: BoardCard) {

@@ -1,0 +1,267 @@
+import AgentFlowDomain
+import Foundation
+
+public enum HomeGreeting {
+    public static func greeting(for date: Date = Date(), calendar: Calendar = .current) -> String {
+        let hour = calendar.component(.hour, from: date)
+        switch hour {
+        case 5..<12:
+            return "좋은 아침이에요"
+        case 12..<18:
+            return "좋은 오후예요"
+        default:
+            return "즐거운 저녁이에요"
+        }
+    }
+}
+
+public enum HomeConnectionPillAction: Sendable, Equatable {
+    case pair
+    case openConfirmations
+    case openSettings
+}
+
+public struct HomeConnectionPillState: Sendable, Equatable {
+    public let title: String
+    public let tone: StatusTone
+    public let action: HomeConnectionPillAction
+    public let accessibilityLabel: String
+
+    public init(
+        title: String,
+        tone: StatusTone,
+        action: HomeConnectionPillAction,
+        accessibilityLabel: String
+    ) {
+        self.title = title
+        self.tone = tone
+        self.action = action
+        self.accessibilityLabel = accessibilityLabel
+    }
+
+    public static func resolve(isConnected: Bool, pendingConfirmations: Int) -> HomeConnectionPillState {
+        if !isConnected {
+            return HomeConnectionPillState(
+                title: "기기 연결",
+                tone: .idle,
+                action: .pair,
+                accessibilityLabel: "기기 연결"
+            )
+        }
+        if pendingConfirmations > 0 {
+            return HomeConnectionPillState(
+                title: "확인 \(pendingConfirmations)",
+                tone: .needs,
+                action: .openConfirmations,
+                accessibilityLabel: "확인 필요 \(pendingConfirmations)건"
+            )
+        }
+        return HomeConnectionPillState(
+            title: "Desk 연결됨",
+            tone: .done,
+            action: .openSettings,
+            accessibilityLabel: "Desk 연결됨, 설정 열기"
+        )
+    }
+
+    public static func resolveIdleBanner(isConnected: Bool, pendingConfirmations: Int) -> HomeConnectionPillState? {
+        if !isConnected {
+            return HomeConnectionPillState(
+                title: "연결된 Desk 없음 · 기기 연결",
+                tone: .idle,
+                action: .pair,
+                accessibilityLabel: "연결된 Desk 없음, 기기 연결"
+            )
+        }
+        if pendingConfirmations > 0 {
+            return HomeConnectionPillState(
+                title: "확인 필요 \(pendingConfirmations)건",
+                tone: .needs,
+                action: .openConfirmations,
+                accessibilityLabel: "확인 필요 \(pendingConfirmations)건 보기"
+            )
+        }
+        return nil
+    }
+}
+
+public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
+    public enum Destination: Sendable, Equatable {
+        case fillPrompt(String)
+        case openConfirmations
+        case openProjects
+        case openPair
+    }
+
+    public let id: String
+    public let title: String
+    public let systemImage: String
+    public let destination: Destination
+
+    public init(id: String, title: String, systemImage: String, destination: Destination) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.destination = destination
+    }
+}
+
+public enum HomeComposerStateHelper {
+    public static let placeholder = "메시지나 작업을 입력하세요"
+
+    public static func trimmedPrompt(_ rawText: String) -> String {
+        rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func canSend(text: String, isSending: Bool) -> Bool {
+        !isSending && !trimmedPrompt(text).isEmpty
+    }
+
+    public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {
+        guard isConnected else {
+            return [
+                HomeComposerQuickAction(
+                    id: "pair-device",
+                    title: "기기 연결",
+                    systemImage: "qrcode",
+                    destination: .openPair
+                ),
+                HomeComposerQuickAction(
+                    id: "open-projects",
+                    title: "프로젝트 보기",
+                    systemImage: "folder",
+                    destination: .openProjects
+                )
+            ]
+        }
+        return [
+            HomeComposerQuickAction(
+                id: "today-summary",
+                title: "오늘 상황 요약",
+                systemImage: "sparkles",
+                destination: .fillPrompt("오늘 진행 중인 작업과 확인 필요한 항목을 요약해 주세요")
+            ),
+            HomeComposerQuickAction(
+                id: "active-work",
+                title: "진행 중 작업 묻기",
+                systemImage: "bolt.horizontal",
+                destination: .fillPrompt("지금 진행 중인 작업 상태를 알려 주세요")
+            ),
+            HomeComposerQuickAction(
+                id: "open-confirmations",
+                title: "확인 목록 보기",
+                systemImage: "checkmark.shield",
+                destination: .openConfirmations
+            ),
+            HomeComposerQuickAction(
+                id: "open-projects",
+                title: "프로젝트 보기",
+                systemImage: "folder",
+                destination: .openProjects
+            )
+        ]
+    }
+}
+
+public enum HomeQuickAccessAction: String, CaseIterable, Sendable, Equatable, Hashable {
+    case projects
+    case qa
+    case notifications
+    case halt
+    case settings
+    case pair
+}
+
+public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
+    public let id: HomeQuickAccessAction
+    public let title: String
+    public let subtitle: String
+    public let systemImage: String
+    public let badgeText: String?
+    public let badgeTone: StatusTone?
+
+    public init(
+        id: HomeQuickAccessAction,
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        badgeText: String? = nil,
+        badgeTone: StatusTone? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.badgeText = badgeText
+        self.badgeTone = badgeTone
+    }
+
+    public static func items(
+        unreadCount: Int,
+        qaPendingCount: Int,
+        estopActive: Bool,
+        activeHostLabel: String?
+    ) -> [HomeQuickAccessItem] {
+        [
+            HomeQuickAccessItem(
+                id: .projects,
+                title: UserFacingCopy.projectsTitle,
+                subtitle: "작업 · PR 변경 내용",
+                systemImage: "folder"
+            ),
+            HomeQuickAccessItem(
+                id: .qa,
+                title: "모바일 QA",
+                subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건" : "요청 조회 · 결과 확인",
+                systemImage: "checkmark.shield",
+                badgeText: qaPendingCount > 0 ? "\(qaPendingCount)" : nil,
+                badgeTone: qaPendingCount > 0 ? .needs : nil
+            ),
+            HomeQuickAccessItem(
+                id: .notifications,
+                title: "알림함",
+                subtitle: unreadCount > 0 ? "안 읽은 알림 \(unreadCount)건" : "최근 알림",
+                systemImage: "bell",
+                badgeText: unreadCount > 0 ? "\(unreadCount)" : nil,
+                badgeTone: unreadCount > 0 ? .running : nil
+            ),
+            HomeQuickAccessItem(
+                id: .halt,
+                title: UserFacingCopy.globalHaltLabel,
+                subtitle: estopActive ? "모든 봇 실행이 정지되었습니다" : "비상 정지 및 해제",
+                systemImage: "stop.circle",
+                badgeText: estopActive ? "멈춤 중" : nil,
+                badgeTone: estopActive ? .failed : nil
+            ),
+            HomeQuickAccessItem(
+                id: .settings,
+                title: "설정",
+                subtitle: "이 기기 · 연결 호스트 · 권한",
+                systemImage: "gearshape"
+            ),
+            HomeQuickAccessItem(
+                id: .pair,
+                title: "기기 연결",
+                subtitle: activeHostLabel.map { "\($0) 연결됨 · 다시 연결" } ?? "QR 또는 연결 주소로 Desk 연결",
+                systemImage: "qrcode"
+            )
+        ]
+    }
+}
+
+public enum RootShellVisibility {
+    public static func isBotThreadActive(selectedTab: AppTab, botsPath: [AppRoute]) -> Bool {
+        guard selectedTab == .bots, case .botThread = botsPath.last else {
+            return false
+        }
+        return true
+    }
+
+    public static func shouldShowTabBar(
+        keyboardVisible: Bool,
+        selectedTab: AppTab,
+        botsPath: [AppRoute]
+    ) -> Bool {
+        !keyboardVisible && !isBotThreadActive(selectedTab: selectedTab, botsPath: botsPath)
+    }
+}
