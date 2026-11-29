@@ -117,6 +117,18 @@ class QaRepositoryImpl @Inject constructor(
             DeskMappers.mapQaRequest(body)
         }
 
+    override suspend fun discardRequest(requestId: String): Result<QaRequest> =
+        runCatching {
+            requireMobileOwner("QA 초안 버리기")
+            val response = api.discardQaRequest(requestId, EmptyJsonBodyDto())
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                throw IllegalStateException(qaError("QA 초안 버리기 실패", response.code(), response.errorBody()?.string()))
+            }
+            DeskMappers.mapQaRequest(body)
+        }
+
     override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int): Result<QaAttempt> =
         runCatching {
             requireMobileOwner("QA 취소")
@@ -191,6 +203,10 @@ class QaRepositoryImpl @Inject constructor(
                 "PR 커밋을 찾을 수 없어 QA 요청을 진행할 수 없습니다 ($code)"
             "evidence_missing" ->
                 "필수 증거 파일이 확인되지 않았습니다 ($code)"
+            "qa_request_not_draft" ->
+                "초안 상태가 아니어서 버릴 수 없습니다 ($code)"
+            "qa_request_spec_mismatch" ->
+                "같은 run의 기존 QA 요청과 사양이 다릅니다 ($code)"
             else -> if (httpCode == 403) {
                 "거부 — 권한이 없습니다 (HTTP 403${code?.let { " · $it" }.orEmpty()})"
             } else {

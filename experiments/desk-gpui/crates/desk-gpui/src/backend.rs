@@ -5,17 +5,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, AfCheckCompositionResponse,
-    AfCompositionListResponse, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
-    AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest, ApprovalDecider,
-    ApprovalDecision,
+    AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
+    AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
+    AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest,
+    ApprovalDecider, ApprovalDecision,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
     BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
     CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
-    CreateProviderAccountRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
+    CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
+    DeskError, DeskState,
     DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
     FactorySettings, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse,
     ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
@@ -24,8 +25,9 @@ use desk_protocol::{
     McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
     OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
     ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, QaPlatform, QaRequest,
-    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse,
-    SendExecuteRequest, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
+    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice, RoomDetail, RoomSummary,
+    RuntimeResponse, SendExecuteRequest, SendRoomMessageRequest, SessionSnapshot,
+    StartSessionOutcome, StartSessionRequest,
     ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse, UpdateProviderAccountRequest,
     UpdateSessionRequest, UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph,
     WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
@@ -201,6 +203,12 @@ pub enum BackendMsg {
         result: Result<SessionGitStatusResponse, String>,
     },
     SelectBot(String),
+    SelectRoom(String),
+    RoomsLoaded(Result<Vec<RoomSummary>, String>),
+    RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomCreated(Result<RoomSummary, String>),
+    RoomActionResult(Result<RoomDetail, String>),
+    RoomArchived(Result<String, String>),
     BotsLoaded {
         estop: bool,
         bots: Vec<BotSummary>,
@@ -2963,6 +2971,154 @@ impl BackendController {
         });
     }
 
+    pub fn discard_qa_request(&self, request_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.discard_qa_request(&request_id).await {
+                Ok(updated) => {
+                    let list = client
+                        .list_qa_requests(Some(&updated.project_id), Some(&updated.af_run))
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn refresh_rooms(&self, bot_id: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_rooms(bot_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RoomsLoaded(res)).await;
+        });
+    }
+
+    pub fn create_room(&self, req: CreateRoomRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::RoomCreated(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.create_room(&req).await {
+                Ok(room) => {
+                    let room_id = room.room_id.clone();
+                    let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::RoomCreated(Err(err.to_string()))).await;
+                }
+            }
+        });
+    }
+
+    pub fn load_room(&self, room_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_room(&room_id).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RoomDetailLoaded(res)).await;
+        });
+    }
+
+    pub fn send_room_message(&self, room_id: String, content: String, turn_seq: Option<i64>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = SendRoomMessageRequest {
+                content,
+                sender_bot_id: None,
+                turn_seq,
+            };
+            let res = client
+                .send_room_message(&room_id, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+        });
+    }
+
+    pub fn advance_room(&self, room_id: String, turn_seq: Option<i64>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = AdvanceRoomRequest {
+                turn_seq,
+                handoff_to_bot_id: None,
+                content: None,
+            };
+            let res = client
+                .advance_room(&room_id, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+        });
+    }
+
+    pub fn halt_room(&self, room_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .halt_room(&room_id, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+        });
+    }
+
+    pub fn archive_room(&self, room_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.archive_room(&room_id).await {
+                Ok(()) => {
+                    let _ = tx.send(BackendMsg::RoomArchived(Ok(room_id))).await;
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::RoomArchived(Err(err.to_string()))).await;
+                }
+            }
+        });
+    }
+
     pub fn shutdown(&self) {
         self.realtime_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
@@ -3265,10 +3421,8 @@ fn format_project_delete_error(err: &DeskError) -> String {
             "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
         }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("project_busy") || lower.contains("active run") {
-                return "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
-                    .to_string();
+            if let Some(msg) = desk_protocol::project_busy_error_message_ko(message) {
+                return msg.to_string();
             }
             format!("프로젝트를 삭제하지 못했습니다 (HTTP {status}).")
         }

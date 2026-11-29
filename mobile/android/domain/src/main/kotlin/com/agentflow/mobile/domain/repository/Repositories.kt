@@ -178,6 +178,7 @@ interface QaRepository {
     suspend fun listRequests(projectId: String? = null, afRun: String? = null): Result<List<QaRequest>>
     suspend fun getRequest(requestId: String): Result<QaRequest>
     suspend fun approveRequest(requestId: String, expectedPayloadSha256: String): Result<QaRequest>
+    suspend fun discardRequest(requestId: String): Result<QaRequest>
     suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int): Result<QaAttempt>
     suspend fun rerunPlatform(requestId: String, platform: QaPlatform): Result<QaAttempt>
     suspend fun downloadArtifact(

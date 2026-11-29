@@ -685,52 +685,7 @@ impl DeskDb {
     }
 
     pub fn list_p4_rooms(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq, \
-                 turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id, \
-                 interrupt_requested \
-                 FROM p4_rooms ORDER BY room_id ASC",
-            )?;
-            let mut rooms = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "roomId": r.get::<_, String>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "mode": r.get::<_, String>(2)?,
-                        "coordinatorBotId": r.get::<_, Option<String>>(3)?,
-                        "state": r.get::<_, String>(4)?,
-                        "turnOwner": r.get::<_, Option<String>>(5)?,
-                        "turnSeq": r.get::<_, i64>(6)?,
-                        "turnDeadline": r.get::<_, Option<i64>>(7)?,
-                        "policyEpoch": r.get::<_, i64>(8)?,
-                        "maxHops": r.get::<_, i64>(9)?,
-                        "chainTokenBudget": r.get::<_, i64>(10)?,
-                        "activeChainId": r.get::<_, Option<String>>(11)?,
-                        "interruptRequested": r.get::<_, i64>(12)? != 0
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let mut member_stmt = conn.prepare(
-                "SELECT bot_id FROM p4_room_members WHERE room_id = ?1 ORDER BY ordinal ASC",
-            )?;
-            for room in &mut rooms {
-                if let Some(rid) = room
-                    .get("roomId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                {
-                    let members = member_stmt
-                        .query_map([&rid], |r| r.get::<_, String>(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    if let Some(obj) = room.as_object_mut() {
-                        obj.insert("members".to_string(), json!(members));
-                    }
-                }
-            }
-            Ok(rooms)
-        })
+        self.list_p4_rooms_filtered(None, false)
     }
 
     pub fn list_exec_hosts(&self) -> Result<Vec<Value>, DbError> {

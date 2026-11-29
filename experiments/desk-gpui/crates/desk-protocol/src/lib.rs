@@ -35,6 +35,7 @@ pub mod pty;
 pub mod qa;
 pub mod realtime;
 pub mod resilience;
+pub mod rooms;
 pub mod routine_framing;
 pub mod search;
 pub mod sessions;
@@ -62,7 +63,8 @@ pub use af_ops::{
     AfSaveCompositionRequest, AfSaveCompositionResponse, AfStartRefusalDiagnostic,
     AfStartRunOutcome, AfStartRunRequest, CloneProjectResponse, ProjectAddFailure,
     V1RegistrationDiagnostic, classify_project_remove_op, parse_af_abort_outcome,
-    parse_v1_registration_refusal, validate_composition_id, validate_project_id,
+    parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
+    validate_project_id,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,
@@ -166,14 +168,18 @@ pub use pty::{
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
 pub use qa::{
-    CreateQaRequestBody, QaArtifact, QaAttempt, QaJobResult, QaJobState, QaPlatform, QaRequest,
-    QaRequestState, QaTestOutcome, QaVerdict,
+    CreateQaRequestBody, QaArtifact, QaAttempt, QaBindingChain, QaJobResult, QaJobState, QaPlatform,
+    QaRequest, QaRequestState, QaTestOutcome, QaVerdict,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
     RequestFingerprints, TimeoutConfig, jittered_backoff_for_attempt, parse_retry_after,
     parse_retry_after_at, splitmix64,
+};
+pub use rooms::{
+    AdvanceRoomRequest, CreateRoomRequest, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
+    RoomSummary, SendRoomMessageRequest,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

@@ -119,6 +119,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getQaRequests(projectId: String?, afRun: String?): Response<QaRequestsResponseDto> = unused()
     override suspend fun getQaRequest(requestId: String): Response<QaRequestDto> = unused()
     override suspend fun approveQaRequest(requestId: String, request: QaApproveRequestDto): Response<QaRequestDto> = unused()
+    override suspend fun discardQaRequest(requestId: String, body: EmptyJsonBodyDto): Response<QaRequestDto> = unused()
     override suspend fun cancelQaAttempt(requestId: String, platform: String, attempt: Int, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
     override suspend fun rerunQaPlatform(requestId: String, platform: String, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
     override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()

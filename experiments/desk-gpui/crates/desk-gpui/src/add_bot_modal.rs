@@ -2,7 +2,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{BotCapabilityInput, CreateBotRequest, ProviderAccountWithStatus};
+use desk_protocol::{
+    BotCapabilityInput, CreateBotRequest, CreateRoomRequest, ProviderAccountWithStatus, RoomMode,
+};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -79,7 +81,37 @@ pub enum AddBotModalMode {
     Picker,
     CreateForm,
     ImportPack,
+    CreateRoom,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomPresetStarter {
+    pub title: &'static str,
+    pub mode: RoomMode,
+    pub description: &'static str,
+    pub starter: &'static str,
+}
+
+pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 3] = [
+    RoomPresetStarter {
+        title: "버그 조사 → 코딩 → 릴리스",
+        mode: RoomMode::Pipeline,
+        description: "원인 파악부터 수정·QA 검증까지 봇이 순서대로 이어받습니다.",
+        starter: "원인을 조사한 뒤 수정 방향과 릴리스 전 확인 사항을 순서대로 정리해 주세요.",
+    },
+    RoomPresetStarter {
+        title: "주간 리뷰",
+        mode: RoomMode::Standup,
+        description: "참여한 모든 봇이 한 번씩 진행 현황과 막힌 점을 보고합니다.",
+        starter: "이번 주 진행한 작업, 막힌 점, 다음 주 우선순위를 각자 한 번씩 공유해 주세요.",
+    },
+    RoomPresetStarter {
+        title: "모바일 QA · 수정 연계",
+        mode: RoomMode::Pipeline,
+        description: "모바일 QA 결과를 바탕으로 원인 분석과 재검증 순서를 이어갑니다.",
+        starter: "모바일 QA 결과를 확인하고 필요한 수정과 재실행 순서를 이어서 정리해 주세요.",
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AddBotField {
@@ -92,6 +124,8 @@ pub enum AddBotField {
     ImportUrl,
     ImportSha256,
     ImportBundleText,
+    RoomName,
+    RoomStarter,
 }
 
 impl AddBotField {
@@ -105,6 +139,8 @@ impl AddBotField {
             Self::ImportUrl => 5,
             Self::ImportSha256 => 6,
             Self::ImportBundleText => 7,
+            Self::RoomName => 8,
+            Self::RoomStarter => 9,
         }
     }
 }
@@ -802,6 +838,10 @@ pub struct AddBotModalState {
     pub custom_avatar_preview: Option<Arc<gpui::Image>>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
+    pub room_name_composer: ComposerBuffer,
+    pub room_starter_composer: ComposerBuffer,
+    pub room_mode: RoomMode,
+    pub room_member_ids: Vec<String>,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -837,6 +877,10 @@ impl Default for AddBotModalState {
             custom_avatar_preview: None,
             accounts: Vec::new(),
             selected_account_id: None,
+            room_name_composer: ComposerBuffer::default(),
+            room_starter_composer: ComposerBuffer::default(),
+            room_mode: RoomMode::Pipeline,
+            room_member_ids: Vec::new(),
             submitting: false,
             error_message: None,
         }
@@ -854,6 +898,8 @@ impl AddBotModalState {
             AddBotField::ImportUrl => &self.import_state.url_composer,
             AddBotField::ImportSha256 => &self.import_state.sha256_composer,
             AddBotField::ImportBundleText => &self.import_state.bundle_composer,
+            AddBotField::RoomName => &self.room_name_composer,
+            AddBotField::RoomStarter => &self.room_starter_composer,
         }
     }
 
@@ -867,6 +913,8 @@ impl AddBotModalState {
             AddBotField::ImportUrl => &mut self.import_state.url_composer,
             AddBotField::ImportSha256 => &mut self.import_state.sha256_composer,
             AddBotField::ImportBundleText => &mut self.import_state.bundle_composer,
+            AddBotField::RoomName => &mut self.room_name_composer,
+            AddBotField::RoomStarter => &mut self.room_starter_composer,
         }
     }
 
@@ -1104,9 +1152,78 @@ impl AddBotModalState {
         self.custom_avatar_seed = None;
         self.custom_avatar_preview = None;
         self.selected_account_id = None;
+        self.room_name_composer.clear();
+        self.room_starter_composer.clear();
+        self.room_mode = RoomMode::Pipeline;
+        self.room_member_ids.clear();
         self.submitting = false;
         self.error_message = None;
         self.ensure_valid_picker_selection();
+    }
+
+    pub fn open_create_room(&mut self) {
+        self.mode = AddBotModalMode::CreateRoom;
+        self.active_field = AddBotField::RoomName;
+        self.error_message = None;
+        if self.room_member_ids.is_empty() {
+            self.room_member_ids = self
+                .existing_bots
+                .iter()
+                .take(2)
+                .map(|b| b.bot_id.clone())
+                .collect();
+        }
+    }
+
+    pub fn apply_room_preset(&mut self, idx: usize) {
+        let Some(preset) = ROOM_PRESET_STARTERS.get(idx) else {
+            return;
+        };
+        self.room_mode = preset.mode;
+        self.room_name_composer.clear();
+        self.room_name_composer
+            .replace_text_in_range(None, preset.title);
+        self.room_starter_composer.clear();
+        self.room_starter_composer
+            .replace_text_in_range(None, preset.starter);
+        self.error_message = None;
+    }
+
+    pub fn toggle_room_member(&mut self, bot_id: &str) {
+        if let Some(pos) = self.room_member_ids.iter().position(|id| id == bot_id) {
+            self.room_member_ids.remove(pos);
+        } else {
+            self.room_member_ids.push(bot_id.to_string());
+        }
+        self.error_message = None;
+    }
+
+    pub fn build_room_request(&mut self) -> Result<CreateRoomRequest, String> {
+        self.room_name_composer.unmark_text();
+        self.room_starter_composer.unmark_text();
+        let name = self.room_name_composer.text().trim().to_string();
+        if name.is_empty() {
+            return Err("그룹 대화 이름을 입력해 주세요.".to_string());
+        }
+        if self.room_member_ids.is_empty() {
+            return Err("참여할 봇을 최소 1개 이상 선택해 주세요.".to_string());
+        }
+        let mode = match self.room_mode {
+            RoomMode::Standup => RoomMode::Standup,
+            _ => RoomMode::Pipeline,
+        };
+        let starter = self.room_starter_composer.text().trim();
+        let starter_prompt = (!starter.is_empty()).then(|| starter.to_string());
+        let coordinator_bot_id = self.room_member_ids.first().cloned();
+        Ok(CreateRoomRequest {
+            room_id: None,
+            name,
+            mode: mode.as_str().to_string(),
+            coordinator_bot_id,
+            member_bot_ids: self.room_member_ids.clone(),
+            max_hops: (mode == RoomMode::Pipeline).then_some(6),
+            starter_prompt,
+        })
     }
 
     pub fn effective_avatar_seed(&self) -> String {
@@ -1271,6 +1388,7 @@ fn slugify_ascii(input: &str) -> String {
 }
 
 pub type SubmitBotHandler = Arc<dyn Fn(CreateBotRequest) + Send + Sync>;
+pub type CreateRoomHandler = Arc<dyn Fn(CreateRoomRequest) + Send + Sync>;
 pub type CloseAddBotHandler = Arc<dyn Fn() + Send + Sync>;
 pub type OpenBotHandler = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -1283,9 +1401,10 @@ pub struct AddBotModal {
     detail_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
     import_scroll: ScrollHandle,
-    field_bounds: [Option<Bounds<Pixels>>; 8],
-    field_caret_x: [Option<Pixels>; 8],
+    field_bounds: [Option<Bounds<Pixels>>; 10],
+    field_caret_x: [Option<Pixels>; 10],
     on_submit: SubmitBotHandler,
+    on_create_room: Option<CreateRoomHandler>,
     on_close: CloseAddBotHandler,
     on_open_bot: Option<OpenBotHandler>,
     import_handlers: AddBotImportHandlers,
@@ -1306,13 +1425,18 @@ impl AddBotModal {
             detail_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
             import_scroll: ScrollHandle::new(),
-            field_bounds: [None; 8],
-            field_caret_x: [None; 8],
+            field_bounds: [None; 10],
+            field_caret_x: [None; 10],
             on_submit,
+            on_create_room: None,
             on_close,
             on_open_bot: None,
             import_handlers: AddBotImportHandlers::default(),
         }
+    }
+
+    pub fn set_on_create_room(&mut self, handler: CreateRoomHandler) {
+        self.on_create_room = Some(handler);
     }
 
     pub fn set_on_open_bot(&mut self, handler: OpenBotHandler) {
@@ -1533,6 +1657,8 @@ impl AddBotModal {
             AddBotField::ImportUrl => &self.state.import_state.url_composer,
             AddBotField::ImportSha256 => &self.state.import_state.sha256_composer,
             AddBotField::ImportBundleText => &self.state.import_state.bundle_composer,
+            AddBotField::RoomName => &self.state.room_name_composer,
+            AddBotField::RoomStarter => &self.state.room_starter_composer,
         };
         let is_active = self.state.active_field == field;
         div()
@@ -1586,6 +1712,26 @@ impl AddBotModal {
         }
     }
 
+    fn submit_room(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        match self.state.build_room_request() {
+            Ok(req) => {
+                self.state.submitting = true;
+                self.state.error_message = None;
+                if let Some(handler) = &self.on_create_room {
+                    handler(req);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.error_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn switch_field(
         &mut self,
         target: AddBotField,
@@ -1629,7 +1775,10 @@ impl AddBotModal {
                     cx.notify();
                     return;
                 }
-                if self.state.mode == AddBotModalMode::ImportPack {
+                if matches!(
+                    self.state.mode,
+                    AddBotModalMode::ImportPack | AddBotModalMode::CreateRoom
+                ) {
                     self.state.mode = AddBotModalMode::Picker;
                     self.state.active_field = AddBotField::Search;
                     cx.stop_propagation();
@@ -1649,6 +1798,14 @@ impl AddBotModal {
                         let next = match self.state.active_field {
                             AddBotField::Name => AddBotField::Role,
                             _ => AddBotField::Name,
+                        };
+                        self.switch_field(next, window, cx);
+                        cx.stop_propagation();
+                    }
+                    AddBotModalMode::CreateRoom => {
+                        let next = match self.state.active_field {
+                            AddBotField::RoomName => AddBotField::RoomStarter,
+                            _ => AddBotField::RoomName,
                         };
                         self.switch_field(next, window, cx);
                         cx.stop_propagation();
@@ -1681,6 +1838,9 @@ impl AddBotModal {
                 match self.state.mode {
                     AddBotModalMode::CreateForm => {
                         self.submit(cx);
+                    }
+                    AddBotModalMode::CreateRoom => {
+                        self.submit_room(cx);
                     }
                     AddBotModalMode::ImportPack => match self.state.active_tab {
                         AddBotTab::Create => self.submit(cx),
@@ -2141,6 +2301,31 @@ impl AddBotModal {
                                 Hsla::from(rgb(palette.fg3)),
                             ))
                             .child("링크에서"),
+                    )
+                    .child(
+                        div()
+                            .id("add-bot-create-room-btn")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.state.open_create_room();
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
+                            .child(icon_svg(IconName::Bots, 12.0, Hsla::from(rgb(palette.fg3))))
+                            .child("그룹 대화 만들기"),
                     )
                     .child(
                         div()
@@ -4434,6 +4619,404 @@ impl AddBotModal {
                 ),
         )
     }
+
+    fn render_create_room_view(
+        &self,
+        is_focused: bool,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let on_close_header = self.on_close.clone();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let can_submit = !self.state.submitting
+            && !self.state.room_name_composer.text().trim().is_empty()
+            && !self.state.room_member_ids.is_empty();
+        let (action_bg, action_fg) = primary_action_style(palette, can_submit);
+
+        let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        for (ix, preset) in ROOM_PRESET_STARTERS.iter().enumerate() {
+            presets_row = presets_row.child(
+                div()
+                    .id(("add-room-preset", ix))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.state.apply_room_preset(ix);
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }))
+                    .child(preset.title),
+            );
+        }
+
+        let mut mode_row = div().w_full().flex_shrink_0().flex().gap_2();
+        for (ix, (mode, desc)) in [
+            (
+                RoomMode::Pipeline,
+                "정해진 순서로 한 봇씩 턴을 넘기며 최대 6홉 안에서 마칩니다.",
+            ),
+            (
+                RoomMode::Standup,
+                "참여 봇이 순서대로 한 번씩 현황을 공유하고 자동 완료됩니다.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.state.room_mode == mode;
+            mode_row = mode_row.child(
+                div()
+                    .id(("add-room-mode", ix))
+                    .flex_1()
+                    .p_2p5()
+                    .rounded(px(radius::LG))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.sunk)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.room_mode = mode;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .child(mode.display_label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(desc),
+                    ),
+            );
+        }
+
+        let mut members_box = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        if self.state.existing_bots.is_empty() {
+            members_box = members_box.child(
+                div()
+                    .w_full()
+                    .p_2p5()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_xs()
+                    .text_color(rgb(palette.fg3))
+                    .child("등록된 봇이 없습니다. 먼저 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."),
+            );
+        } else {
+            for (ix, bot) in self.state.existing_bots.iter().enumerate() {
+                let bot_id = bot.bot_id.clone();
+                let order_pos = self
+                    .state
+                    .room_member_ids
+                    .iter()
+                    .position(|id| id == &bot_id);
+                let selected = order_pos.is_some();
+                let label = match order_pos {
+                    Some(pos) => format!("{}. {}", pos + 1, bot.name),
+                    None => bot.name.clone(),
+                };
+                members_box = members_box.child(
+                    div()
+                        .id(("add-room-member", ix))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::PILL))
+                        .bg(if selected {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(if selected {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.toggle_room_member(&bot_id);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+        }
+
+        let mut form_body = div()
+            .w_full()
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("빠른 프리셋"),
+                    )
+                    .child(presets_row),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("그룹 대화 이름"),
+                    )
+                    .child(self.render_input_box(
+                        AddBotField::RoomName,
+                        "예: 버그 조사 → 코딩 → 릴리스",
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("진행 방식 (제한된 턴)"),
+                    )
+                    .child(mode_row),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("참여 봇 (누른 순서대로 발언)"),
+                    )
+                    .child(members_box),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("시작 안내 (선택)"),
+                    )
+                    .child(self.render_input_box(
+                        AddBotField::RoomStarter,
+                        "첫 턴에 전달할 목적이나 질문을 입력하세요",
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+            );
+
+        if let Some(err) = &self.state.error_message {
+            form_body = form_body.child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "add-room-form-scroll",
+            &self.form_scroll,
+            form_body,
+        );
+
+        div()
+            .id("add-room-modal")
+            .relative()
+            .key_context("AddBotModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(680.0))
+            .max_h(px(680.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("그룹 대화 만들기"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("room-back-picker")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.mode = AddBotModalMode::Picker;
+                                        this.switch_field(AddBotField::Search, window, cx);
+                                    }))
+                                    .child("봇 고르기"),
+                            )
+                            .child(
+                                div()
+                                    .id("add-room-close")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_close_header())
+                                    .child("✕"),
+                            ),
+                    ),
+            )
+            .child(scroll)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg4))
+                            .child("순환 방지를 위해 최대 6홉 또는 1회 순회 후 자동 멈춥니다"),
+                    )
+                    .child(
+                        div()
+                            .id("add-room-submit")
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .bg(action_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .when(can_submit, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_room(cx);
+                                }))
+                            })
+                            .child(if self.state.submitting {
+                                "만드는 중…"
+                            } else {
+                                "그룹 대화 만들기"
+                            }),
+                    ),
+            )
+    }
 }
 
 fn render_bundle_row(
@@ -4490,7 +5073,9 @@ impl Render for AddBotModal {
         let is_focused = self.focus_handle.is_focused(window);
         let submitting = match self.state.mode {
             AddBotModalMode::ImportPack => self.state.import_state.committing,
-            AddBotModalMode::Picker | AddBotModalMode::CreateForm => self.state.submitting,
+            AddBotModalMode::Picker
+            | AddBotModalMode::CreateForm
+            | AddBotModalMode::CreateRoom => self.state.submitting,
         };
         let caret_visible = CursorBlink::sync(
             self,
@@ -4504,6 +5089,9 @@ impl Render for AddBotModal {
             AddBotModalMode::CreateForm => self.render_create_form(caret_visible, palette, cx),
             AddBotModalMode::ImportPack => {
                 self.render_import_pack_view(is_focused, caret_visible, palette, cx)
+            }
+            AddBotModalMode::CreateRoom => {
+                self.render_create_room_view(is_focused, caret_visible, palette, cx)
             }
         }
     }
@@ -4721,5 +5309,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn create_room_presets_modes_and_member_order_build_valid_requests() {
+        let mut state = AddBotModalState::default();
+        state.set_existing_bots(vec![
+            PickerBotEntry {
+                bot_id: "bot-a".to_string(),
+                name: "조사봇".to_string(),
+                role: "조사".to_string(),
+                avatar_seed: None,
+                origin_template_id: None,
+                state: "active".to_string(),
+                autonomy_level: 0,
+                exec_host_id: None,
+                active_runs: vec![],
+                last_message: None,
+            },
+            PickerBotEntry {
+                bot_id: "bot-b".to_string(),
+                name: "코딩봇".to_string(),
+                role: "코딩".to_string(),
+                avatar_seed: None,
+                origin_template_id: None,
+                state: "active".to_string(),
+                autonomy_level: 0,
+                exec_host_id: None,
+                active_runs: vec![],
+                last_message: None,
+            },
+        ]);
+
+        state.open_create_room();
+        assert_eq!(state.mode, AddBotModalMode::CreateRoom);
+        assert_eq!(state.room_member_ids, vec!["bot-a", "bot-b"]);
+        assert!(state.build_room_request().is_err());
+
+        state.apply_room_preset(0);
+        assert_eq!(state.room_mode, RoomMode::Pipeline);
+        let req_pipe = state.build_room_request().expect("pipeline room");
+        assert_eq!(req_pipe.mode, "pipeline");
+        assert_eq!(req_pipe.max_hops, Some(6));
+        assert_eq!(req_pipe.member_bot_ids, vec!["bot-a", "bot-b"]);
+
+        state.apply_room_preset(1);
+        assert_eq!(state.room_mode, RoomMode::Standup);
+        state.toggle_room_member("bot-a");
+        assert_eq!(state.room_member_ids, vec!["bot-b"]);
+        state.toggle_room_member("bot-a");
+        assert_eq!(state.room_member_ids, vec!["bot-b", "bot-a"]);
+
+        let req_standup = state.build_room_request().expect("standup room");
+        assert_eq!(req_standup.mode, "standup");
+        assert_eq!(req_standup.max_hops, None);
+        assert_eq!(req_standup.member_bot_ids, vec!["bot-b", "bot-a"]);
     }
 }

@@ -60,6 +60,7 @@ import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
+import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BandedFrame
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
@@ -73,6 +74,7 @@ import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
@@ -117,6 +119,11 @@ import com.agentflow.mobile.core.model.GenUiLayout
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.QaActionPolicy
+import com.agentflow.mobile.core.model.QaOverallStatus
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ThreadBot
@@ -344,6 +351,12 @@ fun BotThreadScreen(
     onToggleBotPaused: (Boolean) -> Unit = {},
     onToggleRoutinePaused: (String, Boolean) -> Unit = { _, _ -> },
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    qaRequests: ImmutableList<QaRequest> = persistentListOf(),
+    isMutatingQa: Boolean = false,
+    onApproveQa: (QaRequest) -> Unit = {},
+    onDiscardQa: (QaRequest) -> Unit = {},
+    onRerunQaPlatform: (String, QaPlatform) -> Unit = { _, _ -> },
+    onOpenQaDetail: (QaRequest) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
@@ -479,6 +492,12 @@ fun BotThreadScreen(
             workflows = live.workflows,
             busyWorkflowRunIds = live.busyWorkflowRunIds,
             onResolveWorkflowHandoff = onResolveWorkflowHandoff,
+            qaRequests = qaRequests,
+            isMutatingQa = isMutatingQa,
+            onApproveQa = onApproveQa,
+            onDiscardQa = onDiscardQa,
+            onRerunQaPlatform = onRerunQaPlatform,
+            onOpenQaDetail = onOpenQaDetail,
             onBack = onBack,
             modifier = Modifier.weight(1f),
         )
@@ -594,6 +613,12 @@ private fun BotThreadMessageList(
     workflows: ImmutableList<WorkflowRunSummary>,
     busyWorkflowRunIds: ImmutableSet<String>,
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit,
+    qaRequests: ImmutableList<QaRequest>,
+    isMutatingQa: Boolean,
+    onApproveQa: (QaRequest) -> Unit,
+    onDiscardQa: (QaRequest) -> Unit,
+    onRerunQaPlatform: (String, QaPlatform) -> Unit,
+    onOpenQaDetail: (QaRequest) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -719,6 +744,23 @@ private fun BotThreadMessageList(
         ) { row ->
             BotTimelineRowItem(row = row, botDisplayName = bot.displayName)
         }
+        if (qaRequests.isNotEmpty()) {
+            items(
+                items = qaRequests,
+                key = { "qa-card-" + it.requestId },
+                contentType = { "bot-qa-card" },
+            ) { req ->
+                BotThreadInlineQaCard(
+                    request = req,
+                    scope = scope,
+                    isMutating = isMutatingQa,
+                    onApprove = { onApproveQa(req) },
+                    onDiscard = { onDiscardQa(req) },
+                    onRerunPlatform = { platform -> onRerunQaPlatform(req.requestId, platform) },
+                    onOpenDetail = { onOpenQaDetail(req) },
+                )
+            }
+        }
         formStates.entries.firstOrNull { it.value is FormSubmitState.Failed }?.let { (blockId, failed) ->
             item(key = "form-err-$blockId", contentType = "notice") {
                 NoticeBox("보내지 못했습니다", (failed as FormSubmitState.Failed).message, tone = NoticeTone.DANGER)
@@ -756,7 +798,7 @@ private fun BotThreadMessageList(
                 onOpenFormSheet = onOpenFormSheet,
             )
         }
-        if (timelineRows.isEmpty() && framedBlocks.isEmpty() && approvals.isEmpty()) {
+        if (timelineRows.isEmpty() && framedBlocks.isEmpty() && approvals.isEmpty() && qaRequests.isEmpty()) {
             item(key = "empty-chat", contentType = "notice") {
                 NoticeBox(
                     title = if (isLoadingHistory) "대화를 불러오는 중입니다" else "대화를 시작해 보세요",
@@ -1496,6 +1538,228 @@ private fun BotChatComposerSlot(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BotThreadInlineQaCard(
+    request: QaRequest,
+    scope: String,
+    isMutating: Boolean,
+    onApprove: () -> Unit,
+    onDiscard: () -> Unit,
+    onRerunPlatform: (QaPlatform) -> Unit,
+    onOpenDetail: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val borderColor = when {
+        request.isDiscarded -> tokens.line2
+        request.state == QaRequestState.DRAFT -> tokens.needs.copy(alpha = 0.40f)
+        request.overallVerdict == QaOverallStatus.FAIL -> tokens.failed.copy(alpha = 0.40f)
+        request.overallVerdict == QaOverallStatus.PASS -> tokens.done.copy(alpha = 0.36f)
+        else -> tokens.line2
+    }
+    val deviceSummary = request.requiredPlatforms.joinToString(" · ") { platform ->
+        request.latestAttempt(platform)?.result?.deviceName?.takeIf { it.isNotBlank() }
+            ?: when (platform) {
+                QaPlatform.ANDROID -> "Pixel 7 AVD"
+                QaPlatform.IOS -> "iPhone 16 Sim"
+            }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        DsCard(borderColorOverride = borderColor) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(14.dp))
+                Text(
+                    text = "AgentFlow가 만든 카드",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.fg2,
+                )
+            }
+            HorizontalDivider(color = tokens.line)
+            if (request.state == QaRequestState.DRAFT && !request.isDiscarded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("모바일 QA 요청 · 초안", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    StatusPill("승인 대기", StatusTone.NEEDS)
+                }
+                val entries = buildList {
+                    add(AuthorityEntry("run", "${request.afRun} · ${request.cardKey}"))
+                    add(AuthorityEntry("commit", request.commitSha.take(7)))
+                    add(AuthorityEntry("suite", "${request.suiteId} ${request.suiteVersion}"))
+                    add(AuthorityEntry("기기", deviceSummary))
+                    if (request.participants.isNotEmpty()) {
+                        add(AuthorityEntry("참여 봇", request.participants.joinToString(", ")))
+                    }
+                    add(AuthorityEntry("sha256", request.payloadSha256.take(12)))
+                }
+                AuthoritySummaryCard(
+                    headerTitle = "승인하면 이 해시가 고정됩니다",
+                    labelWidth = 74,
+                    entries = entries,
+                )
+                if (QaActionPolicy.canApprove(scope, request)) {
+                    PrimaryActionButton(
+                        label = if (isMutating) "승인 요청 중" else "승인하고 실행",
+                        onClick = onApprove,
+                        enabled = !isMutating,
+                        icon = DsIcons.Check,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (QaActionPolicy.canDiscard(scope, request)) {
+                    SecondaryActionButton(
+                        label = "초안 버리기",
+                        onClick = onDiscard,
+                        enabled = !isMutating,
+                        icon = DsIcons.Close,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Text(
+                    text = "봇이 고른 것은 플랫폼 둘뿐입니다. 커밋과 suite는 앱이 채웠습니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg4,
+                )
+            } else if (request.isDiscarded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("모바일 QA 요청 · 버려짐", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    StatusPill("버려짐", StatusTone.IDLE)
+                }
+                KeyValueRow("commit", request.commitSha.take(7), labelWidth = 74)
+                KeyValueRow("suite", "${request.suiteId} ${request.suiteVersion}", labelWidth = 74)
+                if (request.participants.isNotEmpty()) {
+                    KeyValueRow("참여 봇", request.participants.joinToString(", "), labelWidth = 74)
+                }
+            } else {
+                val verdict = request.overallVerdict
+                val latestAttemptNumber = request.attemptNumbers().maxOrNull() ?: 1
+                val headline = when (verdict) {
+                    QaOverallStatus.PASS -> "모바일 QA 통과"
+                    QaOverallStatus.FAIL -> "모바일 QA 실패"
+                    QaOverallStatus.BLOCKED -> "모바일 QA 판정 못 함"
+                    QaOverallStatus.UNKNOWN -> "모바일 QA 실행 미확인"
+                    QaOverallStatus.QUEUED -> "모바일 QA 실행 중"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    QaOverallBadge(verdict)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(headline, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "${request.cardKey} · ${request.commitSha.take(7)} · attempt $latestAttemptNumber",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg4,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MonoTag("${request.suiteId} ${request.suiteVersion}")
+                    if (request.participants.isNotEmpty()) {
+                        MonoTag("봇 ${request.participants.size}")
+                    }
+                }
+                request.requiredPlatforms.forEach { platform ->
+                    val latest = request.latestAttempt(platform)
+                    val platStatus = latest?.effectiveStatus() ?: QaOverallStatus.QUEUED
+                    val res = latest?.result
+                    val ratio = when {
+                        res != null -> "${res.passedRequiredCount} / ${res.requiredTestIds.size}"
+                        platStatus == QaOverallStatus.UNKNOWN -> "— / 3"
+                        else -> latest?.state?.labelKo ?: "대기"
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(platform.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                        Text(
+                            ratio,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg3,
+                        )
+                        QaOverallBadge(platStatus)
+                    }
+                    val reason = latest?.blockedReason()
+                    if (reason != null) {
+                        Text(
+                            text = "${reason.labelKo} · ${reason.descriptionKo}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.accessibleToneTextColor(StatusTone.REFUSAL),
+                        )
+                    }
+                }
+                val failedStep = request.requiredPlatforms
+                    .mapNotNull { request.latestAttempt(it)?.result?.failedStep }
+                    .firstOrNull()
+                if (!failedStep.isNullOrBlank()) {
+                    Text(
+                        text = "막힌 단계 — $failedStep",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+                if (verdict == QaOverallStatus.UNKNOWN) {
+                    Text(
+                        text = "노드가 작업을 가져간 뒤 연결이 끊겼습니다. 기기에서 아직 돌고 있을 수 있어 자동으로 다시 돌리지 않습니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
+                SecondaryActionButton(
+                    label = "QA 결과 열기",
+                    onClick = onOpenDetail,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (QaActionPolicy.canRerun(scope, request)) {
+                    val rerunTargets = request.requiredPlatforms.filter { platform ->
+                        val st = request.latestAttempt(platform)?.effectiveStatus()
+                        st == QaOverallStatus.FAIL || st == QaOverallStatus.BLOCKED
+                    }
+                    rerunTargets.forEach { platform ->
+                        SecondaryActionButton(
+                            label = "${platform.label}만 다시 돌리기",
+                            onClick = { onRerunPlatform(platform) },
+                            enabled = !isMutating,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+        if (request.state == QaRequestState.DRAFT && !request.isDiscarded) {
+            NoticeBox(
+                title = "봇은 초안까지만 만듭니다",
+                body = "같은 대화 안에서도 승인은 사람 몫입니다. 읽기 전용 프로필에서는 이 버튼 둘이 아예 없습니다.",
+                icon = DsIcons.Shield,
+                tone = NoticeTone.DANGER,
+            )
+        } else if (!request.isDiscarded && request.overallVerdict != QaOverallStatus.UNKNOWN) {
+            NoticeBox(
+                title = "숫자는 위 카드에만 있습니다",
+                body = "봇은 결과를 다시 적지 않고 가리킵니다. 옮겨 적는 순간 틀릴 수 있습니다.",
+                tone = NoticeTone.INFO,
+                emphasized = false,
+            )
         }
     }
 }

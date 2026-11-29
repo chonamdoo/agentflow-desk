@@ -2595,37 +2595,7 @@ impl DeskDb {
     }
 
     pub fn upsert_p4_room(&self, body: &Value) -> Result<Value, DbError> {
-        let room_id = body
-            .get("roomId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let name = body
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Room")
-            .to_string();
-        let mode = body
-            .get("mode")
-            .and_then(Value::as_str)
-            .filter(|m| matches!(*m, "pipeline" | "coordinator" | "standup"))
-            .unwrap_or("coordinator")
-            .to_string();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO p4_rooms (room_id, name, mode, state, turn_seq, policy_epoch, max_hops, \
-                     chain_token_budget, pending_is_lease_retry, pending_pipeline_targets_json, \
-                     pending_pipeline_index, standup_next_index, lease_retry_count, interrupt_requested, \
-                     ingress_queue_json, recent_route_timestamps_json) \
-                     VALUES (?1, ?2, ?3, 'IDLE', 0, 1, 8, 50000, 0, '[]', 0, 0, 0, 0, '[]', '[]') \
-                     ON CONFLICT(room_id) DO UPDATE SET name = excluded.name, mode = excluded.mode",
-                    params![room_id, name, mode],
-                )?;
-                Ok(json!({ "roomId": room_id, "name": name, "mode": mode, "state": "IDLE" }))
-            })
-        })
+        self.create_or_upsert_p4_room(body)
     }
 
     pub fn upsert_exec_host(&self, body: &Value) -> Result<Value, DbError> {

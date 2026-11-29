@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaBlockedReason
 import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaOverallStatus
 import com.agentflow.mobile.core.model.QaPlatform
@@ -415,5 +416,116 @@ class QaAndHostRepositoryTest {
         assertEquals(QaVerdict.BLOCKED, iosRes.status)
         assertEquals("", iosRes.artifactSha256)
         assertFalse(mapped.isAfRunDone)
+    }
+
+    @Test
+    fun decodesAdditiveQaFieldsAndBindingChainFromWireJson() {
+        val rawWire = """
+            {
+              "requestId": "req-wire-2",
+              "projectId": "proj-1",
+              "afRun": "run_91c4",
+              "cardKey": "card:#142",
+              "commitSha": "7c1e4d9",
+              "suiteId": "af-mobile-smoke",
+              "suiteVersion": "v4",
+              "requiredPlatforms": ["android"],
+              "payloadSha256": "c81b7f20ae44",
+              "state": "approved",
+              "participants": ["bot-coder", "bot-qa"],
+              "requestedByBotId": "bot-coder",
+              "botNote": "두 플랫폼 확인 부탁합니다.",
+              "discardedAt": null,
+              "nodeOnline": false,
+              "attempts": [
+                {
+                  "requestId": "req-wire-2",
+                  "platform": "android",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "reasonCode": "binding_mismatch",
+                  "bindingChain": {
+                    "approvedSha": "7c1e4d9",
+                    "checkoutSha": "7c1e4d9",
+                    "builtSha": "7c1e4d9",
+                    "installedSha": "4b17ce0920aa",
+                    "runId": "dq-req-wire-2-android-1",
+                    "matched": false
+                  },
+                  "result": {
+                    "status": "BLOCKED",
+                    "code": "binding_mismatch",
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": "90fe12a8c013",
+                    "installedSha256": "4b17ce0920aa",
+                    "appQaRunId": "dq-req-wire-2-android-1",
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [],
+                    "resultSha256": "res-wire-2"
+                  },
+                  "artifacts": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val json = Json { ignoreUnknownKeys = true }
+        val dto = json.decodeFromString(QaRequestDto.serializer(), rawWire)
+        val mapped = DeskMappers.mapQaRequest(dto)
+
+        assertEquals(listOf("bot-coder", "bot-qa"), mapped.participants)
+        assertEquals("bot-coder", mapped.requestedByBotId)
+        assertEquals("두 플랫폼 확인 부탁합니다.", mapped.effectiveBotNote)
+        assertEquals(false, mapped.nodeOnline)
+        assertFalse(mapped.isDiscarded)
+        assertTrue(mapped.involvesBot("bot-qa"))
+
+        val attempt = mapped.attemptFor(QaPlatform.ANDROID, 1)!!
+        assertEquals("binding_mismatch", attempt.reasonCode)
+        assertEquals(QaBlockedReason.BINDING_MISMATCH, attempt.blockedReason())
+        val chain = attempt.bindingChain!!
+        assertEquals("7c1e4d9", chain.approvedSha)
+        assertEquals("4b17ce0920aa", chain.installedSha)
+        assertFalse(chain.matched)
+    }
+
+    @Test
+    fun discardRequestSucceedsForStandardAndRejectsReadonlyAnd409() = runTest {
+        var calls = 0
+        val api = object : StubApiService() {
+            override suspend fun discardQaRequest(
+                requestId: String,
+                body: EmptyJsonBodyDto,
+            ): Response<QaRequestDto> {
+                calls += 1
+                return Response.success(
+                    sampleRequestDto(state = "closed").copy(discardedAt = "2026-11-29T01:00:00Z"),
+                )
+            }
+        }
+        val standardRepo = QaRepositoryImpl(hostRepoWithScope("mobile:standard"), api)
+        val discarded = standardRepo.discardRequest("req-1").getOrThrow()
+        assertEquals(1, calls)
+        assertEquals(QaRequestState.CLOSED, discarded.state)
+        assertTrue(discarded.isDiscarded)
+
+        val readonlyRepo = QaRepositoryImpl(hostRepoWithScope("mobile:readonly"), api)
+        val readonlyDenied = readonlyRepo.discardRequest("req-1")
+        assertTrue(readonlyDenied.isFailure)
+        assertEquals(1, calls)
+        assertTrue(readonlyDenied.exceptionOrNull()!!.message!!.contains("mobile_scope_denied"))
+
+        val notDraftApi = object : StubApiService() {
+            override suspend fun discardQaRequest(
+                requestId: String,
+                body: EmptyJsonBodyDto,
+            ): Response<QaRequestDto> = Response.error(
+                409,
+                errorResponse(409, "qa_request_not_draft", "already approved"),
+            )
+        }
+        val conflict = QaRepositoryImpl(hostRepoWithScope("mobile:standard"), notDraftApi).discardRequest("req-1")
+        assertTrue(conflict.isFailure)
+        assertTrue(conflict.exceptionOrNull()!!.message!!.contains("qa_request_not_draft"))
     }
 }

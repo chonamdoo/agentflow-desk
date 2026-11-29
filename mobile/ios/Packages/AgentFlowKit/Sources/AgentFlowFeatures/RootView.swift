@@ -196,6 +196,7 @@ public struct RootView: View {
         stores.connection.state.requiresRepair
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
+            || stores.hostMode.state.showsRemoteAlive
     }
 
     private func open(_ card: BoardCard) {
@@ -260,6 +261,20 @@ public struct RootView: View {
                 handoffsByRunId: stores.bots.state.handoffsByRunId,
                 workflowBusyRunIds: stores.bots.state.workflowBusyRunIds,
                 workflowError: stores.bots.state.workflowError,
+                qaRequests: stores.qa.state.requests(forBotId: botId, runId: runId ?? stores.bots.state.queuedRunIds[botId]),
+                qaNodeOnline: stores.qa.state.nodeOnline,
+                qaSubmitting: stores.qa.state.isSubmitting,
+                qaError: stores.qa.state.errorMessage,
+                onApproveQa: { stores.qa.send(.approve($0)) },
+                onDiscardQa: { stores.qa.send(.discard($0)) },
+                onRerunQaPlatform: { req, platform in
+                    stores.qa.send(.rerun(requestId: req.requestId, platform: platform))
+                },
+                onOpenQaDetail: { req, platform in
+                    let targetPlatform = platform ?? req.requiredPlatforms.first
+                    let attempt = targetPlatform.flatMap { req.latestAttempt(for: $0)?.attempt }
+                    router.push(.qaDetail(afRun: req.afRun, requestId: req.requestId, platform: targetPlatform, attempt: attempt))
+                },
                 onToggleMcp: { installId, enabled in
                     stores.bots.send(.toggleMcpForBot(installId: installId, botId: botId, enabled: enabled))
                 },
@@ -313,6 +328,9 @@ public struct RootView: View {
             HostModeResumeDetailView(
                 hostMode: stores.hostMode,
                 hostLabel: stores.connection.state.activeProfile?.label ?? "원격 호스트",
+                qaNodeOnline: stores.qa.state.nodeOnline,
+                pendingApprovals: stores.inbox.state.approvals,
+                onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onDismiss: {
                     switch router.selectedTab {
                     case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }

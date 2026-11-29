@@ -116,7 +116,11 @@ pub async fn try_handle_batch3(
     {
         return Some(resp);
     }
-    if trimmed == "/bots" || trimmed.starts_with("/bots/") {
+    if trimmed == "/bots"
+        || trimmed.starts_with("/bots/")
+        || trimmed == "/rooms"
+        || trimmed.starts_with("/rooms/")
+    {
         return bots_platform::handle(method, trimmed, ctx).await;
     }
     if trimmed.starts_with("/channels")

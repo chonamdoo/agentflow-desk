@@ -901,6 +901,28 @@ pub fn validate_project_id(raw: &str) -> Result<String, DeskError> {
     Ok(trimmed.to_string())
 }
 
+/// Classifies an `af` project-busy error message into plain Korean copy.
+pub fn project_busy_error_message_ko(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let has_active_run = lower.contains("active run") || lower.contains("unfinished run");
+    if has_active_run {
+        return Some(
+            "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요.",
+        );
+    }
+    if lower.contains("pending cleanup") {
+        return Some(
+            "정리 대기 중인 취소 항목이 남아 있어 바로 삭제하지 못했습니다. 잠시 후 다시 시도하거나 정리 후 삭제해 주세요.",
+        );
+    }
+    if lower.contains("project_busy") {
+        return Some(
+            "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요.",
+        );
+    }
+    None
+}
+
 /// Classifies a `POST /api/af/project-remove` response into a structured outcome with plain Korean errors.
 pub fn classify_project_remove_op(op: &AfOperationResult) -> AfProjectRemoveOutcome {
     if op.timed_out {
@@ -911,16 +933,11 @@ pub fn classify_project_remove_op(op: &AfOperationResult) -> AfProjectRemoveOutc
     if op.code == 0 {
         return AfProjectRemoveOutcome::Removed;
     }
-    let lower_combined = format!("{}\n{}", op.stderr, op.stdout).to_ascii_lowercase();
-    if lower_combined.contains("project_busy")
-        || lower_combined.contains("active run")
-        || lower_combined.contains("unfinished run")
-    {
-        return AfProjectRemoveOutcome::Busy(
-            "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
-                .to_string(),
-        );
+    let combined = format!("{}\n{}", op.stderr, op.stdout);
+    if let Some(msg) = project_busy_error_message_ko(&combined) {
+        return AfProjectRemoveOutcome::Busy(msg.to_string());
     }
+    let lower_combined = combined.to_ascii_lowercase();
     if lower_combined.contains("not found")
         || lower_combined.contains("unknown project")
         || lower_combined.contains("not registered")
@@ -2079,6 +2096,31 @@ mod tests {
                 assert!(!msg.contains("af:"));
             }
             other => panic!("expected Busy, got {other:?}"),
+        }
+
+        let mut pending_cleanup = op(2, "", false);
+        pending_cleanup.stderr =
+            "af: project_busy: 1 pending cleanup item(s) waiting for reconcile".to_string();
+        match classify_project_remove_op(&pending_cleanup) {
+            AfProjectRemoveOutcome::Busy(msg) => {
+                assert_eq!(
+                    msg,
+                    "정리 대기 중인 취소 항목이 남아 있어 바로 삭제하지 못했습니다. 잠시 후 다시 시도하거나 정리 후 삭제해 주세요."
+                );
+                assert!(!msg.contains("af:"));
+            }
+            other => panic!("expected Busy for pending cleanup, got {other:?}"),
+        }
+
+        let mut mixed_busy = op(2, "", false);
+        mixed_busy.stderr =
+            "af: project_busy: 1 unfinished runs and 1 pending cleanup".to_string();
+        match classify_project_remove_op(&mixed_busy) {
+            AfProjectRemoveOutcome::Busy(msg) => {
+                assert!(msg.contains("진행 중인 작업"));
+                assert!(!msg.contains("af:"));
+            }
+            other => panic!("expected active-run Busy when unfinished runs present, got {other:?}"),
         }
 
         let mut missing = op(2, "", false);

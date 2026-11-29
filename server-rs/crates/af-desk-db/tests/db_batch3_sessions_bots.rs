@@ -449,7 +449,7 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
             [&with_item.id],
         )?;
         let repaired = repair_empty_waiting_sessions_on_conn(conn)?;
-        assert_eq!(repaired, 1);
+        assert_eq!(repaired, 2);
         Ok(())
     })
     .expect("direct repair call");
@@ -459,7 +459,7 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     );
     assert_eq!(
         db.get_session(&with_item.id).expect("with item").status,
-        "waiting"
+        "idle"
     );
 
     let (reopen_target, _) = db
@@ -500,11 +500,62 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
             .get_session(&with_item.id)
             .expect("reopened item")
             .status,
-        "waiting"
+        "idle"
     );
     reopened.close().expect("close reopened");
     drop(reopened);
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn repairs_waiting_session_with_historical_interrupted_turn_and_zero_open_inbox() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (pm, _) = db
+        .create_session(&json!({
+            "projectId": "proj-hist",
+            "role": "pm",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting pm");
+    let (still_starting, _) = db
+        .create_session(&json!({
+            "projectId": "proj-hist",
+            "role": "worker",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting worker with starting turn");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) \
+             VALUES (?1, 't-int', 'th1', 'interrupted', '2026-11-29T00:00:00Z')",
+            [&pm.id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'it-int', 'th1', 't-int', 0, 'interrupt', 'completed', '{}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            [&pm.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) \
+             VALUES (?1, 't-start', 'th2', 'starting', '2026-11-29T00:00:00Z')",
+            [&still_starting.id],
+        )?;
+        let repaired = repair_empty_waiting_sessions_on_conn(conn)?;
+        assert_eq!(repaired, 1);
+        Ok(())
+    })
+    .expect("repair waiting sessions");
+
+    assert_eq!(db.get_session(&pm.id).expect("pm").status, "idle");
+    assert_eq!(
+        db.get_session(&still_starting.id)
+            .expect("starting")
+            .status,
+        "waiting"
+    );
 }
 
 #[test]

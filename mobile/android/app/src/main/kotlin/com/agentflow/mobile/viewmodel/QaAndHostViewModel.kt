@@ -8,6 +8,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
@@ -49,7 +51,29 @@ data class QaAndHostUiState(
     val artifactImages: Map<String, EvidenceViewModel.ImageState> = emptyMap(),
 ) {
     val pendingApprovalCount: Int
-        get() = (requests as? Loadable.Loaded)?.value?.count { it.state == QaRequestState.DRAFT } ?: 0
+        get() = (requests as? Loadable.Loaded)?.value?.count {
+            it.state == QaRequestState.DRAFT && !it.isDiscarded
+        } ?: 0
+
+    val qaNodeOnline: Boolean?
+        get() {
+            val list = (requests as? Loadable.Loaded)?.value.orEmpty()
+            return when {
+                list.any { it.nodeOnline == false } -> false
+                list.any { it.nodeOnline == true } -> true
+                else -> null
+            }
+        }
+
+    val isQaNodeOffline: Boolean
+        get() {
+            val explicit = qaNodeOnline
+            if (explicit != null) return !explicit
+            val list = (requests as? Loadable.Loaded)?.value.orEmpty()
+            return list.any { req ->
+                req.attempts.any { it.state == QaJobState.QUEUED || it.isCancelInFlight }
+            }
+        }
 }
 
 @HiltViewModel
@@ -205,21 +229,30 @@ class QaAndHostViewModel @Inject constructor(
         }
     }
 
+    fun discard(requestId: String) {
+        if (mutableState.value.isMutating) return
+        mutableState.value = mutableState.value.copy(isMutating = true)
+        viewModelScope.launch {
+            qaRepository.discardRequest(requestId)
+                .onSuccess { updated ->
+                    applyUpdatedRequest(updated)
+                    effectChannel.trySend("QA 초안을 버렸습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(isMutating = false)
+                    effectChannel.trySend(error.message ?: "QA 초안 버리기에 실패했습니다")
+                }
+        }
+    }
+
     fun cancel(requestId: String, platform: QaPlatform, attempt: Int) {
         if (mutableState.value.isMutating) return
         mutableState.value = mutableState.value.copy(isMutating = true)
         viewModelScope.launch {
             qaRepository.cancelAttempt(requestId, platform, attempt)
                 .onSuccess { updatedAttempt ->
-                    val current = (mutableState.value.detail as? Loadable.Loaded)?.value
-                    if (current != null && current.requestId == requestId) {
-                        val mergedAttempts = current.attempts
-                            .filterNot { it.platform == updatedAttempt.platform && it.attempt == updatedAttempt.attempt } + updatedAttempt
-                        applyUpdatedRequest(current.copy(attempts = mergedAttempts))
-                    } else {
-                        mutableState.value = mutableState.value.copy(isMutating = false)
-                    }
-                    effectChannel.trySend(updatedAttempt.cancelStatusLabel(nodeOnline = false) ?: "취소를 요청했습니다")
+                    val nodeOnline = applyAttemptUpdate(requestId, updatedAttempt)
+                    effectChannel.trySend(updatedAttempt.cancelStatusLabel(nodeOnline = nodeOnline) ?: "취소를 요청했습니다")
                 }
                 .onFailure { error ->
                     mutableState.value = mutableState.value.copy(isMutating = false)
@@ -234,13 +267,7 @@ class QaAndHostViewModel @Inject constructor(
         viewModelScope.launch {
             qaRepository.rerunPlatform(requestId, platform)
                 .onSuccess { newAttempt ->
-                    val current = (mutableState.value.detail as? Loadable.Loaded)?.value
-                    if (current != null && current.requestId == requestId) {
-                        val merged = current.attempts + newAttempt
-                        applyUpdatedRequest(current.copy(attempts = merged), preferredAttempt = newAttempt.attempt)
-                    } else {
-                        mutableState.value = mutableState.value.copy(isMutating = false)
-                    }
+                    applyAttemptUpdate(requestId, newAttempt, preferredAttempt = newAttempt.attempt)
                     effectChannel.trySend("${platform.label} attempt ${newAttempt.attempt} 다시 실행을 요청했습니다")
                 }
                 .onFailure { error ->
@@ -305,6 +332,25 @@ class QaAndHostViewModel @Inject constructor(
                     )
                 }
         }
+    }
+
+    private fun applyAttemptUpdate(
+        requestId: String,
+        updatedAttempt: QaAttempt,
+        preferredAttempt: Int? = null,
+    ): Boolean {
+        val currentDetail = (mutableState.value.detail as? Loadable.Loaded)?.value
+        val currentInList = (mutableState.value.requests as? Loadable.Loaded)?.value
+            ?.firstOrNull { it.requestId == requestId }
+        val target = currentDetail?.takeIf { it.requestId == requestId } ?: currentInList
+        if (target != null) {
+            val mergedAttempts = target.attempts
+                .filterNot { it.platform == updatedAttempt.platform && it.attempt == updatedAttempt.attempt } + updatedAttempt
+            applyUpdatedRequest(target.copy(attempts = mergedAttempts), preferredAttempt = preferredAttempt)
+            return target.nodeOnline ?: (mutableState.value.qaNodeOnline ?: false)
+        }
+        mutableState.value = mutableState.value.copy(isMutating = false)
+        return mutableState.value.qaNodeOnline ?: false
     }
 
     private fun applyUpdatedRequest(updated: QaRequest, preferredAttempt: Int? = null) {

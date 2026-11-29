@@ -17,6 +17,178 @@ public enum QaPlatform: String, CaseIterable, Codable, Sendable, Equatable, Hash
         case .ios: return "iphone"
         }
     }
+
+    public var deviceCatalogLabel: String {
+        switch self {
+        case .android: return "Pixel 7 AVD"
+        case .ios: return "iPhone 16 Sim"
+        }
+    }
+}
+
+/// Canonical Korean labels and explanations for the 8 `판정 못 함` QA reason codes.
+public enum QaBlockedReason: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case deviceUnavailable = "device_unavailable"
+    case buildFailed = "build_failed"
+    case installFailed = "install_failed"
+    case bindingMismatch = "binding_mismatch"
+    case requiredMissing = "required_missing"
+    case noReport = "no_report"
+    case interrupted = "interrupted"
+    case infraError = "infra_error"
+
+    public var titleKo: String {
+        switch self {
+        case .deviceUnavailable: return "기기 없음 · 미준비"
+        case .buildFailed: return "빌드 실패"
+        case .installFailed: return "설치 실패"
+        case .bindingMismatch: return "결속 불일치"
+        case .requiredMissing: return "필수 테스트 미실행 · 0개"
+        case .noReport: return "리포트 없음"
+        case .interrupted: return "실행 도중 중단"
+        case .infraError: return "인프라 오류"
+        }
+    }
+
+    public var descriptionKo: String {
+        switch self {
+        case .deviceUnavailable: return "가상 기기가 뜨지 않아 설치하지 못했습니다. 코드 판정이 아닙니다."
+        case .buildFailed: return "후보 커밋이 빌드되지 않았습니다."
+        case .installFailed: return "빌드한 앱을 기기에 설치하지 못했습니다."
+        case .bindingMismatch: return "기기에 설치된 바이너리가 승인한 커밋·산출물과 다릅니다."
+        case .requiredMissing: return "돌지 않은 필수 테스트가 있거나 목록이 비었습니다."
+        case .noReport: return "실행은 끝났는데 결과 파일이 없습니다."
+        case .interrupted: return "노드가 프로세스를 끝내고 기기를 반납한 뒤 보고했습니다."
+        case .infraError: return "실행 환경 오류로 결과를 판정할 수 없습니다."
+        }
+    }
+
+    public static func describe(code rawCode: String?) -> (titleKo: String, descriptionKo: String)? {
+        guard let rawCode else { return nil }
+        let normalized = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        if let known = QaBlockedReason(rawValue: normalized) {
+            return (known.titleKo, known.descriptionKo)
+        }
+        if normalized == "suite_mismatch" {
+            return ("suite 불일치", "카탈로그 항목이 승인 당시와 달라졌습니다.")
+        }
+        return nil
+    }
+}
+
+/// 6-link QA binary binding chain (`1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조`).
+public struct QaBindingChain: Codable, Sendable, Equatable, Hashable {
+    public enum LinkStatus: Sendable, Equatable {
+        case matched
+        case mismatched
+        case missing
+    }
+
+    public struct LinkItem: Identifiable, Sendable, Equatable {
+        public let index: Int
+        public let titleKo: String
+        public let value: String?
+        public let status: LinkStatus
+
+        public var id: Int { index }
+
+        public var displayValue: String {
+            guard let value, !value.isEmpty else { return "—" }
+            if index <= 2 {
+                return String(value.prefix(7))
+            }
+            if index <= 4 {
+                return String(value.prefix(12))
+            }
+            return value
+        }
+    }
+
+    public let approvedSha: String?
+    public let checkoutSha: String?
+    public let builtSha: String?
+    public let installedSha: String?
+    public let runId: String?
+    public let matched: Bool
+
+    public init(
+        approvedSha: String? = nil,
+        checkoutSha: String? = nil,
+        builtSha: String? = nil,
+        installedSha: String? = nil,
+        runId: String? = nil,
+        matched: Bool = false
+    ) {
+        self.approvedSha = approvedSha
+        self.checkoutSha = checkoutSha
+        self.builtSha = builtSha
+        self.installedSha = installedSha
+        self.runId = runId
+        self.matched = matched
+    }
+
+    public func links(reasonCode: String? = nil) -> [LinkItem] {
+        let checkoutMismatch = Self.shasDiffer(approvedSha, checkoutSha)
+        let builtMismatch = Self.shasDiffer(approvedSha, builtSha)
+        let normalizedReason = reasonCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isNonBindingReason = normalizedReason == QaBlockedReason.requiredMissing.rawValue
+            || normalizedReason == QaBlockedReason.noReport.rawValue
+            || normalizedReason == QaBlockedReason.interrupted.rawValue
+            || normalizedReason == QaBlockedReason.infraError.rawValue
+        let installMismatch = Self.hasValue(installedSha) && !matched && !isNonBindingReason
+
+        return [
+            LinkItem(
+                index: 1,
+                titleKo: "승인",
+                value: approvedSha,
+                status: Self.hasValue(approvedSha) ? .matched : .missing
+            ),
+            LinkItem(
+                index: 2,
+                titleKo: "체크아웃",
+                value: checkoutSha,
+                status: checkoutMismatch ? .mismatched : (Self.hasValue(checkoutSha) ? .matched : .missing)
+            ),
+            LinkItem(
+                index: 3,
+                titleKo: "빌드",
+                value: builtSha,
+                status: builtMismatch ? .mismatched : (Self.hasValue(builtSha) ? .matched : .missing)
+            ),
+            LinkItem(
+                index: 4,
+                titleKo: "설치",
+                value: installedSha,
+                status: !Self.hasValue(installedSha) ? .missing : (installMismatch ? .mismatched : .matched)
+            ),
+            LinkItem(
+                index: 5,
+                titleKo: "실행",
+                value: runId,
+                status: Self.hasValue(runId) ? .matched : .missing
+            ),
+            LinkItem(
+                index: 6,
+                titleKo: "대조",
+                value: matched ? "일치" : "불일치",
+                status: matched ? .matched : .mismatched
+            )
+        ]
+    }
+
+    public static func shasDiffer(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs, hasValue(lhs), hasValue(rhs) else { return false }
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !(a == b || a.hasPrefix(b) || b.hasPrefix(a))
+    }
+
+    private static func hasValue(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 public enum QaRequestState: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
@@ -217,9 +389,35 @@ public struct QaAttempt: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let cancelRequestedAt: Date?
     public let result: QaJobResult?
     public let artifacts: [QaArtifact]
+    public let reasonCode: String?
+    public let bindingChain: QaBindingChain?
     public let isAfRunDone: Bool
 
     public var id: String { "\(requestId):\(platform.rawValue):\(attempt)" }
+
+    public var effectiveReasonCode: String? {
+        reasonCode ?? result?.code
+    }
+
+    public var blockedReasonDescription: (titleKo: String, descriptionKo: String)? {
+        QaBlockedReason.describe(code: effectiveReasonCode)
+    }
+
+    public func resolvedBindingChain(approvedCommitSha: String) -> QaBindingChain? {
+        if let bindingChain {
+            return bindingChain
+        }
+        guard let result else { return nil }
+        let commitMatched = !QaBindingChain.shasDiffer(approvedCommitSha, result.builtCommitSha)
+        return QaBindingChain(
+            approvedSha: approvedCommitSha,
+            checkoutSha: result.builtCommitSha,
+            builtSha: result.builtCommitSha,
+            installedSha: result.installedSha256,
+            runId: result.appQaRunId,
+            matched: result.isBinaryBindingMatched && commitMatched
+        )
+    }
 
     public var isCancelInFlight: Bool {
         cancelRequestedAt != nil && (state == .running || state == .unknown)
@@ -251,7 +449,9 @@ public struct QaAttempt: Identifiable, Codable, Sendable, Equatable, Hashable {
         cause: QaJobCause = .initial,
         cancelRequestedAt: Date? = nil,
         result: QaJobResult? = nil,
-        artifacts: [QaArtifact] = []
+        artifacts: [QaArtifact] = [],
+        reasonCode: String? = nil,
+        bindingChain: QaBindingChain? = nil
     ) {
         self.requestId = requestId
         self.platform = platform
@@ -261,6 +461,8 @@ public struct QaAttempt: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.cancelRequestedAt = cancelRequestedAt
         self.result = result
         self.artifacts = artifacts
+        self.reasonCode = reasonCode
+        self.bindingChain = bindingChain
         self.isAfRunDone = false
     }
 }
@@ -281,12 +483,21 @@ public struct QaRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let approvedBy: String?
     public let approvedAt: Date?
     public let attempts: [QaAttempt]
+    public let participants: [String]?
+    public let requestedByBotId: String?
+    public let botNote: String?
+    public let discardedAt: String?
+    public let nodeOnline: Bool?
     public let isAfRunDone: Bool
 
     public var id: String { requestId }
 
     public var shortCommitSha: String { String(commitSha.prefix(7)) }
     public var shortPayloadSha: String { String(payloadSha256.prefix(12)) }
+    public var isDiscarded: Bool {
+        guard let discardedAt else { return false }
+        return !discardedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public init(
         requestId: String,
@@ -302,7 +513,12 @@ public struct QaRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
         state: QaRequestState,
         approvedBy: String? = nil,
         approvedAt: Date? = nil,
-        attempts: [QaAttempt] = []
+        attempts: [QaAttempt] = [],
+        participants: [String]? = nil,
+        requestedByBotId: String? = nil,
+        botNote: String? = nil,
+        discardedAt: String? = nil,
+        nodeOnline: Bool? = nil
     ) {
         self.requestId = requestId
         self.projectId = projectId
@@ -318,6 +534,11 @@ public struct QaRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.approvedBy = approvedBy
         self.approvedAt = approvedAt
         self.attempts = attempts
+        self.participants = participants
+        self.requestedByBotId = requestedByBotId
+        self.botNote = botNote
+        self.discardedAt = discardedAt
+        self.nodeOnline = nodeOnline
         self.isAfRunDone = false
     }
 
@@ -347,6 +568,20 @@ public struct QaRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
         QaVerdictAggregator.compute(requiredPlatforms: requiredPlatforms, attempts: attempts)
     }
 
+    public func approvalFacts(participantsLabel: String = "참여자") -> [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = [
+            ("실행", "\(afRun) · \(cardKey)"),
+            ("커밋", shortCommitSha),
+            ("Suite", "\(suiteId) \(suiteVersion)"),
+            ("기기", requiredPlatforms.map(\.deviceCatalogLabel).joined(separator: " · ")),
+            ("요청 해시", shortPayloadSha)
+        ]
+        if let participants, !participants.isEmpty {
+            rows.append((participantsLabel, participants.joined(separator: ", ")))
+        }
+        return rows
+    }
+
     public func replacing(attempt updated: QaAttempt) -> QaRequest {
         var nextAttempts = attempts
         if let idx = nextAttempts.firstIndex(where: { $0.platform == updated.platform && $0.attempt == updated.attempt }) {
@@ -368,7 +603,12 @@ public struct QaRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
             state: state,
             approvedBy: approvedBy,
             approvedAt: approvedAt,
-            attempts: nextAttempts
+            attempts: nextAttempts,
+            participants: participants,
+            requestedByBotId: requestedByBotId,
+            botNote: botNote,
+            discardedAt: discardedAt,
+            nodeOnline: nodeOnline
         )
     }
 }

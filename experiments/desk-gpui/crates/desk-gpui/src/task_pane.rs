@@ -28,6 +28,7 @@ pub enum SidebarSelection {
     Connections,
     Project(String),
     Bot(String),
+    Room(String),
     Settings,
 }
 
@@ -282,12 +283,67 @@ pub enum TaskEntry {
     Session(TaskSessionItem),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomSidebarItem {
+    pub room_id: String,
+    pub name: String,
+    pub mode: String,
+    pub state: String,
+    pub hop_count: u32,
+    pub max_hops: u32,
+    pub member_count: usize,
+    pub standup_next_index: u32,
+}
+
+pub fn should_show_sidebar_rooms(rooms: &[RoomSidebarItem]) -> bool {
+    !rooms.is_empty()
+}
+
+pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
+    let state_upper = room.state.trim().to_ascii_uppercase();
+    if state_upper == "HALTED_LOOP" {
+        return ProjectLiveBadge {
+            label: "반복 멈춤".to_string(),
+            tone: StatusTone::Failed,
+        };
+    }
+    if state_upper == "COMPLETED" {
+        return ProjectLiveBadge {
+            label: "✓ 완료".to_string(),
+            tone: StatusTone::Done,
+        };
+    }
+    if state_upper == "HALTED" {
+        return ProjectLiveBadge {
+            label: "멈춤".to_string(),
+            tone: StatusTone::Refusal,
+        };
+    }
+    if room.mode.trim().eq_ignore_ascii_case("standup") {
+        let done = (room.standup_next_index as usize).min(room.member_count);
+        return ProjectLiveBadge {
+            label: format!("{done}/{}", room.member_count),
+            tone: StatusTone::Running,
+        };
+    }
+    let cap = if room.max_hops == 0 { 6 } else { room.max_hops };
+    ProjectLiveBadge {
+        label: format!("{}/{cap}", room.hop_count),
+        tone: if state_upper == "IDLE" {
+            StatusTone::Idle
+        } else {
+            StatusTone::Running
+        },
+    }
+}
+
 pub type SessionSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NewSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ProjectSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type ProjectTaskSelectHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 pub type BotSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type RoomSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NavClickHandler = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
@@ -302,6 +358,7 @@ pub struct SidebarCallbacks {
     pub on_discard_draft: ProjectSelectHandler,
     pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
+    pub on_select_room: RoomSelectHandler,
     pub on_add_bot: NavClickHandler,
     pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
@@ -322,6 +379,7 @@ pub struct TaskListPane {
     pub collapsed_projects: BTreeSet<String>,
     pub expanded_overflow_projects: BTreeSet<String>,
     pub bots: Vec<BotSidebarItem>,
+    pub rooms: Vec<RoomSidebarItem>,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
     pub selected_index: usize,
@@ -352,6 +410,7 @@ impl TaskListPane {
             collapsed_projects: BTreeSet::new(),
             expanded_overflow_projects: BTreeSet::new(),
             bots: Vec::new(),
+            rooms: Vec::new(),
             runs: Vec::new(),
             sessions: Vec::new(),
             selected_index: 0,
@@ -1585,6 +1644,35 @@ impl Render for TaskListPane {
             }
         }
 
+        if should_show_sidebar_rooms(&self.rooms) {
+            flat_nav = flat_nav.child(
+                div()
+                    .flex_shrink_0()
+                    .mt(px(10.0))
+                    .mb(px(2.0))
+                    .px(px(10.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg4))
+                    .child("그룹 대화"),
+            );
+            for (ix, room) in self.rooms.iter().enumerate() {
+                let is_active =
+                    matches!(&self.active_selection, SidebarSelection::Room(id) if id == &room.room_id);
+                let live_badge = room_live_status_badge(room);
+                let room_id = room.room_id.clone();
+                let on_room = self.callbacks.on_select_room.clone();
+                flat_nav = flat_nav.child(render_sidebar_room_row(
+                    ("sidebar-room", ix),
+                    room.name.clone(),
+                    is_active,
+                    live_badge,
+                    palette,
+                    move || on_room(room_id.clone()),
+                ));
+            }
+        }
+
         let flat_scroll = crate::ui_components::render_block_scroll_viewport(
             "flat-sidebar-scroll",
             &self.sidebar_scroll,
@@ -1714,6 +1802,90 @@ fn render_sidebar_footer_icon_btn(
         .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
+}
+
+fn render_sidebar_room_row(
+    id: (&'static str, usize),
+    label: String,
+    active: bool,
+    badge: ProjectLiveBadge,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let badge_color = rgb(palette.tone_hex(badge.tone));
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(if active {
+            palette.sidebar_active_bg()
+        } else {
+            crate::theme::transparent()
+        })
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.line2)
+        } else {
+            crate::theme::transparent()
+        })
+        .when(active, |d| d.shadow(palette.lift_1()))
+        .on_click(move |_, _, _| on_click())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_svg(
+                    IconName::Bots,
+                    13.5,
+                    Hsla::from(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    }),
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .truncate()
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(badge_color)
+                .whitespace_nowrap()
+                .child(badge.label),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2636,6 +2808,32 @@ mod tests {
         assert_eq!(
             bot_live_status_badge(&mixed_bot).map(|b| (b.label, b.tone)),
             Some(("맡김".to_string(), StatusTone::Idle))
+        );
+
+        assert!(!should_show_sidebar_rooms(&[]));
+        let pipe_room = RoomSidebarItem {
+            room_id: "r1".into(),
+            name: "버그 조사".into(),
+            mode: "pipeline".into(),
+            state: "ACTIVE".into(),
+            hop_count: 2,
+            max_hops: 6,
+            member_count: 3,
+            standup_next_index: 0,
+        };
+        assert!(should_show_sidebar_rooms(std::slice::from_ref(&pipe_room)));
+        assert_eq!(room_live_status_badge(&pipe_room).label, "2/6");
+
+        let halted_room = RoomSidebarItem {
+            state: "HALTED_LOOP".into(),
+            ..pipe_room
+        };
+        assert_eq!(
+            (
+                room_live_status_badge(&halted_room).label,
+                room_live_status_badge(&halted_room).tone
+            ),
+            ("반복 멈춤".to_string(), StatusTone::Failed)
         );
     }
 

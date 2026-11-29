@@ -31,12 +31,26 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
     public let headlessHost: Bool
     public let canResume: Bool
     public let instanceId: String
+    public let desktopConnected: Bool?
+    public let qaNodeOnline: Bool?
+    public let activeRunCount: Int?
 
-    public init(mode: HostMode, headlessHost: Bool, canResume: Bool, instanceId: String) {
+    public init(
+        mode: HostMode,
+        headlessHost: Bool,
+        canResume: Bool,
+        instanceId: String,
+        desktopConnected: Bool? = nil,
+        qaNodeOnline: Bool? = nil,
+        activeRunCount: Int? = nil
+    ) {
         self.mode = mode
         self.headlessHost = headlessHost
         self.canResume = canResume
         self.instanceId = instanceId
+        self.desktopConnected = desktopConnected
+        self.qaNodeOnline = qaNodeOnline
+        self.activeRunCount = activeRunCount
     }
 }
 
@@ -56,6 +70,7 @@ public struct HostResumeResponse: Codable, Sendable, Equatable, Hashable {
 public struct HostModeState: Sendable, Equatable {
     public var status: HostStatus?
     public var sessionScope: MobileScope?
+    public var isDesktopDisconnected: Bool
     public var isLoading: Bool
     public var isResuming: Bool
     public var restartingNotice: Bool
@@ -65,6 +80,7 @@ public struct HostModeState: Sendable, Equatable {
     public init(
         status: HostStatus? = nil,
         sessionScope: MobileScope? = nil,
+        isDesktopDisconnected: Bool? = nil,
         isLoading: Bool = false,
         isResuming: Bool = false,
         restartingNotice: Bool = false,
@@ -73,6 +89,7 @@ public struct HostModeState: Sendable, Equatable {
     ) {
         self.status = status
         self.sessionScope = sessionScope
+        self.isDesktopDisconnected = isDesktopDisconnected ?? (status?.desktopConnected == false)
         self.isLoading = isLoading
         self.isResuming = isResuming
         self.restartingNotice = restartingNotice
@@ -94,10 +111,16 @@ public struct HostModeState: Sendable, Equatable {
     public var showsQuarantineNotice: Bool {
         status?.mode == .quarantine || status?.mode == .adopting
     }
+
+    /// `m-remote-alive`: VM, phone, and QA node remain connected while only the Mac desktop tunnel is down.
+    public var showsRemoteAlive: Bool {
+        !showsQuarantineNotice && isDesktopDisconnected
+    }
 }
 
 public enum HostModeIntent: Sendable, Equatable {
     case updateScope(MobileScope?)
+    case setDesktopDisconnected(Bool)
     case load
     case statusLoaded(HostStatus)
     case loadFailed(code: String?, message: String)
@@ -125,6 +148,10 @@ public struct HostModeReducer: MviReducer {
             next.sessionScope = scope
             return ReduceResult(state: next)
 
+        case .setDesktopDisconnected(let disconnected):
+            next.isDesktopDisconnected = disconnected
+            return ReduceResult(state: next)
+
         case .load:
             next.isLoading = true
             next.errorMessage = nil
@@ -134,6 +161,9 @@ public struct HostModeReducer: MviReducer {
         case .statusLoaded(let status):
             next.isLoading = false
             next.status = status
+            if let desktopConnected = status.desktopConnected {
+                next.isDesktopDisconnected = !desktopConnected
+            }
             next.errorMessage = nil
             next.refusalCode = nil
             if status.mode == .normal {

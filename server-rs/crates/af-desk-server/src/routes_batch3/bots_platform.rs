@@ -241,14 +241,97 @@ fn with_page_bundle_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<By
     resp
 }
 
+async fn handle_rooms_route(
+    method: &Method,
+    sub: &str,
+    ctx: &Batch3Context<'_>,
+    q: &BTreeMap<String, String>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if sub == "/rooms" {
+        return match *method {
+            Method::GET => {
+                let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
+                let include_archived = q
+                    .get("includeArchived")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let res = run_db(ctx.db, move |db| {
+                    db.list_p4_rooms_filtered(bot_filter.as_deref(), include_archived)
+                })
+                .await;
+                Some(match res {
+                    Ok(rooms) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "rooms": rooms, "items": rooms }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            Method::POST => {
+                let body = match ctx.parse_json_or_empty() {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let res = run_db(ctx.db, move |db| db.create_or_upsert_p4_room(&body)).await;
+                Some(match res {
+                    Ok(v) => {
+                        json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            _ => None,
+        };
+    }
+
+    let rest = sub.strip_prefix("/rooms/")?;
+    if !rest.contains('/') && *method == Method::GET {
+        let rid = rest.to_string();
+        let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    let (rid, action) = rest.split_once('/')?;
+    if rid.is_empty() || action.contains('/') || *method != Method::POST {
+        return None;
+    }
+    let body = match ctx.parse_json_or_empty() {
+        Ok(v) => v,
+        Err(r) => return Some(*r),
+    };
+    let room_id = rid.to_string();
+    let res = match action {
+        "messages" => {
+            run_db(ctx.db, move |db| db.send_p4_room_message(&room_id, &body)).await
+        }
+        "advance" => run_db(ctx.db, move |db| db.advance_p4_room(&room_id, &body)).await,
+        "halt" => run_db(ctx.db, move |db| db.halt_p4_room(&room_id, &body)).await,
+        "archive" => run_db(ctx.db, move |db| db.archive_p4_room(&room_id, &body)).await,
+        _ => return None,
+    };
+    Some(match res {
+        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    })
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let sub = path.strip_prefix("/bots").unwrap_or("");
+    let sub = path.strip_prefix("/bots").unwrap_or(path);
     let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
+
+    if sub == "/rooms" || sub.starts_with("/rooms/") {
+        return handle_rooms_route(method, sub, ctx, &q).await;
+    }
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
@@ -513,33 +596,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/rooms") => {
-            let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
-            let res = run_db(ctx.db, |db| db.list_p4_rooms()).await;
-            return Some(match res {
-                Ok(rooms) => {
-                    let filtered: Vec<Value> = match bot_filter.as_deref() {
-                        Some(bid) => rooms
-                            .into_iter()
-                            .filter(|r| {
-                                r.get("coordinatorBotId").and_then(Value::as_str) == Some(bid)
-                                    || r.get("members")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(bid)))
-                            })
-                            .collect(),
-                        None => rooms,
-                    };
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "rooms": filtered, "items": filtered }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
-            });
-        }
         (&Method::GET, "/media-slots") => {
             return Some(json_response_opts(
                 StatusCode::OK,
@@ -547,17 +603,6 @@ pub async fn handle(
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
-        (&Method::POST, "/rooms") => {
-            let body = match ctx.parse_json_or_empty() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let res = run_db(ctx.db, move |db| db.upsert_p4_room(&body)).await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
         }
         (&Method::GET, "/backups") => {
             let items = ctx

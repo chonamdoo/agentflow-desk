@@ -875,6 +875,33 @@ pub fn status_badge(palette: &ThemePalette, spec: StatusBadgeSpec) -> Div {
     status_pill(palette, spec.glyph, spec.label, spec.tone)
 }
 
+/// Renders an unfilled dashed-border pill for non-verdict states such as `"실행 미확인"`.
+pub fn dashed_unfilled_pill(
+    palette: &ThemePalette,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .pl(px(7.0))
+        .pr(px(9.0))
+        .py(px(3.0))
+        .rounded(px(radius::PILL))
+        .bg(transparent())
+        .border_1()
+        .border_dashed()
+        .border_color(rgba(palette.border_strong))
+        .text_color(rgb(palette.fg2))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(glyph)
+        .child(label.into())
+}
+
 pub fn primary_action_style(palette: &ThemePalette, enabled: bool) -> (Rgba, Rgba) {
     if enabled {
         (rgb(palette.action_bg), rgb(palette.action_fg))
@@ -1320,6 +1347,8 @@ mod tests {
             assert_eq!(p.ansi_16.len(), 16);
             assert_ne!(p.text_selection_bg, 0);
         }
+        assert_eq!(DARK_PALETTE.ember, 0xffaa3d);
+        assert_eq!(LIGHT_PALETTE.ember, 0xda7000);
         assert_eq!(transparent().a, 0.0);
 
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

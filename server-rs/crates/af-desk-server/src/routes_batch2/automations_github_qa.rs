@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 
+use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -725,6 +726,13 @@ async fn handle_qa(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    if path == "/qa/nodes" && *method == Method::GET {
+        let res = run_db(ctx.db, |db| db.list_qa_nodes()).await;
+        return Some(match res {
+            Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
     if path == "/qa/requests" {
         return match *method {
             Method::GET => {
@@ -759,10 +767,31 @@ async fn handle_qa(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let res = run_db(ctx.db, move |db| db.create_qa_request(&body)).await;
+                let res = run_db(ctx.db, move |db| db.create_or_group_qa_request(&body)).await;
                 Some(match res {
-                    Ok(req) => {
+                    Ok(CreateQaRequestOutcome::Created(req)) => {
                         json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Ok(CreateQaRequestOutcome::Grouped(req)) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "request": req, "grouped": true }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Ok(CreateQaRequestOutcome::SpecMismatch { existing, message }) => {
+                        json_response_opts(
+                            StatusCode::CONFLICT,
+                            &json!({
+                                "error": {
+                                    "code": "qa_request_spec_mismatch",
+                                    "message": message,
+                                    "existing": existing,
+                                },
+                                "existing": existing,
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
                     }
                     Err(err) => db_error_response(err, &b1),
                 })
@@ -803,6 +832,20 @@ async fn handle_qa(
                 db.approve_qa_request(&req_id, &approver, expected_sha.as_deref())
             })
             .await;
+            return Some(match res {
+                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if let Some(rid) = rest.strip_suffix("/discard")
+            && !rid.contains('/')
+            && *method == Method::POST
+        {
+            if let Err(r) = parse_json_body_or_empty_obj(ctx.body, ctx) {
+                return Some(*r);
+            }
+            let req_id = rid.to_string();
+            let res = run_db(ctx.db, move |db| db.discard_qa_request(&req_id)).await;
             return Some(match res {
                 Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
@@ -963,46 +1006,43 @@ async fn handle_qa(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let verdict = match body.get("verdict").or_else(|| body.get("status")) {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(_) => {
-                        return Some(json_error_opts(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_verdict",
-                            "verdict must be a string",
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                };
                 let res = match action {
-                    "report" => {
+                    "heartbeat" => {
                         run_db(ctx.db, move |db| {
-                            db.report_qa_attempt(&rid, &plat, att, verdict.as_deref())
+                            db.heartbeat_qa_job_lease(Some(&rid), Some(&plat), Some(att), &body)
                         })
                         .await
                     }
-                    "cancel-ack" => {
-                        run_db(ctx.db, move |db| db.cancel_qa_attempt(&rid, &plat, att)).await
-                    }
-                    other => {
-                        let new_state = match other {
-                            "started" => "running",
-                            "release" => "queued",
-                            _ => "running",
-                        };
+                    "started" => {
                         run_db(ctx.db, move |db| {
-                            db.update_qa_attempt_state(
-                                &rid,
-                                &plat,
-                                att,
-                                new_state,
-                                verdict.as_deref(),
+                            db.start_qa_job_lease(Some(&rid), Some(&plat), Some(att), &body)
+                        })
+                        .await
+                    }
+                    "report" => {
+                        run_db(ctx.db, move |db| {
+                            db.report_qa_attempt_with_evidence(
+                                Some(&rid),
+                                Some(&plat),
+                                Some(att),
+                                &body,
                             )
                         })
                         .await
                     }
+                    "cancel-ack" => {
+                        run_db(ctx.db, move |db| {
+                            db.cancel_ack_qa_job_lease(Some(&rid), Some(&plat), Some(att), &body)
+                        })
+                        .await
+                    }
+                    "release" => {
+                        run_db(ctx.db, move |db| {
+                            db.release_qa_job_lease(Some(&rid), Some(&plat), Some(att), &body)
+                        })
+                        .await
+                    }
+                    _ => return None,
                 };
                 return Some(match res {
                     Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
@@ -1010,18 +1050,59 @@ async fn handle_qa(
                 });
             }
         }
-        if *method == Method::POST
-            && matches!(
-                rest,
-                "claim" | "heartbeat" | "started" | "report" | "cancel-ack" | "release"
-            )
-        {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+        if *method == Method::POST {
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let req_id = body
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let plat = body
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let att = body.get("attempt").and_then(Value::as_i64);
+            let res = match rest {
+                "register" => run_db(ctx.db, move |db| db.register_qa_node(&body)).await,
+                "heartbeat" => run_db(ctx.db, move |db| db.heartbeat_qa_node(&body)).await,
+                "claim" => run_db(ctx.db, move |db| db.claim_qa_job(&body)).await,
+                "started" => {
+                    run_db(ctx.db, move |db| {
+                        db.start_qa_job_lease(req_id.as_deref(), plat.as_deref(), att, &body)
+                    })
+                    .await
+                }
+                "report" => {
+                    run_db(ctx.db, move |db| {
+                        db.report_qa_attempt_with_evidence(
+                            req_id.as_deref(),
+                            plat.as_deref(),
+                            att,
+                            &body,
+                        )
+                    })
+                    .await
+                }
+                "cancel-ack" => {
+                    run_db(ctx.db, move |db| {
+                        db.cancel_ack_qa_job_lease(req_id.as_deref(), plat.as_deref(), att, &body)
+                    })
+                    .await
+                }
+                "release" => {
+                    run_db(ctx.db, move |db| {
+                        db.release_qa_job_lease(req_id.as_deref(), plat.as_deref(), att, &body)
+                    })
+                    .await
+                }
+                _ => return None,
+            };
+            return Some(match res {
+                Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
     }
 

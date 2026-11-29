@@ -9,12 +9,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +72,8 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.QaActionPolicy
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaBindingChain
+import com.agentflow.mobile.core.model.QaBlockedReason
 import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaManualCheckPolicy
 import com.agentflow.mobile.core.model.QaOverallStatus
@@ -76,6 +82,7 @@ import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.RemoteAbortCopy
+import com.agentflow.mobile.core.model.RemoteAlivePolicy
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.components.ScreenList
@@ -124,7 +131,7 @@ fun HostModeBanner(
     modifier: Modifier = Modifier,
 ) {
     val current = status ?: return
-    if (current.mode == HostMode.NORMAL) return
+    if (current.mode == HostMode.NORMAL && !RemoteAlivePolicy.shouldShow(current)) return
     val tokens = AgentFlowTokens.colors
     when (current.mode) {
         HostMode.BOOT_HOLD -> {
@@ -221,7 +228,27 @@ fun HostModeBanner(
                 tone = NoticeTone.WARN,
             )
         }
-        HostMode.NORMAL -> Unit
+        HostMode.NORMAL -> {
+            if (RemoteAlivePolicy.shouldShow(current)) {
+                DsCard(modifier = modifier, onClick = onOpenDetail) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("데스크톱만 끊겼습니다", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            Text(
+                                "VM · 폰 · QA 노드는 연결 유지 중입니다. 자세한 상태를 봅니다.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                        StatusPill("연결됨", StatusTone.DONE)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -234,6 +261,12 @@ fun HostModeDetailScreen(
     onResume: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    qaNodeOnline: Boolean? = null,
+    pendingApprovalCount: Int = 0,
+    pendingQaCount: Int = 0,
+    onOpenApprovals: (() -> Unit)? = null,
+    onOpenQaList: (() -> Unit)? = null,
+    desktopConnected: Boolean = status?.desktopConnected ?: true,
 ) {
     val tokens = AgentFlowTokens.colors
     val mode = status?.mode ?: HostMode.NORMAL
@@ -385,15 +418,128 @@ fun HostModeDetailScreen(
                 }
             }
             HostMode.NORMAL -> {
-                item {
-                    NoticeBox(
-                        title = "정상 동작 중",
-                        body = "원격 VM 호스트가 정상 모드로 실행 중입니다.",
-                        icon = DsIcons.CheckCircle,
+                if (RemoteAlivePolicy.shouldShow(mode, desktopConnected)) {
+                    item {
+                        RemoteAlivePanel(
+                            qaNodeOnline = qaNodeOnline,
+                            pendingApprovalCount = pendingApprovalCount,
+                            pendingQaCount = pendingQaCount,
+                            onOpenApprovals = onOpenApprovals,
+                            onOpenQaList = onOpenQaList,
+                        )
+                    }
+                } else {
+                    item {
+                        NoticeBox(
+                            title = "정상 동작 중",
+                            body = "원격 VM 호스트가 정상 모드로 실행 중입니다.",
+                            icon = DsIcons.CheckCircle,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RemoteAlivePanel(
+    qaNodeOnline: Boolean? = null,
+    pendingApprovalCount: Int = 0,
+    pendingQaCount: Int = 0,
+    onOpenApprovals: (() -> Unit)? = null,
+    onOpenQaList: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val summary = remember(qaNodeOnline) { RemoteAlivePolicy.build(qaNodeOnline) }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DsCard {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(16.dp))
+                Text(summary.titleKo, style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
+            }
+            Text(summary.bodyKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+            summary.rows.forEachIndexed { idx, row ->
+                if (idx > 0) HorizontalDivider(color = tokens.line)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (row.alive) tokens.done else tokens.fg4),
+                    )
+                    Text(row.subjectKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                    Text(
+                        row.statusKo,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (row.alive) tokens.accessibleToneTextColor(StatusTone.DONE) else tokens.fg4,
                     )
                 }
             }
         }
+        if (pendingApprovalCount > 0 || pendingQaCount > 0) {
+            SectionLabel("지금 나를 기다리는 것")
+            if (pendingApprovalCount > 0) {
+                DsCard(onClick = onOpenApprovals) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(DsIcons.Warning, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("승인 대기 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                                Text("${pendingApprovalCount}건이 결정을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+                            }
+                        }
+                        if (onOpenApprovals != null) {
+                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+            if (pendingQaCount > 0) {
+                DsCard(onClick = onOpenQaList) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(DsIcons.Shield, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("모바일 QA 승인 대기", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                                Text("${pendingQaCount}건이 승인을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+                            }
+                        }
+                        if (onOpenQaList != null) {
+                            Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+        NoticeBox(
+            title = summary.guardTitleKo,
+            body = summary.guardBodyKo,
+            icon = DsIcons.Lock,
+            tone = NoticeTone.DANGER,
+        )
     }
 }
 
@@ -443,11 +589,8 @@ fun QaListScreen(
     val allRequests = (state.requests as? Loadable.Loaded)?.value.orEmpty()
     val filtered = when (state.filter) {
         QaListFilter.ALL -> allRequests
-        QaListFilter.NEEDS_APPROVAL -> allRequests.filter { it.state == QaRequestState.DRAFT }
-        QaListFilter.UNFINISHED -> allRequests.filter { it.overallVerdict != QaOverallStatus.PASS }
-    }
-    val hasQueuedOrCancelling = allRequests.any { req ->
-        req.attempts.any { it.state == QaJobState.QUEUED || it.isCancelInFlight }
+        QaListFilter.NEEDS_APPROVAL -> allRequests.filter { it.state == QaRequestState.DRAFT && !it.isDiscarded }
+        QaListFilter.UNFINISHED -> allRequests.filter { !it.isDiscarded && it.overallVerdict != QaOverallStatus.PASS }
     }
 
     ScreenList(modifier = modifier) {
@@ -489,8 +632,8 @@ fun QaListScreen(
                 QaListFilter.entries.forEach { filter ->
                     val count = when (filter) {
                         QaListFilter.ALL -> allRequests.size
-                        QaListFilter.NEEDS_APPROVAL -> allRequests.count { it.state == QaRequestState.DRAFT }
-                        QaListFilter.UNFINISHED -> allRequests.count { it.overallVerdict != QaOverallStatus.PASS }
+                        QaListFilter.NEEDS_APPROVAL -> allRequests.count { it.state == QaRequestState.DRAFT && !it.isDiscarded }
+                        QaListFilter.UNFINISHED -> allRequests.count { !it.isDiscarded && it.overallVerdict != QaOverallStatus.PASS }
                     }
                     FilterPill(
                         label = "${filter.labelKo} $count",
@@ -500,11 +643,21 @@ fun QaListScreen(
                 }
             }
         }
-        if (hasQueuedOrCancelling) {
+        if (state.isQaNodeOffline) {
             item {
                 NoticeBox(
                     title = "QA 노드 오프라인",
                     body = "요청은 접수됩니다. 노드가 돌아와야 실행됩니다",
+                    tone = NoticeTone.INFO,
+                    emphasized = false,
+                )
+            }
+        } else if (state.qaNodeOnline == true) {
+            item {
+                NoticeBox(
+                    title = "QA 노드 연결됨",
+                    body = "Mac QA 노드가 승인된 작업을 당겨갈 수 있습니다.",
+                    icon = DsIcons.CheckCircle,
                     tone = NoticeTone.INFO,
                     emphasized = false,
                 )
@@ -536,10 +689,10 @@ fun QaListScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(req.cardKey, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            if (req.state == QaRequestState.DRAFT) {
-                                StatusPill("승인 대기", StatusTone.NEEDS)
-                            } else {
-                                QaOverallBadge(req.overallVerdict)
+                            when {
+                                req.isDiscarded -> StatusPill("버려짐", StatusTone.IDLE)
+                                req.state == QaRequestState.DRAFT -> StatusPill("승인 대기", StatusTone.NEEDS)
+                                else -> QaOverallBadge(req.overallVerdict)
                             }
                         }
                         Text(
@@ -547,11 +700,20 @@ fun QaListScreen(
                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                             color = tokens.fg3,
                         )
-                        Text(
-                            "${req.suiteId} ${req.suiteVersion}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.fg4,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${req.suiteId} ${req.suiteVersion}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg4,
+                            )
+                            if (req.participants.isNotEmpty()) {
+                                MonoTag("참여 봇 ${req.participants.size}")
+                            }
+                        }
                     }
                 }
             }
@@ -578,6 +740,7 @@ fun QaDetailScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onDiscard: (QaRequest) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val scope = state.activeScope
@@ -593,10 +756,15 @@ fun QaDetailScreen(
             BackHeader(
                 onBack = onBack,
                 label = "모바일 QA",
-                trailing = if (loadedReq != null && loadedReq.state == QaRequestState.DRAFT) {
-                    { StatusPill("승인", StatusTone.NEEDS) }
-                } else {
-                    null
+                trailing = when {
+                    loadedReq == null -> null
+                    loadedReq.isDiscarded -> {
+                        { StatusPill("버려짐", StatusTone.IDLE) }
+                    }
+                    loadedReq.state == QaRequestState.DRAFT -> {
+                        { StatusPill("승인", StatusTone.NEEDS) }
+                    }
+                    else -> null
                 },
             )
         }
@@ -613,29 +781,47 @@ fun QaDetailScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         ScreenTitle(
-                            text = if (req.state == QaRequestState.DRAFT) "모바일 QA 승인" else "${req.cardKey} QA 결과",
+                            text = when {
+                                req.isDiscarded -> "${req.cardKey} 초안 버려짐"
+                                req.state == QaRequestState.DRAFT -> "모바일 QA 승인"
+                                else -> "${req.cardKey} QA 결과"
+                            },
                             subtitle = "${req.afRun} · ${req.commitSha.take(7)} · attempt $effectiveAttempt",
                         )
                     }
                 }
-                if (req.state == QaRequestState.DRAFT) {
+                if (req.nodeOnline == false) {
+                    item {
+                        NoticeBox(
+                            title = "QA 노드 오프라인",
+                            body = "요청은 접수됩니다. 노드가 돌아와야 실행됩니다",
+                            tone = NoticeTone.INFO,
+                            emphasized = false,
+                        )
+                    }
+                }
+                if (req.state == QaRequestState.DRAFT && !req.isDiscarded) {
+                    val summaryEntries = buildList {
+                        add(AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"))
+                        add(AuthorityEntry("commit", req.commitSha.take(12)))
+                        add(AuthorityEntry("suite", "${req.suiteId} ${req.suiteVersion}"))
+                        add(AuthorityEntry("플랫폼", req.requiredPlatforms.joinToString(" · ") { it.label }))
+                        if (req.participants.isNotEmpty()) {
+                            add(AuthorityEntry("참여 봇", req.participants.joinToString(", ")))
+                        }
+                        add(AuthorityEntry("sha256", req.payloadSha256.take(16)))
+                    }
                     item {
                         AuthoritySummaryCard(
                             headerTitle = "AgentFlow 검증 요약",
                             labelWidth = 86,
-                            entries = listOf(
-                                AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),
-                                AuthorityEntry("commit", req.commitSha.take(12)),
-                                AuthorityEntry("suite", "${req.suiteId} ${req.suiteVersion}"),
-                                AuthorityEntry("플랫폼", req.requiredPlatforms.joinToString(" · ") { it.label }),
-                                AuthorityEntry("sha256", req.payloadSha256.take(16)),
-                            ),
+                            entries = summaryEntries,
                         )
                     }
-                    if (req.botProseNote.isNotBlank()) {
+                    if (req.effectiveBotNote.isNotBlank()) {
                         item {
                             BotProseCard(
-                                text = req.botProseNote,
+                                text = req.effectiveBotNote,
                                 headerLabel = "봇이 쓴 글 (참고용, 판정 입력 아님)",
                             )
                         }
@@ -650,6 +836,17 @@ fun QaDetailScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                        if (QaActionPolicy.canDiscard(scope, req)) {
+                            item {
+                                SecondaryActionButton(
+                                    label = "초안 버리기",
+                                    onClick = { onDiscard(req) },
+                                    enabled = !state.isMutating,
+                                    icon = DsIcons.Close,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                         item {
                             Text(
                                 "생체 인증은 붙지 않습니다. 가상 기기에서 테스트를 돌리는 일이라 돈·삭제·자격 증명이 걸리지 않습니다.",
@@ -661,7 +858,7 @@ fun QaDetailScreen(
                         item {
                             NoticeBox(
                                 title = "보기만 권한입니다",
-                                body = "읽기 전용 프로필에서는 승인·취소·다시 실행 버튼이 표시되지 않으며 서버도 거절합니다.",
+                                body = "읽기 전용 프로필에서는 승인·취소·다시 실행·초안 버리기 버튼이 표시되지 않으며 서버도 거절합니다.",
                                 tone = NoticeTone.DANGER,
                             )
                         }
@@ -669,7 +866,36 @@ fun QaDetailScreen(
                     item {
                         NoticeBox(
                             title = "통과해도 병합·완료는 승인되지 않습니다",
-                            body = "읽기 전용 프로필에서는 승인 버튼이 아예 없고 서버도 거절합니다.",
+                            body = "읽기 전용 프로필에서는 이 버튼 두 개가 아예 없고 서버도 거절합니다.",
+                            icon = DsIcons.Shield,
+                            tone = NoticeTone.DANGER,
+                        )
+                    }
+                } else if (req.isDiscarded) {
+                    item {
+                        NoticeBox(
+                            title = "버려진 초안입니다",
+                            body = "이 QA 요청 초안은 종료되어 승인하거나 다시 실행할 수 없습니다.",
+                            tone = NoticeTone.INFO,
+                            emphasized = false,
+                        )
+                    }
+                    item {
+                        AuthoritySummaryCard(
+                            headerTitle = "AgentFlow 검증 요약",
+                            labelWidth = 86,
+                            entries = listOf(
+                                AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),
+                                AuthorityEntry("commit", req.commitSha.take(12)),
+                                AuthorityEntry("suite", "${req.suiteId} ${req.suiteVersion}"),
+                                AuthorityEntry("플랫폼", req.requiredPlatforms.joinToString(" · ") { it.label }),
+                            ),
+                        )
+                    }
+                    item {
+                        NoticeBox(
+                            title = "통과해도 병합·완료는 승인되지 않습니다",
+                            body = "버려진 초안은 실행되지 않으며 후속 승인을 만들지 않습니다.",
                             icon = DsIcons.Shield,
                             tone = NoticeTone.DANGER,
                         )
@@ -701,6 +927,11 @@ fun QaDetailScreen(
                                     color = tokens.fg3,
                                 )
                             }
+                        }
+                    }
+                    if (req.participants.isNotEmpty()) {
+                        item {
+                            KeyValueRow("참여 봇", req.participants.joinToString(", "))
                         }
                     }
                     if (attemptNumbers.size > 1) {
@@ -759,6 +990,14 @@ fun QaDetailScreen(
                             title = "증거는 세션이 있어야 열립니다",
                             body = "캡처는 자동으로 가려지지 않으며 (requestId, platform, attempt) 단위로 격리됩니다.",
                             icon = DsIcons.Lock,
+                            tone = NoticeTone.DANGER,
+                        )
+                    }
+                    item {
+                        NoticeBox(
+                            title = "통과해도 병합·완료는 승인되지 않습니다",
+                            body = "생체 인증은 붙지 않습니다. QA 결과는 병합이나 완료 승인을 대신하지 않습니다.",
+                            icon = DsIcons.Shield,
                             tone = NoticeTone.DANGER,
                         )
                     }
@@ -839,8 +1078,13 @@ private fun QaPlatformCard(
                 .padding(horizontal = 16.dp, vertical = 13.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            attempt?.cancelStatusLabel(nodeOnline = false)?.let { cancelLabel ->
+            attempt?.cancelStatusLabel(nodeOnline = request.nodeOnline ?: false)?.let { cancelLabel ->
                 StatusPill(cancelLabel, if (attempt.state == QaJobState.CANCELLED) StatusTone.IDLE else StatusTone.NEEDS)
+            }
+            val blockedReason = attempt?.blockedReason()
+            val rawReasonCode = attempt?.effectiveReasonCode()
+            if (blockedReason != null || (!rawReasonCode.isNullOrBlank() && attempt?.effectiveStatus() == QaOverallStatus.BLOCKED)) {
+                QaBlockedReasonCard(reason = blockedReason, rawCode = rawReasonCode.orEmpty())
             }
             val res = attempt?.result
             if (res != null) {
@@ -854,13 +1098,18 @@ private fun QaPlatformCard(
                 }
                 KeyValueRow("필수 테스트", "${res.passedRequiredCount} / ${res.requiredTestIds.size}")
                 res.failedStep?.let { KeyValueRow("막힌 단계", it) }
-                res.code?.let { KeyValueRow("사유", it) }
+                if (blockedReason == null && rawReasonCode != null) {
+                    KeyValueRow("사유", rawReasonCode)
+                }
                 if (res.artifactSha256.isNotBlank()) {
                     val hashMatchLabel = if (res.hashesMatch) "${res.artifactSha256.take(12)} = 같음" else "해시 불일치"
                     KeyValueRow("산출물 · 설치본", hashMatchLabel)
                 }
             } else if (attempt != null) {
                 KeyValueRow("작업 상태", attempt.state.labelKo)
+            }
+            attempt?.effectiveBindingChain(request.commitSha)?.let { chain ->
+                QaBindingChainCard(chain = chain)
             }
             if (attempt != null && QaActionPolicy.canCancel(scope, attempt)) {
                 DangerActionButton(
@@ -878,6 +1127,115 @@ private fun QaPlatformCard(
                     enabled = !isMutating,
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QaBlockedReasonCard(
+    reason: QaBlockedReason?,
+    rawCode: String,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val refusalColor = tokens.accessibleToneTextColor(StatusTone.REFUSAL)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.refusal.copy(alpha = 0.10f), shape)
+            .border(1.dp, tokens.refusal.copy(alpha = 0.34f), shape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = reason?.labelKo ?: rawCode,
+                style = MaterialTheme.typography.labelLarge,
+                color = refusalColor,
+            )
+            if (rawCode.isNotBlank()) {
+                MonoTag(rawCode)
+            }
+        }
+        if (reason != null) {
+            Text(
+                text = reason.descriptionKo,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QaBindingChainCard(chain: QaBindingChain) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val links = remember(chain) { chain.toSixLinks() }
+    val statusTone = if (chain.matched) StatusTone.DONE else StatusTone.FAILED
+    val borderColor = tokens.toneColor(statusTone).copy(alpha = 0.36f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.s2, shape)
+            .border(1.dp, borderColor, shape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "6고리 결속 사슬",
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.fg2,
+            )
+            StatusPill(
+                text = if (chain.matched) "결속 일치" else "결속 불일치",
+                tone = statusTone,
+            )
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            links.forEachIndexed { idx, link ->
+                val linkTone = if (link.ok) StatusTone.DONE else StatusTone.FAILED
+                val linkColor = tokens.accessibleToneTextColor(linkTone)
+                val linkBg = tokens.toneColor(linkTone).copy(alpha = 0.12f)
+                val linkBorder = tokens.toneColor(linkTone).copy(alpha = 0.35f)
+                val pillShape = RoundedCornerShape(AgentFlowRadius.sm)
+                Row(
+                    modifier = Modifier
+                        .background(linkBg, pillShape)
+                        .border(1.dp, linkBorder, pillShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${link.stepNumber} ${link.titleKo}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = linkColor,
+                    )
+                    Text(
+                        text = link.value,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg2,
+                    )
+                    if (idx < links.lastIndex) {
+                        Text("→", style = MaterialTheme.typography.labelSmall, color = tokens.fg4)
+                    }
+                }
             }
         }
     }
@@ -913,7 +1271,7 @@ private fun QaArtifactCard(
 }
 
 @Composable
-private fun QaOverallBadge(status: QaOverallStatus) {
+internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifier) {
     val tokens = AgentFlowTokens.colors
     val icon = when (status) {
         QaOverallStatus.PASS -> DsIcons.Check
@@ -925,7 +1283,7 @@ private fun QaOverallBadge(status: QaOverallStatus) {
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
     if (status == QaOverallStatus.UNKNOWN) {
         Row(
-            modifier = Modifier
+            modifier = modifier
                 .dashedBorder(tokens.fg.copy(alpha = 0.34f), AgentFlowRadius.pill)
                 .padding(horizontal = 10.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -939,7 +1297,7 @@ private fun QaOverallBadge(status: QaOverallStatus) {
     val toneColor = tokens.toneColor(status.tone)
     val textColor = tokens.accessibleToneTextColor(status.tone)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .background(toneColor.copy(alpha = 0.16f), shape)
             .border(1.dp, toneColor.copy(alpha = 0.40f), shape)
             .padding(horizontal = 10.dp, vertical = 3.dp),

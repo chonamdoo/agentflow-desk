@@ -492,6 +492,9 @@ fun AgentFlowAppShell(
                 entry<AppDestination.BotThread> { key ->
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
                     LaunchedEffect(bot?.botId, bot?.activeRunId) { bot?.let(botLiveViewModel::attach) }
+                    LaunchedEffect(key.botId, connected) {
+                        if (connected) qaViewModel.loadRequests()
+                    }
                     DisposableEffect(lifecycle, bot?.botId) {
                         val observer = LifecycleEventObserver { _, event ->
                             if (event == Lifecycle.Event.ON_START) {
@@ -509,6 +512,12 @@ fun AgentFlowAppShell(
                     }
                     val botApprovals = remember(snapshot?.approvals, key.botId) {
                         snapshot?.approvals.orEmpty().filter { it.botId == key.botId }.toImmutableList()
+                    }
+                    val botQaRequests = remember(qaState.requests, key.botId, bot?.activeRunId) {
+                        val allQa = (qaState.requests as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value.orEmpty()
+                        allQa.filter { req ->
+                            req.involvesBot(key.botId) || (bot?.activeRunId != null && req.afRun == bot.activeRunId)
+                        }.toImmutableList()
                     }
                     val onSubmitForm = remember(botLiveViewModel, key.botId) {
                         { block: com.agentflow.mobile.core.model.GenUiGateResult.Allowed, values: Map<String, String> ->
@@ -550,6 +559,16 @@ fun AgentFlowAppShell(
                             botLiveViewModel.resolveWorkflowHandoff(runId, handoffId, approved)
                         }
                     }
+                    val onDiscardQa = remember(qaViewModel) {
+                        { req: com.agentflow.mobile.core.model.QaRequest -> qaViewModel.discard(req.requestId) }
+                    }
+                    val onOpenQaDetail = remember(qaViewModel, backStack) {
+                        { req: com.agentflow.mobile.core.model.QaRequest ->
+                            val latestAttempt = req.attemptNumbers().maxOrNull()
+                            qaViewModel.openDetail(req.afRun, req.requestId, latestAttempt)
+                            push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
+                        }
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
@@ -575,6 +594,12 @@ fun AgentFlowAppShell(
                         onToggleBotPaused = onToggleBotPaused,
                         onToggleRoutinePaused = onToggleRoutinePaused,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
+                        qaRequests = botQaRequests,
+                        isMutatingQa = qaState.isMutating,
+                        onApproveQa = qaViewModel::approve,
+                        onDiscardQa = onDiscardQa,
+                        onRerunQaPlatform = qaViewModel::rerun,
+                        onOpenQaDetail = onOpenQaDetail,
                     )
                 }
                 entry<AppDestination.Settings> {
@@ -669,6 +694,7 @@ fun AgentFlowAppShell(
                             )
                         },
                         onBack = ::pop,
+                        onDiscard = { req -> qaViewModel.discard(req.requestId) },
                     )
                 }
                 entry<AppDestination.HostModeDetail> {
@@ -682,6 +708,14 @@ fun AgentFlowAppShell(
                         isResuming = qaState.isResumingHost,
                         onResume = qaViewModel::resumeHost,
                         onBack = ::pop,
+                        qaNodeOnline = qaState.qaNodeOnline,
+                        pendingApprovalCount = pendingConfirmCount,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
                     )
                 }
                 entry<AppDestination.StopHandoff> { key ->

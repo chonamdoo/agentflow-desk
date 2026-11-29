@@ -278,6 +278,12 @@ interface AgentFlowApiService {
         @Body request: QaApproveRequestDto,
     ): Response<QaRequestDto>
 
+    @POST("/api/qa/requests/{requestId}/discard")
+    suspend fun discardQaRequest(
+        @Path("requestId") requestId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<QaRequestDto>
+
     @POST("/api/qa/requests/{requestId}/jobs/{platform}/{attempt}/cancel")
     suspend fun cancelQaAttempt(
         @Path("requestId") requestId: String,

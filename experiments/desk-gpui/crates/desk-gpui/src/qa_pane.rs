@@ -9,13 +9,15 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::qa_state::{
-    OverallQaVerdict, QaBindingSummary, QaSessionCapability, REAL_DEVICE_MANUAL_NOTICE,
-    REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt, blocked_code_label, can_approve_qa,
-    cancel_status_label, compute_qa_overall_verdict, job_state_label, latest_attempt_for_platform,
+    BindingChainLink, BindingLinkStatus, OverallQaVerdict, QaBindingSummary, QaSessionCapability,
+    REAL_DEVICE_MANUAL_NOTICE, REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt, attempt_reason_code,
+    blocked_reason_info, build_binding_chain_links, can_approve_qa_request, can_discard_qa,
+    cancel_status_label, compute_qa_overall_verdict, effective_qa_node_online, job_state_label,
+    latest_attempt_for_platform,
 };
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill, transparent,
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, dashed_unfilled_pill,
+    primary_action_style, radius, status_pill, transparent,
 };
 
 #[derive(Clone)]
@@ -23,6 +25,7 @@ pub struct QaPaneCallbacks {
     pub on_refresh: Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
     pub on_create_request: Arc<dyn Fn(String, String, Vec<QaPlatform>) + Send + Sync>,
     pub on_approve_request: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_discard_request: Arc<dyn Fn(String) + Send + Sync>,
     pub on_cancel_job: Arc<dyn Fn(String, QaPlatform, u32) + Send + Sync>,
     pub on_rerun_job: Arc<dyn Fn(String, QaPlatform) + Send + Sync>,
 }
@@ -242,19 +245,21 @@ impl QaPane {
                     .is_some_and(|r| r.status == QaVerdict::Unknown)
         });
 
-        let (pill_glyph, pill_label, pill_tone) = match active_attempt {
-            None => ("○", "대기", StatusTone::Idle),
+        let (pill_glyph, pill_label, pill_tone, pill_is_unknown) = match active_attempt {
+            None => ("○", "대기", StatusTone::Idle, false),
             Some(att) => match att.state {
                 QaJobState::Reported => match att.result.as_ref().map(|r| r.status) {
-                    Some(QaVerdict::Pass) => ("✓", "통과", StatusTone::Done),
-                    Some(QaVerdict::Fail) => ("✕", "실패", StatusTone::Failed),
-                    Some(QaVerdict::Blocked) | None => ("⊘", "판정 못 함", StatusTone::Refusal),
-                    Some(QaVerdict::Unknown) => ("?", "실행 미확인", StatusTone::Idle),
+                    Some(QaVerdict::Pass) => ("✓", "통과", StatusTone::Done, false),
+                    Some(QaVerdict::Fail) => ("✕", "실패", StatusTone::Failed, false),
+                    Some(QaVerdict::Blocked) | None => ("⊘", "판정 못 함", StatusTone::Refusal, false),
+                    Some(QaVerdict::Unknown) => ("?", "실행 미확인", StatusTone::Idle, true),
                 },
-                QaJobState::Running => ("●", "실행 중", StatusTone::Running),
-                QaJobState::Unknown => ("?", "실행 미확인", StatusTone::Idle),
-                QaJobState::Cancelled => ("✕", "취소됨", StatusTone::Refusal),
-                QaJobState::Queued | QaJobState::Leased => ("○", job_state_label(att.state), StatusTone::Idle),
+                QaJobState::Running => ("●", "실행 중", StatusTone::Running, false),
+                QaJobState::Unknown => ("?", "실행 미확인", StatusTone::Idle, true),
+                QaJobState::Cancelled => ("✕", "취소됨", StatusTone::Refusal, false),
+                QaJobState::Queued | QaJobState::Leased => {
+                    ("○", job_state_label(att.state), StatusTone::Idle, false)
+                }
             },
         };
 
@@ -270,6 +275,7 @@ impl QaPane {
                 rgb(palette.s1)
             })
             .border_1()
+            .when(is_unknown, |d| d.border_dashed())
             .border_color(if is_unknown {
                 rgba(palette.border_strong)
             } else {
@@ -292,7 +298,11 @@ impl QaPane {
                             .text_color(rgb(palette.fg))
                             .child(platform.display_label()),
                     )
-                    .child(status_pill(palette, pill_glyph, pill_label, pill_tone)),
+                    .child(if pill_is_unknown {
+                        dashed_unfilled_pill(palette, pill_glyph, pill_label)
+                    } else {
+                        status_pill(palette, pill_glyph, pill_label, pill_tone)
+                    }),
             );
 
         if attempts.len() > 1 {
@@ -348,8 +358,9 @@ impl QaPane {
             card = card.child(picker);
         }
 
+        let effective_online = effective_qa_node_online(self.node_online, Some(req));
         if let Some(att) = active_attempt {
-            if let Some(cancel_label) = cancel_status_label(att, self.node_online) {
+            if let Some(cancel_label) = cancel_status_label(att, effective_online) {
                 let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
                 card = card.child(
                     div()
@@ -366,24 +377,49 @@ impl QaPane {
                 );
             }
 
-            if let Some(res) = &att.result {
-                if let Some(code) = res.code.as_deref().filter(|s| !s.trim().is_empty()) {
-                    card = card.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.refusal))
-                            .child(format!("사유: {} ({code})", blocked_code_label(code))),
-                    );
-                }
-                if let Some(step) = res.failed_step.as_deref().filter(|s| !s.trim().is_empty()) {
-                    card = card.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.failed))
-                            .child(format!("실패 단계: {step}")),
-                    );
-                }
+            if let Some(code) = attempt_reason_code(att) {
+                let info = blocked_reason_info(code);
+                card = card.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(radius::MD))
+                        .bg(palette.tint_bg(palette.refusal))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.refusal))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.refusal))
+                                .child(format!("판정 못 함 사유: {} ({code})", info.label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(info.description),
+                        ),
+                );
             }
+
+            if let Some(res) = &att.result
+                && let Some(step) = res.failed_step.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                card = card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.failed))
+                        .child(format!("실패 단계: {step}")),
+                );
+            }
+
+            let chain_links = build_binding_chain_links(req, att);
+            card = card.child(render_binding_chain_row(&chain_links, palette));
 
             if let Some(binding) = QaBindingSummary::from_attempt(req, att) {
                 let hash_line = if binding.hashes_match {
@@ -544,8 +580,10 @@ impl Render for QaPane {
         let on_refresh = self.callbacks.on_refresh.clone();
         let pid_refresh = self.project_id.clone();
         let run_refresh = self.active_af_run.clone();
+        let active_req = self.active_request().cloned();
+        let effective_online = effective_qa_node_online(self.node_online, active_req.as_ref());
 
-        let (node_fg, node_bg, node_border, node_glyph, node_title, node_sub) = if self.node_online
+        let (node_fg, node_bg, node_border, node_glyph, node_title, node_sub) = if effective_online
         {
             let (fg, bg, border) = palette.badge_colors(StatusTone::Done);
             (
@@ -563,8 +601,8 @@ impl Render for QaPane {
                 bg,
                 border,
                 "○",
-                "QA 노드 오프라인 · 요청만 접수",
-                "노드가 다시 연결되면 승인된 작업을 순서대로 가져갑니다",
+                "QA 노드 오프라인",
+                "요청은 접수됩니다. 노드가 돌아올 때까지 실행하지 않습니다",
             )
         };
 
@@ -666,7 +704,8 @@ impl Render for QaPane {
             );
         }
 
-        if let Some(req) = self.active_request().cloned() {
+        if let Some(req) = active_req {
+            let is_discarded = req.discarded_at.is_some();
             let overall = compute_qa_overall_verdict(&req.required_platforms, &req.attempts);
             let overall_tone = match overall {
                 OverallQaVerdict::Pass => StatusTone::Done,
@@ -674,6 +713,39 @@ impl Render for QaPane {
                 OverallQaVerdict::Blocked => StatusTone::Refusal,
                 OverallQaVerdict::Unknown | OverallQaVerdict::Queued => StatusTone::Idle,
             };
+            let overall_pill = if is_discarded {
+                status_pill(palette, "✕", "초안 버려짐", StatusTone::Refusal)
+            } else if overall == OverallQaVerdict::Unknown {
+                dashed_unfilled_pill(palette, "?", overall.label())
+            } else {
+                status_pill(palette, "●", overall.label(), overall_tone)
+            };
+
+            let mut header_left = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!(
+                            "{} · {}",
+                            req.suite_id,
+                            short_sha(&req.commit_sha)
+                        )),
+                )
+                .child(overall_pill);
+            if req.participants.len() > 1 {
+                header_left = header_left.child(status_pill(
+                    palette,
+                    "◈",
+                    format!("QA 요청 1 · 봇 {}", req.participants.len()),
+                    StatusTone::Idle,
+                ));
+            }
 
             let mut summary_card = div()
                 .relative()
@@ -694,24 +766,7 @@ impl Render for QaPane {
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child(format!(
-                                            "{} · {}",
-                                            req.suite_id,
-                                            short_sha(&req.commit_sha)
-                                        )),
-                                )
-                                .child(status_pill(palette, "●", overall.label(), overall_tone)),
-                        )
+                        .child(header_left)
                         .child(
                             div()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
@@ -731,11 +786,86 @@ impl Render for QaPane {
                         .child("전체 판정은 필수 플랫폼 최신 시도의 계산값입니다. 통과해도 병합·완료는 승인되지 않습니다."),
                 );
 
-            if can_approve_qa(self.capability, req.state, self.connected) {
+            if let Some(note) = req.bot_note.as_deref().filter(|s| !s.trim().is_empty()) {
+                summary_card = summary_card.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg4))
+                                .child("봇이 쓴 글 (참고용, 판정 입력 아님)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(note.to_string()),
+                        ),
+                );
+            }
+
+            let allow_approve = can_approve_qa_request(self.capability, &req, self.connected);
+            let allow_discard = can_discard_qa(self.capability, &req, self.connected);
+            if allow_approve || allow_discard {
                 let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
+                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
                 let on_approve = self.callbacks.on_approve_request.clone();
-                let rid = req.request_id.clone();
+                let on_discard = self.callbacks.on_discard_request.clone();
+                let rid_approve = req.request_id.clone();
+                let rid_discard = req.request_id.clone();
                 let sha = req.payload_sha256.clone();
+
+                let mut btn_row = div().flex().items_center().gap(px(8.0));
+                if allow_approve {
+                    btn_row = btn_row.child(
+                        div()
+                            .id("qa-approve-btn")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .shadow(palette.lift_1())
+                            .text_color(action_fg)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_approve(rid_approve.clone(), sha.clone()))
+                            .child("승인하고 실행"),
+                    );
+                }
+                if allow_discard {
+                    btn_row = btn_row.child(
+                        div()
+                            .id("qa-discard-btn")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .text_color(danger_fg)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_discard(rid_discard.clone()))
+                            .child("초안 버리기"),
+                    );
+                }
+
                 summary_card = summary_card.child(
                     div()
                         .relative()
@@ -771,23 +901,7 @@ impl Render for QaPane {
                                         .child("승인하면 위 payload 해시가 고정됩니다. 통과해도 병합·완료는 승인되지 않습니다."),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("qa-approve-btn")
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .shadow(palette.lift_1())
-                                .text_color(action_fg)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| on_approve(rid.clone(), sha.clone()))
-                                .child("승인하고 실행"),
-                        ),
+                        .child(btn_row),
                 );
             }
 
@@ -885,7 +999,34 @@ impl Render for QaPane {
             );
         }
 
-        content = content.child(manual_card);
+        content = content.child(manual_card).child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child("통과해도 병합·완료는 승인되지 않습니다"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg4))
+                        .child("코딩 완료 판정은 af 검증 절차에서만 결정됩니다"),
+                ),
+        );
 
         let scroll = crate::ui_components::render_block_scroll_viewport(
             "qa-pane-scroll",
@@ -903,6 +1044,90 @@ impl Render for QaPane {
             .bg(rgb(palette.bg))
             .child(scroll)
     }
+}
+
+fn render_binding_chain_row(links: &[BindingChainLink], palette: &'static ThemePalette) -> Div {
+    let mut chain_row = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0));
+
+    for (ix, link) in links.iter().enumerate() {
+        let (fg, bg, border) = match link.status {
+            BindingLinkStatus::Matched => (
+                rgb(palette.done),
+                palette.tint_bg(palette.done),
+                palette.tint_border(palette.done),
+            ),
+            BindingLinkStatus::Mismatch => (
+                rgb(palette.failed),
+                palette.danger_bg(),
+                palette.danger_border(),
+            ),
+            BindingLinkStatus::Pending => (
+                rgb(palette.fg4),
+                rgb(palette.s2),
+                rgba(palette.line),
+            ),
+        };
+        if ix > 0 {
+            chain_row = chain_row.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.fg4))
+                    .child("→"),
+            );
+        }
+        chain_row = chain_row.child(
+            div()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(radius::XS))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(format!("{} {}", link.step_num, link.label)),
+                )
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(9.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(link.detail.clone()),
+                ),
+        );
+    }
+
+    div()
+        .w_full()
+        .p(px(10.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("결속 사슬 (1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조)"),
+        )
+        .child(chain_row)
 }
 
 fn short_sha(raw: &str) -> String {

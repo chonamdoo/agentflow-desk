@@ -139,6 +139,24 @@ pub struct QaArtifact {
     pub attempt: Option<u32>,
 }
 
+/// Six-link binding chain verifying approved commit through installed binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaBindingChain {
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub approved_sha: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub checkout_sha: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub built_sha: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub installed_sha: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub run_id: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub matched: bool,
+}
+
 /// Single execution attempt for one platform in a QA request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +170,10 @@ pub struct QaAttempt {
     pub cancel_requested_at: Option<String>,
     #[serde(default)]
     pub node_id: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub binding_chain: Option<QaBindingChain>,
     #[serde(default)]
     pub result: Option<QaJobResult>,
     #[serde(default)]
@@ -182,6 +204,16 @@ pub struct QaRequest {
     pub approved_by: Option<String>,
     #[serde(default)]
     pub approved_at: Option<String>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub requested_by_bot_id: Option<String>,
+    #[serde(default)]
+    pub bot_note: Option<String>,
+    #[serde(default)]
+    pub discarded_at: Option<String>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub node_online: bool,
     #[serde(default)]
     pub attempts: Vec<QaAttempt>,
     #[serde(default)]
@@ -211,6 +243,22 @@ struct ApproveQaRequestBody<'a> {
 #[serde(rename_all = "camelCase")]
 struct QaRequestsEnvelope {
     requests: Vec<QaRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QaRequestOrEnvelope {
+    Wrapped { request: QaRequest },
+    Direct(QaRequest),
+}
+
+impl QaRequestOrEnvelope {
+    fn into_request(self) -> QaRequest {
+        match self {
+            Self::Wrapped { request } => request,
+            Self::Direct(request) => request,
+        }
+    }
 }
 
 impl DeskClient {
@@ -272,7 +320,21 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        let parsed: QaRequestOrEnvelope = decode_json_response(response).await?;
+        Ok(parsed.into_request())
+    }
+
+    /// Calls `POST /api/qa/requests/:requestId/discard` to discard a draft request.
+    pub async fn discard_qa_request(&self, request_id: &str) -> Result<QaRequest, DeskError> {
+        let url = self.qa_request_url(request_id, &["discard"])?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let parsed: QaRequestOrEnvelope = decode_json_response(response).await?;
+        Ok(parsed.into_request())
     }
 
     /// Calls `POST /api/qa/requests/:requestId/approve` with expected `payloadSha256`.
@@ -411,5 +473,52 @@ mod tests {
         assert_eq!(result.status, QaVerdict::Pass);
         assert!(!result.status.is_af_run_done());
         assert!(!result.is_af_run_done);
+    }
+
+    #[test]
+    fn qa_binding_chain_and_extended_fields_deserialize_with_null_defaults() {
+        let raw = r#"{
+            "requestId": "qa-req-2",
+            "projectId": "proj-1",
+            "afRun": "run-91c4",
+            "commitSha": "7c1e4d9",
+            "suiteId": "af-mobile-smoke",
+            "state": "draft",
+            "participants": ["bot-chief", "bot-coder"],
+            "requestedByBotId": "bot-chief",
+            "botNote": "페어링 재연결 확인",
+            "discardedAt": null,
+            "nodeOnline": true,
+            "attempts": [{
+                "platform": "ios",
+                "attempt": 1,
+                "state": "reported",
+                "reasonCode": "binding_mismatch",
+                "bindingChain": {
+                    "approvedSha": "7c1e4d9",
+                    "checkoutSha": "7c1e4d9",
+                    "builtSha": "90fe12a8",
+                    "installedSha": "4b17ce09",
+                    "runId": "dq-7f31-ios-1",
+                    "matched": false
+                }
+            }]
+        }"#;
+        let parsed: QaRequest = serde_json::from_str(raw).expect("parse extended qa request");
+        assert_eq!(parsed.participants, vec!["bot-chief", "bot-coder"]);
+        assert_eq!(parsed.requested_by_bot_id.as_deref(), Some("bot-chief"));
+        assert_eq!(parsed.bot_note.as_deref(), Some("페어링 재연결 확인"));
+        assert!(parsed.discarded_at.is_none());
+        assert!(parsed.node_online);
+        let att = &parsed.attempts[0];
+        assert_eq!(att.reason_code.as_deref(), Some("binding_mismatch"));
+        let chain = att.binding_chain.as_ref().expect("binding chain");
+        assert_eq!(chain.approved_sha, "7c1e4d9");
+        assert_eq!(chain.installed_sha, "4b17ce09");
+        assert!(!chain.matched);
+
+        let wrapped = format!(r#"{{"request": {raw}, "grouped": true}}"#);
+        let unwrapped: QaRequestOrEnvelope = serde_json::from_str(&wrapped).expect("wrapped");
+        assert_eq!(unwrapped.into_request().request_id, "qa-req-2");
     }
 }

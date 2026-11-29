@@ -692,6 +692,7 @@ data class HostStatusDto(
     val headlessHost: Boolean = false,
     val canResume: Boolean = false,
     val instanceId: String = "",
+    val desktopConnected: Boolean? = null,
 )
 
 @Serializable
@@ -740,6 +741,16 @@ data class QaJobResultDto(
 )
 
 @Serializable
+data class QaBindingChainDto(
+    val approvedSha: String = "",
+    val checkoutSha: String = "",
+    val builtSha: String = "",
+    val installedSha: String = "",
+    val runId: String = "",
+    val matched: Boolean = false,
+)
+
+@Serializable
 data class QaAttemptDto(
     val requestId: String = "",
     val platform: String = "android",
@@ -749,6 +760,8 @@ data class QaAttemptDto(
     val cancelRequestedAt: String? = null,
     val result: QaJobResultDto? = null,
     val artifacts: List<QaJobArtifactDto> = emptyList(),
+    val reasonCode: String? = null,
+    val bindingChain: QaBindingChainDto? = null,
 )
 
 @Serializable
@@ -768,6 +781,11 @@ data class QaRequestDto(
     val approvedAt: String? = null,
     val attempts: List<QaAttemptDto> = emptyList(),
     val botProseNote: String? = null,
+    val participants: List<String> = emptyList(),
+    val requestedByBotId: String? = null,
+    val botNote: String? = null,
+    val discardedAt: String? = null,
+    val nodeOnline: Boolean? = null,
 )
 
 @Serializable

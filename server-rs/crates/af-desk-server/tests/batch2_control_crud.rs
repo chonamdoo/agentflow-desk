@@ -446,6 +446,14 @@ async fn batch2_af_project_add_remove_install_argv_and_registration_sync() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(rem_res["code"], 0);
 
+    let (st, projects_after_remove) = send_req(port, "GET", "/api/projects", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list_after = projects_after_remove.as_array().expect("projects array");
+    assert!(
+        !list_after.iter().any(|p| p["id"] == "proj-added-1"),
+        "project-remove must archive project in Desk SQLite DB: {projects_after_remove}"
+    );
+
     let (st, inst_res) = send_req(
         port,
         "POST",
@@ -536,5 +544,157 @@ async fn batch2_af_state_root_tools_lock_resolution_without_home_lock() {
     assert!(out.stdout.contains(&format!("project add {}", repo_dir.display())));
     assert!(out.stdout.contains(&format!("STATE={}", state_root.display())));
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("af-proj-remove-reconcile");
+    let data_dir = root.join("home");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state-root");
+    let repo_cleanup = root.join("repo-cleanup");
+    let repo_unfinished = root.join("repo-unfinished");
+    let reconciled_flag = root.join("reconciled.flag");
+    fs::create_dir_all(&data_dir).expect("home");
+    fs::create_dir_all(&state_root).expect("state-root");
+    fs::create_dir_all(repo_cleanup.join(".git")).expect("repo_cleanup .git");
+    fs::create_dir_all(repo_unfinished.join(".git")).expect("repo_unfinished .git");
+
+    let args_log = root.join("af-args.log");
+    let fake_af = root.join("af-stub");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"state-root\" ]; then\n\
+           echo '{{\"resolved\":\"{}\"}}'\n\
+           exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"{}\"\n\
+         if [ \"$1\" = \"reconcile\" ]; then\n\
+           touch \"{}\"\n\
+           echo '{{\"ok\":true}}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"project\" ] && [ \"$2\" = \"remove\" ] && [ \"$3\" = \"{}\" ]; then\n\
+           if [ ! -f \"{}\" ]; then\n\
+             echo 'af: project_busy: 1 pending cleanup item(s)' >&2\n\
+             exit 2\n\
+           fi\n\
+           echo '{{\"removed\":true}}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"project\" ] && [ \"$2\" = \"remove\" ] && [ \"$3\" = \"proj-unfinished\" ]; then\n\
+           echo 'af: project_busy: 1 unfinished runs, 1 pending cleanup' >&2\n\
+           exit 2\n\
+         fi\n\
+         echo '{{\"ok\":true}}'\n",
+        state_root.display(),
+        args_log.display(),
+        reconciled_flag.display(),
+        repo_cleanup.display(),
+        reconciled_flag.display(),
+    );
+    fs::write(&fake_af, script).expect("write af-stub");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod af-stub");
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+    )
+    .expect("write tools.lock.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-b2-reconcile".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let db = state.db.as_ref().expect("db");
+    db.create_project(&json!({
+        "id": "proj-cleanup",
+        "name": "CleanupRepo",
+        "path": repo_cleanup.display().to_string(),
+    }))
+    .expect("seed proj-cleanup");
+    db.create_project(&json!({
+        "id": "proj-unfinished",
+        "name": "UnfinishedRepo",
+        "path": repo_unfinished.display().to_string(),
+    }))
+    .expect("seed proj-unfinished");
+
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, rem_cleanup) = send_req(
+        port,
+        "POST",
+        "/api/af/project-remove",
+        Some(&json!({ "id": repo_cleanup.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rem_cleanup["code"], 0);
+
+    let (st, rem_unfinished) = send_req(
+        port,
+        "POST",
+        "/api/af/project-remove",
+        Some(&json!({ "id": "proj-unfinished" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rem_unfinished["code"], 2);
+
+    let (st, projects) = send_req(port, "GET", "/api/projects", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = projects.as_array().expect("projects array");
+    assert!(
+        !list.iter().any(|p| p["id"] == "proj-cleanup"),
+        "proj-cleanup should be archived after reconcile+retry: {projects}"
+    );
+    assert!(
+        list.iter().any(|p| p["id"] == "proj-unfinished"),
+        "proj-unfinished should remain active when removal is blocked by unfinished runs: {projects}"
+    );
+
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("project remove {}", repo_cleanup.display()),
+            "reconcile".to_string(),
+            format!("project remove {}", repo_cleanup.display()),
+            "project remove proj-unfinished".to_string(),
+        ]
+    );
+
+    srv_task.abort();
+    state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }

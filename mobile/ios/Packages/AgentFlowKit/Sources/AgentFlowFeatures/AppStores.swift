@@ -526,6 +526,14 @@ public final class AppStores {
                         let (code, message) = extractRefusal(error)
                         dispatch(.mutationFailed(code: code, message: message))
                     }
+                case .discardQaRequest(let requestId):
+                    do {
+                        dispatch(.requestLoaded(try await qaRepo.discardQaRequest(requestId: requestId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
                 case .cancelQaAttempt(let requestId, let platform, let attempt):
                     do {
                         dispatch(.attemptUpdated(try await qaRepo.cancelQaAttempt(requestId: requestId, platform: platform, attempt: attempt)))
