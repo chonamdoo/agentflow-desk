@@ -15,13 +15,16 @@ use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SET_COOK
 use http::{HeaderValue, Method, Response, StatusCode};
 use http_body_util::Full;
 use hyper::upgrade::OnUpgrade;
-use serde_json::Value;
-use tokio::sync::broadcast;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use crate::config::HostMode;
 use crate::http1::{BoxBody, empty_status_response};
 use crate::routes_batch1::run_db;
-use crate::routes_wave0::json_error_opts;
+use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts};
+
+pub const EVENT_DRAIN_PAGE_SIZE: usize = 500;
 
 pub type NativeWsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -50,6 +53,7 @@ pub struct Batch4State {
     pub db_notify_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
+    publish_lock: Mutex<()>,
 }
 
 impl Default for Batch4State {
@@ -64,6 +68,7 @@ impl Default for Batch4State {
             db_notify_tx,
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
+            publish_lock: Mutex::new(()),
         }
     }
 }
@@ -133,6 +138,102 @@ impl Batch4State {
     /// Subscribes to transient in-memory WebSocket events broadcast via `publish_ephemeral_event`.
     pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
         self.ephemeral_tx.subscribe()
+    }
+}
+
+/// Request context for the live `/readyz` readiness probe.
+pub struct ReadyzContext<'a> {
+    pub db: Option<&'a Arc<DeskDb>>,
+    pub realtime: &'a Arc<Batch4State>,
+    pub host_state: &'a HostRuntimeState,
+    pub version: &'a str,
+    pub instance_id: &'a str,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+}
+
+/// Evaluates live SQLite readability and event-store readiness for `GET /readyz`.
+pub async fn handle_readyz(ctx: &ReadyzContext<'_>) -> Response<Full<Bytes>> {
+    let host_mode = ctx.host_state.current_mode();
+    if host_mode == HostMode::BootHold {
+        return json_response_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "ready": false,
+                "reason": "boot_hold",
+                "version": ctx.version,
+                "instanceId": ctx.instance_id,
+                "hostMode": host_mode.as_str(),
+                "checks": {
+                    "sqlite": false,
+                    "eventStore": false
+                }
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let Some(db) = ctx.db else {
+        return json_response_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "ready": false,
+                "reason": "database_unavailable",
+                "version": ctx.version,
+                "instanceId": ctx.instance_id,
+                "hostMode": host_mode.as_str(),
+                "checks": {
+                    "sqlite": false,
+                    "eventStore": false
+                }
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    match run_db(db, |d| d.check_realtime_readiness()).await {
+        Ok(probe) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "ready": true,
+                "version": ctx.version,
+                "instanceId": ctx.instance_id,
+                "hostMode": host_mode.as_str(),
+                "estop": probe.estop,
+                "checks": {
+                    "sqlite": true,
+                    "eventStore": true
+                },
+                "eventHeadSeq": probe.event_head_seq,
+                "eventMinSeq": probe.event_min_seq,
+                "lastBroadcastSeq": ctx.realtime.last_broadcast_seq.load(Ordering::Acquire)
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => json_response_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "ready": false,
+                "reason": "database_not_ready",
+                "error": err.to_string(),
+                "version": ctx.version,
+                "instanceId": ctx.instance_id,
+                "hostMode": host_mode.as_str(),
+                "checks": {
+                    "sqlite": false,
+                    "eventStore": false
+                }
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
     }
 }
 
@@ -281,10 +382,54 @@ pub fn try_handle_batch4_ws(
     Some((resp, Some(fut)))
 }
 
+/// Drains all committed `events` rows past `last_broadcast_seq` up to the current DB head
+/// under a single-publisher lock, broadcasting every page in strict `seq` order.
 pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4State>) {
-    let after_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
-    match run_db(db, move |d| d.list_events_after(after_seq, 500)).await {
-        Ok(events) if !events.is_empty() => realtime.publish_records(&events),
-        _ => realtime.notify_db_changed(),
+    let _guard = realtime.publish_lock.lock().await;
+    let Ok(target) = run_db(db, |d| d.head_seq()).await else {
+        realtime.notify_db_changed();
+        return;
+    };
+
+    let mut scan = realtime.last_broadcast_seq.load(Ordering::Acquire);
+    while scan < target {
+        let page_from = scan;
+        let Ok(events) = run_db(db, move |d| {
+            d.list_events_in_range(page_from, target, EVENT_DRAIN_PAGE_SIZE)
+        })
+        .await
+        else {
+            break;
+        };
+        if events.is_empty() {
+            realtime.last_broadcast_seq.store(target, Ordering::Release);
+            break;
+        }
+        let page_len = events.len();
+        for ev in &events {
+            let bot_id = ev
+                .payload
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            realtime.publish_event(
+                ev.seq,
+                &ev.event_type,
+                bot_id,
+                ev.session_id.clone(),
+                ev.payload.clone(),
+            );
+            scan = ev.seq;
+            realtime.last_broadcast_seq.store(scan, Ordering::Release);
+        }
+        if page_len < EVENT_DRAIN_PAGE_SIZE {
+            realtime
+                .last_broadcast_seq
+                .store(scan.max(target), Ordering::Release);
+            break;
+        }
+        tokio::task::yield_now().await;
     }
+
+    realtime.notify_db_changed();
 }
