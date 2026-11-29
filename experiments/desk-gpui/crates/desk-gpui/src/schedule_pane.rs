@@ -1,0 +1,2086 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
+};
+use gpui::{
+    Context, Div, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, ScrollHandle, Styled, Window, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, primary_action_style, radius,
+    status_pill, type_scale,
+};
+use crate::ui_components::render_block_scroll_viewport;
+
+const MS_PER_MINUTE: i64 = 60_000;
+const MS_PER_DAY: i64 = 86_400_000;
+const WEEK_CARD_VISIBLE_LIMIT: usize = 4;
+const MONTH_CHIP_VISIBLE_LIMIT: usize = 2;
+const MONTH_ROW_HEIGHT_PX: f32 = 90.0;
+const WEEKDAY_LABELS_KO: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+
+/// Active calendar granularity in the Schedule view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScheduleViewMode {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+impl ScheduleViewMode {
+    pub const ALL: [Self; 3] = [Self::Day, Self::Week, Self::Month];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Day => "일간",
+            Self::Week => "주간",
+            Self::Month => "월간",
+        }
+    }
+}
+
+/// Proleptic Gregorian civil calendar date independent of external date crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CivilDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+}
+
+impl CivilDate {
+    pub const fn new(year: i32, month: u8, day: u8) -> Self {
+        Self { year, month, day }
+    }
+}
+
+/// Converts a Gregorian civil date to days since `1970-01-01`.
+pub fn days_from_civil(date: CivilDate) -> i64 {
+    let mut y = i64::from(date.year);
+    let m = i64::from(date.month);
+    let d = i64::from(date.day);
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since `1970-01-01` back into a Gregorian civil date.
+pub fn civil_from_days(days_since_epoch: i64) -> CivilDate {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    CivilDate {
+        year: y as i32,
+        month: m as u8,
+        day: d as u8,
+    }
+}
+
+/// Returns Monday-based weekday index (`0 = Mon .. 6 = Sun`).
+pub fn weekday_mon0(date: CivilDate) -> u8 {
+    (days_from_civil(date) + 3).rem_euclid(7) as u8
+}
+
+/// Returns the Korean short weekday name for a Monday-based weekday index.
+pub fn weekday_label_ko(mon0: u8) -> &'static str {
+    WEEKDAY_LABELS_KO[(mon0 as usize) % WEEKDAY_LABELS_KO.len()]
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+pub fn add_days(date: CivilDate, delta: i64) -> CivilDate {
+    civil_from_days(days_from_civil(date) + delta)
+}
+
+pub fn add_months(date: CivilDate, delta_months: i32) -> CivilDate {
+    let zero_month = i32::from(date.month.saturating_sub(1));
+    let total = date.year * 12 + zero_month + delta_months;
+    let year = total.div_euclid(12);
+    let month = (total.rem_euclid(12) + 1) as u8;
+    let day = date.day.min(days_in_month(year, month));
+    CivilDate::new(year, month, day)
+}
+
+/// Returns the Monday of the ISO week containing `date`.
+pub fn week_start_monday(date: CivilDate) -> CivilDate {
+    add_days(date, -i64::from(weekday_mon0(date)))
+}
+
+/// Returns Monday-aligned start/end dates and total cell count (35 or 42) covering `date`'s month.
+pub fn month_grid_bounds(date: CivilDate) -> (CivilDate, CivilDate, usize) {
+    let first = CivilDate::new(date.year, date.month, 1);
+    let last = CivilDate::new(date.year, date.month, days_in_month(date.year, date.month));
+    let grid_start = week_start_monday(first);
+    let trailing = 6 - i64::from(weekday_mon0(last));
+    let grid_end = add_days(last, trailing);
+    let total_days = (days_from_civil(grid_end) - days_from_civil(grid_start) + 1) as usize;
+    (grid_start, grid_end, total_days)
+}
+
+/// Converts UTC milliseconds and a signed minutes-east-of-UTC offset into local date and `(hour, minute)`.
+pub fn local_date_time_from_utc_ms(utc_ms: i64, tz_offset_minutes: i32) -> (CivilDate, u8, u8) {
+    let local_ms = utc_ms.saturating_add(i64::from(tz_offset_minutes) * MS_PER_MINUTE);
+    let day_index = local_ms.div_euclid(MS_PER_DAY);
+    let ms_of_day = local_ms.rem_euclid(MS_PER_DAY);
+    let total_minutes = ms_of_day / MS_PER_MINUTE;
+    let hour = (total_minutes / 60) as u8;
+    let minute = (total_minutes % 60) as u8;
+    (civil_from_days(day_index), hour, minute)
+}
+
+/// Returns the UTC millisecond timestamp corresponding to local midnight (`00:00`) on `date`.
+pub fn utc_ms_for_local_midnight(date: CivilDate, tz_offset_minutes: i32) -> i64 {
+    days_from_civil(date)
+        .saturating_mul(MS_PER_DAY)
+        .saturating_sub(i64::from(tz_offset_minutes) * MS_PER_MINUTE)
+}
+
+/// Advances or rewinds an anchor date by one calendar unit of `mode`.
+pub fn step_anchor(mode: ScheduleViewMode, anchor: CivilDate, direction: i32) -> CivilDate {
+    match mode {
+        ScheduleViewMode::Day => add_days(anchor, i64::from(direction)),
+        ScheduleViewMode::Week => add_days(anchor, i64::from(direction) * 7),
+        ScheduleViewMode::Month => add_months(anchor, direction),
+    }
+}
+
+/// Computes the half-open `[start_ms, end_ms]` UTC millisecond query window for the active calendar view.
+pub fn visible_range_utc_ms(
+    mode: ScheduleViewMode,
+    anchor: CivilDate,
+    tz_offset_minutes: i32,
+) -> (i64, i64) {
+    let (start_date, end_exclusive) = match mode {
+        ScheduleViewMode::Day => (anchor, add_days(anchor, 1)),
+        ScheduleViewMode::Week => {
+            let start = week_start_monday(anchor);
+            (start, add_days(start, 7))
+        }
+        ScheduleViewMode::Month => {
+            let (start, end_inclusive, _) = month_grid_bounds(anchor);
+            (start, add_days(end_inclusive, 1))
+        }
+    };
+    (
+        utc_ms_for_local_midnight(start_date, tz_offset_minutes),
+        utc_ms_for_local_midnight(end_exclusive, tz_offset_minutes),
+    )
+}
+
+/// Formats the Korean top-bar range heading for Day, Week, or Month mode.
+pub fn format_range_heading_ko(mode: ScheduleViewMode, anchor: CivilDate) -> String {
+    match mode {
+        ScheduleViewMode::Day => format!(
+            "{}년 {}월 {}일 ({})",
+            anchor.year,
+            anchor.month,
+            anchor.day,
+            weekday_label_ko(weekday_mon0(anchor))
+        ),
+        ScheduleViewMode::Week => {
+            let start = week_start_monday(anchor);
+            let end = add_days(start, 6);
+            if start.year == end.year {
+                format!(
+                    "{}년 {}월 {}일 – {}월 {}일",
+                    start.year, start.month, start.day, end.month, end.day
+                )
+            } else {
+                format!(
+                    "{}년 {}월 {}일 – {}년 {}월 {}일",
+                    start.year, start.month, start.day, end.year, end.month, end.day
+                )
+            }
+        }
+        ScheduleViewMode::Month => format!("{}년 {}월", anchor.year, anchor.month),
+    }
+}
+
+/// Formats a UTC millisecond timestamp as local `HH:MM`.
+pub fn format_local_hhmm(utc_ms: i64, tz_offset_minutes: i32) -> String {
+    let (_, hh, mm) = local_date_time_from_utc_ms(utc_ms, tz_offset_minutes);
+    format!("{hh:02}:{mm:02}")
+}
+
+/// Formats an upcoming schedule timestamp relative to `today` in natural Korean.
+pub fn format_upcoming_time_ko(utc_ms: i64, today: CivilDate, tz_offset_minutes: i32) -> String {
+    let (date, hh, mm) = local_date_time_from_utc_ms(utc_ms, tz_offset_minutes);
+    if date == today {
+        format!("오늘 {hh:02}:{mm:02}")
+    } else if date == add_days(today, 1) {
+        format!("내일 {hh:02}:{mm:02}")
+    } else {
+        format!(
+            "{}월 {}일 ({}) {hh:02}:{mm:02}",
+            date.month,
+            date.day,
+            weekday_label_ko(weekday_mon0(date))
+        )
+    }
+}
+
+/// Splits a day's occurrences into visible cards and the overflow count for `+N개 더 보기`.
+pub fn slice_day_overflow<T>(items: &[T], limit: usize) -> (&[T], usize) {
+    if items.len() <= limit {
+        (items, 0)
+    } else {
+        (&items[..limit], items.len() - limit)
+    }
+}
+
+/// Maps wire occurrence status strings to glyph, Korean label, and ADR-0008 status tone.
+pub fn occurrence_status_spec(status: &str) -> (&'static str, &'static str, StatusTone) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "succeeded" => ("✓", "완료", StatusTone::Done),
+        "running" | "active" => ("●", "실행 중", StatusTone::Running),
+        "failed" | "error" => ("✕", "실패", StatusTone::Failed),
+        "paused" => ("⏸", "일시정지", StatusTone::Idle),
+        _ => ("◷", "예정", StatusTone::Needs),
+    }
+}
+
+/// Parses signed `±HHMM` output (such as `"+0900"` or `"-0700"`) into minutes east of UTC.
+pub fn parse_utc_offset_hhmm(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 5 {
+        return None;
+    }
+    let sign = match trimmed.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = trimmed[1..3].parse().ok()?;
+    let minutes: i32 = trimmed[3..5].parse().ok()?;
+    if hours > 14 || minutes >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// Extracts an IANA timezone identifier from a symlink path containing `zoneinfo/`.
+pub fn extract_iana_timezone_from_path(path: &str) -> Option<String> {
+    let marker = "zoneinfo/";
+    let idx = path.find(marker)?;
+    let tz = path[idx + marker.len()..].trim().trim_start_matches('/');
+    if tz.is_empty() || tz.contains("..") {
+        return None;
+    }
+    Some(tz.to_string())
+}
+
+fn detect_local_timezone() -> (i32, String) {
+    static LOCAL_TZ: OnceLock<(i32, String)> = OnceLock::new();
+    LOCAL_TZ
+        .get_or_init(|| {
+            let offset_minutes = std::process::Command::new("date")
+                .arg("+%z")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .and_then(|s| parse_utc_offset_hhmm(&s))
+                .unwrap_or(540);
+            let iana = std::env::var("TZ")
+                .ok()
+                .map(|s| s.trim().trim_start_matches(':').to_string())
+                .filter(|s| !s.is_empty() && s.contains('/'))
+                .or_else(|| {
+                    std::fs::read_link("/etc/localtime")
+                        .ok()
+                        .and_then(|p| p.to_str().and_then(extract_iana_timezone_from_path))
+                })
+                .unwrap_or_else(|| {
+                    if offset_minutes == 540 {
+                        "Asia/Seoul".to_string()
+                    } else if offset_minutes == 0 {
+                        "UTC".to_string()
+                    } else {
+                        let sign = if offset_minutes >= 0 { '+' } else { '-' };
+                        let abs = offset_minutes.abs();
+                        format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+                    }
+                });
+            (offset_minutes, iana)
+        })
+        .clone()
+}
+
+fn current_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Callback hooks connecting `SchedulePane` user actions to backend commands and modals.
+#[derive(Clone)]
+pub struct SchedulePaneCallbacks {
+    pub on_reload_range: Arc<dyn Fn(u64, i64, i64, i32) + Send + Sync>,
+    pub on_new_schedule: Arc<dyn Fn() + Send + Sync>,
+    pub on_edit_routine: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_toggle_pause: Arc<dyn Fn(String, String, bool) + Send + Sync>,
+    pub on_open_bot: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// Returns true only when an async calendar response matches the latest issued request generation.
+pub fn should_apply_calendar_response(current_gen: u64, response_gen: u64) -> bool {
+    current_gen != 0 && current_gen == response_gen
+}
+
+/// Interactive AgentFlow Schedule Calendar supporting Day/Week/Month views and Upcoming runs.
+pub struct SchedulePane {
+    pub focus_handle: FocusHandle,
+    theme_mode: ThemeMode,
+    view_mode: ScheduleViewMode,
+    anchor_date: CivilDate,
+    today: CivilDate,
+    tz_offset_minutes: i32,
+    timezone_label: String,
+    request_gen: u64,
+    loading: bool,
+    error_message: Option<String>,
+    has_bots: bool,
+    routines: Vec<ScheduleRoutineItem>,
+    occurrences: Vec<ScheduleOccurrenceItem>,
+    upcoming: Vec<ScheduleUpcomingItem>,
+    calendar_scroll: ScrollHandle,
+    upcoming_scroll: ScrollHandle,
+    callbacks: SchedulePaneCallbacks,
+}
+
+impl SchedulePane {
+    pub fn new(cx: &mut Context<Self>, callbacks: SchedulePaneCallbacks) -> Self {
+        let (tz_offset_minutes, timezone_label) = detect_local_timezone();
+        let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), tz_offset_minutes);
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            view_mode: ScheduleViewMode::Week,
+            anchor_date: today,
+            today,
+            tz_offset_minutes,
+            timezone_label,
+            request_gen: 0,
+            loading: false,
+            error_message: None,
+            has_bots: false,
+            routines: Vec::new(),
+            occurrences: Vec::new(),
+            upcoming: Vec::new(),
+            calendar_scroll: ScrollHandle::new(),
+            upcoming_scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn set_has_bots(&mut self, has_bots: bool, cx: &mut Context<Self>) {
+        if self.has_bots != has_bots {
+            self.has_bots = has_bots;
+            cx.notify();
+        }
+    }
+
+    pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if self.error_message != error {
+            self.error_message = error;
+            cx.notify();
+        }
+    }
+
+    pub fn current_query_window(&self) -> (i64, i64, i32) {
+        let (start_ms, end_ms) =
+            visible_range_utc_ms(self.view_mode, self.anchor_date, self.tz_offset_minutes);
+        (start_ms, end_ms, self.tz_offset_minutes)
+    }
+
+    pub fn reload_current_range(&mut self, cx: &mut Context<Self>) {
+        let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), self.tz_offset_minutes);
+        self.today = today;
+        self.request_gen = self.request_gen.wrapping_add(1).max(1);
+        self.loading = true;
+        self.error_message = None;
+        let (start_ms, end_ms, tz_offset) = self.current_query_window();
+        (self.callbacks.on_reload_range)(self.request_gen, start_ms, end_ms, tz_offset);
+        cx.notify();
+    }
+
+    pub fn apply_calendar_result(
+        &mut self,
+        request_gen: u64,
+        result: Result<ScheduleCalendarResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_apply_calendar_response(self.request_gen, request_gen) {
+            return;
+        }
+        self.loading = false;
+        match result {
+            Ok(resp) => {
+                self.error_message = None;
+                if !resp.timezone.trim().is_empty() {
+                    self.timezone_label = resp.timezone;
+                }
+                self.routines = resp.routines;
+                self.occurrences = resp.occurrences;
+                self.upcoming = resp.upcoming;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_view_mode(&mut self, mode: ScheduleViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.reload_current_range(cx);
+        }
+    }
+
+    fn open_day(&mut self, date: CivilDate, cx: &mut Context<Self>) {
+        self.view_mode = ScheduleViewMode::Day;
+        self.anchor_date = date;
+        self.reload_current_range(cx);
+    }
+
+    fn step_range(&mut self, direction: i32, cx: &mut Context<Self>) {
+        self.anchor_date = step_anchor(self.view_mode, self.anchor_date, direction);
+        self.reload_current_range(cx);
+    }
+
+    fn jump_today(&mut self, cx: &mut Context<Self>) {
+        let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), self.tz_offset_minutes);
+        self.today = today;
+        self.anchor_date = today;
+        self.reload_current_range(cx);
+    }
+
+    fn is_routine_paused(&self, bot_id: &str, routine_id: &str) -> bool {
+        self.routines
+            .iter()
+            .find(|r| r.bot_id == bot_id && r.routine_id == routine_id)
+            .is_some_and(|r| r.paused || r.state.eq_ignore_ascii_case("paused"))
+    }
+
+    fn group_occurrences_by_date(&self) -> BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>> {
+        let mut map: BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>> = BTreeMap::new();
+        for item in &self.occurrences {
+            let (date, _, _) =
+                local_date_time_from_utc_ms(item.scheduled_at_ms, self.tz_offset_minutes);
+            map.entry(date).or_default().push(item.clone());
+        }
+        for entries in map.values_mut() {
+            entries.sort_by(|a, b| {
+                a.scheduled_at_ms
+                    .cmp(&b.scheduled_at_ms)
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+        }
+        map
+    }
+
+    fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let heading = format_range_heading_ko(self.view_mode, self.anchor_date);
+        let tz_caption = format!("표준시 {}", self.timezone_label);
+        let (cta_bg, cta_fg) = primary_action_style(palette, true);
+        let on_new = self.callbacks.on_new_schedule.clone();
+
+        let mut mode_switcher = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line));
+
+        for (ix, mode) in ScheduleViewMode::ALL.into_iter().enumerate() {
+            let active = self.view_mode == mode;
+            mode_switcher = mode_switcher.child(
+                div()
+                    .id(("schedule-mode-btn", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.surface_card)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .when(!active, |d| d.hover(|s| s.bg(rgb(palette.s3))))
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_view_mode(mode, cx);
+                    }))
+                    .child(mode.label_ko()),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(11.0))
+            .bg(rgb(palette.surface_card))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .child(
+                                div()
+                                    .id("schedule-nav-prev")
+                                    .px(px(9.0))
+                                    .h(px(28.0))
+                                    .rounded_l(px(radius::MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_range(-1, cx);
+                                    }))
+                                    .child("‹"),
+                            )
+                            .child(
+                                div()
+                                    .id("schedule-nav-today")
+                                    .px(px(10.0))
+                                    .h(px(28.0))
+                                    .border_x_1()
+                                    .border_color(rgba(palette.line))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jump_today(cx);
+                                    }))
+                                    .child("오늘"),
+                            )
+                            .child(
+                                div()
+                                    .id("schedule-nav-next")
+                                    .px(px(9.0))
+                                    .h(px(28.0))
+                                    .rounded_r(px(radius::MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_range(1, cx);
+                                    }))
+                                    .child("›"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(heading),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(tz_caption),
+                    )
+                    .child(mode_switcher)
+                    .child(
+                        div()
+                            .id("schedule-new-btn")
+                            .h(px(30.0))
+                            .px(px(11.0))
+                            .rounded(px(radius::MD))
+                            .bg(cta_bg)
+                            .text_color(cta_fg)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                on_new();
+                            })
+                            .child(icon_svg(IconName::Plus, 12.0, Hsla::from(cta_fg)))
+                            .child("새 스케줄"),
+                    ),
+            )
+    }
+
+    fn render_week_view(
+        &self,
+        grouped: &BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>>,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let week_start = week_start_monday(self.anchor_date);
+        let mut grid = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .gap(px(8.0));
+
+        for col_ix in 0..7usize {
+            let col_date = add_days(week_start, col_ix as i64);
+            let is_today = col_date == self.today;
+            let day_items = grouped.get(&col_date).map(Vec::as_slice).unwrap_or(&[]);
+            let (visible, overflow) = slice_day_overflow(day_items, WEEK_CARD_VISIBLE_LIMIT);
+
+            let mut cards_col = div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(7.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+
+            if visible.is_empty() {
+                cards_col = cards_col.child(
+                    div()
+                        .pt(px(8.0))
+                        .px(px(4.0))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child("일정 없음"),
+                );
+            } else {
+                for (item_ix, occ) in visible.iter().enumerate() {
+                    let (glyph, _, tone) = occurrence_status_spec(&occ.status);
+                    let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
+                    let avatar = resolve_bot_avatar(
+                        occ.bot_avatar_key.as_deref(),
+                        &occ.bot_id,
+                        palette.agents.len(),
+                    );
+                    let edit_cb = self.callbacks.on_edit_routine.clone();
+                    let bot_id = occ.bot_id.clone();
+                    let routine_id = occ.routine_id.clone();
+
+                    cards_col = cards_col.child(
+                        div()
+                            .id(("schedule-week-card", col_ix * 100 + item_ix))
+                            .w_full()
+                            .p(px(7.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                edit_cb(bot_id.clone(), routine_id.clone());
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(palette.tone_hex(tone)))
+                                                    .child(glyph),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(palette.fg3))
+                                                    .whitespace_nowrap()
+                                                    .child(time_str),
+                                            ),
+                                    )
+                                    .child(render_resolved_bot_avatar(
+                                        &avatar,
+                                        palette,
+                                        None,
+                                        16.0,
+                                        palette.s2,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(occ.title.clone()),
+                            ),
+                    );
+                }
+
+                if overflow > 0 {
+                    cards_col = cards_col.child(
+                        div()
+                            .id(("schedule-week-more", col_ix))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(palette.tint_bg(palette.ember))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.ember))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ember))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_day(col_date, cx);
+                            }))
+                            .child(format!("+{overflow}개 더 보기")),
+                    );
+                }
+            }
+
+            let col = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(if is_today {
+                    palette.tint_border(palette.ember)
+                } else {
+                    rgba(palette.border_subtle)
+                })
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(("schedule-week-head", col_ix))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(9.0))
+                        .border_b_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .rounded_t(px(radius::LG))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_day(col_date, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_today {
+                                            rgb(palette.ember)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .child(weekday_label_ko(col_ix as u8)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(radius::PILL))
+                                        .bg(if is_today {
+                                            palette.tint_bg(palette.ember)
+                                        } else {
+                                            rgb(palette.surface_card)
+                                        })
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(if is_today {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::SEMIBOLD
+                                        })
+                                        .text_color(if is_today {
+                                            rgb(palette.ember)
+                                        } else {
+                                            rgb(palette.fg)
+                                        })
+                                        .child(format!("{}", col_date.day)),
+                                ),
+                        )
+                        .when(!day_items.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg4))
+                                    .child(format!("{}", day_items.len())),
+                            )
+                        }),
+                )
+                .child(cards_col);
+
+            grid = grid.child(col);
+        }
+
+        grid
+    }
+
+    fn render_day_view(
+        &self,
+        grouped: &BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>>,
+        palette: &'static ThemePalette,
+    ) -> Div {
+        let day_items = grouped
+            .get(&self.anchor_date)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut body_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pb(px(12.0));
+
+        if day_items.is_empty() {
+            let on_new = self.callbacks.on_new_schedule.clone();
+            let (cta_bg, cta_fg) = primary_action_style(palette, true);
+            body_col = body_col.child(
+                div()
+                    .w_full()
+                    .p(px(28.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon_svg(
+                        IconName::Calendar,
+                        22.0,
+                        Hsla::from(rgb(palette.fg3)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("이 날짜에 예정되거나 실행된 스케줄이 없습니다."),
+                    )
+                    .child(
+                        div()
+                            .id("schedule-day-empty-cta")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(cta_bg)
+                            .text_color(cta_fg)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                on_new();
+                            })
+                            .child(if self.has_bots {
+                                "+ 새 스케줄 만들기"
+                            } else {
+                                "+ 봇 만들기"
+                            }),
+                    ),
+            );
+        } else {
+            for (ix, occ) in day_items.iter().enumerate() {
+                let (glyph, status_label, tone) = occurrence_status_spec(&occ.status);
+                let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
+                let is_paused = self.is_routine_paused(&occ.bot_id, &occ.routine_id);
+                let avatar = resolve_bot_avatar(
+                    occ.bot_avatar_key.as_deref(),
+                    &occ.bot_id,
+                    palette.agents.len(),
+                );
+                let run_cb = self.callbacks.on_run_routine.clone();
+                let run_bot = occ.bot_id.clone();
+                let run_rt = occ.routine_id.clone();
+
+                let pause_cb = self.callbacks.on_toggle_pause.clone();
+                let pause_bot = occ.bot_id.clone();
+                let pause_rt = occ.routine_id.clone();
+
+                let edit_cb = self.callbacks.on_edit_routine.clone();
+                let edit_bot = occ.bot_id.clone();
+                let edit_rt = occ.routine_id.clone();
+
+                let open_bot_cb = self.callbacks.on_open_bot.clone();
+                let open_bot_id = occ.bot_id.clone();
+
+                let meta_line = if occ.schedule_summary.trim().is_empty() {
+                    occ.bot_name.clone()
+                } else {
+                    format!("{} · {}", occ.bot_name, occ.schedule_summary)
+                };
+
+                body_col = body_col.child(
+                    div()
+                        .id(("schedule-day-row", ix))
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w(px(46.0))
+                                        .flex_shrink_0()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(time_str),
+                                )
+                                .child(
+                                    div()
+                                        .id(("schedule-day-bot", ix))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            open_bot_cb(open_bot_id.clone());
+                                        })
+                                        .child(render_resolved_bot_avatar(
+                                            &avatar,
+                                            palette,
+                                            None,
+                                            24.0,
+                                            palette.surface_card,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(type_scale::UI))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .child(occ.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg3))
+                                                .child(meta_line),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(status_pill(palette, glyph, status_label, tone))
+                                .child(
+                                    div()
+                                        .id(("schedule-day-run", ix))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            run_cb(run_bot.clone(), run_rt.clone());
+                                        })
+                                        .child(icon_svg(
+                                            IconName::Play,
+                                            11.0,
+                                            Hsla::from(rgb(palette.fg2)),
+                                        ))
+                                        .child("지금 실행"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("schedule-day-pause", ix))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg2))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            pause_cb(
+                                                pause_bot.clone(),
+                                                pause_rt.clone(),
+                                                !is_paused,
+                                            );
+                                        })
+                                        .child(icon_svg(
+                                            if is_paused {
+                                                IconName::Play
+                                            } else {
+                                                IconName::Pause
+                                            },
+                                            11.0,
+                                            Hsla::from(rgb(palette.fg3)),
+                                        ))
+                                        .child(if is_paused { "재개" } else { "일시정지" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("schedule-day-edit", ix))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg2))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            edit_cb(edit_bot.clone(), edit_rt.clone());
+                                        })
+                                        .child(icon_svg(
+                                            IconName::Pencil,
+                                            11.0,
+                                            Hsla::from(rgb(palette.fg3)),
+                                        ))
+                                        .child("편집"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(render_block_scroll_viewport(
+                "schedule-day-scroll",
+                &self.calendar_scroll,
+                body_col,
+            ))
+    }
+
+    fn render_month_view(
+        &self,
+        grouped: &BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>>,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (grid_start, _, total_days) = month_grid_bounds(self.anchor_date);
+        let week_count = total_days / 7;
+
+        let mut header_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .gap(px(6.0))
+            .pb(px(6.0));
+        for label in WEEKDAY_LABELS_KO {
+            header_row = header_row.child(
+                div()
+                    .flex_1()
+                    .px(px(6.0))
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(label),
+            );
+        }
+
+        let mut weeks_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pb(px(8.0));
+
+        for week_ix in 0..week_count {
+            let mut row = div()
+                .h(px(MONTH_ROW_HEIGHT_PX))
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .gap(px(6.0));
+
+            for day_ix in 0..7usize {
+                let cell_ix = week_ix * 7 + day_ix;
+                let cell_date = add_days(grid_start, cell_ix as i64);
+                let in_month = cell_date.month == self.anchor_date.month
+                    && cell_date.year == self.anchor_date.year;
+                let is_today = cell_date == self.today;
+                let day_items = grouped.get(&cell_date).map(Vec::as_slice).unwrap_or(&[]);
+                let (visible, overflow) = slice_day_overflow(day_items, MONTH_CHIP_VISIBLE_LIMIT);
+
+                let mut cell = div()
+                    .id(("schedule-month-cell", cell_ix))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .rounded(px(radius::MD))
+                    .p(px(6.0))
+                    .bg(if in_month {
+                        rgb(palette.surface_card)
+                    } else {
+                        rgb(palette.sunk)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(if is_today {
+                        palette.tint_border(palette.ember)
+                    } else {
+                        rgba(palette.border_subtle)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_day(cell_date, cx);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(radius::PILL))
+                                    .bg(if is_today {
+                                        palette.tint_bg(palette.ember)
+                                    } else if in_month {
+                                        rgb(palette.surface_card)
+                                    } else {
+                                        rgb(palette.sunk)
+                                    })
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(if is_today {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_today {
+                                        rgb(palette.ember)
+                                    } else if in_month {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg4)
+                                    })
+                                    .child(format!("{}", cell_date.day)),
+                            )
+                            .when(overflow > 0, |d| {
+                                d.child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::XS3))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.ember))
+                                        .child(format!("+{overflow}")),
+                                )
+                            }),
+                    );
+
+                for occ in visible {
+                    let (_, _, tone) = occurrence_status_spec(&occ.status);
+                    let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
+                    cell = cell.child(
+                        div()
+                            .w_full()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(palette.tone_hex(tone))),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .whitespace_nowrap()
+                                    .child(time_str),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg))
+                                    .child(occ.title.clone()),
+                            ),
+                    );
+                }
+
+                row = row.child(cell);
+            }
+
+            weeks_col = weeks_col.child(row);
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(header_row)
+            .child(render_block_scroll_viewport(
+                "schedule-month-scroll",
+                &self.calendar_scroll,
+                weeks_col,
+            ))
+    }
+
+    fn render_upcoming_sidebar(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut header = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("예정된 실행"),
+                    )
+                    .when(!self.upcoming.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!("{}", self.upcoming.len())),
+                        )
+                    }),
+            );
+
+        header = header.child(
+            div()
+                .id("schedule-upcoming-refresh")
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reload_current_range(cx);
+                }))
+                .child(icon_svg(
+                    IconName::Refresh,
+                    11.5,
+                    Hsla::from(rgb(palette.fg2)),
+                )),
+        );
+
+        let body = if !self.loading && self.routines.is_empty() && self.upcoming.is_empty() {
+            let on_new = self.callbacks.on_new_schedule.clone();
+            let (cta_bg, cta_fg) = primary_action_style(palette, true);
+            div()
+                .flex_1()
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(36.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Calendar,
+                            16.0,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .text_center()
+                        .child("예정된 스케줄이 없습니다"),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .text_center()
+                        .child("봇에 반복 루틴을 등록하면 여기에 일정이 표시됩니다."),
+                )
+                .child(
+                    div()
+                        .id("schedule-sidebar-empty-cta")
+                        .mt(px(4.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(radius::MD))
+                        .bg(cta_bg)
+                        .text_color(cta_fg)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            on_new();
+                        })
+                        .child(if self.has_bots {
+                            "+ 새 스케줄 만들기"
+                        } else {
+                            "+ 봇 만들기"
+                        }),
+                )
+        } else if self.upcoming.is_empty() {
+            let mut paused_col = div()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(if self.loading {
+                            "일정을 불러오는 중..."
+                        } else {
+                            "예정된 다음 실행이 없습니다."
+                        }),
+                );
+
+            for (ix, routine) in self.routines.iter().enumerate() {
+                let edit_cb = self.callbacks.on_edit_routine.clone();
+                let bot_id = routine.bot_id.clone();
+                let routine_id = routine.routine_id.clone();
+                let avatar = resolve_bot_avatar(
+                    routine.bot_avatar_key.as_deref(),
+                    &routine.bot_id,
+                    palette.agents.len(),
+                );
+                let subtitle = if routine.paused {
+                    format!("일시정지 · {}", routine.bot_name)
+                } else if routine.schedule_summary.trim().is_empty() {
+                    routine.bot_name.clone()
+                } else {
+                    format!("{} · {}", routine.schedule_summary, routine.bot_name)
+                };
+                paused_col = paused_col.child(
+                    div()
+                        .id(("schedule-routine-fallback", ix))
+                        .w_full()
+                        .p(px(9.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            edit_cb(bot_id.clone(), routine_id.clone());
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg2))
+                                        .child(routine.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg4))
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(render_resolved_bot_avatar(
+                            &avatar,
+                            palette,
+                            None,
+                            22.0,
+                            palette.s2,
+                        )),
+                );
+            }
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(render_block_scroll_viewport(
+                    "schedule-upcoming-scroll",
+                    &self.upcoming_scroll,
+                    paused_col,
+                ))
+        } else {
+            let mut list_col = div()
+                .w_full()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+
+            for (ix, item) in self.upcoming.iter().enumerate() {
+                let is_running = item.status.trim().eq_ignore_ascii_case("running");
+                let dot_hex = if is_running {
+                    palette.running
+                } else {
+                    palette.ember
+                };
+                let time_ko = format_upcoming_time_ko(
+                    item.scheduled_at_ms,
+                    self.today,
+                    self.tz_offset_minutes,
+                );
+                let schedule_line = if item.schedule_summary.trim().is_empty() {
+                    time_ko
+                } else {
+                    format!("{time_ko} · {}", item.schedule_summary)
+                };
+                let avatar = resolve_bot_avatar(
+                    item.bot_avatar_key.as_deref(),
+                    &item.bot_id,
+                    palette.agents.len(),
+                );
+                let edit_cb = self.callbacks.on_edit_routine.clone();
+                let bot_id = item.bot_id.clone();
+                let routine_id = item.routine_id.clone();
+
+                list_col = list_col.child(
+                    div()
+                        .id(("schedule-upcoming-item", ix))
+                        .w_full()
+                        .p(px(9.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            edit_cb(bot_id.clone(), routine_id.clone());
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .mt(px(5.0))
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(dot_hex)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg3))
+                                                .child(schedule_line),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(type_scale::XS3))
+                                                .text_color(rgb(palette.fg4))
+                                                .child(item.bot_name.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(render_resolved_bot_avatar(
+                            &avatar,
+                            palette,
+                            None,
+                            22.0,
+                            palette.s2,
+                        )),
+                );
+            }
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(render_block_scroll_viewport(
+                    "schedule-upcoming-scroll",
+                    &self.upcoming_scroll,
+                    list_col,
+                ))
+        };
+
+        div()
+            .w(px(280.0))
+            .flex_shrink_0()
+            .min_h_0()
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+    }
+}
+
+impl Focusable for SchedulePane {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SchedulePane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let grouped = self.group_occurrences_by_date();
+
+        let calendar_surface = match self.view_mode {
+            ScheduleViewMode::Week => self.render_week_view(&grouped, palette, cx),
+            ScheduleViewMode::Day => self.render_day_view(&grouped, palette),
+            ScheduleViewMode::Month => self.render_month_view(&grouped, palette, cx),
+        };
+
+        let mut root = div()
+            .id("schedule-pane")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .flex()
+            .flex_col()
+            .child(self.render_top_bar(palette, cx));
+
+        if let Some(err) = self.error_message.as_ref() {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(20.0))
+                    .py(px(8.0))
+                    .bg(palette.danger_bg())
+                    .border_b_1()
+                    .border_color(palette.danger_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.failed))
+                            .child(err.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("schedule-error-retry")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_card))
+                            .border_1()
+                            .border_color(palette.danger_border())
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_current_range(cx);
+                            }))
+                            .child("다시 시도"),
+                    ),
+            );
+        }
+
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(16.0))
+                .flex()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(calendar_surface),
+                )
+                .child(self.render_upcoming_sidebar(palette, cx)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_date_round_trip_and_leap_years_are_exact() {
+        let samples = [
+            CivilDate::new(1970, 1, 1),
+            CivilDate::new(2000, 2, 29),
+            CivilDate::new(2024, 2, 29),
+            CivilDate::new(2026, 11, 23),
+            CivilDate::new(2026, 11, 29),
+            CivilDate::new(2026, 12, 31),
+            CivilDate::new(2027, 1, 1),
+        ];
+        for date in samples {
+            let days = days_from_civil(date);
+            assert_eq!(civil_from_days(days), date);
+        }
+        assert!(is_leap_year(2000));
+        assert!(is_leap_year(2024));
+        assert!(!is_leap_year(1900));
+        assert!(!is_leap_year(2026));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(
+            add_months(CivilDate::new(2026, 1, 31), 1),
+            CivilDate::new(2026, 2, 28)
+        );
+        assert_eq!(
+            add_months(CivilDate::new(2026, 1, 15), -1),
+            CivilDate::new(2025, 12, 15)
+        );
+    }
+
+    #[test]
+    fn monday_week_and_month_grid_math_align_properly() {
+        let sun = CivilDate::new(2026, 11, 29);
+        assert_eq!(weekday_mon0(sun), 6);
+        assert_eq!(weekday_label_ko(weekday_mon0(sun)), "일");
+        let mon = week_start_monday(sun);
+        assert_eq!(mon, CivilDate::new(2026, 11, 23));
+        assert_eq!(weekday_mon0(mon), 0);
+        assert_eq!(weekday_label_ko(weekday_mon0(mon)), "월");
+
+        let (grid_start, grid_end, total_days) = month_grid_bounds(CivilDate::new(2026, 11, 29));
+        assert_eq!(grid_start, CivilDate::new(2026, 10, 26));
+        assert_eq!(grid_end, CivilDate::new(2026, 12, 6));
+        assert_eq!(total_days, 42);
+        assert_eq!(weekday_mon0(grid_start), 0);
+        assert_eq!(weekday_mon0(grid_end), 6);
+
+        let (feb_start, feb_end, feb_days) = month_grid_bounds(CivilDate::new(2026, 2, 10));
+        assert_eq!(feb_start, CivilDate::new(2026, 1, 26));
+        assert_eq!(feb_end, CivilDate::new(2026, 3, 1));
+        assert_eq!(feb_days, 35);
+    }
+
+    #[test]
+    fn korean_range_headings_and_local_time_formatting_match_spec() {
+        let anchor = CivilDate::new(2026, 11, 29);
+        assert_eq!(
+            format_range_heading_ko(ScheduleViewMode::Day, anchor),
+            "2026년 11월 29일 (일)"
+        );
+        assert_eq!(
+            format_range_heading_ko(ScheduleViewMode::Week, anchor),
+            "2026년 11월 23일 – 11월 29일"
+        );
+        assert_eq!(
+            format_range_heading_ko(ScheduleViewMode::Month, anchor),
+            "2026년 11월"
+        );
+        assert_eq!(
+            format_range_heading_ko(ScheduleViewMode::Week, CivilDate::new(2026, 12, 31)),
+            "2026년 12월 28일 – 2027년 1월 3일"
+        );
+
+        let kst_midnight = utc_ms_for_local_midnight(CivilDate::new(2026, 11, 29), 540);
+        let kst_0930 = kst_midnight + (9 * 60 + 30) * MS_PER_MINUTE;
+        assert_eq!(format_local_hhmm(kst_0930, 540), "09:30");
+        assert_eq!(
+            format_upcoming_time_ko(kst_0930, CivilDate::new(2026, 11, 29), 540),
+            "오늘 09:30"
+        );
+        assert_eq!(
+            format_upcoming_time_ko(kst_0930 + MS_PER_DAY, CivilDate::new(2026, 11, 29), 540),
+            "내일 09:30"
+        );
+        assert_eq!(
+            format_upcoming_time_ko(
+                kst_0930 + 2 * MS_PER_DAY,
+                CivilDate::new(2026, 11, 29),
+                540
+            ),
+            "12월 1일 (화) 09:30"
+        );
+
+        let (start_ms, end_ms) = visible_range_utc_ms(ScheduleViewMode::Week, anchor, 540);
+        assert_eq!(end_ms - start_ms, 7 * MS_PER_DAY);
+
+        let (day_start, day_end) = visible_range_utc_ms(ScheduleViewMode::Day, anchor, 540);
+        assert_eq!(day_end - day_start, MS_PER_DAY);
+
+        let (month_start, month_end) = visible_range_utc_ms(ScheduleViewMode::Month, anchor, 540);
+        assert_eq!(month_end - month_start, 42 * MS_PER_DAY);
+
+        assert_eq!(
+            step_anchor(ScheduleViewMode::Day, anchor, 1),
+            CivilDate::new(2026, 11, 30)
+        );
+        assert_eq!(
+            step_anchor(ScheduleViewMode::Day, anchor, -1),
+            CivilDate::new(2026, 11, 28)
+        );
+        assert_eq!(
+            step_anchor(ScheduleViewMode::Week, anchor, 1),
+            CivilDate::new(2026, 12, 6)
+        );
+        assert_eq!(
+            step_anchor(ScheduleViewMode::Week, anchor, -1),
+            CivilDate::new(2026, 11, 22)
+        );
+        assert_eq!(
+            step_anchor(ScheduleViewMode::Month, anchor, 1),
+            CivilDate::new(2026, 12, 29)
+        );
+        assert_eq!(ScheduleViewMode::default(), ScheduleViewMode::Week);
+        assert_eq!(ScheduleViewMode::Day.label_ko(), "일간");
+        assert_eq!(ScheduleViewMode::Week.label_ko(), "주간");
+        assert_eq!(ScheduleViewMode::Month.label_ko(), "월간");
+    }
+
+    #[test]
+    fn overflow_slicing_and_timezone_helpers_handle_boundaries() {
+        let items = [1, 2, 3, 4, 5, 6];
+        let (vis_week, over_week) = slice_day_overflow(&items, WEEK_CARD_VISIBLE_LIMIT);
+        assert_eq!(vis_week, &[1, 2, 3, 4]);
+        assert_eq!(over_week, 2);
+
+        let (vis_month, over_month) = slice_day_overflow(&items, MONTH_CHIP_VISIBLE_LIMIT);
+        assert_eq!(vis_month, &[1, 2]);
+        assert_eq!(over_month, 4);
+
+        let (vis_small, over_small) = slice_day_overflow(&items[..2], WEEK_CARD_VISIBLE_LIMIT);
+        assert_eq!(vis_small, &[1, 2]);
+        assert_eq!(over_small, 0);
+
+        assert_eq!(parse_utc_offset_hhmm("+0900"), Some(540));
+        assert_eq!(parse_utc_offset_hhmm("-0800"), Some(-480));
+        assert_eq!(parse_utc_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_utc_offset_hhmm("+0000"), Some(0));
+        assert_eq!(parse_utc_offset_hhmm("bad"), None);
+
+        assert_eq!(
+            extract_iana_timezone_from_path("/var/db/timezone/zoneinfo/Asia/Seoul"),
+            Some("Asia/Seoul".to_string())
+        );
+        assert_eq!(extract_iana_timezone_from_path("/etc/localtime"), None);
+    }
+
+    #[test]
+    fn status_badges_and_dark_light_tokens_have_distinct_contrast_and_zero_forbidden_brands() {
+        let statuses = ["completed", "running", "failed", "paused", "upcoming"];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            assert_ne!(palette.bg, palette.fg);
+            assert_ne!(palette.surface_card, palette.fg);
+            assert_ne!(palette.s2, palette.fg);
+            let (cta_bg, cta_fg) = primary_action_style(palette, true);
+            assert_ne!(cta_bg, cta_fg);
+
+            for st in statuses {
+                let (glyph, label, tone) = occurrence_status_spec(st);
+                assert!(!glyph.is_empty());
+                assert!(!label.is_empty());
+                let (pill_fg, pill_bg, _) = palette.badge_colors(tone);
+                assert_ne!(pill_fg, Hsla::from(pill_bg));
+                let _pill = status_pill(palette, glyph, label, tone);
+            }
+        }
+
+        let prod_source = include_str!("schedule_pane.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let forbidden = [
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+            concat!("code", "den"),
+            concat!("open", "design"),
+        ];
+        for token in forbidden {
+            assert!(
+                !prod_source.contains(token),
+                "forbidden external brand token found in schedule_pane.rs"
+            );
+        }
+        assert!(!prod_source.contains(concat!("rgb", "(0x")));
+        assert!(!prod_source.contains(concat!("rgba", "(0x")));
+    }
+
+    #[test]
+    fn request_generation_guard_drops_stale_responses_and_month_rows_fit_two_chips() {
+        assert!(!should_apply_calendar_response(0, 0));
+        assert!(!should_apply_calendar_response(3, 1));
+        assert!(!should_apply_calendar_response(3, 2));
+        assert!(!should_apply_calendar_response(3, 4));
+        assert!(should_apply_calendar_response(3, 3));
+        const { assert!(MONTH_ROW_HEIGHT_PX >= 86.0) };
+    }
+}

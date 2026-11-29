@@ -1531,6 +1531,25 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
+    /// Calls `POST /api/bots/:botId/routines/:routineId/run` to trigger an immediate live run.
+    pub async fn run_bot_routine(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<Value, DeskError> {
+        let trimmed_routine = routine_id.trim();
+        if trimmed_routine.is_empty() || trimmed_routine == "." || trimmed_routine == ".." {
+            return Err(DeskError::InvalidConfig(
+                "routine_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_routine = percent_encode_path_segment(trimmed_routine);
+        let tail = format!("routines/{encoded_routine}/run");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let body = serde_json::json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
     pub(crate) fn bot_scoped_url(
         &self,
         bot_id: &str,

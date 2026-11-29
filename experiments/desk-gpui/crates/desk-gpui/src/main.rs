@@ -33,6 +33,7 @@ mod qa_pane;
 mod qa_state;
 mod remote_attach;
 mod routine_modal;
+mod schedule_pane;
 mod selectable_text;
 mod server_host;
 mod surface_state;
@@ -111,6 +112,7 @@ use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
+use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
@@ -160,6 +162,7 @@ enum CenterMode {
     Confirm,
     Bots,
     Connections,
+    Schedule,
     Settings,
 }
 
@@ -595,6 +598,8 @@ struct DeskApp {
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
+    schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
+    schedule_pane: Entity<SchedulePane>,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -672,6 +677,7 @@ impl DeskApp {
         let pending_new_task_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_project_task_slot: PendingProjectTaskSlot = Arc::new(Mutex::new(None));
         let workflow_target_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let schedule_default_bot_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_text_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
@@ -706,6 +712,7 @@ impl DeskApp {
         let task_connections_tx = backend.ui_tx.clone();
         let task_workflows_tx = backend.ui_tx.clone();
         let task_workflows_project_slot = workflow_target_project_slot.clone();
+        let task_schedule_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -778,6 +785,9 @@ impl DeskApp {
                         } else {
                             let _ = task_workflows_tx.try_send(BackendMsg::OpenAddProjectModal);
                         }
+                    }),
+                    on_select_schedule: Arc::new(move || {
+                        let _ = task_schedule_tx.try_send(BackendMsg::SelectSchedule);
                     }),
                     on_select_settings: Arc::new(move || {
                         let _ = task_settings_tx.try_send(BackendMsg::NavigateSettings);
@@ -1700,6 +1710,64 @@ impl DeskApp {
                 }),
             )
         });
+        let backend_sched_reload = backend.clone();
+        let backend_sched_edit = backend.clone();
+        let backend_sched_run = backend.clone();
+        let backend_sched_pause = backend.clone();
+        let sched_new_tx = backend.ui_tx.clone();
+        let sched_open_bot_tx = backend.ui_tx.clone();
+        let sched_default_bot_slot = schedule_default_bot_slot.clone();
+        let schedule_pane = cx.new(|cx| {
+            SchedulePane::new(
+                cx,
+                SchedulePaneCallbacks {
+                    on_reload_range: Arc::new(
+                        move |request_gen, start_ms, end_ms, tz_offset_minutes| {
+                            backend_sched_reload.load_schedule_calendar(
+                                request_gen,
+                                start_ms,
+                                end_ms,
+                                tz_offset_minutes,
+                                25,
+                            );
+                        },
+                    ),
+                    on_new_schedule: Arc::new(move || {
+                        if let Some(bot_id) =
+                            sched_default_bot_slot.lock().expect("sched_bot").clone()
+                        {
+                            let _ = sched_new_tx.try_send(BackendMsg::OpenRoutineModal {
+                                bot_id,
+                                routine: None,
+                            });
+                        } else {
+                            let _ = sched_new_tx.try_send(BackendMsg::OpenAddBotModal);
+                        }
+                    }),
+                    on_edit_routine: Arc::new(move |bot_id, routine_id| {
+                        backend_sched_edit.open_schedule_routine_for_edit(bot_id, routine_id);
+                    }),
+                    on_run_routine: Arc::new(move |bot_id, routine_id| {
+                        backend_sched_run.run_bot_routine(bot_id, routine_id);
+                    }),
+                    on_toggle_pause: Arc::new(move |bot_id, routine_id, paused| {
+                        backend_sched_pause.patch_bot_routine(
+                            bot_id,
+                            routine_id,
+                            desk_protocol::PatchBotRoutineRequest {
+                                paused: Some(paused),
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                    }),
+                    on_open_bot: Arc::new(move |bot_id| {
+                        let _ = sched_open_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }),
+                },
+            )
+        });
+
         let center_mode = CenterMode::Home;
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -1777,6 +1845,8 @@ impl DeskApp {
             pending_new_task_project_slot,
             pending_project_task_slot,
             workflow_target_project_slot,
+            schedule_default_bot_slot,
+            schedule_pane,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -1851,6 +1921,7 @@ impl DeskApp {
                     .update(cx, |p, cx| p.focus_composer(window, cx));
             }
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Schedule => app.schedule_pane.read(cx).focus_handle.focus(window),
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
 
@@ -3041,6 +3112,7 @@ impl DeskApp {
                         | CenterMode::Confirm
                         | CenterMode::Bots
                         | CenterMode::Connections
+                        | CenterMode::Schedule
                         | CenterMode::Settings
                 ) {
                     self.center_mode = CenterMode::Home;
@@ -3153,6 +3225,25 @@ impl DeskApp {
                 self.center_mode = CenterMode::Connections;
                 self.backend.refresh_connectors();
                 self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::SelectSchedule => {
+                self.center_mode = CenterMode::Schedule;
+                let has_bots = self.bots_count > 0;
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.set_has_bots(has_bots, cx);
+                    pane.reload_current_range(cx);
+                });
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::ScheduleCalendarLoaded {
+                request_gen,
+                result,
+            } => {
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.apply_calendar_result(request_gen, result, cx);
+                });
                 cx.notify();
             }
             BackendMsg::OpenConnectWizard(kind) => {
@@ -3972,6 +4063,11 @@ impl DeskApp {
                     })
                     .or_else(|| bots.first().map(|b| b.bot_id.clone()));
                 self.active_bot_id = next_selected.clone();
+                *self.schedule_default_bot_slot.lock().expect("sched_bot") = next_selected.clone();
+                let has_bots = self.bots_count > 0;
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.set_has_bots(has_bots, cx);
+                });
                 let slugs: Vec<String> = bots.iter().map(|b| b.slug.clone()).collect();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
@@ -4169,6 +4265,11 @@ impl DeskApp {
                         modal.state.error_message = None;
                         cx.notify();
                     });
+                    if self.center_mode == CenterMode::Schedule {
+                        self.schedule_pane.update(cx, |pane, cx| {
+                            pane.reload_current_range(cx);
+                        });
+                    }
                     self.schedule_workspace_focus();
                     cx.notify();
                 }
@@ -4574,6 +4675,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotsActionResult(result) => {
+                let succeeded = result.is_ok();
                 let err_msg = result.err();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(false, cx);
@@ -4584,9 +4686,20 @@ impl DeskApp {
                 });
                 self.inbox_pane.update(cx, |pane, cx| {
                     pane.bot_action_busy = false;
-                    pane.bot_action_error = err_msg;
+                    pane.bot_action_error = err_msg.clone();
                     cx.notify();
                 });
+                if self.center_mode == CenterMode::Schedule {
+                    if succeeded {
+                        self.schedule_pane.update(cx, |pane, cx| {
+                            pane.reload_current_range(cx);
+                        });
+                    } else if let Some(msg) = err_msg {
+                        self.schedule_pane.update(cx, |pane, cx| {
+                            pane.set_error(Some(msg), cx);
+                        });
+                    }
+                }
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
                 let bot_opts = self.bot_options.clone();
@@ -5735,6 +5848,7 @@ impl DeskApp {
                 }
             }
             CenterMode::Connections => SidebarSelection::Connections,
+            CenterMode::Schedule => SidebarSelection::Schedule,
             CenterMode::Settings => SidebarSelection::Settings,
         };
         self.task_pane.update(cx, |pane, cx| {
@@ -5771,6 +5885,12 @@ impl DeskApp {
             CenterMode::Connections => {
                 self.backend.refresh_connectors();
                 self.connections_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::Schedule => {
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.reload_current_range(cx);
+                });
+                self.schedule_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
@@ -5932,6 +6052,9 @@ impl DeskApp {
         self.connections_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
+        });
+        self.schedule_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
         });
         self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -8388,6 +8511,13 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.connections_pane.clone()),
+            CenterMode::Schedule => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.schedule_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, cx),
         };
 
@@ -8728,6 +8858,7 @@ fn resolve_context_label(
             .unwrap_or("봇")
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
+        CenterMode::Schedule => "스케줄".to_string(),
         CenterMode::Settings => "설정".to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -9872,6 +10003,10 @@ mod tests {
             "연결 · 채널"
         );
         assert_eq!(
+            resolve_context_label(CenterMode::Schedule, None, None, None, None, 0),
+            "스케줄"
+        );
+        assert_eq!(
             resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
             "설정"
         );
@@ -10637,6 +10772,7 @@ mod tests {
             CenterMode::Settings,
             CenterMode::Confirm,
             CenterMode::Connections,
+            CenterMode::Schedule,
             CenterMode::WorkspaceEmpty,
         ] {
             assert!(!should_enter_workspace_empty_on_project_remove(
