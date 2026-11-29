@@ -1,6 +1,6 @@
 use std::future::pending;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::read_bots::REWRITE_AND_EXECUTE;
@@ -13,17 +13,68 @@ use af_redact::{
     redacted_marker,
 };
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS,
-    ProviderCli, build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
-    resolve_agy_env_for_session,
+    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, InvocationTrace,
+    MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, build_cli_turn_invocation, emit_turn_progress,
+    format_conversation_handoff, format_utc_date_instruction, resolve_agy_env_for_session,
 };
+
+/// Default maximum number of concurrent bot CLI executions allowed across the server.
+pub const DEFAULT_MAX_CONCURRENT_BOT_TURNS: usize = 4;
+
+static BOT_TURN_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Resolves the configured bot concurrency cap from `AFDESK_MAX_CONCURRENT_BOT_TURNS` (minimum 1).
+pub fn configured_max_concurrent_bot_turns() -> usize {
+    std::env::var("AFDESK_MAX_CONCURRENT_BOT_TURNS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&limit| limit >= 1)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_BOT_TURNS)
+}
+
+/// Returns the process-wide semaphore bounding concurrent bot CLI executions.
+pub fn shared_bot_turn_semaphore() -> Arc<Semaphore> {
+    Arc::clone(
+        BOT_TURN_SEMAPHORE
+            .get_or_init(|| Arc::new(Semaphore::new(configured_max_concurrent_bot_turns()))),
+    )
+}
+
+/// Resolves the structural `ToolProfile` for a bot definition (never escalates to `WriteWorker`).
+pub fn tool_profile_for_bot(bot: &Value) -> ToolProfile {
+    if let Some(explicit) = bot
+        .get("toolProfile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match explicit.to_ascii_lowercase().as_str() {
+            "read_only_explorer" | "readonly_explorer" | "read-only-explorer" => {
+                ToolProfile::ReadOnlyExplorer
+            }
+            _ => ToolProfile::NoTools,
+        };
+    }
+    let role = bot
+        .get("role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match role.as_str() {
+        "explorer" | "researcher" | "code_explorer" | "code-explorer" | "read_only_explorer"
+        | "readonly_explorer" | "orchestrator" | "reviewer" | "auditor" => {
+            ToolProfile::ReadOnlyExplorer
+        }
+        _ => ToolProfile::NoTools,
+    }
+}
 
 pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), and never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI.";
 
@@ -31,8 +82,6 @@ const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise
 const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
 const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
 const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
-    "--sandbox",
-    "read-only",
     "--ephemeral",
     "--ignore-user-config",
     "--ignore-rules",
@@ -45,13 +94,10 @@ const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--",
 ];
 const CLAUDE_BOT_ISOLATION_ARGS: &[&str] = &[
-    "--tools",
-    "",
     "--setting-sources",
     "",
     "--no-session-persistence",
 ];
-const AGY_BOT_ISOLATION_ARGS: &[&str] = &["--mode", "plan", "--sandbox"];
 const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
@@ -199,6 +245,7 @@ pub(crate) enum BotChatOrigin {
         turn_id: String,
         cwd: PathBuf,
         context: Option<String>,
+        parent_invocation_id: String,
     },
 }
 
@@ -208,7 +255,8 @@ pub(crate) struct BotChatTurn {
     message_id: String,
     user_seq: i64,
     prompt: String,
-    estop_updated_at: i64,
+    estop_epoch: i64,
+    trace: InvocationTrace,
     origin: BotChatOrigin,
 }
 
@@ -229,7 +277,7 @@ pub(crate) fn prepare_bot_chat_turn(
     origin: BotChatOrigin,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let bot = db.get_bot(bot_id)?;
-    let (_, estop_updated_at) = db.get_estop()?;
+    let (_, _, estop_epoch) = db.get_estop_state()?;
     let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {
         PASS1_PENDING
     } else {
@@ -239,6 +287,13 @@ pub(crate) fn prepare_bot_chat_turn(
     if result["duplicate"] == true {
         return Ok((result, None));
     }
+    let trace = match &origin {
+        BotChatOrigin::Direct => InvocationTrace::root(),
+        BotChatOrigin::Session {
+            parent_invocation_id,
+            ..
+        } => InvocationTrace::child(parent_invocation_id.clone()),
+    };
     let turn = BotChatTurn {
         bot,
         conversation_id: result["conversationId"]
@@ -256,7 +311,8 @@ pub(crate) fn prepare_bot_chat_turn(
             .as_str()
             .expect("stored prompt")
             .to_owned(),
-        estop_updated_at,
+        estop_epoch,
+        trace,
         origin,
     };
     Ok((result, Some(turn)))
@@ -294,10 +350,10 @@ async fn check_bot_active(
 ) -> Result<(), CliTurnError> {
     let bot_id = turn.bot_id().to_owned();
     let policy_epoch = turn.bot["policyEpoch"].clone();
-    let estop_updated_at = turn.estop_updated_at;
+    let estop_epoch = turn.estop_epoch;
     run_db(&runtime.db, move |db| {
-        let (estop, updated_at) = db.get_estop()?;
-        if estop || updated_at != estop_updated_at {
+        let (estop, _, current_estop_epoch) = db.get_estop_state()?;
+        if estop || current_estop_epoch != estop_epoch {
             return Err(DbError::Forbidden {
                 code: "estop_active",
                 message: "Desk emergency stop interrupted the bot turn".to_string(),
@@ -366,16 +422,24 @@ struct BotCliTurn {
     agy_env: Option<std::collections::BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
+    tool_profile: ToolProfile,
+    trace: InvocationTrace,
 }
 
-fn build_bot_pass_invocation(
+/// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
+pub fn build_bot_pass_invocation(
     provider: &str,
     prompt: &str,
     model: Option<&str>,
     agy_env: Option<&std::collections::BTreeMap<String, String>>,
     role_prompt: &str,
     handoff_context: Option<&str>,
+    tool_profile: ToolProfile,
 ) -> CliInvocation {
+    let effective_profile = match tool_profile {
+        ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
+        ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
+    };
     let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
         provider,
         prompt,
@@ -385,6 +449,7 @@ fn build_bot_pass_invocation(
         agy_env,
         role_prompt: Some(role_prompt),
         handoff_context,
+        tool_profile: effective_profile,
     });
     match provider.trim().to_ascii_lowercase().as_str() {
         "codex" => {
@@ -398,9 +463,6 @@ fn build_bot_pass_invocation(
                 .iter()
                 .map(|arg| (*arg).to_owned()),
         ),
-        "agy" | "antigravity" => invocation
-            .args
-            .extend(AGY_BOT_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned())),
         _ => {}
     }
     invocation
@@ -446,6 +508,8 @@ impl BotCliTurn {
             agy_env,
             context: load_turn_context(runtime, turn).await?,
             instructions,
+            tool_profile: tool_profile_for_bot(&turn.bot),
+            trace: turn.trace.clone(),
         })
     }
 
@@ -463,7 +527,9 @@ impl BotCliTurn {
             self.agy_env.as_ref(),
             role_prompt,
             self.context.as_deref(),
-        );
+            self.tool_profile,
+        )
+        .with_trace(&self.trace);
         let output = self
             .cli
             .run_with_progress(&self.provider, &invocation, heartbeat_interval, on_progress)
@@ -512,6 +578,8 @@ fn emit_bot_progress(
             "label": label,
             "heartbeat": signal.heartbeat,
             "hasOutput": signal.has_output,
+            "invocationId": turn.trace.invocation_id,
+            "parentInvocationId": turn.trace.parent_invocation_id,
         }),
     );
     if let BotChatOrigin::Session {
@@ -527,12 +595,23 @@ fn emit_bot_progress(
             label,
             Some(phase),
             signal,
+            Some(&turn.trace),
         );
     }
 }
 
+/// Builds the bot system identity prompt for an explicit UTC date (day granularity for prompt-cache stability).
+pub fn build_bot_identity_prompt_for_date(
+    display_name: &str,
+    role: &str,
+    utc_date: chrono::NaiveDate,
+) -> String {
+    let date_line = format_utc_date_instruction(utc_date);
+    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}\n{date_line}")
+}
+
 fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
-    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}")
+    build_bot_identity_prompt_for_date(display_name, role, chrono::Utc::now().date_naive())
 }
 
 fn build_deep_drill_pass1_role_prompt(
@@ -685,13 +764,40 @@ fn sanitize_cli_failure(message: &str) -> String {
     redact_sensitive_text_untruncated(message)
 }
 
-pub(crate) async fn execute_bot_turn(
+async fn acquire_bot_turn_permit(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
+    semaphore: &Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let cancelled = async {
+        if let Some(receiver) = cancel {
+            let _ = receiver.await;
+        } else {
+            pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        error = wait_for_bot_stop(runtime, turn) => Err(error),
+        permit = Arc::clone(semaphore).acquire_owned() => permit.map_err(|_| {
+            CliTurnError::new("bot_concurrency_closed", "봇 실행 대기열이 닫혔습니다.")
+        }),
+    }
+}
+
+pub(crate) async fn execute_bot_turn_with_semaphore(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    semaphore: Arc<Semaphore>,
 ) -> Result<String, CliTurnError> {
     let mut pass1 = None;
     let mut result: Result<_, CliTurnError> = async {
+        let _permit =
+            acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
         let text = run_bot_passes(runtime, turn, cancel, &mut pass1).await?;
         check_bot_active(runtime, turn).await?;
         publish_phase(runtime, turn, "done", text.clone()).await?;
@@ -729,9 +835,18 @@ pub(crate) async fn execute_bot_turn(
     result
 }
 
+pub(crate) async fn execute_bot_turn(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<String, CliTurnError> {
+    execute_bot_turn_with_semaphore(runtime, turn, cancel, shared_bot_turn_semaphore()).await
+}
+
 pub(crate) fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
+    let semaphore = shared_bot_turn_semaphore();
     tokio::spawn(async move {
-        let _ = execute_bot_turn(&runtime, &turn, None).await;
+        let _ = execute_bot_turn_with_semaphore(&runtime, &turn, None, semaphore).await;
     });
 }
 
@@ -972,6 +1087,7 @@ mod tests {
             None,
             "role instructions",
             None,
+            ToolProfile::NoTools,
         );
         assert_eq!(
             codex.args,
@@ -1036,6 +1152,7 @@ mod tests {
             None,
             "role instructions",
             None,
+            ToolProfile::NoTools,
         );
         assert_eq!(
             claude.args,
@@ -1074,6 +1191,7 @@ mod tests {
             None,
             "role instructions",
             None,
+            ToolProfile::NoTools,
         );
         assert_eq!(
             agy.args,
@@ -1134,5 +1252,160 @@ mod tests {
             resolve_mentioned_bot("@deep-drill-20 조사해 줘", &bots),
             None
         );
+    }
+
+    #[test]
+    fn bot_tool_profile_maps_explorer_and_clamps_write_worker_to_no_tools() {
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "assistant"})),
+            ToolProfile::NoTools
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "explorer"})),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "researcher"})),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "assistant", "toolProfile": "read_only_explorer"})),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            tool_profile_for_bot(&json!({"role": "explorer", "toolProfile": "write_worker"})),
+            ToolProfile::NoTools
+        );
+
+        let claude_ro = build_bot_pass_invocation(
+            "claude",
+            "find callers",
+            Some("sonnet"),
+            None,
+            "explorer role",
+            None,
+            ToolProfile::ReadOnlyExplorer,
+        );
+        assert!(
+            claude_ro
+                .args
+                .windows(2)
+                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+        );
+        let claude_clamped = build_bot_pass_invocation(
+            "claude",
+            "attempt write",
+            Some("sonnet"),
+            None,
+            "bot role",
+            None,
+            ToolProfile::WriteWorker,
+        );
+        assert!(claude_clamped.args.windows(2).any(|w| w == ["--tools", ""]));
+    }
+
+    #[test]
+    fn bot_identity_prompt_injects_day_granular_utc_date_after_static_prefix() {
+        let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("date");
+        let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
+        let p1a = build_bot_identity_prompt_for_date("Explorer", "explorer", day1);
+        let p1b = build_bot_identity_prompt_for_date("Explorer", "explorer", day1);
+        let p2 = build_bot_identity_prompt_for_date("Explorer", "explorer", day2);
+        assert_eq!(p1a, p1b);
+        assert!(p1a.ends_with("Current UTC date: 2026-11-29."));
+        assert!(p2.ends_with("Current UTC date: 2026-11-30."));
+        assert_eq!(
+            p1a.strip_suffix("Current UTC date: 2026-11-29."),
+            p2.strip_suffix("Current UTC date: 2026-11-30.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bot_turn_semaphore_enforces_backpressure_and_bounds_concurrency() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-sem-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let active_dir = dir.join("active");
+        let peak_file = dir.join("peak.txt");
+        fs::create_dir_all(&active_dir).expect("active dir");
+        let cli = dir.join("slow-bot-cli.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+set -eu\n\
+slot=\"{}/$$\"\n\
+touch \"$slot\"\n\
+count=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+printf '%s\\n' \"$count\" >> \"{}\"\n\
+/bin/sleep 0.12\n\
+rm -f \"$slot\"\n\
+printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'\n",
+                active_dir.display(),
+                active_dir.display(),
+                peak_file.display()
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        let semaphore = Arc::new(Semaphore::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..5 {
+            let bot_id = format!("sem-bot-{idx}");
+            db.create_bot(&json!({
+                "botId": bot_id,
+                "slug": format!("sem-bot-{idx}"),
+                "displayName": format!("Sem Bot {idx}"),
+                "agentHarness": "codex",
+            }))
+            .expect("create bot");
+            let (_, turn) = prepare_bot_chat_turn(
+                &db,
+                &bot_id,
+                &json!({"content": format!("task-{idx}")}),
+                BotChatOrigin::Direct,
+            )
+            .expect("prepare turn");
+            let turn = turn.expect("turn");
+            let runtime = BotChatRuntime {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: dir.clone(),
+            };
+            let sem = Arc::clone(&semaphore);
+            handles.push(tokio::spawn(async move {
+                execute_bot_turn_with_semaphore(&runtime, &turn, None, sem).await
+            }));
+        }
+
+        for handle in handles {
+            let reply = handle.await.expect("join").expect("bot turn ok");
+            assert_eq!(reply, "sem ok");
+        }
+        let observed: Vec<usize> = fs::read_to_string(&peak_file)
+            .expect("peak file")
+            .lines()
+            .filter_map(|line| line.trim().parse::<usize>().ok())
+            .collect();
+        assert_eq!(observed.len(), 5);
+        let peak = observed.into_iter().max().unwrap_or(0);
+        assert!(
+            (1..=2).contains(&peak),
+            "expected peak concurrency <= 2, got {peak}"
+        );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

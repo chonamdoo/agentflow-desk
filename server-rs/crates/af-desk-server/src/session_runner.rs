@@ -10,7 +10,7 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
@@ -32,12 +32,79 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
+/// Hard byte cap for buffered provider CLI stdout (1 MiB).
+pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
+/// Hard byte cap for buffered provider CLI stderr (64 KiB).
+pub const MAX_CLI_STDERR_BYTES: usize = 65_536;
+const PIPE_READ_CHUNK_BYTES: usize = 8_192;
+const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+/// Structural tool-access tier enforced via provider CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    NoTools,
+    ReadOnlyExplorer,
+    #[default]
+    WriteWorker,
+}
+
+/// Resolves the structural tool profile for a session role.
+pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" | "explorer" | "researcher" | "readonly" | "read-only" => {
+            ToolProfile::ReadOnlyExplorer
+        }
+        _ => ToolProfile::WriteWorker,
+    }
+}
+
+/// Lifecycle trace identifiers correlating provider invocations across `@bot` handoffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationTrace {
+    pub invocation_id: String,
+    pub parent_invocation_id: Option<String>,
+}
+
+impl InvocationTrace {
+    /// Creates a new root invocation trace with no parent.
+    pub fn root() -> Self {
+        Self {
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+            parent_invocation_id: None,
+        }
+    }
+
+    /// Creates a child invocation trace linked to `parent_invocation_id`.
+    pub fn child(parent_invocation_id: impl Into<String>) -> Self {
+        Self {
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+            parent_invocation_id: Some(parent_invocation_id.into()),
+        }
+    }
+}
 
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+}
+
+impl CliInvocation {
+    /// Attaches invocation trace environment variables for child-process lifecycle correlation.
+    pub fn with_trace(mut self, trace: &InvocationTrace) -> Self {
+        self.env
+            .insert("AFDESK_INVOCATION_ID".to_string(), trace.invocation_id.clone());
+        if let Some(parent_id) = trace.parent_invocation_id.as_deref() {
+            self.env.insert(
+                "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                parent_id.to_string(),
+            );
+        }
+        self
+    }
 }
 
 /// Parsed assistant text and optional resume token extracted from provider CLI stdout.
@@ -289,6 +356,7 @@ pub struct CliTurnInvocationInput<'a> {
     pub agy_env: Option<&'a BTreeMap<String, String>>,
     pub role_prompt: Option<&'a str>,
     pub handoff_context: Option<&'a str>,
+    pub tool_profile: ToolProfile,
 }
 
 fn format_registered_projects(projects: &[(String, String)]) -> String {
@@ -358,7 +426,21 @@ const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
 
 const AGY_SESSION_ISOLATION_ARGS: &[&str] = &["--disable-slash-commands"];
 
-fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
+/// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
+pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
+    format!("Current UTC date: {}.", date.format("%Y-%m-%d"))
+}
+
+/// Returns today's UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
+pub fn current_utc_date_instruction() -> String {
+    format_utc_date_instruction(chrono::Utc::now().date_naive())
+}
+
+fn build_pm_role_prompt(
+    project_name: Option<&str>,
+    clean_cwd: &str,
+    utc_date: chrono::NaiveDate,
+) -> String {
     let resolved_name = project_name
         .map(sanitize_inline_field)
         .filter(|s| !s.is_empty())
@@ -369,6 +451,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     } else {
         format!(" (workspace: {clean_cwd})")
     };
+    let date_line = format_utc_date_instruction(utc_date);
     format!(
         "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
          Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
@@ -377,35 +460,54 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION}"
+         {AGENTFLOW_NAMING_INSTRUCTION} \
+         {date_line}"
     )
 }
 
-fn build_orchestrator_role_prompt(clean_cwd: &str, projects: &[(String, String)]) -> String {
+fn build_orchestrator_role_prompt(
+    clean_cwd: &str,
+    projects: &[(String, String)],
+    utc_date: chrono::NaiveDate,
+) -> String {
     let workspace_note = if clean_cwd.is_empty() {
         String::new()
     } else {
         format!(" (home workspace: {clean_cwd})")
     };
     let projects_note = format_registered_projects(projects);
+    let date_line = format_utc_date_instruction(utc_date);
     format!(
         "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
-         {AGENTFLOW_NAMING_INSTRUCTION}"
+         {AGENTFLOW_NAMING_INSTRUCTION} \
+         {date_line}"
     )
+}
+
+/// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions for an explicit UTC date.
+pub fn build_role_system_prompt_for_date(
+    ctx: &RolePromptContext<'_>,
+    utc_date: chrono::NaiveDate,
+) -> Option<String> {
+    let clean_cwd = sanitize_inline_field(ctx.cwd);
+    match ctx.role.trim().to_ascii_lowercase().as_str() {
+        "pm" => Some(build_pm_role_prompt(ctx.project_name, &clean_cwd, utc_date)),
+        "orchestrator" => Some(build_orchestrator_role_prompt(
+            &clean_cwd,
+            ctx.projects,
+            utc_date,
+        )),
+        _ => None,
+    }
 }
 
 /// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
 pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
-    let clean_cwd = sanitize_inline_field(ctx.cwd);
-    match ctx.role.trim().to_ascii_lowercase().as_str() {
-        "pm" => Some(build_pm_role_prompt(ctx.project_name, &clean_cwd)),
-        "orchestrator" => Some(build_orchestrator_role_prompt(&clean_cwd, ctx.projects)),
-        _ => None,
-    }
+    build_role_system_prompt_for_date(ctx, chrono::Utc::now().date_naive())
 }
 
 fn conversation_message(item: &Value) -> Option<(&'static str, &str)> {
@@ -542,7 +644,52 @@ pub fn build_cli_invocation(
         agy_env,
         role_prompt: None,
         handoff_context: None,
+        tool_profile: ToolProfile::WriteWorker,
     })
+}
+
+fn append_claude_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
+    match profile {
+        ToolProfile::NoTools => {
+            args.push("--tools".to_string());
+            args.push(String::new());
+        }
+        ToolProfile::ReadOnlyExplorer => {
+            args.push("--tools".to_string());
+            args.push("Read,Grep,Glob".to_string());
+        }
+        ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_codex_tool_profile_args(
+    args: &mut Vec<String>,
+    profile: ToolProfile,
+    is_resume: bool,
+) {
+    match profile {
+        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
+            if is_resume {
+                args.push("-c".to_string());
+                args.push("sandbox_mode=\"read-only\"".to_string());
+            } else {
+                args.push("--sandbox".to_string());
+                args.push("read-only".to_string());
+            }
+        }
+        ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_agy_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
+    match profile {
+        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
+            args.push("--mode".to_string());
+            args.push("plan".to_string());
+            args.push("--sandbox".to_string());
+        }
+        ToolProfile::WriteWorker => {}
+    }
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
@@ -589,6 +736,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push("--effort".to_string());
                 args.push(e.to_string());
             }
+            append_claude_tool_profile_args(&mut args, input.tool_profile);
         }
         "codex" => {
             args.push("exec".to_string());
@@ -614,6 +762,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                     args.push(format!("model_reasoning_effort={norm_effort}"));
                 }
             }
+            append_codex_tool_profile_args(&mut args, input.tool_profile, clean_resume.is_some());
             args.push(format_cli_prompt(
                 input.prompt,
                 prefixed_role_prompt,
@@ -648,6 +797,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push("--effort".to_string());
                 args.push(e.to_string());
             }
+            append_agy_tool_profile_args(&mut args, input.tool_profile);
             if let Some(extra) = input.agy_env {
                 for (k, v) in extra {
                     env.insert(k.clone(), v.clone());
@@ -1482,6 +1632,244 @@ fn turn_timeout_duration() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn pgid_reap_grace_duration() -> Duration {
+    let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0);
+    millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
+}
+
+/// Returns `true` only when `pgid` can safely be targeted for `-pgid` process-group signaling.
+pub fn is_safe_child_pgid(pgid: u32) -> bool {
+    pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let sig_arg = format!("-{signal}");
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args([sig_arg.as_str(), "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_process_group_alive(pgid: u32) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args(["-0", "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return crate::lock::interpret_kill_probe(out.status.success(), &stderr);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+async fn finish_reap_process_group_async(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    while is_process_group_alive(pgid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let _ = signal_process_group(pgid, "KILL");
+            return;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
+    }
+}
+
+#[cfg(unix)]
+fn finish_reap_process_group_blocking(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while is_process_group_alive(pgid) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = signal_process_group(pgid, "KILL");
+            return;
+        }
+        std::thread::sleep(PGID_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+#[cfg(unix)]
+async fn reap_process_group_async(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
+        return;
+    }
+    let _ = signal_process_group(pgid, "TERM");
+    finish_reap_process_group_async(pgid, grace).await;
+}
+
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+    grace: Duration,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>, grace: Duration) -> Self {
+        Self {
+            pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
+            grace,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let grace = self.grace;
+            let _ = signal_process_group(pgid, "TERM");
+            if is_process_group_alive(pgid) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        finish_reap_process_group_async(pgid, grace).await;
+                    });
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("af-pgid-reap".to_string())
+                        .spawn(move || finish_reap_process_group_blocking(pgid, grace));
+                }
+            }
+        }
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let start = bytes.len().saturating_sub(4);
+    let tail = &bytes[start..];
+    let mut idx = tail.len();
+    while idx > 0 {
+        let byte = tail[idx - 1];
+        if byte < 0x80 {
+            return bytes;
+        }
+        if (byte & 0b1100_0000) == 0b1100_0000 {
+            let expected_len = if (byte & 0b1110_0000) == 0b1100_0000 {
+                2
+            } else if (byte & 0b1111_0000) == 0b1110_0000 {
+                3
+            } else if (byte & 0b1111_1000) == 0b1111_0000 {
+                4
+            } else {
+                return bytes;
+            };
+            let actual_len = tail.len() - (idx - 1);
+            if actual_len < expected_len {
+                return &bytes[..start + idx - 1];
+            }
+            return bytes;
+        }
+        idx -= 1;
+    }
+    bytes
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !s.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+/// Converts a bounded pipe buffer into valid UTF-8, appending a truncation marker when capped.
+pub fn finalize_capped_stream_bytes(
+    bytes: &[u8],
+    cap: usize,
+    truncated: bool,
+    stream_name: &str,
+) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let marker = format!("\n[{stream_name} truncated at {cap} bytes]");
+    if cap <= marker.len() {
+        let end = floor_char_boundary(&marker, cap);
+        return marker[..end].to_string();
+    }
+    let prefix_budget = cap - marker.len();
+    let prefix_raw = &bytes[..bytes.len().min(prefix_budget)];
+    let clean_prefix = trim_incomplete_utf8_tail(prefix_raw);
+    let mut text = String::from_utf8_lossy(clean_prefix).into_owned();
+    if text.len() > prefix_budget {
+        let end = floor_char_boundary(&text, prefix_budget);
+        text.truncate(end);
+    }
+    text.push_str(&marker);
+    text
+}
+
+fn append_capped_chunk(kept: &mut Vec<u8>, truncated: &mut bool, cap: usize, chunk: &[u8]) {
+    if kept.len() < cap {
+        let take = (cap - kept.len()).min(chunk.len());
+        kept.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            *truncated = true;
+        }
+    } else if !chunk.is_empty() {
+        *truncated = true;
+    }
+}
+
+async fn read_opt_pipe<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    match pipe.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
     pub(crate) machine_fallback: bool,
@@ -1507,87 +1895,130 @@ pub(crate) struct ProviderCli {
     cwd: PathBuf,
 }
 
-async fn collect_child_output<F>(
+async fn collect_child_output_with_limits<F>(
     mut child: tokio::process::Child,
+    child_pgid: Option<u32>,
+    reap_grace: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
     heartbeat_interval: Duration,
     mut on_progress: F,
 ) -> Result<(std::process::ExitStatus, String, Vec<u8>), std::io::Error>
 where
     F: FnMut(CliProgressSignal),
 {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    #[cfg(not(unix))]
+    let _ = (child_pgid, reap_grace);
+
+    let mut stdout_reader = child.stdout.take();
+    let mut stderr_reader = child.stderr.take();
     let effective_interval = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
     let stdout_throttle = (effective_interval / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
 
-    let stderr_fut = async move {
-        let mut buf = Vec::new();
-        if let Some(mut err_pipe) = stderr {
-            let _ = err_pipe.read_to_end(&mut buf).await;
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    };
+    let mut stdout_kept = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_kept = Vec::new();
+    let mut stderr_truncated = false;
+    let mut stdout_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+    let mut stderr_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
 
-    let stdout_and_wait_fut = async move {
-        let mut stdout_buf = String::new();
-        let mut heartbeat = tokio::time::interval(effective_interval);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        let mut last_progress = tokio::time::Instant::now();
-        let mut saw_line = false;
+    let mut heartbeat = tokio::time::interval(effective_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut last_progress = tokio::time::Instant::now();
+    let mut saw_output = false;
 
-        if let Some(out_pipe) = stdout {
-            let mut lines = BufReader::new(out_pipe).lines();
-            loop {
-                tokio::select! {
-                    next = lines.next_line() => {
-                        match next? {
-                            Some(line) => {
-                                if saw_line {
-                                    stdout_buf.push('\n');
-                                }
-                                saw_line = true;
-                                stdout_buf.push_str(&line);
-                                if last_progress.elapsed() >= stdout_throttle {
-                                    on_progress(CliProgressSignal {
-                                        heartbeat: false,
-                                        has_output: true,
-                                    });
-                                    last_progress = tokio::time::Instant::now();
-                                }
-                            }
-                            None => break,
+    let mut wait_fut = std::pin::pin!(child.wait());
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+    let mut reaped_after_exit = false;
+
+    while exit_status.is_none() || stdout_reader.is_some() || stderr_reader.is_some() {
+        tokio::select! {
+            res = &mut wait_fut, if exit_status.is_none() => {
+                exit_status = Some(res?);
+                post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+            }
+            res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
+                match res? {
+                    0 => stdout_reader = None,
+                    n => {
+                        append_capped_chunk(
+                            &mut stdout_kept,
+                            &mut stdout_truncated,
+                            stdout_cap,
+                            &stdout_chunk[..n],
+                        );
+                        saw_output = true;
+                        if exit_status.is_some() {
+                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                        } else if last_progress.elapsed() >= stdout_throttle {
+                            on_progress(CliProgressSignal {
+                                heartbeat: false,
+                                has_output: true,
+                            });
+                            last_progress = tokio::time::Instant::now();
                         }
                     }
-                    _ = heartbeat.tick() => {
-                        on_progress(CliProgressSignal {
-                            heartbeat: true,
-                            has_output: saw_line,
-                        });
-                        last_progress = tokio::time::Instant::now();
+                }
+            }
+            res = read_opt_pipe(&mut stderr_reader, &mut stderr_chunk), if stderr_reader.is_some() => {
+                match res? {
+                    0 => stderr_reader = None,
+                    n => {
+                        append_capped_chunk(
+                            &mut stderr_kept,
+                            &mut stderr_truncated,
+                            stderr_cap,
+                            &stderr_chunk[..n],
+                        );
+                        if exit_status.is_some() {
+                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                        }
                     }
                 }
             }
-        }
-
-        let status = loop {
-            tokio::select! {
-                res = child.wait() => break res?,
-                _ = heartbeat.tick() => {
-                    on_progress(CliProgressSignal {
-                        heartbeat: true,
-                        has_output: saw_line,
-                    });
+            _ = heartbeat.tick(), if exit_status.is_none() => {
+                on_progress(CliProgressSignal {
+                    heartbeat: true,
+                    has_output: saw_output,
+                });
+                last_progress = tokio::time::Instant::now();
+            }
+            _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
+                if !reaped_after_exit {
+                    reaped_after_exit = true;
+                    #[cfg(unix)]
+                    if let Some(pgid) = child_pgid {
+                        reap_process_group_async(pgid, reap_grace).await;
+                    }
+                    post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                } else {
+                    stdout_reader = None;
+                    stderr_reader = None;
+                    post_exit_deadline = None;
                 }
             }
-        };
+        }
+    }
 
-        Ok::<(std::process::ExitStatus, String), std::io::Error>((status, stdout_buf))
-    };
+    #[cfg(unix)]
+    if !reaped_after_exit
+        && let Some(pgid) = child_pgid
+    {
+        reap_process_group_async(pgid, reap_grace).await;
+    }
 
-    let ((status, stdout_text), stderr_bytes) =
-        tokio::try_join!(stdout_and_wait_fut, stderr_fut)?;
-    Ok((status, stdout_text, stderr_bytes))
+    let stdout_text =
+        finalize_capped_stream_bytes(&stdout_kept, stdout_cap, stdout_truncated, "stdout");
+    let stderr_bytes =
+        finalize_capped_stream_bytes(&stderr_kept, stderr_cap, stderr_truncated, "stderr")
+            .into_bytes();
+    Ok((
+        exit_status.expect("child process exited before collection finished"),
+        stdout_text,
+        stderr_bytes,
+    ))
 }
 
 impl ProviderCli {
@@ -1629,6 +2060,10 @@ impl ProviderCli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         if self.cwd.is_dir() {
             cmd.current_dir(&self.cwd);
         }
@@ -1639,24 +2074,51 @@ impl ProviderCli {
                 format!("Failed to start {}: {err}", self.binary.display()),
             )
         })?;
+        let child_pgid = child.id();
+        let reap_grace = pgid_reap_grace_duration();
+        let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
         let timeout = turn_timeout_duration();
-        let (status, stdout, stderr_bytes) = tokio::time::timeout(
+        let collected = tokio::time::timeout(
             timeout,
-            collect_child_output(child, heartbeat_interval, on_progress),
+            collect_child_output_with_limits(
+                child,
+                child_pgid,
+                reap_grace,
+                MAX_CLI_STDOUT_BYTES,
+                MAX_CLI_STDERR_BYTES,
+                heartbeat_interval,
+                on_progress,
+            ),
         )
-        .await
-        .map_err(|_| {
-            CliTurnError::new(
-                "turn_timeout",
-                format!("Turn timed out after {}s", timeout.as_secs()),
-            )
-        })?
-        .map_err(|err| {
-            CliTurnError::new(
-                "cli_wait_failed",
-                format!("Failed waiting on provider CLI: {err}"),
-            )
-        })?;
+        .await;
+        let (status, stdout, stderr_bytes) = match collected {
+            Ok(Ok(output)) => {
+                pgid_guard.disarm();
+                output
+            }
+            Ok(Err(err)) => {
+                #[cfg(unix)]
+                if let Some(pgid) = child_pgid {
+                    reap_process_group_async(pgid, reap_grace).await;
+                }
+                pgid_guard.disarm();
+                return Err(CliTurnError::new(
+                    "cli_wait_failed",
+                    format!("Failed waiting on provider CLI: {err}"),
+                ));
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pgid) = child_pgid {
+                    reap_process_group_async(pgid, reap_grace).await;
+                }
+                pgid_guard.disarm();
+                return Err(CliTurnError::new(
+                    "turn_timeout",
+                    format!("Turn timed out after {}s", timeout.as_secs()),
+                ));
+            }
+        };
 
         if status.success() && !is_cli_error_output(provider, &stdout) {
             let parsed = parse_cli_output(provider, &stdout);
@@ -1683,19 +2145,30 @@ pub(crate) fn emit_turn_progress(
     label: &str,
     phase: Option<&str>,
     signal: CliProgressSignal,
+    trace: Option<&InvocationTrace>,
 ) {
+    let mut payload = json!({
+        "sessionId": session_id,
+        "turnId": turn_id,
+        "label": label,
+        "phase": phase,
+        "heartbeat": signal.heartbeat,
+        "hasOutput": signal.has_output,
+    });
+    if let Some(trace) = trace
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("invocationId".to_string(), json!(trace.invocation_id));
+        obj.insert(
+            "parentInvocationId".to_string(),
+            json!(trace.parent_invocation_id),
+        );
+    }
     realtime.publish_ephemeral_event(
         "agent.turn.progress",
         None,
         Some(session_id.to_string()),
-        json!({
-            "sessionId": session_id,
-            "turnId": turn_id,
-            "label": label,
-            "phase": phase,
-            "heartbeat": signal.heartbeat,
-            "hasOutput": signal.has_output,
-        }),
+        payload,
     );
 }
 
@@ -1836,6 +2309,7 @@ struct SessionTurn<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
+    invocation_id: &'a str,
     emit_native_provider_limit: bool,
 }
 
@@ -1934,6 +2408,7 @@ async fn run_session_bot_handoff(
     let display_name = bot["displayName"].as_str().unwrap_or("Bot");
     let session_id = turn.session.id.clone();
     let turn_id = turn.turn_id.to_string();
+    let parent_invocation_id = turn.invocation_id.to_string();
     let cwd = PathBuf::from(&turn.session.cwd);
     let body = json!({
         "content": task,
@@ -1949,6 +2424,7 @@ async fn run_session_bot_handoff(
                 turn_id,
                 cwd,
                 context,
+                parent_invocation_id,
             },
         )
     })
@@ -2050,11 +2526,13 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             prompt,
             is_queued_recovery,
         } = params;
+        let trace = InvocationTrace::root();
         let turn = SessionTurn {
             session: &session,
             thread_id: &thread_id,
             turn_id: &turn_id,
             prompt: &prompt,
+            invocation_id: &trace.invocation_id,
             emit_native_provider_limit: true,
         };
 
@@ -2147,6 +2625,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 }
             };
 
+        let tool_profile = tool_profile_for_session_role(&session.role);
         let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
             prompt: &prompt,
@@ -2156,7 +2635,9 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             agy_env: agy_env.as_ref(),
             role_prompt: role_prompt.as_deref(),
             handoff_context: handoff_context.as_deref(),
-        });
+            tool_profile,
+        })
+        .with_trace(&trace);
 
         if cancel_rx.try_recv().is_ok() {
             return;
@@ -2169,6 +2650,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             NORMAL_TURN_PROGRESS_LABEL,
             Some("running"),
             CliProgressSignal::PHASE_START,
+            Some(&trace),
         );
         let outcome = tokio::select! {
             biased;
@@ -2181,6 +2663,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                     NORMAL_TURN_PROGRESS_LABEL,
                     Some("running"),
                     signal,
+                    Some(&trace),
                 );
             }) => result,
         };
@@ -2219,10 +2702,10 @@ mod tests {
 
     use super::{
         AGY_SESSION_ISOLATION_ARGS, CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS,
-        CliTurnInvocationInput, RolePromptContext, agy_model_has_embedded_effort,
-        build_cli_invocation, build_cli_turn_invocation, build_conversation_handoff_context,
-        build_role_system_prompt, classify_cli_turn_error, resolve_workflow_step_invocation,
-        session_needs_role_prompt,
+        CliTurnInvocationInput, InvocationTrace, RolePromptContext, ToolProfile,
+        agy_model_has_embedded_effort, build_cli_invocation, build_cli_turn_invocation,
+        build_conversation_handoff_context, build_role_system_prompt, classify_cli_turn_error,
+        current_utc_date_instruction, resolve_workflow_step_invocation, session_needs_role_prompt,
     };
 
     fn with_slice<'a>(prefix: &[&'a str], middle: &[&'a str], suffix: &[&'a str]) -> Vec<&'a str> {
@@ -2289,6 +2772,7 @@ mod tests {
                 agy_env: None,
                 role_prompt: Some("role instructions"),
                 handoff_context: Some(handoff),
+                tool_profile: ToolProfile::WriteWorker,
             };
             let fresh = build_cli_turn_invocation(&input);
             let prompt = fresh.args.iter().find(|arg| arg.contains(handoff)).unwrap();
@@ -2572,6 +3056,7 @@ mod tests {
         assert!(orch.contains("Beta (/work/beta)"));
         assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
         assert!(!orch.contains('\n'));
+        let expected_date_suffix = current_utc_date_instruction();
         for prompt in [&pm, &orch] {
             assert!(!prompt.contains("`af`"));
             assert!(prompt.contains("Never invoke external browsers (such as ego-browser)"));
@@ -2579,9 +3064,10 @@ mod tests {
             assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
             assert!(prompt.contains("markdown image/HTML references"));
             assert!(prompt.contains("right-side preview panel"));
-            assert!(prompt.ends_with(
+            assert!(prompt.contains(
                 r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
             ));
+            assert!(prompt.ends_with(&expected_date_suffix));
         }
 
         let orch_empty = build_role_system_prompt(&RolePromptContext {
@@ -2652,6 +3138,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             claude_fresh.args,
@@ -2671,6 +3158,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             claude_resume.args,
@@ -2699,6 +3187,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             codex_fresh.args,
@@ -2718,6 +3207,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             codex_resume.args,
@@ -2737,6 +3227,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             agy_fresh.args,
@@ -2756,6 +3247,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some(&rp),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert_eq!(
             agy_resume.args,
@@ -2775,6 +3267,7 @@ mod tests {
             agy_env: None,
             role_prompt: Some("   "),
             handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
         });
         assert!(!claude_blank_role
             .args
@@ -3094,6 +3587,10 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
     fn emit_turn_progress_broadcasts_exact_camel_case_schema() {
         let realtime = crate::routes_batch4::Batch4State::default();
         let mut rx = realtime.subscribe_ephemeral();
+        let trace = InvocationTrace {
+            invocation_id: "inv-child".to_string(),
+            parent_invocation_id: Some("inv-parent".to_string()),
+        };
         super::emit_turn_progress(
             &realtime,
             "sess-1",
@@ -3104,6 +3601,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 heartbeat: true,
                 has_output: false,
             },
+            Some(&trace),
         );
         let ev = rx.try_recv().expect("ephemeral event");
         assert_eq!(ev.event_type, "agent.turn.progress");
@@ -3118,7 +3616,326 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 "phase": "running",
                 "heartbeat": true,
                 "hasOutput": false,
+                "invocationId": "inv-child",
+                "parentInvocationId": "inv-parent",
             })
         );
+    }
+
+    #[test]
+    fn safe_child_pgid_rejects_pid_zero_pid_one_self_and_overflow() {
+        assert!(!super::is_safe_child_pgid(0));
+        assert!(!super::is_safe_child_pgid(1));
+        assert!(!super::is_safe_child_pgid(std::process::id()));
+        assert!(!super::is_safe_child_pgid(u32::MAX));
+        let safe_candidate = if std::process::id() == 42_424 {
+            42_425
+        } else {
+            42_424
+        };
+        assert!(super::is_safe_child_pgid(safe_candidate));
+    }
+
+    #[test]
+    fn finalize_capped_stream_bytes_preserves_utf8_boundaries_and_bounds_length() {
+        let uncut = super::finalize_capped_stream_bytes("안녕하세요".as_bytes(), 64, false, "stdout");
+        assert_eq!(uncut, "안녕하세요");
+
+        let repeated = "가".repeat(64);
+        let cap = 64;
+        let capped = super::finalize_capped_stream_bytes(repeated.as_bytes(), cap, true, "stdout");
+        assert!(capped.len() <= cap, "capped len {} exceeded {cap}", capped.len());
+        assert!(capped.ends_with("\n[stdout truncated at 64 bytes]"));
+        assert!(!capped.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn tool_profile_variants_and_session_role_mapping_emit_verified_flags() {
+        assert_eq!(
+            super::tool_profile_for_session_role("orchestrator"),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            super::tool_profile_for_session_role("explorer"),
+            ToolProfile::ReadOnlyExplorer
+        );
+        assert_eq!(
+            super::tool_profile_for_session_role("pm"),
+            ToolProfile::WriteWorker
+        );
+        assert_eq!(
+            super::tool_profile_for_session_role("worker"),
+            ToolProfile::WriteWorker
+        );
+
+        let claude_no = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert!(claude_no.args.windows(2).any(|w| w == ["--tools", ""]));
+
+        let claude_ro = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(
+            claude_ro
+                .args
+                .windows(2)
+                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+        );
+
+        let claude_write = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+        });
+        assert!(!claude_write.args.iter().any(|arg| arg == "--tools"));
+
+        let codex_ro_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(
+            codex_ro_fresh
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"])
+        );
+
+        let codex_ro_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "hi",
+            resume_token: Some("thread-1"),
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(!codex_ro_resume.args.iter().any(|arg| arg == "--sandbox"));
+        assert!(
+            codex_ro_resume
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+        );
+
+        let agy_ro = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(agy_ro.args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
+    }
+
+    #[test]
+    fn role_system_prompt_utc_date_is_day_granular_and_prefix_cache_stable() {
+        let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("valid date");
+        let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("valid date");
+        let ctx = RolePromptContext {
+            role: "orchestrator",
+            project_name: None,
+            cwd: "/work/home",
+            projects: &[],
+        };
+        let p1a = super::build_role_system_prompt_for_date(&ctx, day1).expect("day1 a");
+        let p1b = super::build_role_system_prompt_for_date(&ctx, day1).expect("day1 b");
+        let p2 = super::build_role_system_prompt_for_date(&ctx, day2).expect("day2");
+        assert_eq!(p1a, p1b);
+        assert!(p1a.ends_with("Current UTC date: 2026-11-29."));
+        assert!(p2.ends_with("Current UTC date: 2026-11-30."));
+        let static_prefix_1 = p1a.strip_suffix("Current UTC date: 2026-11-29.").expect("prefix 1");
+        let static_prefix_2 = p2.strip_suffix("Current UTC date: 2026-11-30.").expect("prefix 2");
+        assert_eq!(static_prefix_1, static_prefix_2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_cli_reaps_pipe_holding_and_sigterm_trapping_grandchildren() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-pgid-reap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let grandchild_pid_file = dir.join("grandchild.pid");
+        let leader_exit_script = dir.join("pipe-holder.sh");
+        std::fs::write(
+            &leader_exit_script,
+            format!(
+                "#!/bin/sh\n\
+set -eu\n\
+/bin/sleep 30 &\n\
+printf '%s\\n' \"$!\" > \"{}\"\n\
+printf '%s\\n' '{{\"result\":\"leader done\",\"session_id\":\"pgid-sess-1\"}}'\n\
+exit 0\n",
+                grandchild_pid_file.display()
+            ),
+        )
+        .expect("write pipe-holder script");
+        std::fs::set_permissions(&leader_exit_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let cli = super::ProviderCli {
+            binary: leader_exit_script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let invocation = build_cli_invocation("claude", "check", None, None, None, None);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cli.run_with_progress(
+                "claude",
+                &invocation,
+                std::time::Duration::from_millis(50),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("pipe-holding grandchild must not hang leader completion")
+        .expect("leader output");
+        assert_eq!(output.parsed.text, "leader done");
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        assert!(
+            !crate::lock::is_pid_alive(grandchild_pid),
+            "pipe-holding grandchild pid {grandchild_pid} must be reaped"
+        );
+
+        let trapped_pid_file = dir.join("trapped.pid");
+        let trap_script = dir.join("trap-term.sh");
+        std::fs::write(
+            &trap_script,
+            format!(
+                "#!/bin/sh\n\
+/bin/sh -c 'trap \"\" TERM; while true; do /bin/sleep 1; done' &\n\
+printf '%s\\n' \"$!\" > \"{}\"\n\
+/bin/sleep 30\n",
+                trapped_pid_file.display()
+            ),
+        )
+        .expect("write trap script");
+        std::fs::set_permissions(&trap_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod trap script");
+
+        let mut cmd = tokio::process::Command::new(&trap_script);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = cmd.spawn().expect("spawn trap leader");
+        let pgid = child.id().expect("pgid");
+        let mut guard = super::ProcessGroupGuard::new(Some(pgid), std::time::Duration::from_millis(120));
+
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let trapped_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&trapped_pid_file)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < wait_deadline, "trapped pid file timeout");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        };
+        assert!(crate::lock::is_pid_alive(trapped_pid));
+        drop(child);
+        super::reap_process_group_async(pgid, std::time::Duration::from_millis(120)).await;
+        guard.disarm();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !crate::lock::is_pid_alive(trapped_pid),
+            "SIGTERM-trapping grandchild pid {trapped_pid} must be reaped via SIGKILL"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_child_output_caps_over_1mib_stdout_and_64kib_stderr_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-cap-pipes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("flood.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+set -eu\n\
+python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.buffer.write(b\"E\" * 98304); sys.stdout.buffer.flush(); sys.stderr.buffer.flush()'\n",
+        )
+        .expect("write flood script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod flood script");
+
+        let mut cmd = tokio::process::Command::new(&script);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = cmd.spawn().expect("spawn flood");
+        let pgid = child.id();
+        let (status, stdout, stderr) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::collect_child_output_with_limits(
+                child,
+                pgid,
+                std::time::Duration::from_millis(150),
+                super::MAX_CLI_STDOUT_BYTES,
+                super::MAX_CLI_STDERR_BYTES,
+                std::time::Duration::from_millis(50),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("pipe flood must not deadlock")
+        .expect("collect output");
+
+        assert!(status.success());
+        assert!(stdout.len() <= super::MAX_CLI_STDOUT_BYTES);
+        assert!(stdout.contains("[stdout truncated at 1048576 bytes]"));
+        let stderr_text = String::from_utf8(stderr).expect("valid utf8 stderr");
+        assert!(stderr_text.len() <= super::MAX_CLI_STDERR_BYTES);
+        assert!(stderr_text.contains("[stderr truncated at 65536 bytes]"));
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 }

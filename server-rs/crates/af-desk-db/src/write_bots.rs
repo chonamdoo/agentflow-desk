@@ -216,6 +216,20 @@ fn append_schedule_updated_on_conn(
     )
 }
 
+fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop_epoch' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .as_deref()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0))
+}
+
 fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let val: Option<String> = conn
         .query_row(
@@ -976,7 +990,19 @@ impl<'a> BotChatSettingsPatch<'a> {
 }
 
 impl DeskDb {
+    /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
+        let (enabled, updated_at, _) = self.get_estop_state()?;
+        Ok((enabled, updated_at))
+    }
+
+    /// Returns the strictly monotonic emergency-stop epoch counter.
+    pub fn get_estop_epoch(&self) -> Result<i64, DbError> {
+        self.with_conn(estop_epoch_on_conn)
+    }
+
+    /// Returns `(enabled, updated_at, estop_epoch)` consistently from `desk_flags`.
+    pub fn get_estop_state(&self) -> Result<(bool, i64, i64), DbError> {
         self.with_conn(|conn| {
             let row: Option<(String, i64)> = conn
                 .query_row(
@@ -985,22 +1011,30 @@ impl DeskDb {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            let epoch = estop_epoch_on_conn(conn)?;
             match row {
-                Some((v, ts)) => Ok((matches!(v.as_str(), "1" | "true" | "on"), ts)),
-                None => Ok((false, 0)),
+                Some((v, ts)) => Ok((matches!(v.as_str(), "1" | "true" | "on"), ts, epoch)),
+                None => Ok((false, 0, epoch)),
             }
         })
     }
 
+    /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
     pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
         let now = now_millis();
         let val = if enabled { "true" } else { "false" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let next_epoch = estop_epoch_on_conn(tx)? + 1;
                 tx.execute(
                     "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', ?1, ?2) \
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     params![val, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', ?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![next_epoch.to_string(), now],
                 )?;
                 if enabled {
                     let _ = tx.execute(
@@ -1022,7 +1056,7 @@ impl DeskDb {
                     tx,
                     None,
                     "bots.estop.updated",
-                    &json!({ "estop": enabled, "active": enabled }),
+                    &json!({ "estop": enabled, "active": enabled, "estopEpoch": next_epoch }),
                 )?;
                 let _ = append_schedule_updated_on_conn(
                     tx,
@@ -1035,7 +1069,14 @@ impl DeskDb {
                         estop: Some(enabled),
                     },
                 )?;
-                Ok(json!({ "ok": true, "estop": enabled, "active": enabled, "updatedAt": now, "seq": seq }))
+                Ok(json!({
+                    "ok": true,
+                    "estop": enabled,
+                    "active": enabled,
+                    "estopEpoch": next_epoch,
+                    "updatedAt": now,
+                    "seq": seq,
+                }))
             })
         })
     }
