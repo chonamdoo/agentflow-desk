@@ -4,6 +4,135 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::migrate::DbError;
+
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini"];
+
+pub fn normalize_provider_id(id: &str) -> &str {
+    match id.trim() {
+        "claude-code" => "claude",
+        other => other,
+    }
+}
+
+pub fn is_known_provider_id(id: &str) -> bool {
+    KNOWN_PROVIDER_IDS.contains(&id)
+}
+
+pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
+    let norm = normalize_provider_id(id);
+    !norm.is_empty()
+        && disabled
+            .iter()
+            .any(|entry| normalize_provider_id(entry) == norm)
+}
+
+pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(providers) = patch.get("providers") else {
+        return Ok(());
+    };
+    let Some(obj) = providers.as_object() else {
+        return Ok(());
+    };
+    let Some(disabled) = obj.get("disabled") else {
+        return Ok(());
+    };
+    let Some(arr) = disabled.as_array() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_provider_id",
+            message: "providers.disabled must be an array of known provider IDs".to_string(),
+        });
+    };
+    for item in arr {
+        let Some(id) = item.as_str() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_provider_id",
+                message: "providers.disabled entries must be strings".to_string(),
+            });
+        };
+        if !is_known_provider_id(id) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_provider_id",
+                message: format!("Invalid provider ID in providers.disabled: {id}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn dedup_disabled_providers(settings: &mut Value) {
+    let Some(arr) = settings
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.get_mut("disabled"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut seen: Vec<String> = Vec::with_capacity(arr.len());
+    arr.retain(|entry| {
+        let Some(id) = entry.as_str() else {
+            return false;
+        };
+        if seen.iter().any(|existing| existing == id) {
+            return false;
+        }
+        seen.push(id.to_string());
+        true
+    });
+}
+
+pub fn read_disabled_providers(data_dir: &Path) -> Vec<String> {
+    let settings = read_settings_json(data_dir);
+    settings
+        .get("providers")
+        .and_then(|p| p.get("disabled"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn resolve_enabled_provider(
+    requested: Option<&str>,
+    disabled: &[String],
+    fallback_order: &[&str],
+) -> Result<String, DbError> {
+    let explicit = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if let Some(req) = explicit {
+        let norm = normalize_provider_id(req);
+        if is_provider_disabled(norm, disabled) {
+            return Err(DbError::Conflict {
+                code: "provider_disabled",
+                message: format!("Provider '{norm}' is disabled in Settings -> Providers"),
+            });
+        }
+        return Ok(norm.to_string());
+    }
+    for candidate in fallback_order {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        let norm = normalize_provider_id(trimmed);
+        if !is_provider_disabled(norm, disabled) {
+            return Ok(norm.to_string());
+        }
+    }
+    Err(DbError::Conflict {
+        code: "provider_disabled",
+        message: "All providers are disabled in Settings -> Providers".to_string(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsData {
@@ -96,5 +225,141 @@ fn ensure_default_fields(obj: &mut Map<String, Value>, defaults: &Value) {
         for (k, v) in def_map {
             obj.entry(k.clone()).or_insert_with(|| v.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::DeskDb;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("af-db-settings-{label}-{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn validates_and_deduplicates_disabled_providers_in_patch_settings() {
+        let dir = temp_dir("validate");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let bad_type = db
+            .patch_settings_json(&dir, &json!({ "providers": { "disabled": "claude" } }))
+            .expect_err("non-array disabled must fail");
+        assert!(matches!(
+            bad_type,
+            DbError::InvalidInput {
+                code: "invalid_provider_id",
+                ..
+            }
+        ));
+
+        let bad_elem = db
+            .patch_settings_json(&dir, &json!({ "providers": { "disabled": [42] } }))
+            .expect_err("non-string entry must fail");
+        assert!(matches!(
+            bad_elem,
+            DbError::InvalidInput {
+                code: "invalid_provider_id",
+                ..
+            }
+        ));
+
+        let bad_id = db
+            .patch_settings_json(&dir, &json!({ "providers": { "disabled": ["unknown"] } }))
+            .expect_err("unknown provider id must fail");
+        assert!(matches!(
+            bad_id,
+            DbError::InvalidInput {
+                code: "invalid_provider_id",
+                ..
+            }
+        ));
+
+        let updated = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "providers": { "disabled": ["gemini", "gemini", "cursor"] } }),
+            )
+            .expect("valid patch");
+        assert_eq!(
+            updated["providers"]["disabled"],
+            json!(["gemini", "cursor"])
+        );
+        assert_eq!(
+            read_disabled_providers(&dir),
+            vec!["gemini".to_string(), "cursor".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_enabled_provider_handles_explicit_auto_all_disabled_and_alias() {
+        let disabled = vec!["claude".to_string()];
+        let order = ["claude", "codex", "opencode"];
+
+        let explicit_disabled = resolve_enabled_provider(Some("claude"), &disabled, &order)
+            .expect_err("explicit disabled must fail");
+        assert!(matches!(
+            explicit_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
+
+        let alias_disabled = resolve_enabled_provider(Some("claude-code"), &disabled, &order)
+            .expect_err("claude-code alias must match claude");
+        assert!(matches!(
+            alias_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
+
+        assert_eq!(
+            resolve_enabled_provider(Some("claude-code"), &[], &order).expect("alias enabled"),
+            "claude"
+        );
+        assert_eq!(
+            resolve_enabled_provider(None, &disabled, &order).expect("fallback skips disabled"),
+            "codex"
+        );
+        assert_eq!(
+            resolve_enabled_provider(Some("auto"), &disabled, &order).expect("auto skips disabled"),
+            "codex"
+        );
+        assert_eq!(
+            resolve_enabled_provider(Some("codex"), &disabled, &order).expect("explicit enabled"),
+            "codex"
+        );
+
+        let all_disabled: Vec<String> = KNOWN_PROVIDER_IDS
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        let none_left = resolve_enabled_provider(None, &all_disabled, KNOWN_PROVIDER_IDS)
+            .expect_err("all disabled must fail");
+        assert!(matches!(
+            none_left,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
     }
 }

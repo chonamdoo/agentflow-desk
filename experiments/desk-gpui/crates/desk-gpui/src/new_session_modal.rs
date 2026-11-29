@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
     radius, status_badge,
@@ -40,6 +41,8 @@ pub struct NewSessionState {
     pub projects: Vec<ProjectOption>,
     pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
+    pub available_providers: Vec<String>,
+    pub disabled_providers: Vec<String>,
     pub selected_provider_id: Option<String>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
@@ -50,6 +53,31 @@ pub struct NewSessionState {
 }
 
 impl NewSessionState {
+    fn rebuild_providers(&mut self) {
+        let mut all_providers = vec!["auto".to_string()];
+        for p in &self.available_providers {
+            if !is_provider_in_disabled_list(p, &self.disabled_providers)
+                && !all_providers.contains(p)
+            {
+                all_providers.push(p.clone());
+            }
+        }
+        self.providers = all_providers;
+        if let Some(pid) = &self.selected_provider_id
+            && !self.providers.iter().any(|p| p == pid)
+        {
+            self.selected_provider_id = None;
+        }
+        if let Some(aid) = &self.selected_account_id
+            && !self
+                .accounts_for_selected_provider()
+                .iter()
+                .any(|a| &a.account.id == aid)
+        {
+            self.selected_account_id = None;
+        }
+    }
+
     pub fn sync_options(&mut self, projects: Vec<ProjectOption>, providers: Vec<String>) {
         self.projects = projects;
         let project_still_valid = self
@@ -59,18 +87,13 @@ impl NewSessionState {
         if !project_still_valid {
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
-        let mut all_providers = vec!["auto".to_string()];
-        for p in providers {
-            if !all_providers.contains(&p) {
-                all_providers.push(p);
-            }
-        }
-        self.providers = all_providers;
-        if let Some(pid) = &self.selected_provider_id
-            && !self.providers.iter().any(|p| p == pid)
-        {
-            self.selected_provider_id = None;
-        }
+        self.available_providers = providers;
+        self.rebuild_providers();
+    }
+
+    pub fn sync_disabled_providers(&mut self, disabled: Vec<String>) {
+        self.disabled_providers = disabled;
+        self.rebuild_providers();
     }
 
     pub fn cycle_project(&mut self) {
@@ -107,7 +130,10 @@ impl NewSessionState {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
+            && !self
+                .accounts_for_selected_provider()
+                .iter()
+                .any(|a| &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -119,6 +145,10 @@ impl NewSessionState {
             .filter(|item| {
                 item.account.enabled
                     && item.account.archived_at.is_none()
+                    && !is_provider_in_disabled_list(
+                        &item.account.provider_kind,
+                        &self.disabled_providers,
+                    )
                     && self
                         .selected_provider_id
                         .as_deref()
@@ -417,9 +447,11 @@ impl EntityInputHandler for NewSessionModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state
-            .composer
-            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        self.state.composer.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+        );
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -941,5 +973,34 @@ mod tests {
         assert!(msg.contains("Overlapping work in project"));
         assert!(msg.contains("kind=project_lock"));
         assert!(msg.contains("existingSession=sess-99"));
+    }
+
+    #[test]
+    fn excludes_disabled_providers_and_resets_selection_until_reenabled() {
+        let mut state = NewSessionState::default();
+        state.sync_options(
+            vec![ProjectOption {
+                id: "p1".to_string(),
+                name: "Alpha".to_string(),
+            }],
+            vec![
+                "claude".to_string(),
+                "codex".to_string(),
+                "gemini".to_string(),
+            ],
+        );
+        state.cycle_provider();
+        assert_eq!(state.selected_provider_label(), "claude");
+
+        state.sync_disabled_providers(vec!["claude".to_string()]);
+        assert_eq!(state.providers, vec!["auto", "codex", "gemini"]);
+        assert_eq!(state.selected_provider_label(), "auto");
+
+        state.cycle_provider();
+        assert_eq!(state.selected_provider_label(), "codex");
+
+        state.sync_disabled_providers(Vec::new());
+        assert_eq!(state.providers, vec!["auto", "claude", "codex", "gemini"]);
+        assert_eq!(state.selected_provider_label(), "codex");
     }
 }

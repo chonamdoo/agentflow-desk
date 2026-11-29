@@ -74,6 +74,26 @@ struct StartFreshRoleBody<'a> {
     session_id: &'a str,
 }
 
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini"];
+
+fn validate_known_provider_id(provider_id: &str) -> Result<&str, DeskError> {
+    let clean_id = provider_id.trim();
+    if clean_id.is_empty()
+        || clean_id.contains('\0')
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || clean_id.contains('?')
+        || clean_id.contains('#')
+        || matches!(clean_id, "." | "..")
+        || !KNOWN_PROVIDER_IDS.contains(&clean_id)
+    {
+        return Err(DeskError::InvalidConfig(format!(
+            "provider_id must be one of the known provider IDs: {clean_id}"
+        )));
+    }
+    Ok(clean_id)
+}
+
 fn validate_orchestration_project_id(project_id: &str) -> Result<&str, DeskError> {
     let clean_id = project_id.trim();
     if clean_id.is_empty()
@@ -256,6 +276,26 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let envelope: SettingsFactoryEnvelope = decode_json_response(response).await?;
         Ok(envelope.factory.unwrap_or_default())
+    }
+
+    /// Calls `PATCH /api/providers/:id` with `{ "enabled": enabled }`.
+    pub async fn set_provider_enabled(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<serde_json::Value, DeskError> {
+        let clean_id = validate_known_provider_id(provider_id)?;
+        let mut url = self.config.http_url("api/providers")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "enabled": enabled }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     /// Calls `GET /api/snapshot` with the active credential.
@@ -707,13 +747,9 @@ impl DeskClient {
 
         match self.config.credential() {
             AuthCredential::InstallToken(_) => {
-                let bearer = self
-                    .config
-                    .bearer_header_value()
-                    .parse()
-                    .map_err(|err| {
-                        DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
-                    })?;
+                let bearer = self.config.bearer_header_value().parse().map_err(|err| {
+                    DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
+                })?;
                 request.headers_mut().insert(AUTHORIZATION, bearer);
             }
             AuthCredential::AttachSessionCookie {
@@ -733,11 +769,15 @@ impl DeskClient {
         Ok(request)
     }
 
-    pub async fn get_mcp_marketplace_catalog(&self) -> Result<McpMarketplaceCatalogResponse, DeskError> {
+    pub async fn get_mcp_marketplace_catalog(
+        &self,
+    ) -> Result<McpMarketplaceCatalogResponse, DeskError> {
         self.get_json("api/mcp-marketplace/catalog").await
     }
 
-    pub async fn list_mcp_marketplace_installs(&self) -> Result<McpMarketplaceInstallsResponse, DeskError> {
+    pub async fn list_mcp_marketplace_installs(
+        &self,
+    ) -> Result<McpMarketplaceInstallsResponse, DeskError> {
         self.get_json("api/mcp-marketplace/installs").await
     }
 
@@ -752,7 +792,8 @@ impl DeskClient {
         &self,
         req: &McpMarketplacePreviewTestRequest,
     ) -> Result<McpServerTestResult, DeskError> {
-        self.post_json("api/mcp-marketplace/preview-test", req).await
+        self.post_json("api/mcp-marketplace/preview-test", req)
+            .await
     }
 
     pub async fn install_mcp_marketplace(
@@ -882,10 +923,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    async fn get_url_json<T: serde::de::DeserializeOwned>(
-        &self,
-        url: Url,
-    ) -> Result<T, DeskError> {
+    async fn get_url_json<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T, DeskError> {
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
@@ -1261,8 +1299,18 @@ mod tests {
         let client = DeskClient::new(cfg).unwrap();
 
         assert!(client.start_fresh_project_pm("", "sess-1").await.is_err());
-        assert!(client.start_fresh_project_pm("proj/bad", "sess-1").await.is_err());
-        assert!(client.start_fresh_project_pm("proj-1", "   ").await.is_err());
+        assert!(
+            client
+                .start_fresh_project_pm("proj/bad", "sess-1")
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .start_fresh_project_pm("proj-1", "   ")
+                .await
+                .is_err()
+        );
 
         assert_eq!(
             client
@@ -1558,6 +1606,84 @@ mod tests {
         assert_eq!(git.ahead, 2);
         assert_eq!(git.behind, 1);
         assert_eq!(git.files.len(), 1);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_provider_enabled_validates_known_ids_and_patches_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for (expected_path, expected_enabled) in [
+                ("/api/providers/codex", false),
+                ("/api/providers/codex", true),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let expected_line = format!("PATCH {expected_path} HTTP/1.1");
+                assert!(
+                    req.starts_with(&expected_line),
+                    "unexpected set_provider_enabled request: {req}"
+                );
+                let body_json: serde_json::Value =
+                    serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+                assert_eq!(body_json, json!({ "enabled": expected_enabled }));
+                let disabled_list = if expected_enabled {
+                    json!([])
+                } else {
+                    json!(["codex"])
+                };
+                let resp_body = json!({
+                    "id": "codex",
+                    "enabled": expected_enabled,
+                    "disabled": disabled_list,
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        for bad_id in [
+            "",
+            "   ",
+            "../claude",
+            "claude/sub",
+            "claude?x=1",
+            "unknown",
+        ] {
+            assert!(
+                matches!(
+                    client.set_provider_enabled(bad_id, false).await,
+                    Err(DeskError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for '{bad_id}'"
+            );
+        }
+
+        let disabled_resp = client.set_provider_enabled("codex", false).await.unwrap();
+        assert_eq!(disabled_resp["id"], "codex");
+        assert_eq!(disabled_resp["enabled"], false);
+        assert_eq!(disabled_resp["disabled"], json!(["codex"]));
+
+        let enabled_resp = client.set_provider_enabled(" codex ", true).await.unwrap();
+        assert_eq!(enabled_resp["id"], "codex");
+        assert_eq!(enabled_resp["enabled"], true);
+        assert_eq!(enabled_resp["disabled"], json!([]));
 
         server.await.unwrap();
     }

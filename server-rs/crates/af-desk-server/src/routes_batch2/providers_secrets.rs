@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use af_desk_db::read_settings_json;
 use af_desk_db::write::{new_uuid, write_json_atomic};
+use af_desk_db::{
+    KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, read_disabled_providers,
+    read_settings_json,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -166,13 +169,31 @@ pub async fn handle(
         }
     }
 
+    if path == "/providers" && *method == Method::GET {
+        let disabled_list = read_disabled_providers(ctx.data_dir);
+        let providers: Vec<Value> = KNOWN_PROVIDER_IDS
+            .iter()
+            .map(|id| {
+                let is_disabled = is_provider_disabled(id, &disabled_list);
+                json!({
+                    "id": id,
+                    "enabled": !is_disabled,
+                    "disabled": is_disabled,
+                })
+            })
+            .collect();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "providers": providers, "disabled": disabled_list }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if let Some(rest) = path.strip_prefix("/providers/") {
         let mut parts = rest.splitn(2, '/');
         let id = parts.next().unwrap_or_default().to_string();
-        if !matches!(
-            id.as_str(),
-            "claude" | "codex" | "opencode" | "cursor" | "gemini"
-        ) {
+        if !is_known_provider_id(&id) {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "unknown_provider",
@@ -182,25 +203,38 @@ pub async fn handle(
             ));
         }
         match (method, parts.next()) {
+            (&Method::GET, None) => {
+                let disabled_list = read_disabled_providers(ctx.data_dir);
+                let is_disabled = is_provider_disabled(&id, &disabled_list);
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "id": id,
+                        "enabled": !is_disabled,
+                        "disabled": is_disabled,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             (&Method::PATCH, None) => {
                 let body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Boolean field 'enabled' is required",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
                 let data_dir = ctx.data_dir.to_path_buf();
                 let pid = id.clone();
                 let res = run_db(ctx.db, move |db| {
-                    let settings = read_settings_json(&data_dir);
-                    let mut disabled: Vec<String> = settings["providers"]["disabled"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut disabled = read_disabled_providers(&data_dir);
                     if enabled {
                         disabled.retain(|x| x != &pid);
                     } else if !disabled.contains(&pid) {

@@ -429,8 +429,10 @@ impl DeskDb {
     }
 
     pub fn patch_settings_json(&self, data_dir: &Path, patch: &Value) -> Result<Value, DbError> {
+        crate::settings::validate_settings_patch(patch)?;
         let mut base = read_settings_json(data_dir);
         merge_settings_value(&mut base, patch);
+        crate::settings::dedup_disabled_providers(&mut base);
         write_json_atomic(&data_dir.join("settings.json"), &base)?;
         let _ = self.append_event(None, "settings.updated", &json!({ "settings": base }))?;
         Ok(base)

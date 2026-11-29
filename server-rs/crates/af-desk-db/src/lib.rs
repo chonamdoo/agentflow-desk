@@ -23,4 +23,7 @@ pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
-pub use settings::{SettingsData, read_settings_json};
+pub use settings::{
+    KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
+    normalize_provider_id, read_disabled_providers, read_settings_json, resolve_enabled_provider,
+};

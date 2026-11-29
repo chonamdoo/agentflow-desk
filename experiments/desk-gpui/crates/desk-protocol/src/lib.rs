@@ -15,14 +15,14 @@ pub mod af_ops;
 pub mod approval_outcomes;
 pub mod auth;
 pub mod automations;
-mod digest;
 pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
 pub mod client;
-pub mod connectors;
 pub mod config;
+pub mod connectors;
 pub mod diff;
+mod digest;
 pub mod discovery;
 pub mod error;
 pub mod genui;
@@ -50,7 +50,8 @@ pub use a2ui::{
     A2UI_SERVER_MESSAGE_TYPES, A2UI_SPEC_VERSION, A2UiActionEvent, A2UiActionPayload,
     A2UiComponentNode, A2UiRejectionCode, A2UiSurface, A2UiValidatedBlock, A2UiValidationError,
     build_a2ui_messages_json, extract_a2ui_surface, is_a2ui_path_binding, reduce_a2ui_messages,
-    resolve_bound_value, resolve_json_pointer, set_json_pointer, validate_and_classify_a2ui_surface,
+    resolve_bound_value, resolve_json_pointer, set_json_pointer,
+    validate_and_classify_a2ui_surface,
 };
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfCheckCompositionRequest, AfCheckCompositionResponse,
@@ -69,6 +70,7 @@ pub use approval_outcomes::{
     contains_model_instruction_leakage,
 };
 pub use auth::{DeviceExchangeRequest, DeviceExchangeResponse, SshSessionIssueOutput};
+pub use automations::AutomationItemRecord;
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bot_guard::{
     BotMemoryRecord, BotResponseStreamCleaner, DEFAULT_MAX_PROMPT_GROWTH_CHARS, LeakageFinding,
@@ -78,7 +80,6 @@ pub use bot_guard::{
     extract_structured_memory_records, extract_untrusted_web_snippets,
     format_memory_notes_reference_block, scrub_legacy_brand,
 };
-pub use automations::AutomationItemRecord;
 pub use bots::{
     BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotApprovalExecuteRequest,
     BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
@@ -91,14 +92,13 @@ pub use bots::{
     BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
     BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotUsageSummary,
     BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest, CommitPackInstallResponse,
-    CreateBotRequest, CreateBotRoutineRequest, CreateInstallApprovalRequest,
-    ForcedInstallDefaults, ImportBundleFile, InstallApprovalApproveResponse,
-    InstallApprovalCreateResponse, InstallApprovalRecord, InstallIntentPreview,
-    InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
-    PatchBotRoutineRequest, RoutineQuietHours, SplitAgentPreview, WalkthroughEdge,
-    WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
+    CreateBotRequest, CreateBotRoutineRequest, CreateInstallApprovalRequest, ForcedInstallDefaults,
+    ImportBundleFile, InstallApprovalApproveResponse, InstallApprovalCreateResponse,
+    InstallApprovalRecord, InstallIntentPreview, InstallLossReport, InstallPackPreviewPayload,
+    InstallPreviewFinding, McpSlotMapping, PatchBotRoutineRequest, RoutineQuietHours,
+    SplitAgentPreview, WalkthroughEdge, WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
 };
-pub use client::{DeskClient, FactorySettings};
+pub use client::{DeskClient, FactorySettings, KNOWN_PROVIDER_IDS};
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
@@ -177,8 +177,8 @@ pub use resilience::{
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,
-    allowed_image_mime, frame_firing, label_slack_mentions, open_parts, read_firing,
-    routine_parts, sanitize_attachment_mime, sanitize_user_content_parts, slack_mentions_as_names,
+    allowed_image_mime, frame_firing, label_slack_mentions, open_parts, read_firing, routine_parts,
+    sanitize_attachment_mime, sanitize_user_content_parts, slack_mentions_as_names,
 };
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
@@ -212,8 +212,8 @@ pub use types::{
     AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn,
     GitHubRepo, HealthResponse, HostMode, HostResumeResponse, HostStatusResponse, IngressKind,
     Project, ProviderInfo, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot,
-    SnapshotFeatures, WsClientMessage, WsServerMessage,
+    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, SnapshotFeatures,
+    WsClientMessage, WsServerMessage,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

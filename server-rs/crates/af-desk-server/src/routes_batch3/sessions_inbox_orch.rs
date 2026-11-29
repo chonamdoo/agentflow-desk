@@ -1,3 +1,9 @@
+use std::path::Path;
+
+use af_desk_db::{
+    DbError, DeskDb, KNOWN_PROVIDER_IDS, SessionRecord, read_disabled_providers,
+    read_settings_json, resolve_enabled_provider,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -7,6 +13,81 @@ use serde_json::{Value, json};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
+
+fn resolve_session_body_with_enabled_provider(
+    db: &DeskDb,
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+    body: &Value,
+) -> Result<Value, DbError> {
+    let settings = read_settings_json(data_dir);
+    let disabled = read_disabled_providers(data_dir);
+    let requested = body.get("provider").and_then(Value::as_str);
+
+    let mut fallback: Vec<String> = Vec::new();
+    if let Some(pid) = project_id
+        && let Ok(project) = db.get_project(pid)
+        && let Some(def) = project.default_provider
+        && !def.trim().is_empty()
+    {
+        fallback.push(def);
+    }
+    if let Some(role_prov) = settings
+        .get("providers")
+        .and_then(|p| {
+            p.get("roles")
+                .and_then(|r| r.get(role))
+                .or_else(|| p.get(role))
+        })
+        .and_then(|r| r.get("provider"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        fallback.push(role_prov.to_string());
+    }
+    if let Some(default_prov) = settings
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        fallback.push(default_prov.to_string());
+    }
+    for id in KNOWN_PROVIDER_IDS {
+        if !fallback.iter().any(|existing| existing == id) {
+            fallback.push((*id).to_string());
+        }
+    }
+    let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
+    let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
+
+    let mut out = if body.is_object() {
+        body.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("provider".to_string(), Value::String(chosen));
+    }
+    Ok(out)
+}
+
+fn ensure_role_session_with_enabled_provider(
+    db: &DeskDb,
+    data_dir: &Path,
+    role: &str,
+    project_id: Option<&str>,
+    force_new: bool,
+    body: &Value,
+) -> Result<(SessionRecord, i64), DbError> {
+    if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
+        return db.ensure_role_session(role, project_id, false, body);
+    }
+    let resolved =
+        resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, body)?;
+    db.ensure_role_session(role, project_id, force_new, &resolved)
+}
 
 pub async fn handle(
     method: &Method,
@@ -19,7 +100,24 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let res = run_db(ctx.db, move |db| db.create_session(&body)).await;
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            let role = body
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("worker");
+            let project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved =
+                resolve_session_body_with_enabled_provider(db, &data_dir, role, project_id, &body)?;
+            db.create_session(&resolved)
+        })
+        .await;
         return Some(match res {
             Ok((session, seq)) => json_response_opts(
                 StatusCode::CREATED,
@@ -324,8 +422,16 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.ensure_role_session("orchestrator", None, force_new, &body)
+            ensure_role_session_with_enabled_provider(
+                db,
+                &data_dir,
+                "orchestrator",
+                None,
+                force_new,
+                &body,
+            )
         })
         .await;
         return Some(match res {
@@ -344,8 +450,16 @@ async fn handle_orchestration(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let (session, _) = db.ensure_role_session("orchestrator", None, false, &json!({}))?;
+            let (session, _) = ensure_role_session_with_enabled_provider(
+                db,
+                &data_dir,
+                "orchestrator",
+                None,
+                false,
+                &json!({}),
+            )?;
             db.append_session_turn_message(&session.id, "messages", &body)
         })
         .await;
@@ -381,9 +495,17 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let _ = db.get_project(&project_id)?;
-                db.ensure_role_session("pm", Some(&project_id), force_new, &body)
+                ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "pm",
+                    Some(&project_id),
+                    force_new,
+                    &body,
+                )
             })
             .await;
             return Some(match res {
@@ -401,9 +523,16 @@ async fn handle_orchestration(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
-                let (session, _) =
-                    db.ensure_role_session("pm", Some(&project_id), false, &json!({}))?;
+                let (session, _) = ensure_role_session_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "pm",
+                    Some(&project_id),
+                    false,
+                    &json!({}),
+                )?;
                 db.append_session_turn_message(&session.id, "messages", &body)
             })
             .await;

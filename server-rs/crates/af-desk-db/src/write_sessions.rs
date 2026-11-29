@@ -654,6 +654,24 @@ impl DeskDb {
         self.get_inbox_item(id)
     }
 
+    pub fn active_role_session_id(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE role = ?1 \
+                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
+                     AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1",
+                    params![role, project_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     pub fn ensure_role_session(
         &self,
         role: &str,
@@ -661,19 +679,9 @@ impl DeskDb {
         force_new: bool,
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
-        let existing_id: Option<String> = if !force_new {
-            self.with_conn(|conn| {
-                repair_empty_waiting_sessions_on_conn(conn)?;
-                Ok(conn
-                    .query_row(
-                        "SELECT id FROM sessions WHERE role = ?1 \
-                         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                         AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1",
-                        params![role, project_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })?
+        let existing_id = if !force_new {
+            self.with_conn(repair_empty_waiting_sessions_on_conn)?;
+            self.active_role_session_id(role, project_id)?
         } else {
             None
         };
