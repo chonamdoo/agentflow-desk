@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{
-    append_event_on_conn, get_qa_attempt_on_conn, new_uuid, normalize_qa_verdict, now_iso,
-    sha256_lower_hex, validate_qa_attempt_number, validate_qa_platform, with_write_tx,
+    append_event_on_conn, get_qa_attempt_on_conn, is_valid_sha256_hex, new_uuid,
+    normalize_qa_verdict, now_iso, sha256_lower_hex, validate_qa_attempt_number,
+    validate_qa_platform, with_write_tx,
 };
 
 pub const DEFAULT_QA_LEASE_TTL_MS: i64 = 60_000;
@@ -46,8 +47,53 @@ pub fn normalize_qa_reason_code(raw: &str) -> Result<&'static str, DbError> {
     })
 }
 
-fn is_valid_sha256_hex(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+fn extract_expected_artifact_for_platform(
+    expected_artifacts_json: &str,
+    platform: &str,
+) -> Option<String> {
+    let map: BTreeMap<String, String> = serde_json::from_str(expected_artifacts_json).ok()?;
+    map.get(platform)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+struct ClaimedJobFields<'a> {
+    req_id: &'a str,
+    plat: &'a str,
+    att: i64,
+    lease_id: &'a str,
+    node_id: &'a str,
+    proj_id: &'a str,
+    af_run: &'a str,
+    commit_sha: &'a str,
+    suite_id: &'a str,
+    suite_ver: &'a str,
+    expected_artifacts_json: &'a str,
+    ttl_ms: i64,
+}
+
+fn build_claimed_job_json(fields: ClaimedJobFields<'_>) -> Value {
+    let mut job = json!({
+        "requestId": fields.req_id,
+        "platform": fields.plat,
+        "attempt": fields.att,
+        "leaseId": fields.lease_id,
+        "nodeId": fields.node_id,
+        "projectId": fields.proj_id,
+        "afRun": fields.af_run,
+        "commitSha": fields.commit_sha,
+        "suiteId": fields.suite_id,
+        "suiteVersion": fields.suite_ver,
+        "leaseExpiresInMs": fields.ttl_ms,
+    });
+    if let (Some(expected), Some(map)) = (
+        extract_expected_artifact_for_platform(fields.expected_artifacts_json, fields.plat),
+        job.as_object_mut(),
+    ) {
+        map.insert("expectedArtifactSha256".to_string(), json!(expected));
+    }
+    json!({ "job": job })
 }
 
 fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
@@ -617,6 +663,9 @@ fn check_lease_match_on_conn(
 }
 
 struct ParsedReportInput {
+    body_request_id: Option<String>,
+    body_platform: Option<String>,
+    body_attempt: Option<i64>,
     lease_id: Option<String>,
     node_id: Option<String>,
     verdict_raw: Option<String>,
@@ -703,6 +752,9 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
     };
 
     Ok(ParsedReportInput {
+        body_request_id: opt_str("requestId"),
+        body_platform: opt_str("platform"),
+        body_attempt: input.get("attempt").and_then(Value::as_i64),
         lease_id: opt_str("leaseId"),
         node_id: opt_str("nodeId"),
         verdict_raw,
@@ -737,6 +789,8 @@ fn evaluate_binding_and_verdict(
     platform: &str,
     attempt: i64,
     approved_commit_sha: &str,
+    expected_artifact_sha256: Option<&str>,
+    is_leased: bool,
     parsed: &ParsedReportInput,
 ) -> Result<BindingEvaluation, DbError> {
     let requested_verdict = parsed
@@ -784,7 +838,32 @@ fn evaluate_binding_and_verdict(
         }
     }
 
+    let build_chain_json = |matched: bool| -> Value {
+        let mut chain = json!({
+            "approvedSha": approved_commit_sha,
+            "checkoutSha": parsed.checkout_sha,
+            "builtSha": parsed.built_commit_sha,
+            "installedSha": parsed.installed_sha256,
+            "runId": parsed.app_qa_run_id,
+            "matched": matched,
+        });
+        if let (Some(expected), Some(map)) = (expected_artifact_sha256, chain.as_object_mut()) {
+            map.insert("expectedArtifactSha256".to_string(), json!(expected));
+        }
+        chain
+    };
+
     if !has_evidence_metadata {
+        if (is_leased || expected_artifact_sha256.is_some()) && requested_verdict == "PASS" {
+            return Ok(BindingEvaluation {
+                verdict: "BLOCKED".to_string(),
+                code: Some("binding_mismatch".to_string()),
+                reason_code: Some("binding_mismatch".to_string()),
+                normalized_tests,
+                failed_step: parsed.failed_step.clone(),
+                binding_chain: Some(build_chain_json(false)),
+            });
+        }
         let reason_code = match requested_verdict {
             "BLOCKED" => parsed.reason_code.clone(),
             "unknown" => parsed
@@ -812,6 +891,16 @@ fn evaluate_binding_and_verdict(
         .checkout_sha
         .as_deref()
         .is_none_or(|c| c.eq_ignore_ascii_case(approved_commit_sha));
+    let expected_artifact_ok = expected_artifact_sha256.is_none_or(|exp| {
+        parsed
+            .artifact_sha256
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(exp))
+            && parsed
+                .installed_sha256
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case(exp))
+    });
     let artifact_ok = matches!(
         (
             parsed.artifact_sha256.as_deref(),
@@ -819,23 +908,12 @@ fn evaluate_binding_and_verdict(
         ),
         (Some(a), Some(i))
             if is_valid_sha256_hex(a) && is_valid_sha256_hex(i) && a.eq_ignore_ascii_case(i)
-    );
+    ) && expected_artifact_ok;
     let run_id_ok = match parsed.app_qa_run_id.as_deref() {
         None => true,
         Some(r) => r == expected_run_id,
     };
     let chain_links_matched = commit_ok && checkout_ok && artifact_ok && run_id_ok;
-
-    let build_chain_json = |matched: bool| -> Value {
-        json!({
-            "approvedSha": approved_commit_sha,
-            "checkoutSha": parsed.checkout_sha,
-            "builtSha": parsed.built_commit_sha,
-            "installedSha": parsed.installed_sha256,
-            "runId": parsed.app_qa_run_id,
-            "matched": matched,
-        })
-    };
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
         let reason = parsed.reason_code.clone().or_else(|| {
@@ -1179,7 +1257,8 @@ impl DeskDb {
 
                 let mut leased_stmt = tx.prepare(
                     "SELECT a.request_id, a.platform, a.attempt, a.lease_id,
-                            r.project_id, r.af_run, r.commit_sha, r.suite_id, r.suite_version
+                            r.project_id, r.af_run, r.commit_sha, r.suite_id, r.suite_version,
+                            r.expected_artifacts_json
                      FROM qa_attempts a
                      JOIN qa_requests r ON r.request_id = a.request_id
                      WHERE a.state = 'leased'
@@ -1201,12 +1280,25 @@ impl DeskDb {
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
                             r.get::<_, String>(8)?,
+                            r.get::<_, String>(9)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(leased_stmt);
 
-                for (req_id, plat, att, lease_opt, proj_id, af_run, commit_sha, suite_id, suite_ver) in existing_leased {
+                for (
+                    req_id,
+                    plat,
+                    att,
+                    lease_opt,
+                    proj_id,
+                    af_run,
+                    commit_sha,
+                    suite_id,
+                    suite_ver,
+                    expected_artifacts_json,
+                ) in existing_leased
+                {
                     let Some(lease_id) = lease_opt else {
                         continue;
                     };
@@ -1229,26 +1321,26 @@ impl DeskDb {
                          WHERE lease_id = ?3 AND state = 'active'",
                         params![deadline_mono, now, lease_id],
                     )?;
-                    return Ok(json!({
-                        "job": {
-                            "requestId": req_id,
-                            "platform": plat,
-                            "attempt": att,
-                            "leaseId": lease_id,
-                            "nodeId": node_id,
-                            "projectId": proj_id,
-                            "afRun": af_run,
-                            "commitSha": commit_sha,
-                            "suiteId": suite_id,
-                            "suiteVersion": suite_ver,
-                            "leaseExpiresInMs": ttl_ms,
-                        }
+                    return Ok(build_claimed_job_json(ClaimedJobFields {
+                        req_id: &req_id,
+                        plat: &plat,
+                        att,
+                        lease_id: &lease_id,
+                        node_id: &node_id,
+                        proj_id: &proj_id,
+                        af_run: &af_run,
+                        commit_sha: &commit_sha,
+                        suite_id: &suite_id,
+                        suite_ver: &suite_ver,
+                        expected_artifacts_json: &expected_artifacts_json,
+                        ttl_ms,
                     }));
                 }
 
                 let mut queued_stmt = tx.prepare(
                     "SELECT a.request_id, a.platform, a.attempt,
-                            r.project_id, r.af_run, r.commit_sha, r.suite_id, r.suite_version
+                            r.project_id, r.af_run, r.commit_sha, r.suite_id, r.suite_version,
+                            r.expected_artifacts_json
                      FROM qa_attempts a
                      JOIN qa_requests r ON r.request_id = a.request_id
                      WHERE a.state = 'queued'
@@ -1268,12 +1360,24 @@ impl DeskDb {
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(queued_stmt);
 
-                for (req_id, plat, att, proj_id, af_run, commit_sha, suite_id, suite_ver) in candidates {
+                for (
+                    req_id,
+                    plat,
+                    att,
+                    proj_id,
+                    af_run,
+                    commit_sha,
+                    suite_id,
+                    suite_ver,
+                    expected_artifacts_json,
+                ) in candidates
+                {
                     if !allowed_platforms.contains(&plat) {
                         continue;
                     }
@@ -1304,20 +1408,19 @@ impl DeskDb {
                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 'active')",
                             params![lease_id, req_id, plat, att, node_id, now, deadline_mono],
                         )?;
-                        return Ok(json!({
-                            "job": {
-                                "requestId": req_id,
-                                "platform": plat,
-                                "attempt": att,
-                                "leaseId": lease_id,
-                                "nodeId": node_id,
-                                "projectId": proj_id,
-                                "afRun": af_run,
-                                "commitSha": commit_sha,
-                                "suiteId": suite_id,
-                                "suiteVersion": suite_ver,
-                                "leaseExpiresInMs": ttl_ms,
-                            }
+                        return Ok(build_claimed_job_json(ClaimedJobFields {
+                            req_id: &req_id,
+                            plat: &plat,
+                            att,
+                            lease_id: &lease_id,
+                            node_id: &node_id,
+                            proj_id: &proj_id,
+                            af_run: &af_run,
+                            commit_sha: &commit_sha,
+                            suite_id: &suite_id,
+                            suite_ver: &suite_ver,
+                            expected_artifacts_json: &expected_artifacts_json,
+                            ttl_ms,
                         }));
                     }
                 }
@@ -1665,6 +1768,17 @@ impl DeskDb {
                     true,
                 )?;
                 let (rid, plat, att, state, active_lid, owner_node, _, existing_result_sha) = row;
+                if parsed.body_request_id.as_deref().is_some_and(|r| r != rid)
+                    || parsed.body_platform.as_deref().is_some_and(|p| p != plat)
+                    || parsed.body_attempt.is_some_and(|a| a != att)
+                {
+                    return Err(DbError::Conflict {
+                        code: "report_target_mismatch",
+                        message: format!(
+                            "Report body target does not match resolved attempt ({rid}, {plat}, {att})"
+                        ),
+                    });
+                }
                 if state == "cancelled" {
                     return Err(DbError::Conflict {
                         code: "attempt_cancelled",
@@ -1682,13 +1796,21 @@ impl DeskDb {
                     });
                 }
 
-                let (project_id, af_run, card_key, commit_sha): (String, String, String, String) =
-                    tx.query_row(
-                        "SELECT project_id, af_run, card_key, commit_sha
-                         FROM qa_requests WHERE request_id = ?1 LIMIT 1",
-                        [&rid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )?;
+                let (project_id, af_run, card_key, commit_sha, expected_artifacts_json): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                ) = tx.query_row(
+                    "SELECT project_id, af_run, card_key, commit_sha, expected_artifacts_json
+                     FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                    [&rid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                let expected_artifact_sha256 =
+                    extract_expected_artifact_for_platform(&expected_artifacts_json, &plat);
+                let is_leased = parsed.lease_id.is_some();
 
                 let BindingEvaluation {
                     verdict: final_verdict,
@@ -1697,7 +1819,15 @@ impl DeskDb {
                     normalized_tests,
                     failed_step: final_failed_step,
                     binding_chain,
-                } = evaluate_binding_and_verdict(&rid, &plat, att, &commit_sha, &parsed)?;
+                } = evaluate_binding_and_verdict(
+                    &rid,
+                    &plat,
+                    att,
+                    &commit_sha,
+                    expected_artifact_sha256.as_deref(),
+                    is_leased,
+                    &parsed,
+                )?;
 
                 let digest_payload = json!({
                     "requestId": rid,
@@ -1750,7 +1880,9 @@ impl DeskDb {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?;
-                let stored_result_sha = if parsed.verdict_raw.is_some() || has_evidence_metadata {
+                let has_verdict_to_store =
+                    parsed.verdict_raw.is_some() || has_evidence_metadata || binding_chain.is_some();
+                let stored_result_sha = if has_verdict_to_store {
                     Some(computed_result_sha)
                 } else {
                     None
@@ -1780,7 +1912,7 @@ impl DeskDb {
                          updated_at = ?17
                      WHERE request_id = ?18 AND platform = ?19 AND attempt = ?20",
                     params![
-                        if parsed.verdict_raw.is_some() || has_evidence_metadata {
+                        if has_verdict_to_store {
                             Some(final_verdict.as_str())
                         } else {
                             None

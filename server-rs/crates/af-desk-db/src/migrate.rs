@@ -422,6 +422,13 @@ fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
         add_column_if_missing(conn, &mut req_cols, "qa_requests", "bot_note", "TEXT")?;
         add_column_if_missing(conn, &mut req_cols, "qa_requests", "discarded_at", "TEXT")?;
         add_column_if_missing(conn, &mut req_cols, "qa_requests", "room_id", "TEXT")?;
+        add_column_if_missing(
+            conn,
+            &mut req_cols,
+            "qa_requests",
+            "expected_artifacts_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_qa_requests_room ON qa_requests (room_id);",
         )?;

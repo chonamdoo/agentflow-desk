@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -1429,9 +1429,25 @@ impl DeskDb {
                     existing_plats.sort();
                     existing_plats.dedup();
 
+                    let existing_expected_artifacts: BTreeMap<String, String> = existing_val
+                        .get("expectedArtifacts")
+                        .and_then(Value::as_object)
+                        .map(|map| {
+                            map.iter()
+                                .filter_map(|(k, v)| {
+                                    v.as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| (k.clone(), s.to_ascii_lowercase()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
                     let same_spec = existing_commit.eq_ignore_ascii_case(&params.commit_sha)
                         && existing_suite == params.suite_id
-                        && existing_plats == params.required_platforms;
+                        && existing_plats == params.required_platforms
+                        && existing_expected_artifacts == params.expected_artifacts;
                     if !same_spec {
                         let summary = json!({
                             "requestId": existing_val["requestId"],
@@ -1441,6 +1457,7 @@ impl DeskDb {
                             "suiteId": existing_val["suiteId"],
                             "suiteVersion": existing_val["suiteVersion"],
                             "requiredPlatforms": existing_val["requiredPlatforms"],
+                            "expectedArtifacts": existing_val["expectedArtifacts"],
                             "participants": existing_val["participants"],
                             "state": existing_val["state"],
                             "payloadSha256": existing_val["payloadSha256"],
@@ -1898,12 +1915,87 @@ struct QaRequestCreateParams {
     suite_id: String,
     suite_version: String,
     required_platforms: Vec<String>,
+    expected_artifacts: BTreeMap<String, String>,
     payload_sha: String,
     requested_by: Option<String>,
     requested_by_bot_id: Option<String>,
     bot_note: Option<String>,
     room_id: Option<String>,
     participants: Vec<String>,
+}
+
+fn validate_expected_digest(raw: &str) -> Result<Option<String>, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_sha256_hex(trimmed) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_expected_artifact_sha256",
+            message: "expectedArtifactSha256 must be a 64-character hex SHA-256 digest".to_string(),
+        });
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+fn insert_expected_artifact_map(
+    out: &mut BTreeMap<String, String>,
+    map: &serde_json::Map<String, Value>,
+) -> Result<(), DbError> {
+    for (plat_raw, val) in map {
+        let plat = plat_raw.trim();
+        validate_qa_platform(plat)?;
+        match val {
+            Value::Null => {}
+            Value::String(s) => {
+                if let Some(digest) = validate_expected_digest(s)? {
+                    out.insert(plat.to_string(), digest);
+                }
+            }
+            _ => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_expected_artifact_sha256",
+                    message: "expectedArtifactSha256 map values must be strings".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_expected_artifacts(
+    input: &Value,
+    required_platforms: &[String],
+) -> Result<BTreeMap<String, String>, DbError> {
+    let mut out = BTreeMap::new();
+    match input.get("expectedArtifactSha256") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            if let Some(digest) = validate_expected_digest(s)? {
+                for plat in required_platforms {
+                    out.insert(plat.clone(), digest.clone());
+                }
+            }
+        }
+        Some(Value::Object(map)) => insert_expected_artifact_map(&mut out, map)?,
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expected_artifact_sha256",
+                message: "expectedArtifactSha256 must be a string or platform map".to_string(),
+            });
+        }
+    }
+    match input.get("expectedArtifactSha256ByPlatform") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => insert_expected_artifact_map(&mut out, map)?,
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expected_artifact_sha256",
+                message: "expectedArtifactSha256ByPlatform must be an object".to_string(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbError> {
@@ -2030,7 +2122,9 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
         participants.push(bot.clone());
     }
 
-    let payload_canonical = json!({
+    let expected_artifacts = parse_expected_artifacts(input, &required_platforms)?;
+
+    let mut payload_canonical = json!({
         "projectId": project_id,
         "afRun": af_run,
         "commitSha": commit_sha.to_ascii_lowercase(),
@@ -2038,6 +2132,11 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
         "suiteVersion": suite_version,
         "requiredPlatforms": required_platforms,
     });
+    if !expected_artifacts.is_empty()
+        && let Some(map) = payload_canonical.as_object_mut()
+    {
+        map.insert("expectedArtifacts".to_string(), json!(expected_artifacts));
+    }
     let payload_sha = sha256_lower_hex(serde_json::to_string(&payload_canonical)?.as_bytes());
 
     Ok(QaRequestCreateParams {
@@ -2049,6 +2148,7 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
         suite_id,
         suite_version,
         required_platforms,
+        expected_artifacts,
         payload_sha,
         requested_by,
         requested_by_bot_id,
@@ -2065,13 +2165,14 @@ fn insert_qa_request_tx(
     let now = now_iso();
     let platforms_json = serde_json::to_string(&params.required_platforms)?;
     let participants_json = serde_json::to_string(&params.participants)?;
+    let expected_artifacts_json = serde_json::to_string(&params.expected_artifacts)?;
     tx.execute(
         "INSERT INTO qa_requests (
             request_id, project_id, af_run, card_key, commit_sha, suite_id,
             suite_version, required_platforms_json, payload_sha256, state,
             requested_by, participants_json, requested_by_bot_id, bot_note, room_id,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'draft', ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            expected_artifacts_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'draft', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
         params![
             params.request_id,
             params.project_id,
@@ -2087,6 +2188,7 @@ fn insert_qa_request_tx(
             params.requested_by_bot_id,
             params.bot_note,
             params.room_id,
+            expected_artifacts_json,
             now,
         ],
     )?;
@@ -2096,7 +2198,12 @@ fn insert_qa_request_tx(
 const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_request_id, commit_sha,
     suite_id, suite_version, required_platforms_json, payload_sha256,
     state, requested_by, approved_by, approved_at, created_at, updated_at,
-    participants_json, requested_by_bot_id, bot_note, discarded_at, room_id";
+    participants_json, requested_by_bot_id, bot_note, discarded_at, room_id,
+    expected_artifacts_json";
+
+pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 const QA_ATTEMPT_COLS: &str =
     "request_id, platform, attempt, cause, state, verdict, code, lease_id,
@@ -2371,6 +2478,13 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .ok()
         .filter(Value::is_array)
         .unwrap_or_else(|| json!([]));
+    let expected_artifacts_raw: String = r
+        .get::<_, Option<String>>(21)?
+        .unwrap_or_else(|| "{}".to_string());
+    let expected_artifacts: Value = serde_json::from_str(&expected_artifacts_raw)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     Ok(json!({
         "requestId": r.get::<_, String>(0)?,
         "projectId": r.get::<_, String>(1)?,
@@ -2381,6 +2495,7 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "suiteId": r.get::<_, String>(6)?,
         "suiteVersion": r.get::<_, String>(7)?,
         "requiredPlatforms": plats,
+        "expectedArtifacts": expected_artifacts,
         "payloadSha256": r.get::<_, String>(9)?,
         "state": r.get::<_, String>(10)?,
         "requestedBy": r.get::<_, Option<String>>(11)?,
