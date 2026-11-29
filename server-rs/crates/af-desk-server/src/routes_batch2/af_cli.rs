@@ -470,6 +470,7 @@ pub async fn handle(
             AfCallKind::Write
         };
         let human = body.get("human").and_then(Value::as_bool).unwrap_or(false);
+        let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
@@ -483,7 +484,7 @@ pub async fn handle(
         .await;
         if op == "project-remove"
             && let Ok(ref out) = res
-            && is_project_remove_pending_cleanup_busy(out)
+            && should_reconcile_project_remove(out, force_cleanup)
         {
             let reconcile_argv = vec!["reconcile".to_string()];
             let _ = invoke_af_with_options(AfInvokeOptions {
@@ -527,6 +528,18 @@ pub async fn handle(
             })
             .await;
         }
+        if op == "project-remove" {
+            return Some(match res {
+                Ok(out) => project_remove_result_response(&out, ctx),
+                Err(err) => json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    err.code,
+                    &err.message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            });
+        }
         if op == "project-add"
             && let Ok(ref out) = res
             && !out.timed_out
@@ -563,6 +576,18 @@ pub async fn handle(
     None
 }
 
+fn should_reconcile_project_remove(out: &AfInvokeResult, force_cleanup: Option<bool>) -> bool {
+    if out.timed_out || out.code.is_none_or(|c| c == 0) {
+        return false;
+    }
+    match force_cleanup {
+        Some(true) => classify_project_remove_error(out)
+            .is_some_and(|(code, _, _)| code != "eacces_path"),
+        Some(false) => false,
+        None => is_project_remove_pending_cleanup_busy(out),
+    }
+}
+
 fn is_project_remove_pending_cleanup_busy(out: &AfInvokeResult) -> bool {
     if out.timed_out || out.code.is_none_or(|c| c == 0) {
         return false;
@@ -571,6 +596,129 @@ fn is_project_remove_pending_cleanup_busy(out: &AfInvokeResult) -> bool {
     lower.contains("project_busy")
         && lower.contains("pending cleanup")
         && !lower.contains("unfinished run")
+}
+
+fn extract_eacces_path(text: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(text.trim())
+        && let Some(p) = val
+            .get("path")
+            .or_else(|| val.get("targetPath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(p.to_string());
+    }
+    for quote in ['\'', '"'] {
+        let mut rest = text;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find(quote) {
+                let candidate = after[..end].trim();
+                if candidate.starts_with('/') || candidate.contains(":\\") {
+                    return Some(candidate.to_string());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '\'' | '"'));
+        if trimmed.starts_with('/') && trimmed.len() > 1 {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn classify_project_remove_error(
+    out: &AfInvokeResult,
+) -> Option<(&'static str, String, Option<String>)> {
+    if !out.timed_out && out.code == Some(0) {
+        return None;
+    }
+    let combined = format!("{}\n{}", out.stderr, out.stdout);
+    let parsed_json = serde_json::from_str::<Value>(out.stderr.trim())
+        .or_else(|_| serde_json::from_str::<Value>(out.stdout.trim()))
+        .ok();
+    let message = parsed_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("error").and_then(|e| e.get("message")))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let err = out.stderr.trim();
+            if !err.is_empty() {
+                err.to_string()
+            } else {
+                let st = out.stdout.trim();
+                if !st.is_empty() {
+                    st.to_string()
+                } else {
+                    "Project removal failed".to_string()
+                }
+            }
+        });
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+    {
+        let path = parsed_json
+            .as_ref()
+            .and_then(|v| v.get("path").and_then(Value::as_str).map(ToString::to_string))
+            .or_else(|| extract_eacces_path(&combined));
+        return Some(("eacces_path", message, path));
+    }
+    if lower.contains("unfinished run")
+        || lower.contains("active run")
+        || lower.contains("active_runs")
+        || lower.contains("unfinished_runs")
+    {
+        return Some(("active_runs", message, None));
+    }
+    if lower.contains("pending cleanup")
+        || lower.contains("pending_cleanup")
+        || lower.contains("project_busy")
+    {
+        return Some(("pending_cleanup", message, None));
+    }
+    Some(("pending_cleanup", message, None))
+}
+
+fn project_remove_result_response(
+    out: &AfInvokeResult,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let status = if out.timed_out {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::OK
+    };
+    let mut payload = json!({
+        "code": out.code,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+        "timedOut": out.timed_out,
+    });
+    if let Some((error_code, message, path)) = classify_project_remove_error(out)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("errorCode".to_string(), Value::String(error_code.to_string()));
+        obj.insert("message".to_string(), Value::String(message));
+        if let Some(p) = path {
+            obj.insert("path".to_string(), Value::String(p));
+        }
+    }
+    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {

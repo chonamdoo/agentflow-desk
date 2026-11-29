@@ -395,6 +395,13 @@ fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
 
     let mut node_cols = table_columns(conn, "qa_nodes")?;
     add_column_if_missing(conn, &mut node_cols, "qa_nodes", "last_seen_mono_ms", "INTEGER")?;
+    add_column_if_missing(
+        conn,
+        &mut node_cols,
+        "qa_nodes",
+        "simulators_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
 
     if has_table(conn, "qa_requests")? {
         let mut req_cols = table_columns(conn, "qa_requests")?;

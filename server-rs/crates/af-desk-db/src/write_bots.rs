@@ -3191,6 +3191,10 @@ impl DeskDb {
     }
 
     pub fn create_bot_routine(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
+        crate::validation::validate_schedule_payload_dates(body)?;
+        if let Some(trig) = body.get("trigger") {
+            crate::validation::validate_schedule_payload_dates(trig)?;
+        }
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -3291,6 +3295,10 @@ impl DeskDb {
         routine_id: &str,
         patch: &Value,
     ) -> Result<Value, DbError> {
+        crate::validation::validate_schedule_payload_dates(patch)?;
+        if let Some(trig) = patch.get("trigger") {
+            crate::validation::validate_schedule_payload_dates(trig)?;
+        }
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")

@@ -39,6 +39,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         });
     }
 
+    if path == "/sessions/resumable" {
+        let res = run_db(ctx.db, |db| db.list_resumable_sessions()).await;
+        return Some(match res {
+            Ok(sessions) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "sessions": sessions }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, ctx),
+        });
+    }
+
     let rest = path.strip_prefix("/sessions/")?;
     let mut parts = rest.splitn(2, '/');
     let id = parts.next()?.to_string();
@@ -121,7 +134,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         md.push_str(&format!("## {role}\n\n{text}\n\n"));
                     }
                 }
-                let redacted = af_redact::redact_sensitive_text(&md);
+                let redacted = af_redact::redact_sensitive_text_untruncated(&md);
                 Ok(json!({
                     "fileName": format!("session-{}.md", session.id),
                     "markdown": redacted,

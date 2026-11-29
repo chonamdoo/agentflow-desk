@@ -11,7 +11,8 @@ use crate::migrate::{DbError, DeskDb};
 use crate::models::{
     ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
     EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord,
-    QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, RunnerRecord, SessionRecord,
+    QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, ResumableSessionItem,
+    RunnerRecord, SessionRecord,
     SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
     TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
@@ -406,7 +407,7 @@ impl DeskDb {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<ArchivedSessionsPage, DbError> {
-        let clamped = limit.clamp(1, 200);
+        let clamped = crate::validation::clamp_page_limit(limit);
         let after = match cursor {
             Some(c) if !c.is_empty() => {
                 let Some((at, id)) = c.split_once('|') else {
@@ -465,6 +466,54 @@ impl DeskDb {
                 sessions: all,
                 next_cursor,
             })
+        })
+    }
+
+    pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, role, status, provider, account_id, updated_at
+                 FROM sessions
+                 WHERE archived_at IS NULL
+                   AND status != 'archived'
+                   AND (
+                       status IN ('interrupted', 'stalled')
+                       OR (
+                           status IN ('running', 'starting', 'queued')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM turns
+                               WHERE turns.session_id = sessions.id
+                                 AND turns.status IN ('running', 'starting', 'queued')
+                           )
+                       )
+                   )
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT 200",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let status: String = r.get(4)?;
+                let reason = if status == "interrupted" {
+                    "interrupted".to_string()
+                } else {
+                    "stalled".to_string()
+                };
+                Ok(ResumableSessionItem {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    title: r.get(2)?,
+                    role: r.get(3)?,
+                    status,
+                    provider: r.get(5)?,
+                    account_id: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    reason,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 
@@ -677,7 +726,7 @@ impl DeskDb {
         limit: usize,
         offset: usize,
     ) -> Result<ThreadItemsPage, DbError> {
-        let clamped_limit = limit.clamp(1, 500);
+        let clamped_limit = crate::validation::clamp_page_limit(limit);
         self.with_conn(|conn| {
             let _ = get_session_on_conn(conn, session_id)?;
             let total: i64 = conn.query_row(
@@ -729,7 +778,7 @@ impl DeskDb {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
-        let clamped = limit.clamp(1, 500);
+        let clamped = crate::validation::clamp_page_limit(limit);
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
@@ -819,7 +868,7 @@ impl DeskDb {
     }
 
     pub fn list_scheduled_runs(&self, limit: usize) -> Result<Vec<AutomationRunRecord>, DbError> {
-        let clamped = limit.clamp(1, 200) as i64;
+        let clamped = crate::validation::clamp_page_limit(limit) as i64;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
@@ -969,7 +1018,7 @@ impl DeskDb {
         cursor: Option<i64>,
     ) -> Result<TranscriptSearchResponse, DbError> {
         let q = query.trim().to_string();
-        let clamped = limit.clamp(1, 200);
+        let clamped = crate::validation::clamp_page_limit(limit);
         if q.is_empty() {
             return Ok(TranscriptSearchResponse {
                 query: q,
@@ -1126,6 +1175,12 @@ impl DeskDb {
         to: &str,
         project_id: Option<&str>,
     ) -> Result<UsageReportResponse, DbError> {
+        if !from.is_empty() {
+            crate::validation::validate_strict_datetime(from)?;
+        }
+        if !to.is_empty() {
+            crate::validation::validate_strict_datetime(to)?;
+        }
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
@@ -1528,16 +1583,7 @@ fn resolve_anchor_item_id(
 }
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
-    let lower_text = text.to_lowercase();
-    let lower_q = query.to_lowercase();
-    let pos = lower_text.find(&lower_q).unwrap_or(0);
-    let char_start = text[..pos].chars().count().saturating_sub(max_chars / 3);
-    let snippet: String = text.chars().skip(char_start).take(max_chars).collect();
-    if char_start > 0 {
-        format!("...{snippet}")
-    } else {
-        snippet
-    }
+    crate::validation::build_utf8_safe_snippet(text, query, max_chars)
 }
 
 fn empty_totals() -> TokenCountsSummary {

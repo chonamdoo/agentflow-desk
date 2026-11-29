@@ -951,7 +951,10 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("user")
             .to_string();
-        let trigger = serde_json::to_string(input.get("trigger").unwrap_or(&json!({})))?;
+        let trigger_val = input.get("trigger").unwrap_or(&json!({})).clone();
+        crate::validation::validate_schedule_payload_dates(&trigger_val)?;
+        crate::validation::validate_schedule_payload_dates(input)?;
+        let trigger = serde_json::to_string(&trigger_val)?;
         let action = serde_json::to_string(input.get("action").unwrap_or(&json!({})))?;
         let target = serde_json::to_string(input.get("target").unwrap_or(&json!({})))?;
         let guards = serde_json::to_string(input.get("guards").unwrap_or(&json!({})))?;
@@ -996,6 +999,10 @@ impl DeskDb {
 
     pub fn update_automation(&self, id: &str, patch: &Value) -> Result<AutomationRecord, DbError> {
         let _ = self.get_automation(id)?;
+        if let Some(trig) = patch.get("trigger") {
+            crate::validation::validate_schedule_payload_dates(trig)?;
+        }
+        crate::validation::validate_schedule_payload_dates(patch)?;
         let now = now_iso();
         let aid = id.to_string();
         let patch_clone = patch.clone();

@@ -252,6 +252,32 @@ pub async fn handle(
         });
     }
 
+    if path == "/mcp/preview" && *method == Method::GET {
+        let q = parse_query_map(ctx.raw_query);
+        let project_id = q
+            .get("projectId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let bot_id = q
+            .get("botId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| {
+            db.preview_mcp_servers(&data_dir, project_id.as_deref(), bot_id.as_deref())
+        })
+        .await;
+        return Some(match res {
+            Ok(servers) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "servers": servers }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
     if path.starts_with("/mcp-marketplace") {
         return handle_mcp_marketplace(method, path, ctx).await;
     }

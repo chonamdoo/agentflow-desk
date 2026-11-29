@@ -97,6 +97,69 @@ fn normalize_string_list_from_value(val: Option<&Value>) -> Vec<String> {
     out
 }
 
+fn normalize_simulators_from_value(val: Option<&Value>) -> Vec<Value> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let udid_or_avd = obj
+            .get("udidOrAvd")
+            .or_else(|| obj.get("udid"))
+            .or_else(|| obj.get("avd"))
+            .or_else(|| obj.get("deviceId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("deviceName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if udid_or_avd.is_empty() {
+                "Simulator"
+            } else {
+                udid_or_avd.as_str()
+            })
+            .to_string();
+        let platform = obj
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ios".to_string());
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let dedup_key = format!("{platform}:{udid_or_avd}:{name}");
+        if seen.insert(dedup_key) {
+            out.push(json!({
+                "name": name,
+                "platform": platform,
+                "udidOrAvd": udid_or_avd,
+                "state": state,
+            }));
+        }
+    }
+    out
+}
+
+fn parse_simulators_vec(raw: Option<&str>) -> Vec<Value> {
+    raw.and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+        .unwrap_or_default()
+}
+
 fn is_node_online(
     state: &str,
     last_seen_at: Option<&str>,
@@ -131,6 +194,7 @@ fn row_to_qa_node_json(r: &rusqlite::Row<'_>, current_mono_ms: i64) -> rusqlite:
     let last_seen_mono_ms: Option<i64> = r.get(7)?;
     let created_at: String = r.get(8)?;
     let updated_at: String = r.get(9)?;
+    let simulators_raw: Option<String> = r.get(10)?;
     let online = is_node_online(
         &state,
         last_seen_at.as_deref(),
@@ -143,6 +207,7 @@ fn row_to_qa_node_json(r: &rusqlite::Row<'_>, current_mono_ms: i64) -> rusqlite:
         "label": label,
         "platforms": parse_string_vec(Some(&platforms_raw)),
         "projectIds": parse_string_vec(Some(&project_ids_raw)),
+        "simulators": parse_simulators_vec(simulators_raw.as_deref()),
         "state": state,
         "online": online,
         "lastSeenAt": last_seen_at,
@@ -920,8 +985,10 @@ impl DeskDb {
             .to_string();
         let platforms = normalize_platforms_from_value(input.get("platforms"), true)?;
         let project_ids = normalize_string_list_from_value(input.get("projectIds"));
+        let simulators = normalize_simulators_from_value(input.get("simulators"));
         let platforms_json = serde_json::to_string(&platforms)?;
         let project_ids_json = serde_json::to_string(&project_ids)?;
+        let simulators_json = serde_json::to_string(&simulators)?;
 
         self.with_conn(|conn| {
             let node_id = with_write_tx(conn, |tx| {
@@ -938,12 +1005,13 @@ impl DeskDb {
                 tx.execute(
                     "INSERT INTO qa_nodes (
                         node_id, session_id, label, platforms_json, project_ids_json,
-                        state, last_seen_at, last_seen_mono_ms, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?6, ?6)
+                        simulators_json, state, last_seen_at, last_seen_mono_ms, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?7, ?7)
                     ON CONFLICT(session_id) DO UPDATE SET
                         label = excluded.label,
                         platforms_json = excluded.platforms_json,
                         project_ids_json = excluded.project_ids_json,
+                        simulators_json = excluded.simulators_json,
                         state = 'active',
                         last_seen_at = excluded.last_seen_at,
                         last_seen_mono_ms = excluded.last_seen_mono_ms,
@@ -954,6 +1022,7 @@ impl DeskDb {
                         label,
                         platforms_json,
                         project_ids_json,
+                        simulators_json,
                         now,
                         mono
                     ],
@@ -967,7 +1036,7 @@ impl DeskDb {
             })?;
             let node = conn.query_row(
                 "SELECT node_id, session_id, label, platforms_json, project_ids_json, state,
-                        last_seen_at, last_seen_mono_ms, created_at, updated_at
+                        last_seen_at, last_seen_mono_ms, created_at, updated_at, simulators_json
                  FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
                 [&node_id],
                 |r| row_to_qa_node_json(r, mono),
@@ -990,7 +1059,7 @@ impl DeskDb {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let mut stmt = conn.prepare(
                 "SELECT node_id, session_id, label, platforms_json, project_ids_json, state,
-                        last_seen_at, last_seen_mono_ms, created_at, updated_at
+                        last_seen_at, last_seen_mono_ms, created_at, updated_at, simulators_json
                  FROM qa_nodes ORDER BY created_at ASC",
             )?;
             let nodes = stmt
@@ -1034,10 +1103,23 @@ impl DeskDb {
         let mono = now_mono_ms();
         let node_id = input.get("nodeId").and_then(Value::as_str);
         let session_id = input.get("sessionId").and_then(Value::as_str);
+        let simulators_json = input
+            .get("simulators")
+            .map(|v| serde_json::to_string(&normalize_simulators_from_value(Some(v))))
+            .transpose()?;
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let (nid, _, _) = resolve_active_node_on_conn(conn, node_id, session_id)?;
-            with_write_tx(conn, |tx| touch_node_on_conn(tx, &nid, &now, mono))?;
+            with_write_tx(conn, |tx| {
+                touch_node_on_conn(tx, &nid, &now, mono)?;
+                if let Some(ref sims) = simulators_json {
+                    tx.execute(
+                        "UPDATE qa_nodes SET simulators_json = ?1 WHERE node_id = ?2",
+                        params![sims, nid],
+                    )?;
+                }
+                Ok(())
+            })?;
             Ok(json!({
                 "ok": true,
                 "nodeId": nid,

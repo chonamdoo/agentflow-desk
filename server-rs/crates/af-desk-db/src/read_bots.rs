@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1265,6 +1267,433 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
+    }
+
+    pub fn list_bot_integrations(
+        &self,
+        bot_id: &str,
+        data_dir: Option<&Path>,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_bot(bot_id)?;
+        let mut connectors = Vec::new();
+        let mut seen_connector_ids = HashSet::new();
+
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT b.connector_id, b.mode, b.owner_only_chat,
+                        c.kind, c.label, c.transport_mode, c.state, c.vault_ref, c.config_json_nonsecret
+                 FROM bot_channel_bindings b
+                 JOIN external_connectors c ON c.id = b.connector_id
+                 WHERE b.bot_id = ?1
+                 ORDER BY b.created_at ASC, b.connector_id ASC",
+            )?;
+            let rows = stmt.query_map([bot_id], |r| {
+                let cid: String = r.get(0)?;
+                let mode: String = r.get(1)?;
+                let owner_only: bool = r.get::<_, i64>(2)? != 0;
+                let kind: String = r.get(3)?;
+                let label: String = r.get(4)?;
+                let transport_mode: String = r.get(5)?;
+                let state: String = r.get(6)?;
+                let vault_ref: Option<String> = r.get(7)?;
+                let cfg_raw: String = r.get(8)?;
+                let cfg = parse_json_str(&cfg_raw, json!({}));
+                let auth_kind = classify_connector_auth_kind(&transport_mode, vault_ref.as_deref(), &cfg);
+                Ok((
+                    cid.clone(),
+                    json!({
+                        "id": cid,
+                        "connectorId": cid,
+                        "name": label,
+                        "label": label,
+                        "kind": kind,
+                        "source": "connector",
+                        "transport": transport_mode,
+                        "transportMode": transport_mode,
+                        "status": state,
+                        "state": state,
+                        "mode": mode,
+                        "ownerOnlyChat": owner_only,
+                        "authKind": auth_kind,
+                    }),
+                ))
+            })?;
+            for row in rows {
+                let (cid, val) = row?;
+                if seen_connector_ids.insert(cid) {
+                    connectors.push(val);
+                }
+            }
+
+            let mut conn_stmt = conn.prepare(
+                "SELECT connector_id, tool_manifest_sha256, verified_read_only, vault_ref
+                 FROM bot_connections WHERE bot_id = ?1 ORDER BY connector_id ASC",
+            )?;
+            let conn_rows = conn_stmt.query_map([bot_id], |r| {
+                let cid: String = r.get(0)?;
+                let manifest_sha: String = r.get(1)?;
+                let verified_ro: bool = r.get::<_, i64>(2)? != 0;
+                let vault_ref: Option<String> = r.get(3)?;
+                let auth_kind = if vault_ref.as_deref().is_some_and(|s| !s.is_empty()) {
+                    "header_or_key"
+                } else {
+                    "oauth"
+                };
+                Ok((
+                    cid.clone(),
+                    json!({
+                        "id": cid,
+                        "connectorId": cid,
+                        "name": cid,
+                        "kind": "connector",
+                        "source": "connector",
+                        "transport": "oauth",
+                        "status": "connected",
+                        "verifiedReadOnly": verified_ro,
+                        "toolManifestSha256": manifest_sha,
+                        "authKind": auth_kind,
+                    }),
+                ))
+            })?;
+            for row in conn_rows {
+                let (cid, val) = row?;
+                if seen_connector_ids.insert(cid) {
+                    connectors.push(val);
+                }
+            }
+            Ok(())
+        })?;
+
+        let mcp_servers = self.collect_mcp_servers(data_dir, None, Some(bot_id), false)?;
+        let mut integrations = Vec::with_capacity(connectors.len() + mcp_servers.len());
+        integrations.extend(connectors.iter().cloned());
+        integrations.extend(mcp_servers.iter().cloned());
+
+        Ok(json!({
+            "botId": bot_id,
+            "integrations": integrations,
+            "connectors": connectors,
+            "mcpServers": mcp_servers,
+            "items": integrations,
+        }))
+    }
+
+    pub fn preview_mcp_servers(
+        &self,
+        data_dir: &Path,
+        project_id: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<Value>, DbError> {
+        self.collect_mcp_servers(Some(data_dir), project_id, bot_id, true)
+    }
+
+    fn collect_mcp_servers(
+        &self,
+        data_dir: Option<&Path>,
+        project_id: Option<&str>,
+        bot_id: Option<&str>,
+        include_disabled_errored: bool,
+    ) -> Result<Vec<Value>, DbError> {
+        let mut out = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(proj) = self.get_project(pid)
+        {
+            let proj_path = Path::new(&proj.path);
+            for candidate in [".mcp.json", ".agentflow/config.json", ".codeden/config.json"] {
+                let full = proj_path.join(candidate);
+                if let Ok(raw) = fs::read_to_string(&full)
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    && let Some(servers_val) = val.get("mcpServers").or_else(|| val.get("servers"))
+                {
+                    collect_mcp_entries_from_json(
+                        servers_val,
+                        "project",
+                        bot_id,
+                        &mut seen_ids,
+                        &mut out,
+                    );
+                }
+            }
+        }
+
+        self.with_conn(|conn| {
+            let mut attached_ids = HashSet::new();
+            if let Some(bid) = bot_id {
+                let mut astmt = conn.prepare(
+                    "SELECT install_id FROM bot_mcp_attachments WHERE bot_id = ?1 AND enabled = 1",
+                )?;
+                let arows = astmt.query_map([bid], |r| r.get::<_, String>(0))?;
+                for row in arows {
+                    attached_ids.insert(row?);
+                }
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT install_id, name, transport, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_bot_ids_json,
+                        last_test_ok, last_test_error
+                 FROM mcp_marketplace_installs
+                 ORDER BY installed_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    install_id,
+                    name,
+                    transport,
+                    enabled,
+                    spec_raw,
+                    vault_raw,
+                    req_raw,
+                    target_bots_raw,
+                    last_test_ok,
+                    last_test_error,
+                ) = row?;
+                let target_bots: Vec<String> =
+                    serde_json::from_str(&target_bots_raw).unwrap_or_default();
+                let is_attached = attached_ids.contains(&install_id);
+                let is_targeted = bot_id.is_none_or(|bid| {
+                    is_attached || target_bots.is_empty() || target_bots.iter().any(|b| b == bid)
+                });
+                if !is_targeted {
+                    continue;
+                }
+                let has_error = last_test_ok == Some(0)
+                    || last_test_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty());
+                if !(enabled || include_disabled_errored && has_error) {
+                    continue;
+                }
+                let spec = parse_json_str(&spec_raw, json!({}));
+                let vault_refs = parse_json_str(&vault_raw, json!({}));
+                let required_secrets = parse_json_str(&req_raw, json!([]));
+                let auth_kind = classify_mcp_auth_kind(&spec, &vault_refs, &required_secrets);
+                let status = if has_error {
+                    "error"
+                } else if last_test_ok == Some(1) {
+                    "ready"
+                } else {
+                    "connect_on_send"
+                };
+                let scope = if is_attached || !target_bots.is_empty() {
+                    "bot"
+                } else {
+                    "global"
+                };
+                if seen_ids.insert(install_id.clone()) {
+                    out.push(json!({
+                        "id": install_id,
+                        "name": name,
+                        "kind": "mcp",
+                        "source": "mcp",
+                        "transport": transport,
+                        "status": status,
+                        "scope": scope,
+                        "authKind": auth_kind,
+                    }));
+                }
+            }
+            Ok(())
+        })?;
+
+        if let Some(dir) = data_dir {
+            let cfg_path = dir.join("agent-config-mcp.json");
+            if let Ok(raw) = fs::read_to_string(&cfg_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                let servers_val = val.get("servers").unwrap_or(&val);
+                collect_mcp_entries_from_json(
+                    servers_val,
+                    "user",
+                    bot_id,
+                    &mut seen_ids,
+                    &mut out,
+                );
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn classify_connector_auth_kind(
+    transport_mode: &str,
+    vault_ref: Option<&str>,
+    cfg: &Value,
+) -> &'static str {
+    let lower_mode = transport_mode.to_ascii_lowercase();
+    if lower_mode.contains("oauth") {
+        return "oauth";
+    }
+    if vault_ref.is_some_and(|v| !v.trim().is_empty())
+        || cfg
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || cfg.get("apiKey").is_some()
+        || cfg.get("token").is_some()
+    {
+        return "header_or_key";
+    }
+    "none"
+}
+
+fn classify_mcp_auth_kind(spec: &Value, vault_refs: &Value, required_secrets: &Value) -> &'static str {
+    if let Some(explicit) = spec.get("authKind").and_then(Value::as_str) {
+        match explicit {
+            "header_or_key" => return "header_or_key",
+            "oauth" => return "oauth",
+            "none" => return "none",
+            _ => {}
+        }
+    }
+    if spec.get("oauth").is_some_and(|v| !v.is_null()) {
+        return "oauth";
+    }
+    let has_headers = spec
+        .get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_vault = vault_refs.as_object().is_some_and(|m| !m.is_empty());
+    let has_req_secrets = required_secrets
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    let has_direct_key = spec.get("apiKey").is_some_and(|v| !v.is_null())
+        || spec.get("bearerToken").is_some_and(|v| !v.is_null())
+        || spec.get("authHeader").is_some_and(|v| !v.is_null());
+    let has_secret_env = spec
+        .get("env")
+        .and_then(Value::as_object)
+        .is_some_and(|env| {
+            env.keys().any(|k| {
+                let lower = k.to_ascii_lowercase();
+                lower.contains("key") || lower.contains("token") || lower.contains("secret") || lower.contains("auth")
+            })
+        });
+    if has_headers || has_vault || has_req_secrets || has_direct_key || has_secret_env {
+        return "header_or_key";
+    }
+    "none"
+}
+
+fn collect_mcp_entries_from_json(
+    servers_val: &Value,
+    default_scope: &str,
+    bot_id: Option<&str>,
+    seen_ids: &mut HashSet<String>,
+    out: &mut Vec<Value>,
+) {
+    let entries: Vec<(String, Value)> = match servers_val {
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                let id = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)?
+                    .to_string();
+                Some((id, item.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    for (key_id, entry) in entries {
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if let Some(bid) = bot_id {
+            let entry_bot = entry
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let entry_bots = entry.get("targetBotIds").and_then(Value::as_array);
+            let matches_bot = match (entry_bot, entry_bots) {
+                (Some(eb), _) => eb == bid,
+                (None, Some(arr)) if !arr.is_empty() => {
+                    arr.iter().any(|v| v.as_str() == Some(bid))
+                }
+                _ => true,
+            };
+            if !matches_bot {
+                continue;
+            }
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(&key_id)
+            .to_string();
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_string();
+        let transport = entry
+            .get("transport")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if entry.get("url").is_some() {
+                    "streamable-http".to_string()
+                } else {
+                    "stdio".to_string()
+                }
+            });
+        let has_err = entry
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let status = if has_err {
+            "error"
+        } else if entry.get("ready").and_then(Value::as_bool) == Some(true) {
+            "ready"
+        } else {
+            entry
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "connect_on_send" | "ready" | "error"))
+                .unwrap_or("connect_on_send")
+        };
+        let scope = entry
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or(default_scope);
+        let auth_kind = classify_mcp_auth_kind(&entry, &json!({}), &json!([]));
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "kind": "mcp",
+            "source": "mcp",
+            "transport": transport,
+            "status": status,
+            "scope": scope,
+            "authKind": auth_kind,
+        }));
     }
 }
 

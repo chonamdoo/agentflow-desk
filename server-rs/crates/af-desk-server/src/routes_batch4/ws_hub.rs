@@ -1,15 +1,17 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, normalize_provider_id};
 use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use crate::routes_batch1::run_db;
+use crate::agy_account::{is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch4::Batch4State;
 
 pub async fn serve_socket(
@@ -18,11 +20,13 @@ pub async fn serve_socket(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
+    raw_query: Option<String>,
+    data_dir: Option<PathBuf>,
 ) {
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
         "/ws" => run_main_ws(&mut ws, db, realtime, server_version).await,
-        "/ws/pty" => run_pty_ws(&mut ws).await,
+        "/ws/pty" => run_pty_ws(&mut ws, db, raw_query, data_dir).await,
         "/ws/browser" => run_browser_relay_ws(&mut ws, realtime, false).await,
         "/ws/browser-host" => run_browser_relay_ws(&mut ws, realtime, true).await,
         _ => {
@@ -130,8 +134,145 @@ async fn run_main_ws(
     }
 }
 
-async fn run_pty_ws(ws: &mut WebSocketStream<TokioIo<Upgraded>>) {
-    let ready = json!({ "type": "pty.ready", "cols": 80, "rows": 24 });
+async fn resolve_pty_ready_payload(
+    db: &Arc<DeskDb>,
+    raw_query: Option<&str>,
+    data_dir: Option<&PathBuf>,
+) -> Value {
+    let q = parse_query_map(raw_query);
+    let requested_provider = q
+        .get("provider")
+        .map(|s| normalize_provider_id(s).to_string())
+        .filter(|s| !s.is_empty());
+    let requested_account_id = q
+        .get("accountId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let accounts = run_db(db, |d| d.list_provider_accounts())
+        .await
+        .unwrap_or_default();
+    let enabled_accounts: Vec<&Value> = accounts
+        .iter()
+        .filter(|acc| acc.get("enabled").and_then(Value::as_bool) == Some(true))
+        .collect();
+
+    let requested_exact = requested_account_id.as_deref().and_then(|aid| {
+        enabled_accounts
+            .iter()
+            .find(|acc| acc.get("id").and_then(Value::as_str) == Some(aid))
+            .copied()
+    });
+
+    let is_agy_requested = requested_provider.as_deref() == Some("agy")
+        || requested_account_id
+            .as_deref()
+            .is_some_and(is_legacy_agy_alias)
+        || requested_exact
+            .and_then(|acc| acc.get("providerKind").and_then(Value::as_str))
+            .is_some_and(|pk| normalize_provider_id(pk) == "agy");
+
+    let active_agy = enabled_accounts
+        .iter()
+        .find(|acc| {
+            acc.get("providerKind")
+                .and_then(Value::as_str)
+                .is_some_and(|pk| normalize_provider_id(pk) == "agy")
+        })
+        .copied();
+
+    let use_agy = if let Some(ref prov) = requested_provider {
+        prov == "agy"
+    } else {
+        is_agy_requested || (requested_account_id.is_none() && active_agy.is_some())
+    };
+
+    let matched_account: Option<&Value> = if use_agy {
+        if requested_account_id
+            .as_deref()
+            .is_some_and(is_legacy_agy_alias)
+        {
+            None
+        } else if let Some(acc) = requested_exact
+            && acc
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .is_some_and(|pk| normalize_provider_id(pk) == "agy")
+        {
+            Some(acc)
+        } else {
+            active_agy
+        }
+    } else if let Some(ref prov) = requested_provider {
+        if let Some(acc) = requested_exact
+            && acc
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .is_some_and(|pk| normalize_provider_id(pk) == prov.as_str())
+        {
+            Some(acc)
+        } else {
+            enabled_accounts
+                .iter()
+                .find(|acc| {
+                    acc.get("providerKind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pk| normalize_provider_id(pk) == prov.as_str())
+                })
+                .copied()
+        }
+    } else {
+        requested_exact
+    };
+
+    let mut ready = Map::new();
+    ready.insert("type".to_string(), json!("pty.ready"));
+    ready.insert("cols".to_string(), json!(80));
+    ready.insert("rows".to_string(), json!(24));
+
+    let resolved_account_id = matched_account
+        .and_then(|acc| acc.get("id").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .or_else(|| {
+            if use_agy
+                && requested_account_id
+                    .as_deref()
+                    .is_some_and(is_legacy_agy_alias)
+            {
+                requested_account_id.clone()
+            } else {
+                None
+            }
+        });
+    if let Some(aid) = resolved_account_id {
+        ready.insert("accountId".to_string(), json!(aid));
+    }
+
+    if use_agy {
+        let effective_data_dir = data_dir
+            .cloned()
+            .unwrap_or_else(std::env::temp_dir);
+        let home_dir = resolve_user_home_dir(&effective_data_dir);
+        let env_agy_home = std::env::var("AGY_HOME").ok();
+        let resolved = resolve_agy_account_env(
+            &effective_data_dir,
+            &home_dir,
+            env_agy_home.as_deref(),
+            matched_account,
+        );
+        ready.insert("env".to_string(), json!(resolved.env));
+    }
+
+    Value::Object(ready)
+}
+
+async fn run_pty_ws(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    db: Arc<DeskDb>,
+    raw_query: Option<String>,
+    data_dir: Option<PathBuf>,
+) {
+    let ready = resolve_pty_ready_payload(&db, raw_query.as_deref(), data_dir.as_ref()).await;
     if ws
         .send(Message::Text(ready.to_string().into()))
         .await

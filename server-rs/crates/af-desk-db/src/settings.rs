@@ -192,10 +192,56 @@ pub fn resolve_session_body_with_enabled_provider(
     } else {
         json!({})
     };
+    let resolved_account_id = resolve_session_account_id(db, &chosen, body);
     if let Some(obj) = out.as_object_mut() {
         obj.insert("provider".to_string(), Value::String(chosen));
+        match resolved_account_id {
+            Some(aid) => {
+                obj.insert("accountId".to_string(), Value::String(aid));
+            }
+            None => {
+                obj.remove("accountId");
+            }
+        }
     }
     Ok(out)
+}
+
+fn resolve_session_account_id(db: &crate::DeskDb, provider: &str, body: &Value) -> Option<String> {
+    let norm_provider = normalize_provider_id(provider);
+    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let matching_enabled: Vec<&Value> = accounts
+        .iter()
+        .filter(|acc| {
+            acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                && acc
+                    .get("providerKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pk| normalize_provider_id(pk) == norm_provider)
+        })
+        .collect();
+    let highest_priority = matching_enabled
+        .first()
+        .and_then(|acc| acc.get("id").and_then(Value::as_str))
+        .map(ToString::to_string);
+    let requested = body
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match requested {
+        Some(req_id) => {
+            if matching_enabled
+                .iter()
+                .any(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
+            {
+                Some(req_id.to_string())
+            } else {
+                highest_priority
+            }
+        }
+        None => highest_priority,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,5 +472,91 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn resolve_session_body_binds_and_falls_back_account_id_for_agy() {
+        let dir = temp_dir("agy-account-bind");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let acc_low = db
+            .create_provider_account(&json!({
+                "id": "agy-acc-low",
+                "providerKind": "agy",
+                "label": "AGY Low",
+                "enabled": true
+            }))
+            .expect("create low priority");
+        let acc_high = db
+            .create_provider_account(&json!({
+                "id": "agy-acc-high",
+                "providerKind": "agy",
+                "label": "AGY High",
+                "enabled": true
+            }))
+            .expect("create high priority");
+        db.reorder_provider_accounts(&[
+            acc_high["id"].as_str().unwrap().to_string(),
+            acc_low["id"].as_str().unwrap().to_string(),
+        ])
+        .expect("reorder");
+
+        let exact = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "agy", "accountId": "agy-acc-low" }),
+        )
+        .expect("exact account");
+        assert_eq!(exact["provider"], "agy");
+        assert_eq!(exact["accountId"], "agy-acc-low");
+
+        let legacy_fallback = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "agy", "accountId": "default:agy" }),
+        )
+        .expect("legacy alias fallback");
+        assert_eq!(legacy_fallback["accountId"], "agy-acc-high");
+
+        let missing_fallback = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "agy", "accountId": "deleted-missing-id" }),
+        )
+        .expect("missing id fallback");
+        assert_eq!(missing_fallback["accountId"], "agy-acc-high");
+
+        let omitted_auto = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "agy" }),
+        )
+        .expect("omitted auto bind");
+        assert_eq!(omitted_auto["accountId"], "agy-acc-high");
+
+        let no_accounts = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "codex", "accountId": "missing-codex" }),
+        )
+        .expect("no accounts omits gracefully");
+        assert!(no_accounts.get("accountId").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

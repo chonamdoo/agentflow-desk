@@ -310,6 +310,31 @@ async fn handle_triage_route(
     None
 }
 
+fn automation_matches_bot(auto: &af_desk_db::AutomationRecord, bot_id: &str) -> bool {
+    let target_match = auto
+        .target
+        .get("botId")
+        .or_else(|| auto.target.get("bot_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == bot_id);
+    if target_match {
+        return true;
+    }
+    let action_match = auto
+        .action
+        .get("botId")
+        .or_else(|| auto.action.get("bot_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == bot_id);
+    if action_match {
+        return true;
+    }
+    let bot_prefix = format!("bot:{bot_id}");
+    auto.created_by
+        .as_deref()
+        .is_some_and(|c| c == bot_id || c == bot_prefix)
+}
+
 async fn handle_automations(
     method: &Method,
     path: &str,
@@ -320,7 +345,19 @@ async fn handle_automations(
     if path == "/automations" {
         return match *method {
             Method::GET => {
-                let res = run_db(ctx.db, |db| db.list_automations()).await;
+                let q = parse_query_map(ctx.raw_query);
+                let bot_filter = q
+                    .get("botId")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let res = run_db(ctx.db, move |db| {
+                    let mut list = db.list_automations()?;
+                    if let Some(ref bid) = bot_filter {
+                        list.retain(|a| automation_matches_bot(a, bid));
+                    }
+                    Ok(list)
+                })
+                .await;
                 Some(match res {
                     Ok(list) => {
                         json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp)
@@ -374,7 +411,12 @@ async fn handle_automations(
         ));
     }
     if path == "/automations/runs" && *method == Method::GET {
-        let res = run_db(ctx.db, |db| db.list_scheduled_runs(100)).await;
+        let q = parse_query_map(ctx.raw_query);
+        let limit = q
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100);
+        let res = run_db(ctx.db, move |db| db.list_scheduled_runs(limit)).await;
         return Some(match res {
             Ok(runs) => json_response_opts(StatusCode::OK, &runs, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -388,13 +430,32 @@ async fn handle_automations(
             ctx.skip_csp,
         ));
     }
+    if path == "/automations/precheck/validate-args" && *method == Method::POST {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        if let Err(err) = af_desk_db::validate_schedule_payload_dates(&body) {
+            return Some(db_error_response(err, &b1));
+        }
+        if let Some(trig) = body.get("trigger")
+            && let Err(err) = af_desk_db::validate_schedule_payload_dates(trig)
+        {
+            return Some(db_error_response(err, &b1));
+        }
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     if matches!(
         path,
         "/automations/import/preview"
             | "/automations/import/link"
             | "/automations/import"
             | "/automations/reload"
-            | "/automations/precheck/validate-args"
     ) && *method == Method::POST
     {
         return Some(json_response_opts(
