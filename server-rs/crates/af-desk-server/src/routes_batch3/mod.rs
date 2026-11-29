@@ -30,6 +30,12 @@ pub struct ActiveTurnHandle {
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
 }
 
+/// Cancellation handle for an active background multi-bot room run tied to its `run_id`.
+pub struct ActiveRoomRunHandle {
+    pub run_id: String,
+    pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 pub struct Batch3State {
     pub studios: Mutex<BTreeMap<String, Value>>,
@@ -46,6 +52,8 @@ pub struct Batch3State {
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
+    pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
 }
@@ -60,6 +68,19 @@ impl Batch3State {
         Arc::clone(
             guard
                 .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Returns the per-room async mutex used to serialize multi-bot chain execution and cancellation.
+    pub fn room_lock(&self, room_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .room_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(room_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }

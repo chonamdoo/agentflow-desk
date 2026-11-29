@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use af_desk_db::bot_policy::{ActionAmount, ActionTarget, TargetKind, ToolRoute};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
@@ -19,6 +20,9 @@ use serde_json::{Value, json};
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
 };
+use crate::room_runner::{
+    RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run, spawn_room_run,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::qa_summary_turn::{
     QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
@@ -26,6 +30,7 @@ use crate::routes_batch3::qa_summary_turn::{
     parse_turn_skill_selection,
 };
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
+use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::json_response_opts;
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -244,6 +249,39 @@ fn with_page_bundle_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<By
     resp
 }
 
+fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
+    RoomRunnerRuntime {
+        db: Arc::clone(ctx.db),
+        state: Arc::clone(ctx.state),
+        realtime: Arc::clone(ctx.realtime),
+        data_dir: ctx.data_dir.to_path_buf(),
+    }
+}
+
+fn is_owner_room_message(body: &Value) -> bool {
+    let has_bot_sender = body
+        .get("senderBotId")
+        .or_else(|| body.get("botId"))
+        .or_else(|| body.get("authorBotId"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let origin_is_owner = body
+        .get("originClass")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s == "owner");
+    let handoff = body.get("handoff").and_then(Value::as_bool) == Some(true);
+    let auto_run = body.get("autoRun").and_then(Value::as_bool).unwrap_or(true);
+    !has_bot_sender && origin_is_owner && !handoff && auto_run
+}
+
+fn has_non_empty_advance_content(body: &Value) -> bool {
+    body.get("content")
+        .or_else(|| body.get("brief"))
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -277,9 +315,38 @@ async fn handle_rooms_route(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let starter_prompt = body
+                    .get("starterPrompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let auto_run = body.get("autoRun").and_then(Value::as_bool).unwrap_or(true);
                 let res = run_db(ctx.db, move |db| db.create_or_upsert_p4_room(&body)).await;
                 Some(match res {
                     Ok(v) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        if auto_run
+                            && let Some(prompt_text) = starter_prompt
+                            && v["members"].as_array().is_some_and(|m| !m.is_empty())
+                            && let Some(room_id) = v["roomId"].as_str()
+                        {
+                            let trigger_message_id = v["messages"]
+                                .as_array()
+                                .and_then(|arr| arr.last())
+                                .and_then(|m| m["messageId"].as_str())
+                                .map(ToString::to_string);
+                            spawn_room_run(
+                                room_runner_runtime(ctx),
+                                RoomRunRequest {
+                                    room_id: room_id.to_string(),
+                                    chain_id: v["activeChainId"].as_str().map(ToString::to_string),
+                                    trigger_message_id,
+                                    trigger_content: prompt_text,
+                                    explicit_target_bot_id: None,
+                                },
+                            );
+                        }
                         json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),
@@ -290,13 +357,32 @@ async fn handle_rooms_route(
     }
 
     let rest = sub.strip_prefix("/rooms/")?;
-    if !rest.contains('/') && *method == Method::GET {
+    if !rest.contains('/') {
         let rid = rest.to_string();
-        let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
-        return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(err) => db_error_response(err, &b1),
-        });
+        return match *method {
+            Method::GET => {
+                let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+                Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            Method::PATCH => {
+                let body = match ctx.parse_json_or_empty() {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let res = run_db(ctx.db, move |db| db.update_p4_room(&rid, &body)).await;
+                Some(match res {
+                    Ok(v) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            _ => None,
+        };
     }
 
     let (rid, action) = rest.split_once('/')?;
@@ -308,19 +394,174 @@ async fn handle_rooms_route(
         Err(r) => return Some(*r),
     };
     let room_id = rid.to_string();
-    let res = match action {
+    match action {
         "messages" => {
-            run_db(ctx.db, move |db| db.send_p4_room_message(&room_id, &body)).await
+            let should_spawn = is_owner_room_message(&body);
+            let explicit_target = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let rid_for_db = room_id.clone();
+            let res = run_db(ctx.db, move |db| db.send_p4_room_message(&rid_for_db, &body)).await;
+            Some(match res {
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    if should_spawn && v["members"].as_array().is_some_and(|m| !m.is_empty()) {
+                        let trigger_content = v["message"]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let trigger_message_id = v["message"]["messageId"]
+                            .as_str()
+                            .map(ToString::to_string);
+                        let chain_id = v["activeChainId"].as_str().map(ToString::to_string);
+                        spawn_room_run(
+                            room_runner_runtime(ctx),
+                            RoomRunRequest {
+                                room_id,
+                                chain_id,
+                                trigger_message_id,
+                                trigger_content,
+                                explicit_target_bot_id: explicit_target,
+                            },
+                        );
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            })
         }
-        "advance" => run_db(ctx.db, move |db| db.advance_p4_room(&room_id, &body)).await,
-        "halt" => run_db(ctx.db, move |db| db.halt_p4_room(&room_id, &body)).await,
-        "archive" => run_db(ctx.db, move |db| db.archive_p4_room(&room_id, &body)).await,
-        _ => return None,
-    };
-    Some(match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-        Err(err) => db_error_response(err, &b1),
-    })
+        "advance" => {
+            if has_non_empty_advance_content(&body) {
+                let res = run_db(ctx.db, move |db| db.advance_p4_room(&room_id, &body)).await;
+                return Some(match res {
+                    Ok(v) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            let explicit_target = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let rid_check = room_id.clone();
+            let body_check = body.clone();
+            let check = run_db(ctx.db, move |db| {
+                let snap = db.load_p4_room_execution_snapshot(&rid_check)?;
+                if let Some(expected) = body_check
+                    .get("turnSeq")
+                    .or_else(|| body_check.get("expectedTurnSeq"))
+                    .and_then(Value::as_i64)
+                    && expected != snap.turn_seq
+                {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "turn_seq_conflict",
+                        message: format!(
+                            "Room turnSeq conflict: expected {expected}, current {}",
+                            snap.turn_seq
+                        ),
+                    });
+                }
+                if matches!(
+                    snap.state.as_str(),
+                    "HALTED_LOOP" | "HALTED_BUDGET" | "ESTOPPED" | "COMPLETED" | "ARCHIVED"
+                ) {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "room_not_active",
+                        message: format!(
+                            "Room cannot advance or accept turns in state '{}'",
+                            snap.state
+                        ),
+                    });
+                }
+                let has_registered_bot = snap.members.iter().any(|mid| {
+                    db.get_bot(mid)
+                        .ok()
+                        .is_some_and(|b| b["state"].as_str() == Some("active"))
+                });
+                if has_registered_bot {
+                    let room_val = db.get_p4_room(&rid_check)?;
+                    Ok(Some((snap, room_val)))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+
+            match check {
+                Ok(Some((snap, room_val))) => {
+                    let last_user_content = snap
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m["senderRole"].as_str() == Some("user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("Continue the group room discussion.")
+                        .to_string();
+                    spawn_room_run(
+                        room_runner_runtime(ctx),
+                        RoomRunRequest {
+                            room_id,
+                            chain_id: snap.active_chain_id,
+                            trigger_message_id: None,
+                            trigger_content: last_user_content,
+                            explicit_target_bot_id: explicit_target,
+                        },
+                    );
+                    Some(json_response_opts(
+                        StatusCode::OK,
+                        &room_val,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ))
+                }
+                Ok(None) => {
+                    let res = run_db(ctx.db, move |db| db.advance_p4_room(&room_id, &body)).await;
+                    Some(match res {
+                        Ok(v) => {
+                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    })
+                }
+                Err(err) => Some(db_error_response(err, &b1)),
+            }
+        }
+        "halt" | "stop" => {
+            cancel_active_room_run(ctx.state, &room_id);
+            let res = run_db(ctx.db, move |db| db.halt_p4_room(&room_id, &body)).await;
+            Some(match res {
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            })
+        }
+        "archive" => {
+            cancel_active_room_run(ctx.state, &room_id);
+            let res = run_db(ctx.db, move |db| db.archive_p4_room(&room_id, &body)).await;
+            Some(match res {
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            })
+        }
+        _ => None,
+    }
 }
 
 pub async fn handle(
