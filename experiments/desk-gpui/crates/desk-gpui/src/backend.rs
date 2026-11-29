@@ -233,6 +233,15 @@ pub enum BackendMsg {
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
     OpenQaBrowser,
+    OpenQaBrowserUrl(String),
+    OpenImagePreview {
+        items: Vec<crate::media_preview::ChatImageRef>,
+        active_index: usize,
+    },
+    ImagePreviewPrev,
+    ImagePreviewNext,
+    ImagePreviewSelect(usize),
+    CloseImagePreview,
     QaBrowserUpdated(u64, Box<Result<BrowserUpdate, String>>),
     SessionStarted(Result<StartSessionOutcome, String>),
     DiffLoaded {

@@ -31,6 +31,10 @@ use crate::genui_view::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
+use crate::media_preview::{
+    OpenImagePreviewHandler, OpenLoopbackUrlHandler, extract_chat_media_references,
+    render_chat_image_gallery, render_chat_loopback_links,
+};
 use crate::model_picker::{
     ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
     render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
@@ -491,6 +495,8 @@ pub struct ThreadPane {
     on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_open_image_preview: Option<OpenImagePreviewHandler>,
+    pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
 }
 
 impl ThreadPane {
@@ -583,6 +589,8 @@ impl ThreadPane {
             on_resume_recovery: None,
             on_dismiss_recovery: None,
             on_refresh_models: None,
+            on_open_image_preview: None,
+            on_open_loopback_url: None,
         }
     }
 
@@ -2590,6 +2598,8 @@ impl Render for ThreadPane {
                         has_later_user_message,
                         is_last_visible,
                         mention_candidates,
+                        on_open_image_preview,
+                        on_open_loopback_url,
                     ) = {
                         let pane = pane_entity.read(cx);
                         let pair = pane.visible_item_at(visible_ix);
@@ -2624,12 +2634,18 @@ impl Render for ThreadPane {
                             has_later_user_message,
                             is_last_visible,
                             pane.mention_candidates.clone(),
+                            pane.on_open_image_preview.clone(),
+                            pane.on_open_loopback_url.clone(),
                         )
                     };
                     let Some(item) = item_opt else {
                         return div().into_any_element();
                     };
                     let row_palette = ThemePalette::for_mode(mode);
+                    let media_callbacks = ThreadMediaCallbacks {
+                        on_open_image_preview,
+                        on_open_loopback_url,
+                    };
                     let row_el = render_thread_item(
                         orig_ix,
                         &item,
@@ -2645,6 +2661,7 @@ impl Render for ThreadPane {
                         can_submit_a2ui,
                         has_later_user_message,
                         &mention_candidates,
+                        &media_callbacks,
                     );
                     if is_last_visible {
                         div()
@@ -3405,6 +3422,11 @@ impl Render for ThreadPane {
     }
 }
 
+struct ThreadMediaCallbacks {
+    on_open_image_preview: Option<OpenImagePreviewHandler>,
+    on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_thread_item(
     ix: usize,
@@ -3421,6 +3443,7 @@ fn render_thread_item(
     can_submit_a2ui: bool,
     has_later_user_message: bool,
     mention_candidates: &[BotMentionCandidate],
+    media_callbacks: &ThreadMediaCallbacks,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
@@ -3433,6 +3456,7 @@ fn render_thread_item(
             focus_handle,
             pane,
             mention_candidates,
+            media_callbacks,
         ),
         ThreadRoleKind::Assistant => render_assistant_message(
             ix,
@@ -3447,6 +3471,7 @@ fn render_thread_item(
             a2ui_tx,
             can_submit_a2ui,
             has_later_user_message,
+            media_callbacks,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => {
@@ -3502,6 +3527,7 @@ fn render_user_message(
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
     mention_candidates: &[BotMentionCandidate],
+    media_callbacks: &ThreadMediaCallbacks,
 ) -> AnyElement {
     let mention_names: Vec<&str> = mention_candidates
         .iter()
@@ -3585,15 +3611,36 @@ fn render_user_message(
         );
     }
 
-    let col = div()
+    let media_refs = extract_chat_media_references(&item.body);
+    let mut col = div()
         .w_full()
         .min_w_0()
         .max_w_full()
         .flex()
         .flex_col()
         .items_end()
-        .child(div().w_full().min_w_0().flex().justify_end().child(bubble))
-        .child(footer);
+        .gap(px(6.0))
+        .child(div().w_full().min_w_0().flex().justify_end().child(bubble));
+
+    if !media_refs.images.is_empty() {
+        col = col.child(render_chat_image_gallery(
+            "thread-user-img-card",
+            ix,
+            &media_refs.images,
+            palette,
+            media_callbacks.on_open_image_preview.clone(),
+        ));
+    }
+    if !media_refs.loopback_urls.is_empty() {
+        col = col.child(render_chat_loopback_links(
+            "thread-user-loopback-link",
+            ix,
+            &media_refs.loopback_urls,
+            palette,
+            media_callbacks.on_open_loopback_url.clone(),
+        ));
+    }
+    col = col.child(footer);
 
     let ctx_body = item.body.clone();
     let ctx_id = item.id.clone();
@@ -3639,6 +3686,7 @@ fn render_assistant_message(
     a2ui_tx: async_channel::Sender<A2UiThreadAction>,
     can_submit_a2ui: bool,
     has_later_user_message: bool,
+    media_callbacks: &ThreadMediaCallbacks,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks = parse_message_blocks(&item.body);
@@ -3858,6 +3906,26 @@ fn render_assistant_message(
                 content = content.child(code_box.child(code_lines));
             }
         }
+    }
+
+    let media_refs = extract_chat_media_references(&item.body);
+    if !media_refs.images.is_empty() {
+        content = content.child(render_chat_image_gallery(
+            "thread-assistant-img-card",
+            ix,
+            &media_refs.images,
+            palette,
+            media_callbacks.on_open_image_preview.clone(),
+        ));
+    }
+    if !media_refs.loopback_urls.is_empty() {
+        content = content.child(render_chat_loopback_links(
+            "thread-assistant-loopback-link",
+            ix,
+            &media_refs.loopback_urls,
+            palette,
+            media_callbacks.on_open_loopback_url.clone(),
+        ));
     }
 
     let copy_id = item.id.clone();
