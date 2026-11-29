@@ -324,7 +324,11 @@ async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_re
     let lines: Vec<&str> = log_text.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(!lines[0].contains("--resume"));
+    assert!(lines[0].contains("--append-system-prompt"));
+    assert!(lines[0].contains("ChatProj"));
     assert!(lines[1].contains("--resume claude-sess-42"));
+    assert!(lines[1].contains("--append-system-prompt"));
+    assert!(lines[1].contains("ChatProj"));
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);
@@ -655,7 +659,14 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
     let codex_fresh = build_cli_invocation("codex", "fix bug", None, Some("gpt-5.4"), None, None);
     assert_eq!(
         codex_fresh.args,
-        vec!["exec", "--json", "-m", "gpt-5.4", "fix bug"]
+        vec![
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "-m",
+            "gpt-5.4",
+            "fix bug"
+        ]
     );
     let codex_resume = build_cli_invocation(
         "codex",
@@ -667,7 +678,16 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
     );
     assert_eq!(
         codex_resume.args,
-        vec!["exec", "resume", "th-99", "--json", "-m", "gpt-5.4", "next step"]
+        vec![
+            "exec",
+            "resume",
+            "th-99",
+            "--json",
+            "--skip-git-repo-check",
+            "-m",
+            "gpt-5.4",
+            "next step"
+        ]
     );
     let codex_jsonl = concat!(
         r#"{"type":"thread.started","thread_id":"th-777"}"#,
@@ -1720,9 +1740,166 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
 
     let log_text = fs::read_to_string(&calls_log).expect("read calls.log");
     let first_line = log_text.lines().next().expect("logged cli call");
+    assert!(first_line.contains("--skip-git-repo-check"));
     assert!(first_line.contains("-m gpt-5.4"));
     assert!(first_line.contains("-c model_reasoning_effort=high"));
 
     drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_without_mutating_items()
+{
+    let root = unique_temp_dir("role-prompt-e2e");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("trading-bot");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let args_dir = root.join("captured-args");
+    fs::create_dir_all(&args_dir).expect("args dir");
+    let counter_file = root.join("call-count.txt");
+    let fake_cli = root.join("fake-codex-role");
+    let script = format!(
+        "#!/bin/sh\n\
+         count=0\n\
+         if [ -f \"{counter}\" ]; then count=$(cat \"{counter}\"); fi\n\
+         count=$((count + 1))\n\
+         printf '%s' \"$count\" > \"{counter}\"\n\
+         out=\"{dir}/call-${{count}}.txt\"\n\
+         : > \"$out\"\n\
+         for arg in \"$@\"; do\n\
+           printf 'ARG:%s\\n---END---\\n' \"$arg\" >> \"$out\"\n\
+         done\n\
+         echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-role-th-1\"}}'\n\
+         echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"네, AgentFlow PM입니다.\"}}}}'\n",
+        counter = counter_file.display(),
+        dir = args_dir.display(),
+    );
+    write_executable(&fake_cli, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "role-prompt-e2e-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "TradingBot", "path": repo_dir.display().to_string() })),
+    )
+    .await
+    .expect("create project");
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, pm_created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "provider": "codex",
+            "input": { "text": "너 pm역할하는거지?" },
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create pm codex session");
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(pm_created["session"]["role"], "pm");
+    let pm_sid = pm_created["sessionId"].as_str().expect("pm sid").to_string();
+
+    let pm_snap1 = wait_for_session_idle(port, &pm_sid, 1).await;
+    assert_eq!(pm_snap1["items"][0]["item"]["kind"], "user_message");
+    assert_eq!(pm_snap1["items"][0]["item"]["input"]["text"], "너 pm역할하는거지?");
+
+    let (st, pm_follow) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{pm_sid}/messages"),
+        Some(json!({ "input": { "text": "현재 상태 알려줘" } })),
+    )
+    .await
+    .expect("pm follow-up");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pm_follow["status"], "running");
+
+    let pm_snap2 = wait_for_session_idle(port, &pm_sid, 2).await;
+    assert_eq!(pm_snap2["items"][2]["item"]["input"]["text"], "현재 상태 알려줘");
+
+    let (st, orch_created) = http_req(
+        port,
+        Method::POST,
+        "/api/orchestration/orchestrator",
+        Some(json!({ "provider": "codex" })),
+    )
+    .await
+    .expect("ensure orchestrator");
+    assert_eq!(st, StatusCode::OK);
+    let orch_sid = orch_created["session"]["id"]
+        .as_str()
+        .expect("orch sid")
+        .to_string();
+
+    let (st, orch_msg) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{orch_sid}/messages"),
+        Some(json!({ "input": { "text": "전체 프로젝트 현황 보여줘" } })),
+    )
+    .await
+    .expect("orchestrator message");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(orch_msg["status"], "running");
+
+    let orch_snap = wait_for_session_idle(port, &orch_sid, 1).await;
+    assert_eq!(orch_snap["items"][0]["item"]["kind"], "user_message");
+    assert_eq!(
+        orch_snap["items"][0]["item"]["input"]["text"],
+        "전체 프로젝트 현황 보여줘"
+    );
+
+    let call1 = fs::read_to_string(args_dir.join("call-1.txt")).expect("call 1 args");
+    assert!(call1.contains("ARG:--skip-git-repo-check\n"));
+    assert!(call1.contains("[Role & Workspace Context]"));
+    assert!(call1.contains("Project Manager (PM)"));
+    assert!(call1.contains("TradingBot"));
+    assert!(call1.contains("[User Message]\n너 pm역할하는거지?"));
+
+    let call2 = fs::read_to_string(args_dir.join("call-2.txt")).expect("call 2 args");
+    assert!(call2.contains("ARG:resume\n"));
+    assert!(call2.contains("ARG:--skip-git-repo-check\n"));
+    assert!(!call2.contains("[Role & Workspace Context]"));
+    assert!(call2.contains("ARG:현재 상태 알려줘\n"));
+
+    let call3 = fs::read_to_string(args_dir.join("call-3.txt")).expect("call 3 args");
+    assert!(call3.contains("ARG:--skip-git-repo-check\n"));
+    assert!(call3.contains("[Role & Workspace Context]"));
+    assert!(call3.contains("Home Orchestrator"));
+    assert!(call3.contains(&format!("TradingBot ({})", repo_dir.display())));
+    assert!(call3.contains("[User Message]\n전체 프로젝트 현황 보여줘"));
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

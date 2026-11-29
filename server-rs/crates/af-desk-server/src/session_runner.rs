@@ -243,7 +243,95 @@ fn is_safe_effort_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Builds the CLI argument vector and environment overrides for a single provider turn.
+fn sanitize_inline_field(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn fallback_project_label(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    Path::new(cwd)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
+pub fn build_role_system_prompt(
+    role: &str,
+    project_name: Option<&str>,
+    cwd: &str,
+    projects: &[(String, String)],
+) -> Option<String> {
+    let clean_cwd = sanitize_inline_field(cwd);
+    match role.trim().to_ascii_lowercase().as_str() {
+        "pm" => {
+            let resolved_name = project_name
+                .map(sanitize_inline_field)
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_project_label(&clean_cwd))
+                .unwrap_or_else(|| "this project".to_string());
+            let workspace_note = if clean_cwd.is_empty() {
+                String::new()
+            } else {
+                format!(" (workspace: {clean_cwd})")
+            };
+            Some(format!(
+                "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
+                 Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
+                 Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and `af` workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
+                 Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
+                 Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+            ))
+        }
+        "orchestrator" => {
+            let workspace_note = if clean_cwd.is_empty() {
+                String::new()
+            } else {
+                format!(" (home workspace: {clean_cwd})")
+            };
+            let listed: Vec<String> = projects
+                .iter()
+                .filter_map(|(name, path)| {
+                    let clean_name = sanitize_inline_field(name);
+                    let clean_path = sanitize_inline_field(path);
+                    match (clean_name.is_empty(), clean_path.is_empty()) {
+                        (true, true) => None,
+                        (false, true) => Some(clean_name),
+                        (true, false) => Some(clean_path),
+                        (false, false) => Some(format!("{clean_name} ({clean_path})")),
+                    }
+                })
+                .collect();
+            let projects_note = if listed.is_empty() {
+                " No projects are currently registered.".to_string()
+            } else {
+                format!(" Active registered projects: {}.", listed.join("; "))
+            };
+            Some(format!(
+                "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
+                 Always identify yourself as the AgentFlow Home Orchestrator. \
+                 Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
+                 Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn format_role_prefixed_prompt(
+    prompt: &str,
+    clean_resume: Option<&str>,
+    clean_role_prompt: Option<&str>,
+) -> String {
+    match (clean_resume, clean_role_prompt) {
+        (None, Some(rp)) => format!("[Role & Workspace Context]\n{rp}\n\n[User Message]\n{prompt}"),
+        _ => prompt.to_string(),
+    }
+}
+
+/// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
 pub fn build_cli_invocation(
     provider: &str,
     prompt: &str,
@@ -252,6 +340,19 @@ pub fn build_cli_invocation(
     effort: Option<&str>,
     agy_env: Option<&BTreeMap<String, String>>,
 ) -> CliInvocation {
+    build_cli_invocation_with_role(provider, prompt, resume_token, model, effort, agy_env, None)
+}
+
+/// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
+pub fn build_cli_invocation_with_role(
+    provider: &str,
+    prompt: &str,
+    resume_token: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    agy_env: Option<&BTreeMap<String, String>>,
+    role_prompt: Option<&str>,
+) -> CliInvocation {
     let mut args = Vec::new();
     let mut env = BTreeMap::new();
     let clean_resume = resume_token.map(str::trim).filter(|s| !s.is_empty());
@@ -259,6 +360,7 @@ pub fn build_cli_invocation(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     let clean_effort = effort.map(str::trim).filter(|s| !s.is_empty());
+    let clean_role_prompt = role_prompt.map(str::trim).filter(|s| !s.is_empty());
 
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
@@ -266,6 +368,10 @@ pub fn build_cli_invocation(
             args.push(prompt.to_string());
             args.push("--output-format".to_string());
             args.push("json".to_string());
+            if let Some(rp) = clean_role_prompt {
+                args.push("--append-system-prompt".to_string());
+                args.push(rp.to_string());
+            }
             if let Some(tok) = clean_resume {
                 args.push("--resume".to_string());
                 args.push(tok.to_string());
@@ -286,6 +392,7 @@ pub fn build_cli_invocation(
                 args.push(tok.to_string());
             }
             args.push("--json".to_string());
+            args.push("--skip-git-repo-check".to_string());
             if let Some(m) = clean_model {
                 args.push("-m".to_string());
                 args.push(m.to_string());
@@ -297,11 +404,19 @@ pub fn build_cli_invocation(
                     args.push(format!("model_reasoning_effort={norm_effort}"));
                 }
             }
-            args.push(prompt.to_string());
+            args.push(format_role_prefixed_prompt(
+                prompt,
+                clean_resume,
+                clean_role_prompt,
+            ));
         }
         "agy" | "antigravity" => {
             args.push("-p".to_string());
-            args.push(prompt.to_string());
+            args.push(format_role_prefixed_prompt(
+                prompt,
+                clean_resume,
+                clean_role_prompt,
+            ));
             args.push("--output-format".to_string());
             args.push("json".to_string());
             if let Some(tok) = clean_resume {
@@ -1151,6 +1266,42 @@ async fn resolve_agy_env_for_session(
     resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref()).env
 }
 
+async fn resolve_role_prompt_for_session(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    cwd: &str,
+) -> Option<String> {
+    match session.role.trim().to_ascii_lowercase().as_str() {
+        "pm" => {
+            let project_name = if let Some(pid) = session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                run_db(db, move |d| d.get_project(&pid))
+                    .await
+                    .ok()
+                    .map(|p| p.name)
+            } else {
+                None
+            };
+            build_role_system_prompt("pm", project_name.as_deref(), cwd, &[])
+        }
+        "orchestrator" => {
+            let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.name, p.path))
+                .collect();
+            build_role_system_prompt("orchestrator", None, cwd, &projects)
+        }
+        _ => None,
+    }
+}
+
 async fn fail_turn_and_notify(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -1262,13 +1413,22 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             None
         };
 
-        let invocation = build_cli_invocation(
+        let preferred_cwd = session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(session.cwd.as_str());
+        let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
+
+        let invocation = build_cli_invocation_with_role(
             &session.provider,
             &prompt,
             session.resume_token.as_deref(),
             session.model.as_deref(),
             session.effort.as_deref(),
             agy_env.as_ref(),
+            role_prompt.as_deref(),
         );
 
         let mut cmd = Command::new(&binary);
@@ -1282,12 +1442,6 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             cmd.env(k, v);
         }
 
-        let preferred_cwd = session
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session.cwd.as_str());
         let cwd_path = Path::new(preferred_cwd);
         if cwd_path.is_dir() {
             cmd.current_dir(cwd_path);
@@ -1458,7 +1612,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        agy_model_has_embedded_effort, build_cli_invocation, resolve_workflow_step_invocation,
+        agy_model_has_embedded_effort, build_cli_invocation, build_cli_invocation_with_role,
+        build_role_system_prompt, resolve_workflow_step_invocation,
     };
 
     #[test]
@@ -1563,6 +1718,7 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--skip-git-repo-check",
                 "-m",
                 "gpt-6.0",
                 "-c",
@@ -1581,7 +1737,14 @@ mod tests {
         );
         assert_eq!(
             codex_unsafe_effort.args,
-            vec!["exec", "--json", "-m", "gpt-6.0", "ship"]
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-6.0",
+                "ship"
+            ]
         );
     }
 
@@ -1607,6 +1770,7 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--skip-git-repo-check",
                 "-c",
                 "model_reasoning_effort=high",
                 "fix",
@@ -1628,6 +1792,7 @@ mod tests {
                 "resume",
                 "th-1",
                 "--json",
+                "--skip-git-repo-check",
                 "-m",
                 "gpt-5.4",
                 "-c",
@@ -1649,6 +1814,7 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--skip-git-repo-check",
                 "-m",
                 "gpt-5.4",
                 "-c",
@@ -1656,6 +1822,222 @@ mod tests {
                 "deep task",
             ]
         );
+    }
+
+    #[test]
+    fn build_role_system_prompt_covers_pm_orchestrator_and_other_roles() {
+        let forbidden = [
+            concat!("code", "den"),
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+        ];
+
+        let pm = build_role_system_prompt(
+            "pm",
+            Some("ai_bot_trading"),
+            "/Users/dev/ai_bot_trading",
+            &[],
+        )
+        .expect("pm prompt");
+        assert!(pm.contains("AgentFlow"));
+        assert!(pm.contains("Project Manager (PM)"));
+        assert!(pm.contains("ai_bot_trading"));
+        assert!(pm.contains("/Users/dev/ai_bot_trading"));
+        assert!(pm.contains("Korean"));
+        assert!(!pm.contains('\n'));
+        for token in forbidden {
+            assert!(!pm.to_ascii_lowercase().contains(token));
+        }
+
+        let pm_fallback = build_role_system_prompt("PM", None, "/tmp/demo-app", &[])
+            .expect("pm fallback prompt");
+        assert!(pm_fallback.contains("demo-app"));
+        assert!(pm_fallback.contains("/tmp/demo-app"));
+
+        let projects = vec![
+            ("Alpha".to_string(), "/work/alpha".to_string()),
+            ("Beta".to_string(), "/work/beta".to_string()),
+        ];
+        let orch = build_role_system_prompt(
+            "orchestrator",
+            None,
+            "/Users/dev/.agentflow-desk/orchestrator",
+            &projects,
+        )
+        .expect("orchestrator prompt");
+        assert!(orch.contains("AgentFlow"));
+        assert!(orch.contains("Home Orchestrator"));
+        assert!(orch.contains("Alpha (/work/alpha)"));
+        assert!(orch.contains("Beta (/work/beta)"));
+        assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
+        assert!(!orch.contains('\n'));
+        for token in forbidden {
+            assert!(!orch.to_ascii_lowercase().contains(token));
+        }
+
+        let orch_empty = build_role_system_prompt("orchestrator", None, "", &[])
+            .expect("orchestrator empty prompt");
+        assert!(orch_empty.contains("No projects are currently registered."));
+
+        assert!(build_role_system_prompt("agent", Some("Alpha"), "/work/alpha", &[]).is_none());
+        assert!(build_role_system_prompt("worker", None, "/work/alpha", &[]).is_none());
+        assert!(build_role_system_prompt("", None, "/work/alpha", &[]).is_none());
+    }
+
+    #[test]
+    fn build_cli_invocation_with_role_injects_per_provider_semantics() {
+        let rp = build_role_system_prompt("pm", Some("DemoProj"), "/work/demo", &[])
+            .expect("pm prompt");
+        let expected_prefixed =
+            format!("[Role & Workspace Context]\n{rp}\n\n[User Message]\n너 pm역할하는거지?");
+
+        let claude_fresh = build_cli_invocation_with_role(
+            "claude",
+            "너 pm역할하는거지?",
+            None,
+            None,
+            None,
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            claude_fresh.args,
+            vec![
+                "-p",
+                "너 pm역할하는거지?",
+                "--output-format",
+                "json",
+                "--append-system-prompt",
+                rp.as_str(),
+            ]
+        );
+
+        let claude_resume = build_cli_invocation_with_role(
+            "claude-code",
+            "후속 질문",
+            Some("c-tok-1"),
+            Some("opus"),
+            Some("high"),
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            claude_resume.args,
+            vec![
+                "-p",
+                "후속 질문",
+                "--output-format",
+                "json",
+                "--append-system-prompt",
+                rp.as_str(),
+                "--resume",
+                "c-tok-1",
+                "--model",
+                "opus",
+                "--effort",
+                "high",
+            ]
+        );
+
+        let codex_fresh = build_cli_invocation_with_role(
+            "codex",
+            "너 pm역할하는거지?",
+            None,
+            Some("gpt-5.4"),
+            None,
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            codex_fresh.args,
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-5.4",
+                expected_prefixed.as_str(),
+            ]
+        );
+
+        let codex_resume = build_cli_invocation_with_role(
+            "codex",
+            "후속 질문",
+            Some("th-42"),
+            Some("gpt-5.4"),
+            None,
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            codex_resume.args,
+            vec![
+                "exec",
+                "resume",
+                "th-42",
+                "--json",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-5.4",
+                "후속 질문",
+            ]
+        );
+
+        let agy_fresh = build_cli_invocation_with_role(
+            "agy",
+            "너 pm역할하는거지?",
+            None,
+            None,
+            Some("medium"),
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            agy_fresh.args,
+            vec![
+                "-p",
+                expected_prefixed.as_str(),
+                "--output-format",
+                "json",
+                "--effort",
+                "medium",
+            ]
+        );
+
+        let agy_resume = build_cli_invocation_with_role(
+            "antigravity",
+            "후속 질문",
+            Some("conv-9"),
+            None,
+            None,
+            None,
+            Some(&rp),
+        );
+        assert_eq!(
+            agy_resume.args,
+            vec![
+                "-p",
+                "후속 질문",
+                "--output-format",
+                "json",
+                "--resume",
+                "conv-9",
+            ]
+        );
+
+        let claude_blank_role = build_cli_invocation_with_role(
+            "claude",
+            "hello",
+            None,
+            None,
+            None,
+            None,
+            Some("   "),
+        );
+        assert!(!claude_blank_role
+            .args
+            .iter()
+            .any(|a| a == "--append-system-prompt"));
     }
 
     #[test]
@@ -1702,6 +2084,7 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--skip-git-repo-check",
                 "-m",
                 "gpt-5.4",
                 "-c",
