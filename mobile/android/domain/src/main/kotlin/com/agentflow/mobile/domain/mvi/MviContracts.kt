@@ -2,6 +2,8 @@ package com.agentflow.mobile.domain.mvi
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -61,6 +63,7 @@ sealed interface HomeUiIntent {
     data class OpenBotLive(val botId: String) : HomeUiIntent
     data class SelectFilter(val filter: BoardFilter) : HomeUiIntent
     data object OpenGlobalHalt : HomeUiIntent
+    data class BotDeleted(val botId: String) : HomeUiIntent
 }
 
 sealed interface HomeUiEffect {
@@ -88,6 +91,26 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
             is HomeUiIntent.OpenBotLive -> Reduction(state, listOf(HomeUiEffect.NavigateToBotLive(intent.botId)))
             is HomeUiIntent.SelectFilter -> Reduction(state.copy(filter = intent.filter))
             HomeUiIntent.OpenGlobalHalt -> Reduction(state, listOf(HomeUiEffect.ShowGlobalHaltSheet))
+            is HomeUiIntent.BotDeleted -> {
+                val current = state.snapshot ?: return Reduction(state)
+                val remainingBots = current.bots.filterNot { it.botId == intent.botId }
+                val remainingApprovals = current.approvals.filterNot { it.botId == intent.botId }
+                val removedApprovalIds = current.approvals
+                    .filter { it.botId == intent.botId }
+                    .mapTo(mutableSetOf()) { it.approvalId }
+                val remainingCards = current.boardCards.filterNot { card ->
+                    card.approvalId != null && card.approvalId in removedApprovalIds
+                }
+                Reduction(
+                    state.copy(
+                        snapshot = current.copy(
+                            bots = remainingBots,
+                            approvals = remainingApprovals,
+                            boardCards = remainingCards,
+                        ),
+                    ),
+                )
+            }
         }
 }
 
@@ -232,6 +255,7 @@ data class BotLiveUiState(
     val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
     val busyWorkflowRunIds: ImmutableSet<String> = persistentSetOf(),
     val isTogglingBotState: Boolean = false,
+    val isDeletingBot: Boolean = false,
     val isResolvingBrowserWall: Boolean = false,
     val dismissedWallKeys: ImmutableSet<String> = persistentSetOf(),
     val detailError: String? = null,
@@ -275,6 +299,12 @@ sealed interface BotLiveUiIntent {
     @Immutable data object BrowserWallResolveStarted : BotLiveUiIntent
     @Immutable data class BrowserWallResolved(val wallKey: String) : BotLiveUiIntent
     @Immutable data class BrowserWallResolveFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class ProgressEventReceived(val event: AgUiEvent) : BotLiveUiIntent
+    @Immutable data class TerminalTurnRecorded(val turnId: String) : BotLiveUiIntent
+    @Immutable data class TerminalMessageRecorded(val messageId: String) : BotLiveUiIntent
+    @Immutable data object BotDeleteStarted : BotLiveUiIntent
+    @Immutable data object BotDeleted : BotLiveUiIntent
+    @Immutable data class BotDeleteFailed(val message: String) : BotLiveUiIntent
 }
 
 @Stable
@@ -417,6 +447,20 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             )
             is BotLiveUiIntent.BrowserWallResolveFailed -> Reduction(
                 state.copy(isResolvingBrowserWall = false, detailError = intent.message),
+            )
+            is BotLiveUiIntent.ProgressEventReceived -> Reduction(
+                state.copy(streamState = AgUiStateReducer.reduce(state.streamState, intent.event)),
+            )
+            is BotLiveUiIntent.TerminalTurnRecorded -> Reduction(
+                state.copy(streamState = AgUiStateReducer.recordTerminalTurn(state.streamState, intent.turnId)),
+            )
+            is BotLiveUiIntent.TerminalMessageRecorded -> Reduction(
+                state.copy(streamState = AgUiStateReducer.recordTerminalMessage(state.streamState, intent.messageId)),
+            )
+            BotLiveUiIntent.BotDeleteStarted -> Reduction(state.copy(isDeletingBot = true, detailError = null))
+            BotLiveUiIntent.BotDeleted -> Reduction(state.copy(bot = null, isDeletingBot = false, detailError = null))
+            is BotLiveUiIntent.BotDeleteFailed -> Reduction(
+                state.copy(isDeletingBot = false, detailError = intent.message),
             )
         }
 

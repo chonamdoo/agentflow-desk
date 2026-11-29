@@ -30,6 +30,8 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
+import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
+import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
@@ -38,6 +40,7 @@ import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
@@ -47,7 +50,9 @@ import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
+import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
@@ -77,6 +82,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -164,6 +170,34 @@ interface AgentFlowApiService {
 
     @GET("/api/bots/rooms")
     suspend fun getRooms(): Response<RoomsResponseDto>
+
+    @POST("/api/bots/rooms")
+    suspend fun createRoom(
+        @Body request: CreateRoomRequestDto,
+    ): Response<JsonObject>
+
+    @GET("/api/bots/rooms/{roomId}")
+    suspend fun getRoom(
+        @Path("roomId") roomId: String,
+    ): Response<JsonObject>
+
+    @PATCH("/api/bots/rooms/{roomId}")
+    suspend fun updateRoom(
+        @Path("roomId") roomId: String,
+        @Body request: PatchRoomRequestDto,
+    ): Response<JsonObject>
+
+    @POST("/api/bots/rooms/{roomId}/messages")
+    suspend fun sendRoomMessage(
+        @Path("roomId") roomId: String,
+        @Body request: SendRoomMessageRequestDto,
+    ): Response<JsonObject>
+
+    @POST("/api/bots/rooms/{roomId}/stop")
+    suspend fun stopRoom(
+        @Path("roomId") roomId: String,
+        @Body request: StopRoomRequestDto = StopRoomRequestDto(),
+    ): Response<JsonObject>
 
     @POST("/api/sessions/{id}/diff")
     suspend fun getSessionDiff(
@@ -332,6 +366,11 @@ interface AgentFlowApiService {
         @Path("botId") botId: String,
         @Body request: PatchBotRequestDto,
     ): Response<PatchBotResponseDto>
+
+    @DELETE("/api/bots/{botId}")
+    suspend fun deleteBot(
+        @Path("botId") botId: String,
+    ): Response<DeleteBotResponseDto>
 
     @PATCH("/api/bots/{botId}/routines/{routineId}")
     suspend fun patchBotRoutine(

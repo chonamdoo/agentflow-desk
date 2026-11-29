@@ -1,0 +1,367 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.BotExecutionMode
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
+import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
+import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
+import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
+import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
+import com.agentflow.mobile.core.network.dto.RoomsResponseDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.Response
+
+class MobileParityRepositoriesAndMappersTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun decodesVerbatimR1RoomDtoWithCanonicalAndLegacyKeysAndPreservesUnknownMode() {
+        val rawRoomsJson = """
+            {
+              "rooms": [
+                {
+                  "roomId": "room-r1",
+                  "name": "아키텍처 리뷰",
+                  "mode": "custom_panel_v2",
+                  "coordinatorBotId": "bot-lead",
+                  "state": "COMPLETED",
+                  "turnOwner": null,
+                  "turnSeq": 4,
+                  "hopCount": 3,
+                  "hops": 3,
+                  "maxHops": 6,
+                  "standupNextIndex": 1,
+                  "policyEpoch": 2,
+                  "taint": 0,
+                  "starterPrompt": "신규 모바일 계약을 점검해줘",
+                  "haltReason": null,
+                  "haltedReason": null,
+                  "activeChainId": "chain-9",
+                  "interruptRequested": false,
+                  "inRoomHandoff": true,
+                  "members": ["bot-lead", "bot-ui"],
+                  "memberDetails": [
+                    { "botId": "bot-lead", "ordinal": 0, "displayName": "설계 봇", "provider": "claude", "model": "claude-sonnet-4" },
+                    { "botId": "bot-ui", "ordinal": 1, "displayName": "UI 봇", "provider": "codex", "model": "gpt-5.1" }
+                  ],
+                  "messages": [
+                    {
+                      "messageId": "m-u1",
+                      "msgId": "m-u1",
+                      "roomId": "room-r1",
+                      "senderRole": "user",
+                      "originClass": "owner",
+                      "senderBotId": null,
+                      "authorRef": "owner",
+                      "content": "@bot-ui 레이아웃을 검토해줘",
+                      "bodyText": "@bot-ui 레이아웃을 검토해줘",
+                      "hop": 0,
+                      "turnSeq": 1,
+                      "seqOrder": 1,
+                      "status": "done",
+                      "createdAt": 1732900001000
+                    },
+                    {
+                      "messageId": "m-b1",
+                      "msgId": "m-b1",
+                      "roomId": "room-r1",
+                      "senderRole": "assistant",
+                      "originClass": "bot",
+                      "senderBotId": "bot-ui",
+                      "authorRef": "bot-ui",
+                      "content": "모바일 카드 여백을 점검했습니다.",
+                      "bodyText": "모바일 카드 여백을 점검했습니다.",
+                      "hop": 1,
+                      "turnSeq": 2,
+                      "seqOrder": 2,
+                      "provider": "codex",
+                      "model": "gpt-5.1",
+                      "status": "done",
+                      "createdAt": 1732900005000
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString(RoomsResponseDto.serializer(), rawRoomsJson)
+        val room = DeskMappers.mapRoom(decoded.rooms.single())
+
+        assertEquals("room-r1", room.roomId)
+        assertEquals("custom_panel_v2", room.mode)
+        assertEquals("custom_panel_v2", room.modeLabelKo)
+        assertTrue(room.isCompleted)
+        assertTrue(room.canSendMessage)
+        assertEquals(3, room.hopCount)
+        assertEquals("신규 모바일 계약을 점검해줘", room.starterPrompt)
+        assertEquals(listOf("bot-lead", "bot-ui"), room.members)
+        assertEquals("claude · claude-sonnet-4", room.memberDetails[0].providerModelBadge)
+        assertEquals(2, room.messages.size)
+        assertTrue(room.messages[0].isUser)
+        assertNull(room.messages[0].senderBotId)
+        assertEquals("bot-ui", room.messages[1].senderBotId)
+        assertEquals("codex · gpt-5.1", room.messages[1].providerModelBadge)
+    }
+
+    @Test
+    fun roomRepositorySupportsCreateGetUpdateSendFollowUpAndStop() = runTest {
+        var createdReq: CreateRoomRequestDto? = null
+        var patchedReq: PatchRoomRequestDto? = null
+        var sentReq: SendRoomMessageRequestDto? = null
+        var stopCalled = false
+
+        val api = object : StubApiService() {
+            override suspend fun createRoom(request: CreateRoomRequestDto): Response<JsonObject> {
+                createdReq = request
+                val body = json.parseToJsonElement(
+                    """
+                    {
+                      "roomId": "room-new",
+                      "name": "${request.name}",
+                      "mode": "${request.mode}",
+                      "state": "IDLE",
+                      "members": ["bot-a", "bot-b"],
+                      "maxHops": 4
+                    }
+                    """.trimIndent(),
+                ).jsonObject
+                return Response.success(body)
+            }
+
+            override suspend fun getRoom(roomId: String): Response<JsonObject> {
+                val body = json.parseToJsonElement(
+                    """
+                    {
+                      "roomId": "$roomId",
+                      "name": "리뷰 룸",
+                      "mode": "coordinator",
+                      "state": "COMPLETED",
+                      "turnSeq": 3,
+                      "hopCount": 2,
+                      "hops": 2,
+                      "maxHops": 4,
+                      "members": ["bot-a", "bot-b"]
+                    }
+                    """.trimIndent(),
+                ).jsonObject
+                return Response.success(body)
+            }
+
+            override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> {
+                patchedReq = request
+                val body = json.parseToJsonElement(
+                    """
+                    {
+                      "roomId": "$roomId",
+                      "name": "${request.name ?: "리뷰 룸"}",
+                      "mode": "${request.mode ?: "coordinator"}",
+                      "state": "IDLE",
+                      "members": ["bot-a", "bot-b", "bot-c"]
+                    }
+                    """.trimIndent(),
+                ).jsonObject
+                return Response.success(body)
+            }
+
+            override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> {
+                sentReq = request
+                val body = json.parseToJsonElement(
+                    """
+                    {
+                      "room": {
+                        "roomId": "$roomId",
+                        "name": "리뷰 룸",
+                        "mode": "coordinator",
+                        "state": "TURN_ACTIVE",
+                        "turnSeq": 4,
+                        "members": ["bot-a", "bot-b"]
+                      },
+                      "message": {
+                        "messageId": "rmsg-followup",
+                        "roomId": "$roomId",
+                        "senderRole": "user",
+                        "senderBotId": null,
+                        "content": "${request.content}",
+                        "turnSeq": 4,
+                        "status": "done",
+                        "createdAt": 1732903000000
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject
+                return Response.success(body)
+            }
+
+            override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> {
+                stopCalled = true
+                val body = json.parseToJsonElement(
+                    """
+                    {
+                      "roomId": "$roomId",
+                      "name": "리뷰 룸",
+                      "mode": "coordinator",
+                      "state": "HALTED",
+                      "haltReason": "owner_stopped",
+                      "members": ["bot-a", "bot-b"]
+                    }
+                    """.trimIndent(),
+                ).jsonObject
+                return Response.success(body)
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = RoomRepositoryImpl(FakeHostRepository(), api, realtime)
+
+        val tooFew = repo.createRoom(name = "혼자 방", botIds = listOf("bot-a"))
+        assertTrue(tooFew.isFailure)
+
+        val defaultCreated = repo.createRoom(name = "기본 모드 방", botIds = listOf("bot-a", "bot-b")).getOrThrow()
+        assertEquals("coordinator", createdReq?.mode)
+        assertEquals("room-new", defaultCreated.roomId)
+
+        val created = repo.createRoom(name = "디자인 리뷰", botIds = listOf("bot-a", "bot-b"), mode = "pipeline").getOrThrow()
+        assertEquals("room-new", created.roomId)
+        assertEquals("pipeline", createdReq?.mode)
+        assertEquals(listOf("bot-a", "bot-b"), createdReq?.botIds)
+
+        val fetched = repo.getRoom("room-new").getOrThrow()
+        assertTrue(fetched.isCompleted)
+        assertTrue(fetched.canSendMessage)
+
+        val updated = repo.updateRoom("room-new", name = "확장 리뷰", botIds = listOf("bot-a", "bot-b", "bot-c")).getOrThrow()
+        assertEquals(3, updated.members.size)
+        assertEquals("확장 리뷰", patchedReq?.name)
+
+        val sent = repo.sendMessage("room-new", content = "@bot-b 후속 점검 부탁해").getOrThrow()
+        assertEquals("@bot-b 후속 점검 부탁해", sentReq?.content)
+        assertEquals("rmsg-followup", sent.message?.messageId)
+        assertTrue(sent.room?.isRunning == true)
+
+        val stopped = repo.stopRoom("room-new", reason = "owner_stopped").getOrThrow()
+        assertTrue(stopCalled)
+        assertTrue(stopped.isHalted)
+        assertEquals("owner_stopped", stopped.haltReason)
+    }
+
+    @Test
+    fun deleteBotRepositoryCallsDeleteEndpointAndRejectsReadonlyScope() = runTest {
+        var deletedId: String? = null
+        val api = object : StubApiService() {
+            override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> {
+                deletedId = botId
+                return Response.success(DeleteBotResponseDto(ok = true))
+            }
+        }
+        val ownerRepo = BotOperationsRepositoryImpl(FakeHostRepository(), api)
+        val okRes = ownerRepo.deleteBot("bot-deep-1")
+        assertTrue(okRes.isSuccess)
+        assertEquals("bot-deep-1", deletedId)
+
+        val readonlyHost = ReadonlyHostRepository()
+        val readonlyRepo = BotOperationsRepositoryImpl(readonlyHost, api)
+        val denied = readonlyRepo.deleteBot("bot-deep-1")
+        assertTrue(denied.isFailure)
+        assertTrue(denied.exceptionOrNull()?.message.orEmpty().contains("mobile_readonly"))
+
+        val errorApi = object : StubApiService() {
+            override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> =
+                Response.error(
+                    404,
+                    """{"error":{"code":"not_found","message":"봇을 찾을 수 없습니다"}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                )
+        }
+        val notFound = BotOperationsRepositoryImpl(FakeHostRepository(), errorApi).deleteBot("missing")
+        assertTrue(notFound.isFailure)
+        assertTrue(notFound.exceptionOrNull()?.message.orEmpty().contains("찾을 수 없습니다"))
+    }
+
+    @Test
+    fun mapsBotAndTemplateExecutionModeToTwoStageDeepExecutionBadge() = runTest {
+        val deepDto = json.decodeFromString(
+            BotDto.serializer(),
+            """{"botId":"b-deep","slug":"deep-drill","displayName":"딥 드릴","executionMode":"rewrite_and_execute"}""",
+        )
+        val deepBot = DeskMappers.mapBot(deepDto)
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, deepBot.executionMode)
+        assertTrue(deepBot.isTwoStageDeepExecution)
+        assertEquals("2단계 심화 자동 실행", deepBot.executionMode.labelKo)
+
+        val singleDto = json.decodeFromString(
+            BotDto.serializer(),
+            """{"botId":"b-std","slug":"helper","displayName":"일반 봇"}""",
+        )
+        val singleBot = DeskMappers.mapBot(singleDto)
+        assertEquals(BotExecutionMode.SINGLE_PASS, singleBot.executionMode)
+        assertFalse(singleBot.isTwoStageDeepExecution)
+
+        val tplDto = json.decodeFromString(
+            BotTemplateListingDto.serializer(),
+            """{"templateId":"ui-design","titleKo":"UI 디자인","executionMode":"rewrite_and_execute"}""",
+        )
+        val mappedTpl = DeskMappers.mapBotTemplate(tplDto)
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, mappedTpl.executionMode)
+        assertTrue(mappedTpl.isTwoStageDeepExecution)
+
+        val api = object : StubApiService() {
+            override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> =
+                Response.success(
+                    BotDetailResponseDto(
+                        bot = BotDto(botId = botId, displayName = "UI 디자인", executionMode = null),
+                        executionMode = "rewrite_and_execute",
+                    ),
+                )
+        }
+        val detail = BotOperationsRepositoryImpl(FakeHostRepository(), api).loadBotDetail("b-ui").getOrThrow()
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, detail.bot.executionMode)
+        assertTrue(detail.bot.isTwoStageDeepExecution)
+    }
+
+    private class ReadonlyHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {
+        private val profile = HostProfile(
+            id = "pair-ro",
+            displayName = "desk.tail9f.ts.net",
+            baseUrl = "https://desk.tail9f.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            scope = "mobile:readonly",
+            isActive = true,
+        )
+        override val profiles = MutableStateFlow(listOf(profile))
+        override val activeProfile = MutableStateFlow<HostProfile?>(profile)
+        override val vpnState = MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+        override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+        override suspend fun switchActiveHost(profileId: String) = profile
+        override suspend fun removeProfile(profileId: String) = Unit
+        override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) =
+            Result.success(profile)
+        override suspend fun probeHost(baseUrl: String, bearerToken: String?) =
+            com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+        override suspend fun activeBearerToken(): String = "tok"
+        override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+        override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+    }
+}

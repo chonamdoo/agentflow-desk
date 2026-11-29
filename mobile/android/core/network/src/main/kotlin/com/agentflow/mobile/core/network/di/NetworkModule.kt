@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -85,4 +86,9 @@ object NetworkModule {
     @Singleton
     fun provideAgUiSseClient(okHttpClient: OkHttpClient): AgUiSseClient =
         AgUiSseClient(okHttpClient)
+
+    @Provides
+    @Singleton
+    fun provideDeskRealtimeClient(okHttpClient: OkHttpClient): DeskRealtimeClient =
+        DeskRealtimeClient(okHttpClient)
 }

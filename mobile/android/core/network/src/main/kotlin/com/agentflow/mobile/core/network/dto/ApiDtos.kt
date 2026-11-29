@@ -62,6 +62,15 @@ data class BotDto(
     val policyEpoch: Int = 1,
     val state: String = "IDLE",
     val avatarSeed: String? = null,
+    val executionMode: String? = null,
+    val provider: String? = null,
+    val model: String? = null,
+)
+
+@Serializable
+data class DeleteBotResponseDto(
+    val ok: Boolean = false,
+    val bot: BotDto? = null,
 )
 
 @Serializable
@@ -359,6 +368,36 @@ data class SnapshotResponseDto(
 data class RoomMemberDto(
     val botId: String = "",
     val ordinal: Int = 0,
+    val displayName: String? = null,
+    val role: String? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    val state: String? = null,
+    val avatarSeed: String? = null,
+)
+
+@Serializable
+data class RoomMessageDto(
+    val messageId: String = "",
+    val msgId: String = "",
+    val roomId: String = "",
+    val senderRole: String = "",
+    val originClass: String = "",
+    val senderBotId: String? = null,
+    val authorRef: String? = null,
+    val content: String = "",
+    val bodyText: String = "",
+    val hop: Int = 0,
+    val turnSeq: Int = 0,
+    val seqOrder: Int = 0,
+    val handoffTo: String? = null,
+    val handoffSummary: String? = null,
+    val inRoomHandoff: Boolean = false,
+    val qaRequestId: String? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    val status: String = "done",
+    val createdAt: Long = 0L,
 )
 
 @Serializable
@@ -366,16 +405,70 @@ data class RoomDto(
     val roomId: String,
     val name: String = "",
     val mode: String = "",
+    val coordinatorBotId: String? = null,
     val state: String = "",
-    val memberCount: Int = 0,
-    val activeChainStatus: String = "idle",
+    val turnOwner: String? = null,
     val turnSeq: Int = 0,
+    val hopCount: Int? = null,
+    val hops: Int = 0,
     val maxHops: Int = 0,
+    val standupNextIndex: Int = 0,
+    val policyEpoch: Int = 1,
+    val taint: Int = 0,
+    val starterPrompt: String? = null,
+    val haltReason: String? = null,
+    val haltedReason: String? = null,
+    val activeChainId: String? = null,
+    val activeChainStatus: String = "",
+    val interruptRequested: Boolean = false,
+    val inRoomHandoff: Boolean = false,
+    val memberCount: Int = 0,
+    val members: List<String> = emptyList(),
+    val memberDetails: List<RoomMemberDto> = emptyList(),
+    val messages: List<RoomMessageDto> = emptyList(),
+    val qaRequests: List<JsonElement> = emptyList(),
+    val handoffs: List<JsonElement> = emptyList(),
+    val ownerCards: List<JsonElement> = emptyList(),
 )
 
 @Serializable
 data class RoomsResponseDto(
     val rooms: List<RoomDto> = emptyList(),
+    val items: List<RoomDto> = emptyList(),
+)
+
+@Serializable
+data class CreateRoomRequestDto(
+    val name: String,
+    val mode: String = "coordinator",
+    val botIds: List<String>,
+    val memberBotIds: List<String> = botIds,
+    val members: List<String> = botIds,
+    val maxHops: Int? = null,
+    val coordinatorBotId: String? = null,
+    val starterPrompt: String? = null,
+)
+
+@Serializable
+data class PatchRoomRequestDto(
+    val name: String? = null,
+    val botIds: List<String>? = null,
+    val memberBotIds: List<String>? = botIds,
+    val members: List<String>? = botIds,
+    val mode: String? = null,
+    val maxHops: Int? = null,
+    val coordinatorBotId: String? = null,
+)
+
+@Serializable
+data class SendRoomMessageRequestDto(
+    val content: String,
+    val turnSeq: Int? = null,
+)
+
+@Serializable
+data class StopRoomRequestDto(
+    val reason: String? = null,
 )
 
 @Serializable
@@ -876,6 +969,7 @@ data class BotDetailResponseDto(
     val estopActive: Boolean = false,
     val capabilities: List<BotCapabilityDto> = emptyList(),
     val routines: List<BotRoutineDto> = emptyList(),
+    val executionMode: String? = null,
 )
 
 @Serializable
@@ -1048,6 +1142,7 @@ data class BotTemplateListingDto(
     val defaultTriggers: List<TemplateDefaultTriggerDto> = emptyList(),
     val integrations: List<TemplateConnectorSlotDto> = emptyList(),
     val needsSetup: Boolean = false,
+    val executionMode: String? = null,
 )
 
 @Serializable

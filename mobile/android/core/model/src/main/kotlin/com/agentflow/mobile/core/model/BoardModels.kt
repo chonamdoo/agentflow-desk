@@ -108,12 +108,86 @@ data class RoomSummary(
     val turnSeq: Int,
     val maxHops: Int,
     val chainStatus: String,
+    val state: String = "",
+    val coordinatorBotId: String? = null,
+    val turnOwner: String? = null,
+    val hopCount: Int = 0,
+    val standupNextIndex: Int = 0,
+    val policyEpoch: Int = 1,
+    val taint: Int = 0,
+    val starterPrompt: String? = null,
+    val haltReason: String? = null,
+    val activeChainId: String? = null,
+    val interruptRequested: Boolean = false,
+    val inRoomHandoff: Boolean = false,
+    val members: List<String> = emptyList(),
+    val memberDetails: List<RoomMemberDetail> = emptyList(),
+    val messages: List<RoomMessage> = emptyList(),
 ) {
+    val effectiveMemberCount: Int
+        get() = when {
+            memberCount > 0 -> memberCount
+            members.isNotEmpty() -> members.size
+            memberDetails.isNotEmpty() -> memberDetails.size
+            else -> 0
+        }
+
+    val isRunning: Boolean
+        get() = chainStatus.equals("running", ignoreCase = true) ||
+            state.uppercase() in setOf("TURN_ACTIVE", "ROUTING", "AWAITING_OWNER")
+
+    val isCompleted: Boolean
+        get() = chainStatus.equals("completed", ignoreCase = true) ||
+            state.equals("COMPLETED", ignoreCase = true)
+
+    val isHalted: Boolean
+        get() = chainStatus.equals("halted", ignoreCase = true) ||
+            state.uppercase() in setOf("HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED")
+
+    val isArchived: Boolean
+        get() = chainStatus.equals("archived", ignoreCase = true) ||
+            state.equals("ARCHIVED", ignoreCase = true)
+
+    val canSendMessage: Boolean
+        get() = !isArchived && !isHalted
+
+    val modeLabelKo: String
+        get() = when (mode.trim().lowercase()) {
+            "roundtable" -> "자유 토론"
+            "pipeline" -> "순차 협업"
+            "coordinator" -> "진행자 중심"
+            "standup" -> "스탠드업"
+            "" -> "그룹 대화"
+            else -> mode.trim()
+        }
+
+    val stateLabelKo: String
+        get() = when {
+            isRunning -> "진행 중"
+            isCompleted -> "완료"
+            isHalted -> "멈춤"
+            isArchived -> "보관됨"
+            else -> "대기"
+        }
+
+    val stateTone: StatusTone
+        get() = when {
+            isRunning -> StatusTone.RUNNING
+            isCompleted -> StatusTone.DONE
+            isHalted -> StatusTone.NEEDS
+            else -> StatusTone.IDLE
+        }
+
     val detailLine: String
-        get() = if (chainStatus == "running") {
-            "진행 중 · ${memberCount}명 · ${turnSeq}/${maxHops}단계"
-        } else {
-            "${memberCount}명 참여"
+        get() {
+            val count = effectiveMemberCount
+            val hopDisplay = if (hopCount > 0) hopCount else turnSeq
+            return when {
+                isRunning -> "진행 중 · ${count}명 · ${hopDisplay}/${maxHops}단계"
+                isCompleted -> "완료 · ${count}명 참여"
+                isHalted -> "멈춤 · ${count}명 참여"
+                else -> "${count}명 참여"
+            }
         }
 }
 

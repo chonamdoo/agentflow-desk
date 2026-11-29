@@ -17,11 +17,13 @@ import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
+import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.EstopRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
 import com.agentflow.mobile.data.repository.QaRepositoryImpl
+import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -39,12 +41,14 @@ import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
+import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import dagger.Binds
 import dagger.Module
@@ -159,4 +163,12 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindSessionRecoveryRepository(impl: SessionRecoveryRepositoryImpl): SessionRecoveryRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindDeskRealtimeRepository(impl: DeskRealtimeRepositoryImpl): DeskRealtimeRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindRoomRepository(impl: RoomRepositoryImpl): RoomRepository
 }

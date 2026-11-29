@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
@@ -54,6 +55,9 @@ import com.agentflow.mobile.core.model.QaTestResult
 import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
+import com.agentflow.mobile.core.model.RoomMemberDetail
+import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
 import com.agentflow.mobile.core.model.TemplateTriggerSummary
@@ -95,6 +99,8 @@ import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomDto
+import com.agentflow.mobile.core.network.dto.RoomMemberDto
+import com.agentflow.mobile.core.network.dto.RoomMessageDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
@@ -114,7 +120,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
-    fun mapBot(dto: BotDto): BotSummary {
+    fun mapBot(dto: BotDto, fallbackExecutionMode: String? = null): BotSummary {
         val cardState = mapCardState(dto.state)
         val seed = dto.avatarSeed ?: dto.botId
         return BotSummary(
@@ -128,6 +134,9 @@ object DeskMappers {
             policyEpoch = dto.policyEpoch,
             identitySeed = seed,
             stateRaw = dto.state,
+            executionMode = BotExecutionMode.fromWire(dto.executionMode ?: fallbackExecutionMode),
+            provider = dto.provider?.takeIf { it.isNotBlank() },
+            model = dto.model?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -276,6 +285,7 @@ object DeskMappers {
         defaultTriggers = dto.defaultTriggers.map { TemplateTriggerSummary(it.label, it.whenKo) }.toImmutableList(),
         integrations = dto.integrations.map { TemplateConnectorSlot(it.slot, it.displayName, it.requirement, it.state) }.toImmutableList(),
         needsSetup = dto.needsSetup,
+        executionMode = BotExecutionMode.fromWire(dto.executionMode),
     )
 
     fun mapSummary(dto: ApprovalSummaryDto): ApprovalSummary = ApprovalSummary(
@@ -409,15 +419,118 @@ object DeskMappers {
             )
         }
 
-    fun mapRoom(dto: RoomDto): RoomSummary = RoomSummary(
-        roomId = dto.roomId,
-        name = dto.name.ifBlank { dto.roomId },
-        mode = dto.mode,
-        memberCount = dto.memberCount,
-        turnSeq = dto.turnSeq,
-        maxHops = dto.maxHops,
-        chainStatus = dto.activeChainStatus,
+    fun mapRoomMember(dto: RoomMemberDto): RoomMemberDetail = RoomMemberDetail(
+        botId = dto.botId,
+        ordinal = dto.ordinal,
+        displayName = dto.displayName?.takeIf { it.isNotBlank() },
+        role = dto.role?.takeIf { it.isNotBlank() },
+        provider = dto.provider?.takeIf { it.isNotBlank() },
+        model = dto.model?.takeIf { it.isNotBlank() },
+        state = dto.state?.takeIf { it.isNotBlank() },
+        avatarSeed = dto.avatarSeed?.takeIf { it.isNotBlank() },
     )
+
+    fun mapRoomMessage(dto: RoomMessageDto, fallbackRoomId: String = ""): RoomMessage {
+        val rawRole = dto.senderRole.ifBlank { dto.originClass }.ifBlank { "assistant" }
+        val normalizedRole = when (rawRole.trim().lowercase()) {
+            "user", "owner" -> "user"
+            "system" -> "system"
+            "assistant", "bot" -> "assistant"
+            else -> rawRole.trim().lowercase()
+        }
+        val resolvedBotId = dto.senderBotId?.takeIf { it.isNotBlank() }
+            ?: if (normalizedRole == "user" || normalizedRole == "system") {
+                null
+            } else {
+                dto.authorRef?.takeIf { ref ->
+                    ref.isNotBlank() &&
+                        !ref.equals("owner", ignoreCase = true) &&
+                        !ref.equals("user", ignoreCase = true) &&
+                        !ref.equals("system", ignoreCase = true)
+                }
+            }
+        return RoomMessage(
+            messageId = dto.messageId.ifBlank { dto.msgId },
+            roomId = dto.roomId.ifBlank { fallbackRoomId },
+            senderRole = normalizedRole,
+            senderBotId = resolvedBotId,
+            content = dto.content.ifBlank { dto.bodyText },
+            hop = dto.hop,
+            turnSeq = if (dto.turnSeq != 0) dto.turnSeq else dto.seqOrder,
+            handoffTo = dto.handoffTo?.takeIf { it.isNotBlank() },
+            handoffSummary = dto.handoffSummary?.takeIf { it.isNotBlank() },
+            inRoomHandoff = dto.inRoomHandoff,
+            qaRequestId = dto.qaRequestId?.takeIf { it.isNotBlank() },
+            provider = dto.provider?.takeIf { it.isNotBlank() },
+            model = dto.model?.takeIf { it.isNotBlank() },
+            status = dto.status.ifBlank { "done" },
+            createdAtEpochMs = normalizeEpochMs(dto.createdAt),
+        )
+    }
+
+    fun mapRoom(dto: RoomDto): RoomSummary {
+        val memberDetails = dto.memberDetails.map(::mapRoomMember)
+        val members = dto.members.filter { it.isNotBlank() }.ifEmpty {
+            memberDetails.map { it.botId }.filter { it.isNotBlank() }
+        }
+        val effectiveCount = when {
+            dto.memberCount > 0 -> dto.memberCount
+            members.isNotEmpty() -> members.size
+            else -> 0
+        }
+        val resolvedChainStatus = dto.activeChainStatus.trim().takeIf { it.isNotEmpty() }
+            ?: deriveChainStatusFromState(dto.state)
+        return RoomSummary(
+            roomId = dto.roomId,
+            name = dto.name.ifBlank { dto.roomId },
+            mode = dto.mode,
+            memberCount = effectiveCount,
+            turnSeq = dto.turnSeq,
+            maxHops = dto.maxHops,
+            chainStatus = resolvedChainStatus,
+            state = dto.state,
+            coordinatorBotId = dto.coordinatorBotId?.takeIf { it.isNotBlank() },
+            turnOwner = dto.turnOwner?.takeIf { it.isNotBlank() },
+            hopCount = dto.hopCount ?: dto.hops,
+            standupNextIndex = dto.standupNextIndex,
+            policyEpoch = dto.policyEpoch,
+            taint = dto.taint,
+            starterPrompt = dto.starterPrompt?.takeIf { it.isNotBlank() },
+            haltReason = (dto.haltReason ?: dto.haltedReason)?.takeIf { it.isNotBlank() },
+            activeChainId = dto.activeChainId?.takeIf { it.isNotBlank() },
+            interruptRequested = dto.interruptRequested,
+            inRoomHandoff = dto.inRoomHandoff,
+            members = members,
+            memberDetails = memberDetails,
+            messages = dto.messages.map { mapRoomMessage(it, dto.roomId) },
+        )
+    }
+
+    fun decodeRoomPayload(root: JsonObject): RoomSummary {
+        val roomElement = (root["room"] as? JsonObject) ?: root
+        val dto = automationJson.decodeFromJsonElement<RoomDto>(roomElement)
+        return mapRoom(dto)
+    }
+
+    fun decodeRoomSendResult(root: JsonObject, fallbackRoomId: String): RoomSendResult {
+        val roomObj = (root["room"] as? JsonObject)
+            ?: root.takeIf { it["roomId"] != null && (it["name"] != null || it["state"] != null || it["members"] != null) }
+        val room = roomObj?.let { runCatching { mapRoom(automationJson.decodeFromJsonElement<RoomDto>(it)) }.getOrNull() }
+        val messageObj = (root["message"] as? JsonObject)
+            ?: root.takeIf { it["messageId"] != null || it["msgId"] != null }
+        val message = messageObj?.let {
+            runCatching { mapRoomMessage(automationJson.decodeFromJsonElement<RoomMessageDto>(it), fallbackRoomId) }.getOrNull()
+        }
+        return RoomSendResult(room = room, message = message)
+    }
+
+    fun deriveChainStatusFromState(state: String): String = when (state.trim().uppercase()) {
+        "TURN_ACTIVE", "ROUTING", "AWAITING_OWNER" -> "running"
+        "COMPLETED" -> "completed"
+        "HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED" -> "halted"
+        "ARCHIVED" -> "archived"
+        else -> "idle"
+    }
 
     private val errorKinds = setOf("run_failed", "cleanup_failed", "attach_failed")
 

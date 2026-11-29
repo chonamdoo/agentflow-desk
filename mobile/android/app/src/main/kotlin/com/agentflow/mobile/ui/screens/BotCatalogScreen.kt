@@ -3,19 +3,27 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -29,6 +37,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
+import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
@@ -41,6 +50,7 @@ import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BotCatalogScreen(
     state: BotCatalogUiState,
@@ -54,8 +64,10 @@ fun BotCatalogScreen(
     onOpenBot: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onDeleteBot: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
+    var pendingDeleteBot by remember { mutableStateOf<BotSummary?>(null) }
     val categories = remember(state.categories) {
         if (state.categories.isNotEmpty()) {
             state.categories
@@ -107,6 +119,11 @@ fun BotCatalogScreen(
                     hostMode = hostMode,
                     currentlyPaused = bot.isPaused,
                 )
+                val canDelete = BotControlPolicy.canDeleteBot(
+                    scope = scope,
+                    estopActive = estopActive,
+                    hostMode = hostMode,
+                )
                 val busy = bot.botId in state.busyBotIds
                 DsCard(onClick = { onOpenBot(bot.botId) }) {
                     Row(
@@ -117,16 +134,35 @@ fun BotCatalogScreen(
                         BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 40.dp)
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            CardStateBadge(bot.cardState)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                CardStateBadge(bot.cardState)
+                                if (bot.isTwoStageDeepExecution) {
+                                    StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
+                                }
+                            }
                         }
-                        if (MobileScope.isMobileOwner(scope)) {
+                    }
+                    if (MobileScope.isMobileOwner(scope)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             SecondaryActionButton(
                                 label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
                                 onClick = { onToggleBotPaused(bot.botId, !bot.isPaused) },
                                 enabled = canToggle && !busy,
+                                modifier = Modifier.weight(1f),
+                            )
+                            DangerActionButton(
+                                label = "삭제",
+                                onClick = { pendingDeleteBot = bot },
+                                enabled = canDelete && !busy,
                             )
                         }
                     }
@@ -197,8 +233,37 @@ fun BotCatalogScreen(
             }
         }
     }
+
+    pendingDeleteBot?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteBot = null },
+            containerColor = tokens.s2,
+            titleContentColor = tokens.fg,
+            textContentColor = tokens.fg2,
+            title = { Text("봇을 삭제할까요?") },
+            text = {
+                Text("${target.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteBot = null
+                        onDeleteBot(target.botId)
+                    },
+                ) {
+                    Text("삭제", color = tokens.failed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteBot = null }) {
+                    Text("취소", color = tokens.fg2)
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BotTemplateCard(
     template: BotTemplateSummary,
@@ -217,6 +282,14 @@ private fun BotTemplateCard(
                 modifier = Modifier.weight(1f),
             )
             StatusPill("데스크톱에서 설치", tokens.fg3)
+        }
+        if (template.isTwoStageDeepExecution) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
+            }
         }
         Text(
             text = template.summaryKo,

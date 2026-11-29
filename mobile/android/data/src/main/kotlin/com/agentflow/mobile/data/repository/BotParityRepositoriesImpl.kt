@@ -99,7 +99,10 @@ class BotOperationsRepositoryImpl @Inject constructor(
             )
         }
         val browserCap = DeskMappers.mapBrowserCapability(detailBody.capabilities)
-        val bot = DeskMappers.mapBot(detailBody.bot).copy(browserCapability = browserCap)
+        val bot = DeskMappers.mapBot(
+            dto = detailBody.bot,
+            fallbackExecutionMode = detailBody.executionMode,
+        ).copy(browserCapability = browserCap)
         val routines = detailBody.routines.map { DeskMappers.mapBotRoutine(it, botId) }.toImmutableList()
 
         val defsRes = runCatching { api.getBotWorkflowDefinitions(botId) }.getOrNull()
@@ -281,6 +284,20 @@ class BotOperationsRepositoryImpl @Inject constructor(
             )
         }
         DeskMappers.mapAutomationsPayload(body, filterBotId = cleanBotId)
+    }
+
+    override suspend fun deleteBot(botId: String): Result<Unit> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val cleanId = botId.trim()
+        require(cleanId.isNotEmpty()) { "삭제할 봇 ID가 비어 있습니다" }
+        val response = api.deleteBot(cleanId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "봇을 삭제하지 못했습니다"),
+            )
+        }
     }
 
     private fun mapMutationError(

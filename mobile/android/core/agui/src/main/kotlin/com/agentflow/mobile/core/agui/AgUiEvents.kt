@@ -222,4 +222,44 @@ sealed interface AgUiEvent {
         val wall: BotBrowserWallAlert,
         override val timestamp: Long,
     ) : AgUiEvent
+
+    @Immutable
+    data class TurnProgress(
+        val sessionId: String,
+        val turnId: String,
+        val label: String,
+        val phase: String = "",
+        val heartbeat: Boolean = true,
+        val hasOutput: Boolean = false,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
+    data class BotChatProgress(
+        val botId: String,
+        val conversationId: String,
+        val messageId: String,
+        val phase: String = "",
+        val label: String,
+        val heartbeat: Boolean = true,
+        val hasOutput: Boolean = false,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
+    data class RoomProgress(
+        val roomId: String,
+        val chainId: String? = null,
+        val botId: String,
+        val displayName: String,
+        val provider: String? = null,
+        val model: String? = null,
+        val hop: Int = 0,
+        val maxHops: Int = 0,
+        val phase: String = "",
+        val label: String,
+        val heartbeat: Boolean = true,
+        val hasOutput: Boolean = false,
+        override val timestamp: Long,
+    ) : AgUiEvent
 }

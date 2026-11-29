@@ -545,6 +545,16 @@ object BotControlPolicy {
             !estopActive &&
             hostMode != HostMode.QUARANTINE &&
             hostMode != HostMode.ADOPTING
+
+    fun canDeleteBot(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode != HostMode.QUARANTINE &&
+            hostMode != HostMode.ADOPTING
 }
 
 @Immutable

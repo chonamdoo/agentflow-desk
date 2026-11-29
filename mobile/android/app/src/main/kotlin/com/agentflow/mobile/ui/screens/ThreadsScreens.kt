@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -114,6 +116,7 @@ import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
+import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
@@ -193,6 +196,9 @@ fun ThreadsScreen(
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCatalog: () -> Unit = {},
+    onOpenRoom: (RoomSummary) -> Unit = {},
+    onCreateRoomClick: (() -> Unit)? = null,
+    canCreateRoom: Boolean = false,
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     canResumeSessions: Boolean = true,
@@ -293,31 +299,64 @@ fun ThreadsScreen(
             val onClick = remember(bot.botId, onOpenBot) { { onOpenBot(bot) } }
             ThreadBotRow(bot = bot, onClick = onClick)
         }
-        item(key = "section-rooms", contentType = "section") { SectionLabel("그룹 대화") }
+        item(key = "section-rooms", contentType = "section") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SectionLabel("그룹 대화")
+                if (onCreateRoomClick != null && canCreateRoom) {
+                    SecondaryActionButton(
+                        label = "새 그룹 대화",
+                        onClick = onCreateRoomClick,
+                        icon = DsIcons.Plus,
+                    )
+                }
+            }
+        }
         if (rooms.isEmpty()) {
             item(key = "empty-rooms", contentType = "notice") {
-                NoticeBox("열린 그룹 대화가 없습니다", "", emphasized = false)
+                NoticeBox(
+                    title = "열린 그룹 대화가 없습니다",
+                    body = if (canCreateRoom) "새 그룹 대화를 만들어 봇 2명 이상과 함께 논의해 보세요." else "",
+                    emphasized = false,
+                )
             }
         }
         items(
             items = rooms,
             key = { "room-" + it.roomId },
-            contentType = { room -> if (room.chainStatus == "running") "room-working" else "room-row" },
+            contentType = { room -> if (room.isRunning) "room-working" else "room-row" },
         ) { room ->
             val roomWorkingItems = remember(room, bots) { buildRoomWorkingItems(room, bots) }
-            if (room.chainStatus == "running" && roomWorkingItems.isNotEmpty()) {
+            val onClickRoom = remember(room.roomId, onOpenRoom) { { onOpenRoom(room) } }
+            if (room.isRunning && roomWorkingItems.isNotEmpty()) {
                 WorkingRoomStack(
                     roomName = room.name,
                     items = roomWorkingItems,
+                    modifier = Modifier.clickable(role = Role.Button, onClick = onClickRoom),
                 )
             } else {
-                DsCard {
-                    Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Text(
-                        room.detailLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
+                DsCard(onClick = onClickRoom) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            Text(
+                                room.detailLine,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                        StatusPill(room.stateLabelKo, room.stateTone)
+                    }
                 }
             }
         }
@@ -377,6 +416,7 @@ fun BotThreadScreen(
     onLoadBrowserScreenshot: (String, String) -> Unit = { _, _ -> },
     onResolveBrowserWall: (String, String?, String) -> Unit = { _, _, _ -> },
     onToggleBotPaused: (Boolean) -> Unit = {},
+    onDeleteBot: () -> Unit = {},
     onToggleRoutinePaused: (String, Boolean) -> Unit = { _, _ -> },
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
     qaRequests: ImmutableList<QaRequest> = persistentListOf(),
@@ -516,7 +556,9 @@ fun BotThreadScreen(
             onLoadBrowserScreenshot = onLoadBrowserScreenshot,
             onResolveBrowserWall = onResolveBrowserWall,
             isTogglingBotState = live.isTogglingBotState,
+            isDeletingBot = live.isDeletingBot,
             onToggleBotPaused = onToggleBotPaused,
+            onDeleteBot = onDeleteBot,
             routines = live.routines,
             busyRoutineIds = live.busyRoutineIds,
             onToggleRoutinePaused = onToggleRoutinePaused,
@@ -645,7 +687,9 @@ private fun BotThreadMessageList(
     onLoadBrowserScreenshot: (String, String) -> Unit,
     onResolveBrowserWall: (String, String?, String) -> Unit,
     isTogglingBotState: Boolean,
+    isDeletingBot: Boolean = false,
     onToggleBotPaused: (Boolean) -> Unit,
+    onDeleteBot: () -> Unit = {},
     routines: ImmutableList<BotRoutineSummary>,
     busyRoutineIds: ImmutableSet<String>,
     onToggleRoutinePaused: (String, Boolean) -> Unit,
@@ -687,7 +731,9 @@ private fun BotThreadMessageList(
                 estopActive = estopActive,
                 hostMode = hostMode,
                 isTogglingBotState = isTogglingBotState,
+                isDeletingBot = isDeletingBot,
                 onToggleBotPaused = onToggleBotPaused,
+                onDeleteBot = onDeleteBot,
             )
         }
         if (resumableSessions.isNotEmpty()) {
@@ -996,10 +1042,11 @@ private fun BotThreadMessageList(
             }
         }
         item(key = "diagnostics", contentType = "diagnostics") {
-            val entries = remember(bot.botId, bot.slug, bot.policyEpoch, bot.activeRunId) {
+            val entries = remember(bot.botId, bot.slug, bot.policyEpoch, bot.activeRunId, bot.executionMode) {
                 buildList {
                     add(AuthorityEntry("botId", bot.botId))
                     add(AuthorityEntry("slug", bot.slug))
+                    add(AuthorityEntry("executionMode", bot.executionMode.wire))
                     add(AuthorityEntry("policyEpoch", bot.policyEpoch.toString()))
                     bot.activeRunId?.let { add(AuthorityEntry("activeRunId", it)) }
                 }
@@ -1009,6 +1056,7 @@ private fun BotThreadMessageList(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BotThreadHeader(
     bot: BotSummary,
@@ -1017,14 +1065,22 @@ private fun BotThreadHeader(
     estopActive: Boolean,
     hostMode: HostMode,
     isTogglingBotState: Boolean,
+    isDeletingBot: Boolean = false,
     onToggleBotPaused: (Boolean) -> Unit,
+    onDeleteBot: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
+    var showDeleteConfirm by remember(bot.botId) { mutableStateOf(false) }
     val canToggle = BotControlPolicy.canToggleBotState(
         scope = scope,
         estopActive = estopActive,
         hostMode = hostMode,
         currentlyPaused = bot.isPaused,
+    )
+    val canDelete = BotControlPolicy.canDeleteBot(
+        scope = scope,
+        estopActive = estopActive,
+        hostMode = hostMode,
     )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -1040,12 +1096,19 @@ private fun BotThreadHeader(
                 SecondaryActionButton(
                     label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
                     onClick = { onToggleBotPaused(!bot.isPaused) },
-                    enabled = canToggle && !isTogglingBotState,
+                    enabled = canToggle && !isTogglingBotState && !isDeletingBot,
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             CardStateBadge(bot.cardState)
+            if (bot.isTwoStageDeepExecution) {
+                StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
+            }
             when (connectionStatus) {
                 AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
                 AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중…", StatusTone.NEEDS)
@@ -1054,6 +1117,46 @@ private fun BotThreadHeader(
                 AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
             }
         }
+        if (MobileScope.isMobileOwner(scope)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                DangerActionButton(
+                    label = if (isDeletingBot) "삭제 중…" else "봇 삭제",
+                    onClick = { showDeleteConfirm = true },
+                    enabled = canDelete && !isDeletingBot && !isTogglingBotState,
+                )
+            }
+        }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = tokens.s2,
+            titleContentColor = tokens.fg,
+            textContentColor = tokens.fg2,
+            title = { Text("봇을 삭제할까요?") },
+            text = {
+                Text("${bot.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeleteBot()
+                    },
+                ) {
+                    Text("삭제", color = tokens.failed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("취소", color = tokens.fg2)
+                }
+            },
+        )
     }
 }
 
@@ -1196,6 +1299,7 @@ internal fun buildBotWorkingCardModel(
         stream.activeSteps.isNotEmpty() ||
         stream.completedSteps.isNotEmpty() ||
         stream.toolCalls.isNotEmpty() ||
+        !stream.liveProgressLabel.isNullOrBlank() ||
         bot.cardState == CardState.WORKING ||
         bot.activeRunSummary.isNotBlank()
     if (!hasRunActivity) return null
@@ -1319,6 +1423,11 @@ internal fun buildBotWorkingCardModel(
         else -> null
     }
 
+    val liveHeartbeatLabel = stream.liveProgressLabel
+        ?.takeIf { status == WorkingStatus.RUNNING }
+        ?.let { WorkingCopy.sanitizeStepLabel(it, fallback = "") }
+        ?.takeIf { it.isNotBlank() }
+
     val elapsedMs = (nowMs - runStartedAtMs).coerceAtLeast(0L)
     return WorkingCardModel(
         id = "working-${bot.botId}-${stream.activeRunId ?: bot.activeRunId ?: "turn"}",
@@ -1332,6 +1441,7 @@ internal fun buildBotWorkingCardModel(
         note = note,
         doneSummary = if (status == WorkingStatus.DONE) WorkingCopy.doneSummary(commandCount, fileCount) else null,
         details = if (fullCommand != null) WorkingDetails(fullCommand = fullCommand) else null,
+        liveHeartbeatLabel = liveHeartbeatLabel,
     )
 }
 

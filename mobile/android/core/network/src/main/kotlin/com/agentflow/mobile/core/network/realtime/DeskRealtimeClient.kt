@@ -1,0 +1,361 @@
+package com.agentflow.mobile.core.network.realtime
+
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.TailscaleHostValidator
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+
+object DeskRealtimeEventParser {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parseFrame(
+        rawJson: String,
+        fallbackNowMs: Long = System.currentTimeMillis(),
+    ): List<DeskRealtimeEvent> {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val frameType = root.optionalString("type") ?: return emptyList()
+        if (frameType == "events") {
+            val array = root["events"] as? JsonArray ?: return emptyList()
+            return array.mapNotNull { elem ->
+                (elem as? JsonObject)?.let { parseSingleEvent(it, fallbackNowMs) }
+            }
+        }
+        return listOfNotNull(parseSingleEvent(root, fallbackNowMs))
+    }
+
+    fun parseHelloSeq(rawJson: String): Long? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        if (root.optionalString("type") != "hello") return null
+        return root["seq"]?.jsonPrimitive?.longOrNull ?: 0L
+    }
+
+    private fun parseSingleEvent(
+        obj: JsonObject,
+        fallbackNowMs: Long,
+    ): DeskRealtimeEvent? {
+        val type = obj.optionalString("type") ?: return null
+        val payload = (obj["payload"] as? JsonObject) ?: obj
+        val timestampMs = parseTimestampMs(obj, payload) ?: fallbackNowMs
+        val envelopeSessionId = obj.optionalString("sessionId")
+
+        return when (type) {
+            "agent.turn.progress" -> DeskRealtimeEvent.AgentTurnProgress(
+                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty(),
+                turnId = payload.optionalString("turnId").orEmpty(),
+                label = payload.optionalString("label").orEmpty(),
+                phase = payload.optionalString("phase").orEmpty(),
+                heartbeat = payload.optionalBoolean("heartbeat") ?: true,
+                hasOutput = payload.optionalBoolean("hasOutput") ?: false,
+                timestampEpochMs = timestampMs,
+            )
+
+            "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled" -> DeskRealtimeEvent.AgentTurnTerminal(
+                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty(),
+                turnId = payload.optionalString("turnId").orEmpty(),
+                status = type.substringAfterLast('.'),
+                timestampEpochMs = timestampMs,
+            )
+
+            "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
+                botId = payload.optionalString("botId").orEmpty(),
+                conversationId = payload.optionalString("conversationId").orEmpty(),
+                messageId = payload.optionalString("messageId").orEmpty(),
+                phase = payload.optionalString("phase").orEmpty(),
+                label = payload.optionalString("label").orEmpty(),
+                heartbeat = payload.optionalBoolean("heartbeat") ?: true,
+                hasOutput = payload.optionalBoolean("hasOutput") ?: false,
+                timestampEpochMs = timestampMs,
+            )
+
+            "bot.chat.message" -> {
+                val phase = payload.optionalString("phase").orEmpty().lowercase()
+                if (phase != "done" && phase != "failed") return null
+                DeskRealtimeEvent.BotChatMessageTerminal(
+                    botId = payload.optionalString("botId").orEmpty(),
+                    conversationId = payload.optionalString("conversationId").orEmpty(),
+                    messageId = payload.optionalString("messageId").orEmpty(),
+                    phase = phase,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "room.message" -> {
+                val roomId = payload.optionalString("roomId") ?: return null
+                val messageObj = (payload["message"] as? JsonObject) ?: payload
+                val message = parseRoomMessage(messageObj, roomId, timestampMs) ?: return null
+                DeskRealtimeEvent.RoomMessageReceived(
+                    roomId = roomId,
+                    chainId = payload.optionalString("chainId"),
+                    state = payload.optionalString("state"),
+                    turnSeq = payload.optionalInt("turnSeq"),
+                    message = message,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "room.updated" -> {
+                val roomId = payload.optionalString("roomId") ?: return null
+                val membersArray = payload["members"] as? JsonArray
+                val members = membersArray?.mapNotNull { memberElem ->
+                    when (memberElem) {
+                        is JsonPrimitive -> memberElem.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        is JsonObject -> memberElem.optionalString("botId")
+                        else -> null
+                    }
+                }
+                DeskRealtimeEvent.RoomUpdated(
+                    roomId = roomId,
+                    name = payload.optionalString("name"),
+                    mode = payload.optionalString("mode"),
+                    state = payload.optionalString("state"),
+                    turnOwner = payload.optionalString("turnOwner"),
+                    turnSeq = payload.optionalInt("turnSeq"),
+                    hopCount = payload.optionalInt("hopCount") ?: payload.optionalInt("hops"),
+                    maxHops = payload.optionalInt("maxHops"),
+                    activeChainId = payload.optionalString("activeChainId"),
+                    haltReason = payload.optionalString("haltReason") ?: payload.optionalString("haltedReason"),
+                    members = members,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "room.completed" -> {
+                val roomId = payload.optionalString("roomId") ?: return null
+                DeskRealtimeEvent.RoomCompleted(
+                    roomId = roomId,
+                    chainId = payload.optionalString("chainId"),
+                    state = payload.optionalString("state") ?: "COMPLETED",
+                    turnSeq = payload.optionalInt("turnSeq"),
+                    hopCount = payload.optionalInt("hopCount") ?: payload.optionalInt("hops"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "room.halted", "room.halted_loop" -> {
+                val roomId = payload.optionalString("roomId") ?: return null
+                DeskRealtimeEvent.RoomHalted(
+                    roomId = roomId,
+                    chainId = payload.optionalString("chainId"),
+                    state = payload.optionalString("state")
+                        ?: if (type == "room.halted_loop") "HALTED_LOOP" else "HALTED",
+                    reason = payload.optionalString("haltReason")
+                        ?: payload.optionalString("reason")
+                        ?: payload.optionalString("haltedReason"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "room.progress" -> {
+                val roomId = payload.optionalString("roomId") ?: return null
+                val botId = payload.optionalString("botId").orEmpty()
+                val progress = RoomProgressState(
+                    roomId = roomId,
+                    chainId = payload.optionalString("chainId"),
+                    botId = botId,
+                    displayName = payload.optionalString("displayName") ?: botId,
+                    provider = payload.optionalString("provider"),
+                    model = payload.optionalString("model"),
+                    hop = payload.optionalInt("hop") ?: 0,
+                    maxHops = payload.optionalInt("maxHops") ?: 0,
+                    phase = payload.optionalString("phase").orEmpty(),
+                    label = payload.optionalString("label").orEmpty(),
+                    heartbeat = payload.optionalBoolean("heartbeat") ?: true,
+                    hasOutput = payload.optionalBoolean("hasOutput") ?: false,
+                    updatedAtEpochMs = timestampMs,
+                )
+                DeskRealtimeEvent.RoomProgressReceived(
+                    progress = progress,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            else -> null
+        }
+    }
+
+    internal fun parseRoomMessage(
+        obj: JsonObject,
+        fallbackRoomId: String,
+        fallbackTimestampMs: Long,
+    ): RoomMessage? {
+        val id = obj.optionalString("messageId")
+            ?: obj.optionalString("msgId")
+            ?: return null
+        val rawOrigin = obj.optionalString("senderRole") ?: obj.optionalString("originClass") ?: "assistant"
+        val normalizedRole = normalizeSenderRole(rawOrigin)
+        val rawSenderBotId = obj.optionalString("senderBotId")
+            ?: if (normalizedRole == "user" || normalizedRole == "system") {
+                null
+            } else {
+                obj.optionalString("authorRef")?.takeUnless {
+                    it.equals("owner", ignoreCase = true) ||
+                        it.equals("user", ignoreCase = true) ||
+                        it.equals("system", ignoreCase = true)
+                }
+            }
+        val content = obj.optionalString("content") ?: obj.optionalString("bodyText").orEmpty()
+        val rawCreatedAt = obj["createdAt"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+        val createdAtMs = when {
+            rawCreatedAt != null && rawCreatedAt in 1..99_999_999_999L -> rawCreatedAt * 1000L
+            rawCreatedAt != null && rawCreatedAt > 0L -> rawCreatedAt
+            else -> fallbackTimestampMs
+        }
+        return RoomMessage(
+            messageId = id,
+            roomId = obj.optionalString("roomId") ?: fallbackRoomId,
+            senderRole = normalizedRole,
+            senderBotId = rawSenderBotId,
+            content = content,
+            hop = obj.optionalInt("hop") ?: 0,
+            turnSeq = obj.optionalInt("turnSeq") ?: obj.optionalInt("seqOrder") ?: 0,
+            handoffTo = obj.optionalString("handoffTo"),
+            handoffSummary = obj.optionalString("handoffSummary"),
+            inRoomHandoff = obj.optionalBoolean("inRoomHandoff") ?: false,
+            qaRequestId = obj.optionalString("qaRequestId"),
+            provider = obj.optionalString("provider"),
+            model = obj.optionalString("model"),
+            status = obj.optionalString("status") ?: "done",
+            createdAtEpochMs = createdAtMs,
+        )
+    }
+
+    private fun normalizeSenderRole(raw: String): String = when (raw.trim().lowercase()) {
+        "user", "owner" -> "user"
+        "system" -> "system"
+        "assistant", "bot" -> "assistant"
+        else -> raw.trim().lowercase().ifEmpty { "assistant" }
+    }
+
+    private fun parseTimestampMs(envelope: JsonObject, payload: JsonObject): Long? {
+        for (source in listOf(envelope, payload)) {
+            for (key in listOf("ts", "timestamp", "at", "createdAt")) {
+                val prim = source[key]?.takeIf { it !is JsonNull }?.jsonPrimitive ?: continue
+                prim.longOrNull?.let { raw ->
+                    return if (raw in 1..99_999_999_999L) raw * 1000L else raw
+                }
+                val iso = prim.contentOrNull ?: continue
+                runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun JsonObject.optionalString(key: String): String? =
+        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun JsonObject.optionalInt(key: String): Int? =
+        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+
+    private fun JsonObject.optionalBoolean(key: String): Boolean? =
+        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.booleanOrNull
+}
+
+class DeskRealtimeClient(
+    private val httpClient: OkHttpClient,
+    private val initialReconnectDelayMs: Long = 1_000L,
+    private val maxReconnectDelayMs: Long = 15_000L,
+) {
+    fun observeEvents(
+        baseUrl: String,
+        bearerToken: String?,
+    ): Flow<DeskRealtimeEvent> = channelFlow {
+        val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
+        if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
+            return@channelFlow
+        }
+
+        val wsClient = httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .build()
+
+        var attempt = 0
+        while (currentCoroutineContext().isActive) {
+            val closedSignal = Channel<Unit>(Channel.CONFLATED)
+            val requestBuilder = Request.Builder().url(wsUrl)
+            if (!bearerToken.isNullOrBlank()) {
+                requestBuilder.header("Authorization", "Bearer $bearerToken")
+            }
+
+            val socket = wsClient.newWebSocket(
+                requestBuilder.build(),
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        attempt = 0
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val helloSeq = DeskRealtimeEventParser.parseHelloSeq(text)
+                        if (helloSeq != null) {
+                            webSocket.send("""{"type":"subscribe","fromSeq":$helloSeq}""")
+                            return
+                        }
+                        val events = DeskRealtimeEventParser.parseFrame(text)
+                        events.forEach { event -> trySend(event) }
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        closedSignal.trySend(Unit)
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        closedSignal.trySend(Unit)
+                    }
+                },
+            )
+
+            try {
+                closedSignal.receive()
+            } finally {
+                socket.cancel()
+            }
+
+            val backoffMs = (initialReconnectDelayMs shl attempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
+            attempt += 1
+            delay(backoffMs)
+        }
+    }
+
+    internal fun buildWebSocketUrl(baseUrl: String): String? {
+        val parsed = baseUrl.trim().toHttpUrlOrNull() ?: return null
+        val wsHttpUrl = parsed.newBuilder()
+            .encodedPath("/ws")
+            .query(null)
+            .fragment(null)
+            .build()
+            .toString()
+        return when {
+            wsHttpUrl.startsWith("https://") -> "wss://" + wsHttpUrl.removePrefix("https://")
+            wsHttpUrl.startsWith("http://") -> "ws://" + wsHttpUrl.removePrefix("http://")
+            else -> null
+        }
+    }
+}
