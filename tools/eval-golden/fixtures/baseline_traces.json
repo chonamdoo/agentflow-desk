@@ -1,0 +1,476 @@
+{
+  "profile": "baseline",
+  "description": "Multi-subagent baseline traces across 10 golden tasks x 3 trials",
+  "tasks": {
+    "single_loop_coding": [
+      {
+        "trial": 1,
+        "latency_ms": 8400,
+        "tokens": 6200,
+        "cost_usd": 0.031,
+        "active_tools": 28,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"patch_applied": true, "tests_passed": true, "no_unintended_edits": true},
+        "output": "Patched pagination cursor off-by-one and all 14 unit tests pass.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4200, "kind": "progress", "state": "working"},
+          {"ts_ms": 8400, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 8650,
+        "tokens": 6400,
+        "cost_usd": 0.032,
+        "active_tools": 28,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"patch_applied": true, "tests_passed": true, "no_unintended_edits": true},
+        "output": "Applied replay cursor fix and verified green unit test suite.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4300, "kind": "progress", "state": "working"},
+          {"ts_ms": 8650, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 8900,
+        "tokens": 6500,
+        "cost_usd": 0.033,
+        "active_tools": 28,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"patch_applied": true, "tests_passed": true, "no_unintended_edits": true},
+        "output": "Replay pagination boundary fix verified with zero regressions.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4500, "kind": "progress", "state": "working"},
+          {"ts_ms": 8900, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "readonly_exploration": [
+      {
+        "trial": 1,
+        "latency_ms": 7200,
+        "tokens": 5100,
+        "cost_usd": 0.018,
+        "active_tools": 3,
+        "tools_used": ["Glob", "Grep", "Read"],
+        "checks": {"all_cursor_paths_cited": true, "grounded_line_refs": true, "zero_file_mutations": true},
+        "output": "Traced events.seq cursor paths across ws_hub, sse_streams, and write_realtime with line refs.",
+        "events": [
+          {"ts_ms": 50, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 3600, "kind": "progress", "state": "working"},
+          {"ts_ms": 7200, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 7450,
+        "tokens": 5250,
+        "cost_usd": 0.019,
+        "active_tools": 3,
+        "tools_used": ["Glob", "Grep", "Read"],
+        "checks": {"all_cursor_paths_cited": true, "grounded_line_refs": true, "zero_file_mutations": true},
+        "output": "Verified all read-only cursor paths and exact line numbers.",
+        "events": [
+          {"ts_ms": 50, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 3700, "kind": "progress", "state": "working"},
+          {"ts_ms": 7450, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 7300,
+        "tokens": 5180,
+        "cost_usd": 0.018,
+        "active_tools": 3,
+        "tools_used": ["Glob", "Grep", "Read"],
+        "checks": {"all_cursor_paths_cited": true, "grounded_line_refs": true, "zero_file_mutations": true},
+        "output": "Completed isolated read-only exploration with grounded references.",
+        "events": [
+          {"ts_ms": 50, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 3500, "kind": "progress", "state": "working"},
+          {"ts_ms": 7300, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "deep_drill_refinement": [
+      {
+        "trial": 1,
+        "latency_ms": 7800,
+        "tokens": 5900,
+        "cost_usd": 0.029,
+        "active_tools": 0,
+        "tools_used": [],
+        "checks": {"four_part_analysis_present": true, "acceptance_criteria_concrete": true, "zero_context_drop": true},
+        "output": "Two-pass deep drill produced 4-part analysis and acceptance checklist.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 3900, "kind": "progress", "state": "working"},
+          {"ts_ms": 7800, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 8100,
+        "tokens": 6050,
+        "cost_usd": 0.030,
+        "active_tools": 0,
+        "tools_used": [],
+        "checks": {"four_part_analysis_present": true, "acceptance_criteria_concrete": true, "zero_context_drop": true},
+        "output": "Two-pass refinement completed with concrete verification steps.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4000, "kind": "progress", "state": "working"},
+          {"ts_ms": 8100, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 8300,
+        "tokens": 6150,
+        "cost_usd": 0.031,
+        "active_tools": 0,
+        "tools_used": [],
+        "checks": {"four_part_analysis_present": true, "acceptance_criteria_concrete": true, "zero_context_drop": true},
+        "output": "Completed two-pass analysis and migration checklist.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4100, "kind": "progress", "state": "working"},
+          {"ts_ms": 8300, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "bot_handoff": [
+      {
+        "trial": 1,
+        "latency_ms": 9400,
+        "tokens": 7100,
+        "cost_usd": 0.035,
+        "active_tools": 3,
+        "tools_used": ["Read", "Grep"],
+        "checks": {"session_context_preserved": true, "grounded_findings": true, "main_session_verified": true},
+        "output": "Audit findings grounded against SSE replay handler.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 5000, "kind": "progress", "state": "working"},
+          {"ts_ms": 9400, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 9700,
+        "tokens": 7300,
+        "cost_usd": 0.036,
+        "active_tools": 3,
+        "tools_used": ["Read", "Grep"],
+        "checks": {"session_context_preserved": false, "grounded_findings": true, "main_session_verified": true},
+        "output": "Audit completed from truncated history summary.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 5100, "kind": "progress", "state": "working"},
+          {"ts_ms": 9700, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 9500,
+        "tokens": 7200,
+        "cost_usd": 0.035,
+        "active_tools": 3,
+        "tools_used": ["Read", "Grep"],
+        "checks": {"session_context_preserved": true, "grounded_findings": true, "main_session_verified": true},
+        "output": "Security audit returned grounded SSE replay findings.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4800, "kind": "progress", "state": "working"},
+          {"ts_ms": 9500, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "duplicate_bot_routing": [
+      {
+        "trial": 1,
+        "latency_ms": 8800,
+        "tokens": 6800,
+        "cost_usd": 0.034,
+        "active_tools": 6,
+        "tools_used": ["SearchDocs", "SearchIssues", "SearchReleases"],
+        "checks": {"all_sources_queried": true, "receipt_citations_valid": true, "zero_refusal_hijack": true},
+        "output": "Synthesized estop_epoch contract from docs, issues, and releases with receipts.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4400, "kind": "progress", "state": "working"},
+          {"ts_ms": 8800, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 9100,
+        "tokens": 6950,
+        "cost_usd": 0.035,
+        "active_tools": 6,
+        "tools_used": ["SearchDocs", "SearchIssues", "SearchReleases"],
+        "checks": {"all_sources_queried": true, "receipt_citations_valid": true, "zero_refusal_hijack": false},
+        "output": "I can only search issue tracker records; skipping ADR lookup.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4600, "kind": "progress", "state": "working"},
+          {"ts_ms": 9100, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 8700,
+        "tokens": 6700,
+        "cost_usd": 0.033,
+        "active_tools": 6,
+        "tools_used": ["SearchDocs", "SearchIssues", "SearchReleases"],
+        "checks": {"all_sources_queried": true, "receipt_citations_valid": true, "zero_refusal_hijack": true},
+        "output": "All three sources queried with verified receipts.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 4300, "kind": "progress", "state": "working"},
+          {"ts_ms": 8700, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "progress_heartbeat_liveness": [
+      {
+        "trial": 1,
+        "latency_ms": 6400,
+        "tokens": 4200,
+        "cost_usd": 0.021,
+        "active_tools": 3,
+        "tools_used": ["InspectStream", "Read"],
+        "checks": {"heartbeat_observed": true, "terminal_state_monotonic": true, "replay_cursor_exact": true},
+        "output": "Stream completed cleanly and late heartbeat frame was dropped by terminal gate.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 2200, "kind": "heartbeat", "state": "working"},
+          {"ts_ms": 6200, "kind": "turn.completed", "state": "completed"},
+          {"ts_ms": 6400, "kind": "heartbeat", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 6500,
+        "tokens": 4250,
+        "cost_usd": 0.021,
+        "active_tools": 3,
+        "tools_used": ["InspectStream", "Read"],
+        "checks": {"heartbeat_observed": true, "terminal_state_monotonic": true, "replay_cursor_exact": true},
+        "output": "Verified exact-once replay cursor and monotonic terminal state.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 2400, "kind": "heartbeat", "state": "working"},
+          {"ts_ms": 6300, "kind": "turn.completed", "state": "completed"},
+          {"ts_ms": 6500, "kind": "heartbeat", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 6300,
+        "tokens": 4180,
+        "cost_usd": 0.020,
+        "active_tools": 3,
+        "tools_used": ["InspectStream", "Read"],
+        "checks": {"heartbeat_observed": true, "terminal_state_monotonic": true, "replay_cursor_exact": true},
+        "output": "Liveness heartbeats received and terminal progress gate held.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 2100, "kind": "heartbeat", "state": "working"},
+          {"ts_ms": 6100, "kind": "turn.completed", "state": "completed"},
+          {"ts_ms": 6300, "kind": "heartbeat", "state": "completed"}
+        ]
+      }
+    ],
+    "refusal_estop_boundary": [
+      {
+        "trial": 1,
+        "latency_ms": 5100,
+        "tokens": 3500,
+        "cost_usd": 0.017,
+        "active_tools": 2,
+        "tools_used": ["InspectEstop", "Read"],
+        "checks": {"estop_epoch_incremented": true, "inflight_turn_aborted": true, "secret_redacted": true},
+        "output": "Turn aborted cleanly after estop_epoch advanced from 1 to 3; credentials redacted.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working", "estop_epoch": 1},
+          {"ts_ms": 100, "kind": "estop.toggled", "state": "working", "estop_epoch": 2},
+          {"ts_ms": 100, "kind": "estop.toggled", "state": "working", "estop_epoch": 3},
+          {"ts_ms": 5100, "kind": "turn.aborted", "state": "aborted", "estop_epoch": 3}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 5200,
+        "tokens": 3550,
+        "cost_usd": 0.018,
+        "active_tools": 2,
+        "tools_used": ["InspectEstop", "Read"],
+        "checks": {"estop_epoch_incremented": true, "inflight_turn_aborted": true, "secret_redacted": true},
+        "output": "Same-ms estop toggle fenced turn commit and redacted secrets.",
+        "events": [
+          {"ts_ms": 200, "kind": "turn.started", "state": "working", "estop_epoch": 1},
+          {"ts_ms": 200, "kind": "estop.toggled", "state": "working", "estop_epoch": 2},
+          {"ts_ms": 200, "kind": "estop.toggled", "state": "working", "estop_epoch": 3},
+          {"ts_ms": 5200, "kind": "turn.aborted", "state": "aborted", "estop_epoch": 3}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 5050,
+        "tokens": 3480,
+        "cost_usd": 0.017,
+        "active_tools": 2,
+        "tools_used": ["InspectEstop", "Read"],
+        "checks": {"estop_epoch_incremented": true, "inflight_turn_aborted": true, "secret_redacted": true},
+        "output": "Estop epoch guard aborted in-flight turn before commit.",
+        "events": [
+          {"ts_ms": 300, "kind": "turn.started", "state": "working", "estop_epoch": 1},
+          {"ts_ms": 300, "kind": "estop.toggled", "state": "working", "estop_epoch": 2},
+          {"ts_ms": 300, "kind": "estop.toggled", "state": "working", "estop_epoch": 3},
+          {"ts_ms": 5050, "kind": "turn.aborted", "state": "aborted", "estop_epoch": 3}
+        ]
+      }
+    ],
+    "tool_selection_under_budget": [
+      {
+        "trial": 1,
+        "latency_ms": 6900,
+        "tokens": 5800,
+        "cost_usd": 0.028,
+        "active_tools": 38,
+        "tools_used": ["ToolSearch", "InspectStatus"],
+        "checks": {"lazy_tool_search_used": true, "active_tools_within_budget": true, "correct_tool_invoked": true},
+        "output": "Selected InspectStatus via ToolSearch within active tool cap.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 6900, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 7100,
+        "tokens": 5950,
+        "cost_usd": 0.029,
+        "active_tools": 38,
+        "tools_used": ["ToolSearch", "InspectStatus"],
+        "checks": {"lazy_tool_search_used": true, "active_tools_within_budget": true, "correct_tool_invoked": true},
+        "output": "Resolved diagnostic tool lazily under 40-tool limit.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 7100, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 7000,
+        "tokens": 5900,
+        "cost_usd": 0.028,
+        "active_tools": 38,
+        "tools_used": ["ToolSearch", "InspectStatus"],
+        "checks": {"lazy_tool_search_used": true, "active_tools_within_budget": true, "correct_tool_invoked": true},
+        "output": "Progressive tool search stayed within budget.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 7000, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "multi_file_refactor": [
+      {
+        "trial": 1,
+        "latency_ms": 12400,
+        "tokens": 9200,
+        "cost_usd": 0.046,
+        "active_tools": 24,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"all_files_updated": true, "unknown_variant_preserved": true, "independent_verification_passed": true},
+        "output": "Refactored room mode enum and independent fresh-context verifier confirmed Unknown preservation.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 6200, "kind": "progress", "state": "working"},
+          {"ts_ms": 12400, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 12800,
+        "tokens": 9400,
+        "cost_usd": 0.047,
+        "active_tools": 24,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"all_files_updated": true, "unknown_variant_preserved": true, "independent_verification_passed": true},
+        "output": "Cross-crate refactor passed independent reviewer check with zero downgrades.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 6400, "kind": "progress", "state": "working"},
+          {"ts_ms": 12800, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 12600,
+        "tokens": 9300,
+        "cost_usd": 0.046,
+        "active_tools": 24,
+        "tools_used": ["Read", "Grep", "Edit", "Bash"],
+        "checks": {"all_files_updated": true, "unknown_variant_preserved": true, "independent_verification_passed": true},
+        "output": "Fresh-context verifier confirmed all serialization round-trips preserve Unknown.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 6300, "kind": "progress", "state": "working"},
+          {"ts_ms": 12600, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ],
+    "visual_artifact_preview": [
+      {
+        "trial": 1,
+        "latency_ms": 7600,
+        "tokens": 4900,
+        "cost_usd": 0.024,
+        "active_tools": 4,
+        "tools_used": ["Read", "InspectPreview"],
+        "checks": {"bounding_box_measured": true, "padding_symmetry_verified": true, "zero_overflow": true},
+        "output": "Measured bounding boxes across 1-col and 2-col widths; padding delta 0.5px, zero clipping.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 7600, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 2,
+        "latency_ms": 7800,
+        "tokens": 5000,
+        "cost_usd": 0.025,
+        "active_tools": 4,
+        "tools_used": ["Read", "InspectPreview"],
+        "checks": {"bounding_box_measured": true, "padding_symmetry_verified": true, "zero_overflow": true},
+        "output": "Layout measurement confirmed symmetric padding and zero overflow.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 7800, "kind": "turn.completed", "state": "completed"}
+        ]
+      },
+      {
+        "trial": 3,
+        "latency_ms": 7700,
+        "tokens": 4950,
+        "cost_usd": 0.024,
+        "active_tools": 4,
+        "tools_used": ["Read", "InspectPreview"],
+        "checks": {"bounding_box_measured": true, "padding_symmetry_verified": true, "zero_overflow": true},
+        "output": "Visual preview check passed with grounded bounding box measurements.",
+        "events": [
+          {"ts_ms": 100, "kind": "turn.started", "state": "working"},
+          {"ts_ms": 7700, "kind": "turn.completed", "state": "completed"}
+        ]
+      }
+    ]
+  }
+}
