@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaAttemptCause
+import com.agentflow.mobile.core.model.QaBindingChain
 import com.agentflow.mobile.core.model.QaJobResult
 import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaPlatform
@@ -71,6 +72,7 @@ import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
 import com.agentflow.mobile.core.network.dto.OutboundSendPreviewDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaBindingChainDto
 import com.agentflow.mobile.core.network.dto.QaJobArtifactDto
 import com.agentflow.mobile.core.network.dto.QaJobResultDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
@@ -508,6 +510,15 @@ object DeskMappers {
         isAfRunDone = false,
     )
 
+    fun mapQaBindingChain(dto: QaBindingChainDto): QaBindingChain = QaBindingChain(
+        approvedSha = dto.approvedSha,
+        checkoutSha = dto.checkoutSha,
+        builtSha = dto.builtSha,
+        installedSha = dto.installedSha,
+        runId = dto.runId,
+        matched = dto.matched,
+    )
+
     fun mapQaAttempt(dto: QaAttemptDto, fallbackRequestId: String): QaAttempt {
         val platform = QaPlatform.fromWire(dto.platform) ?: QaPlatform.ANDROID
         return QaAttempt(
@@ -519,6 +530,8 @@ object DeskMappers {
             cancelRequestedAt = dto.cancelRequestedAt?.takeIf { it.isNotBlank() },
             result = dto.result?.let(::mapQaJobResult),
             artifacts = dto.artifacts.map(::mapQaArtifact),
+            reasonCode = dto.reasonCode?.takeIf { it.isNotBlank() },
+            bindingChain = dto.bindingChain?.let(::mapQaBindingChain),
         )
     }
 
@@ -539,6 +552,11 @@ object DeskMappers {
         attempts = dto.attempts.map { mapQaAttempt(it, dto.requestId) },
         botProseNote = dto.botProseNote.orEmpty(),
         isAfRunDone = false,
+        participants = dto.participants.map { it.trim() }.filter { it.isNotEmpty() },
+        requestedByBotId = dto.requestedByBotId?.takeIf { it.isNotBlank() },
+        botNote = dto.botNote?.takeIf { it.isNotBlank() },
+        discardedAt = dto.discardedAt?.takeIf { it.isNotBlank() },
+        nodeOnline = dto.nodeOnline,
     )
 
     private fun inferArtifactMime(relPath: String, kind: String): String = when {

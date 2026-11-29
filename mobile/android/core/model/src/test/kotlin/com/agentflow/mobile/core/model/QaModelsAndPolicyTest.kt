@@ -363,4 +363,91 @@ class QaModelsAndPolicyTest {
         assertTrue(copy.title.contains("접수 여부 미확인"))
         assertFalse(copy.body.contains("미접수 확정"))
     }
+
+    @Test
+    fun allEightBlockedReasonCodesMapToCanonicalKoreanLabelsAndDescriptions() {
+        val expectedCodes = listOf(
+            "device_unavailable",
+            "build_failed",
+            "install_failed",
+            "binding_mismatch",
+            "required_missing",
+            "no_report",
+            "interrupted",
+            "infra_error",
+        )
+        assertEquals(8, QaBlockedReason.entries.size)
+        val labels = expectedCodes.map { code ->
+            val reason = QaBlockedReason.fromWire(code)
+            assertNotNull("Missing reason for $code", reason)
+            assertTrue(reason!!.labelKo.isNotBlank())
+            assertTrue(reason.descriptionKo.isNotBlank())
+            reason.labelKo
+        }
+        assertEquals(8, labels.toSet().size)
+        assertNull(QaBlockedReason.fromWire("unknown_reason"))
+    }
+
+    @Test
+    fun sixLinkBindingChainHighlightsMatchAndMismatch() {
+        val matched = QaBindingChain(
+            approvedSha = "7c1e4d911111",
+            checkoutSha = "7c1e4d911111",
+            builtSha = "7c1e4d911111",
+            installedSha = "90fe12a8c013",
+            runId = "dq-1-android-1",
+            matched = true,
+        )
+        val matchedLinks = matched.toSixLinks()
+        assertEquals(6, matchedLinks.size)
+        assertEquals(listOf("승인", "체크아웃", "빌드", "설치", "실행", "대조"), matchedLinks.map { it.titleKo })
+        assertTrue(matchedLinks.all { it.ok })
+        assertEquals("일치", matchedLinks.last().value)
+
+        val mismatched = QaBindingChain(
+            approvedSha = "7c1e4d911111",
+            checkoutSha = "aaaaaaa22222",
+            builtSha = "7c1e4d911111",
+            installedSha = "4b17ce0920aa",
+            runId = "dq-1-android-1",
+            matched = false,
+        )
+        val mismatchLinks = mismatched.toSixLinks()
+        assertTrue(mismatchLinks[0].ok)
+        assertFalse(mismatchLinks[1].ok)
+        assertTrue(mismatchLinks[2].ok)
+        assertFalse(mismatchLinks[5].ok)
+        assertEquals("불일치", mismatchLinks[5].value)
+    }
+
+    @Test
+    fun discardPolicyGatesReadonlyAndAlreadyDiscardedOrClosedDrafts() {
+        val draft = request(state = QaRequestState.DRAFT)
+        val discardedDraft = draft.copy(discardedAt = "2026-11-29T00:00:00Z")
+        val closed = request(state = QaRequestState.CLOSED)
+
+        assertTrue(QaActionPolicy.canDiscard("mobile:standard", draft))
+        assertFalse(QaActionPolicy.canDiscard("mobile:readonly", draft))
+        assertFalse(QaActionPolicy.canDiscard("mobile:standard", discardedDraft))
+        assertFalse(QaActionPolicy.canApprove("mobile:standard", discardedDraft))
+        assertFalse(QaActionPolicy.canDiscard("mobile:standard", closed))
+    }
+
+    @Test
+    fun remoteAlivePolicyBuildsFourChannelStatusesAndTunnelGuard() {
+        val online = RemoteAlivePolicy.build(qaNodeOnline = true)
+        assertEquals("데스크톱만 끊겼습니다", online.titleKo)
+        assertEquals(4, online.rows.size)
+        assertTrue(online.rows[0].alive)
+        assertTrue(online.rows[1].alive)
+        assertTrue(online.rows[2].alive)
+        assertEquals("연결됨", online.rows[2].statusKo)
+        assertFalse(online.rows[3].alive)
+        assertEquals("끊김", online.rows[3].statusKo)
+        assertEquals("폰으로 터널을 고칠 수는 없습니다", online.guardTitleKo)
+
+        val offlineNode = RemoteAlivePolicy.build(qaNodeOnline = false)
+        assertFalse(offlineNode.rows[2].alive)
+        assertEquals("오프라인", offlineNode.rows[2].statusKo)
+    }
 }

@@ -237,6 +237,96 @@ data class QaJobResult(
         }
 }
 
+@Serializable
+enum class QaBlockedReason(
+    val wire: String,
+    val labelKo: String,
+    val descriptionKo: String,
+) {
+    DEVICE_UNAVAILABLE(
+        wire = "device_unavailable",
+        labelKo = "기기 없음 · 미준비",
+        descriptionKo = "AVD나 Simulator가 뜨지 않아 기기를 준비하지 못했습니다.",
+    ),
+    BUILD_FAILED(
+        wire = "build_failed",
+        labelKo = "빌드 실패",
+        descriptionKo = "후보 커밋을 빌드하지 못했습니다.",
+    ),
+    INSTALL_FAILED(
+        wire = "install_failed",
+        labelKo = "설치 실패",
+        descriptionKo = "빌드 산출물을 가상 기기에 설치하지 못했습니다.",
+    ),
+    BINDING_MISMATCH(
+        wire = "binding_mismatch",
+        labelKo = "결속 불일치",
+        descriptionKo = "체크아웃·빌드·설치 해시가 승인한 커밋과 다릅니다.",
+    ),
+    REQUIRED_MISSING(
+        wire = "required_missing",
+        labelKo = "필수 테스트 미실행 · 0개",
+        descriptionKo = "실행되지 않은 필수 테스트가 있거나 목록이 비어 있습니다.",
+    ),
+    NO_REPORT(
+        wire = "no_report",
+        labelKo = "리포트 없음",
+        descriptionKo = "실행은 끝났지만 결과 리포트 파일이 없습니다.",
+    ),
+    INTERRUPTED(
+        wire = "interrupted",
+        labelKo = "실행 도중 중단",
+        descriptionKo = "실행 도중 중단되어 기기를 반납한 뒤 보고됐습니다.",
+    ),
+    INFRA_ERROR(
+        wire = "infra_error",
+        labelKo = "인프라 오류",
+        descriptionKo = "QA 노드 또는 실행 환경 오류로 판정할 수 없었습니다.",
+    );
+
+    companion object {
+        fun fromWire(raw: String?): QaBlockedReason? {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized }
+        }
+    }
+}
+
+@Immutable
+data class QaBindingLink(
+    val stepNumber: Int,
+    val titleKo: String,
+    val value: String,
+    val ok: Boolean,
+)
+
+@Immutable
+@Serializable
+data class QaBindingChain(
+    val approvedSha: String = "",
+    val checkoutSha: String = "",
+    val builtSha: String = "",
+    val installedSha: String = "",
+    val runId: String = "",
+    val matched: Boolean = false,
+) {
+    fun toSixLinks(): List<QaBindingLink> {
+        val checkoutOk = checkoutSha.isNotBlank() &&
+            (approvedSha.isBlank() || checkoutSha.equals(approvedSha, ignoreCase = true))
+        val builtOk = builtSha.isNotBlank() &&
+            (approvedSha.isBlank() || builtSha.equals(approvedSha, ignoreCase = true))
+        val installedOk = installedSha.isNotBlank() && (matched || !checkoutOk || !builtOk)
+        return listOf(
+            QaBindingLink(1, "승인", approvedSha.take(7).ifBlank { "미확인" }, approvedSha.isNotBlank()),
+            QaBindingLink(2, "체크아웃", checkoutSha.take(7).ifBlank { "미확인" }, checkoutOk),
+            QaBindingLink(3, "빌드", builtSha.take(7).ifBlank { "미확인" }, builtOk),
+            QaBindingLink(4, "설치", installedSha.take(12).ifBlank { "미확인" }, installedOk),
+            QaBindingLink(5, "실행", runId.ifBlank { "미확인" }, runId.isNotBlank()),
+            QaBindingLink(6, "대조", if (matched) "일치" else "불일치", matched),
+        )
+    }
+}
+
 @Immutable
 @Serializable
 data class QaAttempt(
@@ -248,11 +338,35 @@ data class QaAttempt(
     val cancelRequestedAt: String? = null,
     val result: QaJobResult? = null,
     val artifacts: List<QaArtifact> = emptyList(),
+    val reasonCode: String? = null,
+    val bindingChain: QaBindingChain? = null,
 ) {
     val isCancelInFlight: Boolean
         get() = !cancelRequestedAt.isNullOrBlank() &&
             state != QaJobState.CANCELLED &&
             state != QaJobState.REPORTED
+
+    fun effectiveReasonCode(): String? =
+        reasonCode?.takeIf { it.isNotBlank() } ?: result?.code?.takeIf { it.isNotBlank() }
+
+    fun blockedReason(): QaBlockedReason? = QaBlockedReason.fromWire(effectiveReasonCode())
+
+    fun effectiveBindingChain(approvedSha: String): QaBindingChain? {
+        if (bindingChain != null) return bindingChain
+        val res = result ?: return null
+        if (res.builtCommitSha.isBlank() && res.installedSha256.isBlank() && res.appQaRunId.isBlank()) {
+            return null
+        }
+        val commitMatched = approvedSha.isBlank() || res.builtCommitSha.equals(approvedSha, ignoreCase = true)
+        return QaBindingChain(
+            approvedSha = approvedSha,
+            checkoutSha = res.builtCommitSha,
+            builtSha = res.builtCommitSha,
+            installedSha = res.installedSha256,
+            runId = res.appQaRunId,
+            matched = commitMatched && res.hashesMatch,
+        )
+    }
 
     fun cancelStatusLabel(nodeOnline: Boolean): String? = when {
         state == QaJobState.CANCELLED -> "취소 완료"
@@ -292,10 +406,24 @@ data class QaRequest(
     val attempts: List<QaAttempt> = emptyList(),
     val botProseNote: String = "",
     val isAfRunDone: Boolean = false,
+    val participants: List<String> = emptyList(),
+    val requestedByBotId: String? = null,
+    val botNote: String? = null,
+    val discardedAt: String? = null,
+    val nodeOnline: Boolean? = null,
 ) {
     init {
         require(!isAfRunDone) { "QA request never satisfies af run.done" }
     }
+
+    val isDiscarded: Boolean
+        get() = !discardedAt.isNullOrBlank()
+
+    val effectiveBotNote: String
+        get() = botNote?.takeIf { it.isNotBlank() } ?: botProseNote
+
+    fun involvesBot(botId: String): Boolean =
+        requestedByBotId == botId || botId in participants
 
     val overallVerdict: QaOverallStatus
         get() = QaVerdictAggregator.computeOverall(requiredPlatforms, attempts)
@@ -335,7 +463,14 @@ object QaVerdictAggregator {
 
 object QaActionPolicy {
     fun canApprove(scope: String?, request: QaRequest): Boolean =
-        MobileScope.isMobileOwner(scope) && request.state == QaRequestState.DRAFT
+        MobileScope.isMobileOwner(scope) &&
+            request.state == QaRequestState.DRAFT &&
+            !request.isDiscarded
+
+    fun canDiscard(scope: String?, request: QaRequest): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            request.state == QaRequestState.DRAFT &&
+            !request.isDiscarded
 
     fun canCancel(scope: String?, attempt: QaAttempt): Boolean =
         MobileScope.isMobileOwner(scope) &&
@@ -348,7 +483,9 @@ object QaActionPolicy {
             )
 
     fun canRerun(scope: String?, request: QaRequest): Boolean =
-        MobileScope.isMobileOwner(scope) && request.state == QaRequestState.APPROVED
+        MobileScope.isMobileOwner(scope) &&
+            request.state == QaRequestState.APPROVED &&
+            !request.isDiscarded
 
     fun canResumeHost(scope: String?, hostStatus: HostStatus?): Boolean =
         hostStatus != null && hostStatus.canUserResume(scope)
@@ -603,6 +740,40 @@ object RemoteAbortCopy {
             title = "중단 상태 확인 필요 (종료 코드 $code)",
             body = "데스크톱이나 터미널에서 실제 접수 여부를 확인하세요.",
             retryGuidance = "보드를 새로 고침해 최신 상태를 확인하세요.",
+        )
+    }
+}
+
+@Immutable
+data class RemoteAliveLinkRow(
+    val subjectKo: String,
+    val statusKo: String,
+    val alive: Boolean,
+)
+
+@Immutable
+data class RemoteAliveSummary(
+    val titleKo: String,
+    val bodyKo: String,
+    val rows: List<RemoteAliveLinkRow>,
+    val guardTitleKo: String,
+    val guardBodyKo: String,
+)
+
+object RemoteAlivePolicy {
+    fun build(qaNodeOnline: Boolean? = true): RemoteAliveSummary {
+        val nodeAlive = qaNodeOnline != false
+        return RemoteAliveSummary(
+            titleKo = "데스크톱만 끊겼습니다",
+            bodyKo = "터널이 끊겨 Mac 화면은 닿지 않습니다. 폰은 다른 길로 붙어 있어서 계속 보이고 승인도 됩니다.",
+            rows = listOf(
+                RemoteAliveLinkRow("VM과 돌던 작업", "영향 없음", alive = true),
+                RemoteAliveLinkRow("폰", "연결됨", alive = true),
+                RemoteAliveLinkRow("QA 노드", if (nodeAlive) "연결됨" else "오프라인", alive = nodeAlive),
+                RemoteAliveLinkRow("Mac 데스크톱", "끊김", alive = false),
+            ),
+            guardTitleKo = "폰으로 터널을 고칠 수는 없습니다",
+            guardBodyKo = "데스크톱 붙기는 그 기계에서 다시 해야 합니다. 폰은 보고 승인하는 길이에요.",
         )
     }
 }

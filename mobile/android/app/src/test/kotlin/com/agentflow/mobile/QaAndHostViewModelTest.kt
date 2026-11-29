@@ -33,6 +33,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -111,6 +112,8 @@ class QaAndHostViewModelTest {
             }
             override suspend fun approveRequest(requestId: String, expectedPayloadSha256: String) =
                 Result.success(sampleRequest())
+            override suspend fun discardRequest(requestId: String) =
+                Result.success(sampleRequest().copy(state = QaRequestState.CLOSED, discardedAt = "2026-11-29T01:00:00Z"))
             override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int) =
                 Result.success(QaAttempt(requestId, platform, attempt, QaJobState.CANCELLED))
             override suspend fun rerunPlatform(requestId: String, platform: QaPlatform) =
@@ -156,5 +159,75 @@ class QaAndHostViewModelTest {
         assertEquals(2, vm.state.value.selectedAttempt)
         assertEquals(QaResumeAnchor("run_91c4", "req-42", 2, QaPlatform.ANDROID), vm.state.value.resumeAnchor)
         assertTrue(vm.state.value.detail is Loadable.Loaded)
+    }
+
+    @Test
+    fun discardUpdatesStateAndPendingApprovalCountAndTracksNodeOnline() = runTest(mainDispatcher) {
+        val draft = sampleRequest().copy(
+            state = QaRequestState.DRAFT,
+            attempts = emptyList(),
+            nodeOnline = false,
+            participants = listOf("bot-coder"),
+            requestedByBotId = "bot-coder",
+        )
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(listOf(hostProfile("mobile:standard")))
+            override val activeProfile = MutableStateFlow<HostProfile?>(hostProfile("mobile:standard"))
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(true)
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = HostPreview()
+        }
+        val hostModeRepo = object : HostModeRepository {
+            override suspend fun fetchStatus(): Result<HostStatus> = Result.success(
+                HostStatus(mode = HostMode.NORMAL, headlessHost = true, canResume = false, instanceId = "i1"),
+            )
+            override suspend fun resume(): Result<HostResumeResult> = Result.success(
+                HostResumeResult(ok = true, mode = HostMode.NORMAL, restarting = false),
+            )
+        }
+        val qaRepo = object : QaRepository {
+            override suspend fun listRequests(projectId: String?, afRun: String?) = Result.success(listOf(draft))
+            override suspend fun getRequest(requestId: String) = Result.success(draft)
+            override suspend fun approveRequest(requestId: String, expectedPayloadSha256: String) =
+                Result.success(draft.copy(state = QaRequestState.APPROVED))
+            override suspend fun discardRequest(requestId: String) =
+                Result.success(draft.copy(state = QaRequestState.CLOSED, discardedAt = "2026-11-29T01:30:00Z"))
+            override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int) =
+                Result.success(QaAttempt(requestId, platform, attempt, QaJobState.CANCELLED))
+            override suspend fun rerunPlatform(requestId: String, platform: QaPlatform) =
+                Result.success(QaAttempt(requestId, platform, 2, QaJobState.QUEUED))
+            override suspend fun downloadArtifact(
+                requestId: String,
+                platform: QaPlatform,
+                attempt: Int,
+                artifact: QaArtifact,
+            ) = Result.failure<EvidenceImage>(UnsupportedOperationException())
+        }
+        val resumeStore = object : QaResumeStore {
+            override val current = MutableStateFlow<QaResumeAnchor?>(null)
+            override fun save(anchor: QaResumeAnchor) { current.value = anchor }
+            override fun clear() { current.value = null }
+        }
+
+        val vm = QaAndHostViewModel(hostRepo, hostModeRepo, qaRepo, resumeStore)
+        runCurrent()
+        assertEquals(1, vm.state.value.pendingApprovalCount)
+        assertEquals(false, vm.state.value.qaNodeOnline)
+        assertTrue(vm.state.value.isQaNodeOffline)
+
+        vm.discard("req-42")
+        runCurrent()
+        assertEquals(0, vm.state.value.pendingApprovalCount)
+        val detail = (vm.state.value.detail as Loadable.Loaded).value
+        assertEquals(QaRequestState.CLOSED, detail.state)
+        assertTrue(detail.isDiscarded)
+        assertFalse(vm.state.value.isMutating)
     }
 }
