@@ -775,10 +775,76 @@ pub fn parse_mention_segments(text: &str, bot_names: &[&str]) -> Vec<MentionSegm
     segments
 }
 
+pub type MentionLineBoundsObserver = Rc<dyn Fn(Vec<Bounds<Pixels>>)>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserMessageBubbleStyle {
+    pub max_width_px: f32,
+    pub pad_x_px: f32,
+    pub pad_y_px: f32,
+    pub corner_radius_px: f32,
+    pub text_size_px: f32,
+    pub line_height_px: f32,
+}
+
+impl UserMessageBubbleStyle {
+    pub const THREAD: Self = Self {
+        max_width_px: 560.0,
+        pad_x_px: 16.0,
+        pad_y_px: 10.0,
+        corner_radius_px: 18.0,
+        text_size_px: 14.0,
+        line_height_px: 22.0,
+    };
+
+    pub const BOTS: Self = Self {
+        max_width_px: 580.0,
+        pad_x_px: 14.0,
+        pad_y_px: 10.0,
+        corner_radius_px: radius::XL,
+        text_size_px: 13.0,
+        line_height_px: 21.0,
+    };
+}
+
+pub fn render_user_message_bubble(
+    style: UserMessageBubbleStyle,
+    palette: &'static ThemePalette,
+    body: impl IntoElement,
+) -> Div {
+    div()
+        .relative()
+        .block()
+        .min_w_0()
+        .max_w(px(style.max_width_px))
+        .overflow_hidden()
+        .px(px(style.pad_x_px))
+        .py(px(style.pad_y_px))
+        .rounded(px(style.corner_radius_px))
+        .rounded_br(px(5.0))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
+        .text_size(px(style.text_size_px))
+        .line_height(px(style.line_height_px))
+        .text_color(rgb(palette.fg))
+        .child(body)
+}
+
 pub fn render_user_message_with_mentions(
     text: &str,
     candidates: &[BotMentionCandidate],
     palette: &'static ThemePalette,
+) -> AnyElement {
+    render_user_message_with_mentions_observed(text, candidates, palette, None)
+}
+
+pub fn render_user_message_with_mentions_observed(
+    text: &str,
+    candidates: &[BotMentionCandidate],
+    palette: &'static ThemePalette,
+    on_line_children: Option<MentionLineBoundsObserver>,
 ) -> AnyElement {
     let names: Vec<&str> = candidates
         .iter()
@@ -789,17 +855,45 @@ pub fn render_user_message_with_mentions(
         })
         .collect();
 
-    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
+    let mut container = div().min_w_0().flex().flex_col().gap(px(4.0));
     for line in text.split('\n') {
         let segments = parse_mention_segments(line, &names);
+        let has_mention_in_line = segments
+            .iter()
+            .any(|seg| matches!(seg, MentionSegment::Mention(_)));
+        if !has_mention_in_line {
+            let mut plain_row = div().min_w_0().block();
+            if let Some(observer) = on_line_children.clone() {
+                plain_row = plain_row.on_children_prepainted(move |children, _, _| {
+                    observer(children);
+                });
+            }
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                plain_row = plain_row.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(13.0))
+                        .line_height(px(21.0))
+                        .text_color(rgb(palette.fg))
+                        .child(trimmed.to_string()),
+                );
+            }
+            container = container.child(plain_row);
+            continue;
+        }
         let mut line_row = div()
-            .w_full()
             .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x(px(4.0))
             .gap_y(px(2.0));
+        if let Some(observer) = on_line_children.clone() {
+            line_row = line_row.on_children_prepainted(move |children, _, _| {
+                observer(children);
+            });
+        }
         for segment in segments {
             match segment {
                 MentionSegment::Mention(token) => {
@@ -824,6 +918,8 @@ pub fn render_user_message_with_mentions(
                     if !trimmed.is_empty() {
                         line_row = line_row.child(
                             div()
+                                .flex_auto()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .line_height(px(21.0))
                                 .text_color(rgb(palette.fg))
@@ -1508,5 +1604,25 @@ mod tests {
             |_| {},
             |_, _| {},
         );
+    }
+
+    #[test]
+    fn user_message_bubble_enforces_block_clamp_overflow_and_theme_tokens() {
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let mut bubble = render_user_message_bubble(
+                UserMessageBubbleStyle::THREAD,
+                palette,
+                div().child("샘플"),
+            );
+            let style = bubble.style();
+            assert_eq!(style.display, Some(gpui::Display::Block));
+            assert_eq!(style.max_size.width, Some(px(560.0).into()));
+            assert_eq!(style.min_size.width, Some(px(0.0).into()));
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.padding.top, style.padding.bottom);
+            assert!(style.background.is_some());
+        }
     }
 }

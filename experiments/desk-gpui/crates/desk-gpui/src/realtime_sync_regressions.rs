@@ -460,3 +460,63 @@ fn home_start_fresh_and_theme_tokens_comply_with_adr0008_and_zero_external_brand
         }
     }
 }
+
+#[test]
+fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
+    let turn_env = RawEventEnvelope {
+        seq: 1,
+        session_id: Some("sess-1".to_string()),
+        event_type: "agent.turn.progress".to_string(),
+        payload: json!({
+            "sessionId": "sess-1",
+            "turnId": "turn-1",
+            "label": "응답 정리 중…",
+            "phase": "thinking",
+            "heartbeat": true
+        }),
+        ts: String::new(),
+    };
+    let turn_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&turn_env)
+        .into_iter()
+        .filter_map(map_realtime_notice_to_backend_msg)
+        .collect();
+    assert!(matches!(
+        turn_msgs.as_slice(),
+        [BackendMsg::SessionTurnProgress {
+            session_id,
+            turn_id,
+            label,
+            phase,
+            heartbeat: true,
+        }] if session_id == "sess-1"
+            && turn_id == "turn-1"
+            && label == "응답 정리 중…"
+            && phase.as_deref() == Some("thinking")
+    ));
+
+    let bot_env = RawEventEnvelope {
+        seq: 2,
+        session_id: None,
+        event_type: "bot.chat.progress".to_string(),
+        payload: json!({
+            "botId": "bot-dd",
+            "conversationId": "conv-1",
+            "messageId": "msg-5",
+            "phase": "pass2",
+            "label": "2단계 심화 실행 중…"
+        }),
+        ts: String::new(),
+    };
+    let bot_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&bot_env)
+        .into_iter()
+        .filter_map(map_realtime_notice_to_backend_msg)
+        .collect();
+    assert!(matches!(
+        bot_msgs.as_slice(),
+        [BackendMsg::BotChatProgress { bot_id, progress }]
+            if bot_id == "bot-dd"
+                && progress.message_id == "msg-5"
+                && progress.phase == BotChatPhase::Pass2
+                && progress.label.as_deref() == Some("2단계 심화 실행 중…")
+    ));
+}

@@ -1062,8 +1062,10 @@ impl AddBotModalState {
         self.active_field = AddBotField::Name;
         self.selected_preset = None;
         self.selected_template_id = Some(tpl.id.to_string());
+        let prefill_name = next_available_display_name(tpl.title, &self.existing_bots);
         self.name_composer.clear();
-        self.name_composer.replace_text_in_range(None, tpl.title);
+        self.name_composer
+            .replace_text_in_range(None, &prefill_name);
         self.instructions_composer.clear();
         self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
@@ -1107,9 +1109,11 @@ impl AddBotModalState {
         self.selected_preset = None;
         self.selected_template_id = bot.origin_template_id.clone();
         self.selected_template_badge_chips.clear();
+        let prefill_name =
+            next_available_display_name(&format!("{} 사본", bot.name), &self.existing_bots);
         self.name_composer.clear();
         self.name_composer
-            .replace_text_in_range(None, &format!("{} 사본", bot.name));
+            .replace_text_in_range(None, &prefill_name);
         self.instructions_composer.clear();
         self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
@@ -1152,8 +1156,10 @@ impl AddBotModalState {
             ("링크 검증 · 물어보는 상태로".to_string(), StatusTone::Needs),
             ("자동화 · 꺼진 채로".to_string(), StatusTone::Idle),
         ];
+        let prefill_name = next_available_display_name(&display, &self.existing_bots);
         self.name_composer.clear();
-        self.name_composer.replace_text_in_range(None, &display);
+        self.name_composer
+            .replace_text_in_range(None, &prefill_name);
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(
             None,
@@ -1175,9 +1181,10 @@ impl AddBotModalState {
         self.selected_preset = Some(idx);
         self.selected_template_id = Some(preset.slug_base.to_string());
         self.selected_template_badge_chips.clear();
+        let prefill_name = next_available_display_name(preset.display_name, &self.existing_bots);
         self.name_composer.clear();
         self.name_composer
-            .replace_text_in_range(None, preset.display_name);
+            .replace_text_in_range(None, &prefill_name);
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, preset.role);
         self.instructions_composer.clear();
@@ -1344,10 +1351,11 @@ impl AddBotModalState {
         self.name_composer.unmark_text();
         self.role_composer.unmark_text();
         self.instructions_composer.unmark_text();
-        let display_name = self.name_composer.text().trim().to_string();
-        if display_name.is_empty() {
+        let raw_display_name = self.name_composer.text().trim().to_string();
+        if raw_display_name.is_empty() {
             return Err("봇 이름을 입력해 주세요.".to_string());
         }
+        let display_name = next_available_display_name(&raw_display_name, &self.existing_bots);
         let role_raw = self.role_composer.text().trim();
         let role = if role_raw.is_empty() {
             DEFAULT_BOT_ROLE.to_string()
@@ -1358,11 +1366,23 @@ impl AddBotModalState {
             .selected_preset
             .and_then(|idx| BOT_QUICK_PRESETS.get(idx))
             .map(|p| p.slug_base)
-            .or(self.selected_template_id.as_deref());
-        let slug = if preset_base == Some(DEEP_DRILL_SLUG) && self.deep_drill_slug_available() {
-            DEEP_DRILL_SLUG.to_string()
+            .or_else(|| {
+                self.selected_template_id
+                    .as_deref()
+                    .filter(|id| !id.starts_with("link:"))
+            });
+        let slug = if let Some(base) = preset_base.filter(|b| !slugify_ascii(b).is_empty()) {
+            next_available_slug(base, &self.existing_bots)
         } else {
-            generate_bot_slug(&display_name, preset_base, current_epoch_millis())
+            let ascii_name = slugify_ascii(&display_name);
+            if ascii_name.len() >= 2 {
+                next_available_slug(&ascii_name, &self.existing_bots)
+            } else {
+                next_available_slug(
+                    &generate_bot_slug(&display_name, None, current_epoch_millis()),
+                    &self.existing_bots,
+                )
+            }
         };
         let instructions = self.instructions_composer.text();
         let tier = if self.lock_safe_tier {
@@ -1407,6 +1427,74 @@ impl AddBotModalState {
             .iter()
             .any(|bot| bot.slug == DEEP_DRILL_SLUG)
     }
+}
+
+fn is_archived_picker_bot(bot: &PickerBotEntry) -> bool {
+    bot.state.trim().eq_ignore_ascii_case("archived")
+}
+
+pub fn next_available_display_name(base: &str, existing: &[PickerBotEntry]) -> String {
+    let trimmed = base.trim();
+    let is_taken = |candidate: &str| {
+        let needle = candidate.trim().to_lowercase();
+        existing
+            .iter()
+            .filter(|bot| !is_archived_picker_bot(bot))
+            .any(|bot| bot.name.trim().to_lowercase() == needle)
+    };
+    if !is_taken(trimmed) {
+        return trimmed.to_string();
+    }
+    for n in 2u32.. {
+        let candidate = format!("{trimmed} {n}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn next_available_slug(base_slug: &str, existing: &[PickerBotEntry]) -> String {
+    let clean = slugify_ascii(base_slug);
+    let trimmed_base: String = clean
+        .chars()
+        .take(31)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string();
+    let base = if trimmed_base.len() < 2 {
+        "bot".to_string()
+    } else {
+        trimmed_base
+    };
+    let is_taken = |candidate: &str| {
+        existing
+            .iter()
+            .any(|bot| bot.slug.trim().eq_ignore_ascii_case(candidate))
+    };
+    if !is_taken(&base) {
+        return base;
+    }
+    for n in 2u32.. {
+        let suffix = format!("-{n}");
+        let max_prefix = 31usize.saturating_sub(suffix.len());
+        let prefix: String = base
+            .chars()
+            .take(max_prefix)
+            .collect::<String>()
+            .trim_end_matches('-')
+            .to_string();
+        let prefix = if prefix.is_empty() {
+            "bot".to_string()
+        } else {
+            prefix
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    base
 }
 
 fn normalize_match_key(input: &str) -> String {
@@ -6072,5 +6160,83 @@ mod tests {
         assert_eq!(req_standup.mode, "standup");
         assert_eq!(req_standup.max_hops, None);
         assert_eq!(req_standup.member_bot_ids, vec!["bot-b", "bot-a"]);
+    }
+
+    fn picker_bot(bot_id: &str, slug: &str, name: &str, state: &str) -> PickerBotEntry {
+        PickerBotEntry {
+            bot_id: bot_id.to_string(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            role: "역할".to_string(),
+            avatar_seed: None,
+            origin_template_id: None,
+            state: state.to_string(),
+            autonomy_level: 0,
+            exec_host_id: Some("local".to_string()),
+            active_runs: Vec::new(),
+            last_message: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_bot_presets_and_templates_auto_number_and_preserve_custom_renames() {
+        let mut state = AddBotModalState::default();
+        state.apply_preset(0);
+        assert_eq!(state.name_composer.text(), "딥 드릴");
+        let first = state.build_request().expect("first deep drill");
+        assert_eq!(first.display_name, "딥 드릴");
+        assert_eq!(first.slug, "deep-drill");
+
+        state.set_existing_bots(vec![picker_bot("b1", "deep-drill", "딥 드릴", "active")]);
+        state.apply_preset(0);
+        assert_eq!(state.name_composer.text(), "딥 드릴 2");
+        let second = state.build_request().expect("second deep drill");
+        assert_eq!(second.display_name, "딥 드릴 2");
+        assert_eq!(second.slug, "deep-drill-2");
+
+        state.set_existing_bots(vec![
+            picker_bot("b1", "deep-drill", "딥 드릴", "active"),
+            picker_bot("b2", "deep-drill-2", "딥 드릴 2", "active"),
+        ]);
+        state.apply_preset(0);
+        assert_eq!(state.name_composer.text(), "딥 드릴 3");
+        let third = state.build_request().expect("third deep drill");
+        assert_eq!(third.display_name, "딥 드릴 3");
+        assert_eq!(third.slug, "deep-drill-3");
+
+        state.apply_preset(0);
+        state.name_composer.clear();
+        state
+            .name_composer
+            .replace_text_in_range(None, "내 디자인 봇");
+        let renamed = state.build_request().expect("custom rename");
+        assert_eq!(renamed.display_name, "내 디자인 봇");
+        assert_eq!(renamed.slug, "deep-drill-3");
+
+        state.apply_preset(0);
+        state.name_composer.clear();
+        state.name_composer.replace_text_in_range(None, "딥 드릴");
+        let manual_dup = state.build_request().expect("manual duplicate auto-numbered");
+        assert_eq!(manual_dup.display_name, "딥 드릴 3");
+        assert_eq!(manual_dup.slug, "deep-drill-3");
+        assert!(is_valid_server_slug(&manual_dup.slug));
+
+        state.set_existing_bots(vec![picker_bot("b-arch", "coding-lead", "코딩", "archived")]);
+        state.apply_preset(1);
+        assert_eq!(state.name_composer.text(), "코딩");
+        let after_archived = state.build_request().expect("after archived");
+        assert_eq!(after_archived.display_name, "코딩");
+        assert_eq!(after_archived.slug, "coding-lead-2");
+
+        let pr_tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == "pr_review")
+            .expect("pr_review template");
+        state.set_existing_bots(vec![picker_bot("b-pr", "pr-review", pr_tpl.title, "active")]);
+        state.apply_template(pr_tpl);
+        assert_eq!(state.name_composer.text(), format!("{} 2", pr_tpl.title));
+        let tpl_second = state.build_request().expect("second template bot");
+        assert_eq!(tpl_second.display_name, format!("{} 2", pr_tpl.title));
+        assert_eq!(tpl_second.slug, "pr-review-2");
     }
 }

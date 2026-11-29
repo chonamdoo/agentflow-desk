@@ -170,6 +170,13 @@ pub enum BackendMsg {
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
+    SessionTurnProgress {
+        session_id: String,
+        turn_id: String,
+        label: String,
+        phase: Option<String>,
+        heartbeat: bool,
+    },
     ThreadLoaded {
         session_id: String,
         generation: u64,
@@ -320,6 +327,10 @@ pub enum BackendMsg {
         bot_id: String,
         message_id: String,
         content: String,
+    },
+    BotChatProgress {
+        bot_id: String,
+        progress: BotChatProgress,
     },
     BotChatChanged {
         bot_id: String,
@@ -4069,6 +4080,19 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
         RealtimeNotice::SessionTranscriptChanged { session_id } => {
             Some(BackendMsg::SessionTranscriptChanged(session_id))
         }
+        RealtimeNotice::SessionTurnProgress {
+            session_id,
+            turn_id,
+            label,
+            phase,
+            heartbeat,
+        } => Some(BackendMsg::SessionTurnProgress {
+            session_id,
+            turn_id,
+            label,
+            phase,
+            heartbeat,
+        }),
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))
         }
@@ -4095,6 +4119,22 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
             bot_id,
             message_id,
             content,
+        }),
+        RealtimeNotice::BotChatProgress {
+            bot_id,
+            message_id,
+            phase,
+            label,
+            heartbeat,
+            ..
+        } => Some(BackendMsg::BotChatProgress {
+            bot_id,
+            progress: BotChatProgress {
+                message_id,
+                phase,
+                label: (!label.trim().is_empty()).then_some(label),
+                heartbeat,
+            },
         }),
         RealtimeNotice::BotChatUpdated {
             bot_id,

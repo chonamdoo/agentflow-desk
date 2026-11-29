@@ -66,6 +66,7 @@ pub struct ProviderLimitReachedNotice {
 pub enum BotChatPhase {
     Pass1,
     Pass2,
+    Single,
     Done,
     Failed,
 }
@@ -74,6 +75,8 @@ pub enum BotChatPhase {
 pub struct BotChatProgress {
     pub message_id: String,
     pub phase: BotChatPhase,
+    pub label: Option<String>,
+    pub heartbeat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +90,13 @@ pub enum RealtimeNotice {
     },
     SessionTranscriptChanged {
         session_id: String,
+    },
+    SessionTurnProgress {
+        session_id: String,
+        turn_id: String,
+        label: String,
+        phase: Option<String>,
+        heartbeat: bool,
     },
     InboxUpdated {
         open_count: usize,
@@ -115,6 +125,14 @@ pub enum RealtimeNotice {
         seq: u64,
         content: String,
         status_code: Option<String>,
+    },
+    BotChatProgress {
+        bot_id: String,
+        conversation_id: Option<String>,
+        message_id: String,
+        phase: BotChatPhase,
+        label: String,
+        heartbeat: bool,
     },
     BotChatUpdated {
         bot_id: String,
@@ -589,6 +607,8 @@ impl RealtimeLoop {
                     let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_bot_chat_stream_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
+                } else if let Some(notice) = parse_bot_chat_progress_ws_event(&event) {
+                    let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_bot_chat_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
                 }
@@ -653,6 +673,9 @@ fn is_archived_session_payload(payload: &Value) -> bool {
 
 fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
     let ty = raw.event_type.as_str();
+    if ty == "agent.turn.progress" {
+        return None;
+    }
     if ty == "session.updated" && is_archived_session_payload(&raw.payload) {
         return None;
     }
@@ -803,20 +826,63 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<RealtimeNotice> {
     })
 }
 
+fn parse_bot_chat_phase(raw: &str) -> Option<BotChatPhase> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pass1" => Some(BotChatPhase::Pass1),
+        "pass2" => Some(BotChatPhase::Pass2),
+        "single" => Some(BotChatPhase::Single),
+        "done" => Some(BotChatPhase::Done),
+        "failed" => Some(BotChatPhase::Failed),
+        _ => None,
+    }
+}
+
+fn parse_bot_chat_progress_ws_event(event: &Value) -> Option<RealtimeNotice> {
+    let event_type = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if event_type != "bot.chat.progress" {
+        return None;
+    }
+    let payload = event.get("payload").unwrap_or(event);
+    let bot_id = extract_non_empty_str(payload, &["botId", "bot_id"])
+        .or_else(|| extract_non_empty_str(event, &["botId", "bot_id"]))?;
+    let message_id = extract_non_empty_str(payload, &["messageId", "message_id"])?;
+    let phase = parse_bot_chat_phase(payload.get("phase")?.as_str()?)?;
+    let label = extract_non_empty_str(payload, &["label"])?;
+    let conversation_id = extract_non_empty_str(payload, &["conversationId", "conversation_id"])
+        .or_else(|| extract_non_empty_str(event, &["conversationId", "conversation_id"]));
+    let heartbeat = payload
+        .get("heartbeat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(RealtimeNotice::BotChatProgress {
+        bot_id,
+        conversation_id,
+        message_id,
+        phase,
+        label,
+        heartbeat,
+    })
+}
+
 fn parse_bot_chat_progress(event_type: &str, payload: &Value) -> Option<BotChatProgress> {
     if event_type != "bot.chat.message" {
         return None;
     }
-    let phase = match payload.get("phase")?.as_str()? {
-        "pass1" => BotChatPhase::Pass1,
-        "pass2" => BotChatPhase::Pass2,
-        "done" => BotChatPhase::Done,
-        "failed" => BotChatPhase::Failed,
-        _ => return None,
-    };
+    let phase = parse_bot_chat_phase(payload.get("phase")?.as_str()?)?;
+    let label = extract_non_empty_str(payload, &["label"]);
+    let heartbeat = payload
+        .get("heartbeat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(BotChatProgress {
         message_id: extract_non_empty_str(payload, &["messageId", "message_id"])?,
         phase,
+        label,
+        heartbeat,
     })
 }
 
@@ -944,6 +1010,8 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 });
             } else if let Some(stream) = parse_bot_chat_stream_ws_event(&synthetic) {
                 notices.push(stream);
+            } else if let Some(progress) = parse_bot_chat_progress_ws_event(&synthetic) {
+                notices.push(progress);
             } else if let Some(bid) = bot_id {
                 notices.push(RealtimeNotice::BotChatUpdated {
                     bot_id: bid,
@@ -967,6 +1035,7 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
 
     let payload = &raw.payload;
     match raw.event_type.as_str() {
+        "agent.turn.progress" => parse_session_turn_progress(raw).into_iter().collect(),
         "provider.limit_reached" => ProviderLimitReachedNotice::deserialize(payload)
             .ok()
             .filter(|notice| {
@@ -1006,6 +1075,31 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
         }
         _ => classify_bot_envelope_notices(raw),
     }
+}
+
+fn parse_session_turn_progress(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    let payload = &raw.payload;
+    let session_id = extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+        raw.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })?;
+    let turn_id = extract_non_empty_str(payload, &["turnId", "turn_id"])?;
+    let label = extract_non_empty_str(payload, &["label"])?;
+    let phase = extract_non_empty_str(payload, &["phase"]);
+    let heartbeat = payload
+        .get("heartbeat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(RealtimeNotice::SessionTurnProgress {
+        session_id,
+        turn_id,
+        label,
+        phase,
+        heartbeat,
+    })
 }
 
 fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
@@ -1158,5 +1252,139 @@ mod tests {
             parse_bot_browser_ws_event(&wall_ev),
             Some(RealtimeNotice::BotBrowserWall(w)) if w.wall_kind == "captcha"
         ));
+    }
+
+    #[test]
+    fn classifies_agent_turn_progress_and_skips_transcript_reload() {
+        let raw = RawEventEnvelope {
+            seq: 88,
+            session_id: Some("sess-1".into()),
+            event_type: "agent.turn.progress".into(),
+            payload: serde_json::json!({
+                "sessionId": "sess-1",
+                "turnId": "turn-42",
+                "label": "도구 결과 정리 중…",
+                "phase": "thinking",
+                "heartbeat": true
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(transcript_session_id(&raw), None);
+        assert_eq!(
+            classify_realtime_event_notices(&raw),
+            vec![RealtimeNotice::SessionTurnProgress {
+                session_id: "sess-1".into(),
+                turn_id: "turn-42".into(),
+                label: "도구 결과 정리 중…".into(),
+                phase: Some("thinking".into()),
+                heartbeat: true,
+            }]
+        );
+
+        let minimal = RawEventEnvelope {
+            seq: 89,
+            session_id: Some("sess-2".into()),
+            event_type: "agent.turn.progress".into(),
+            payload: serde_json::json!({
+                "sessionId": "sess-2",
+                "turnId": "turn-99",
+                "label": "응답 준비 중…"
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&minimal),
+            vec![RealtimeNotice::SessionTurnProgress {
+                session_id: "sess-2".into(),
+                turn_id: "turn-99".into(),
+                label: "응답 준비 중…".into(),
+                phase: None,
+                heartbeat: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_bot_chat_progress_and_preserves_legacy_bot_chat_message() {
+        for (raw_phase, expected_phase) in [
+            ("pass1", BotChatPhase::Pass1),
+            ("pass2", BotChatPhase::Pass2),
+            ("single", BotChatPhase::Single),
+        ] {
+            let envelope = RawEventEnvelope {
+                seq: 101,
+                session_id: None,
+                event_type: "bot.chat.progress".into(),
+                payload: serde_json::json!({
+                    "botId": "bot-dd",
+                    "conversationId": "conv-1",
+                    "messageId": "msg-7",
+                    "phase": raw_phase,
+                    "label": "2단계 심화 실행 중…",
+                    "heartbeat": true
+                }),
+                ts: String::new(),
+            };
+            assert_eq!(
+                classify_realtime_event_notices(&envelope),
+                vec![RealtimeNotice::BotChatProgress {
+                    bot_id: "bot-dd".into(),
+                    conversation_id: Some("conv-1".into()),
+                    message_id: "msg-7".into(),
+                    phase: expected_phase,
+                    label: "2단계 심화 실행 중…".into(),
+                    heartbeat: true,
+                }]
+            );
+
+            let ws_event = serde_json::json!({
+                "type": "bot.chat.progress",
+                "payload": {
+                    "botId": "bot-dd",
+                    "conversationId": "conv-1",
+                    "messageId": "msg-7",
+                    "phase": raw_phase,
+                    "label": "1단계 심화 프롬프트 재작성 중…"
+                }
+            });
+            assert_eq!(
+                parse_bot_chat_progress_ws_event(&ws_event),
+                Some(RealtimeNotice::BotChatProgress {
+                    bot_id: "bot-dd".into(),
+                    conversation_id: Some("conv-1".into()),
+                    message_id: "msg-7".into(),
+                    phase: expected_phase,
+                    label: "1단계 심화 프롬프트 재작성 중…".into(),
+                    heartbeat: false,
+                })
+            );
+        }
+
+        let legacy = RawEventEnvelope {
+            seq: 102,
+            session_id: None,
+            event_type: "bot.chat.message".into(),
+            payload: serde_json::json!({
+                "botId": "bot-dd",
+                "conversationId": "conv-1",
+                "messageId": "msg-7",
+                "phase": "pass2"
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&legacy),
+            vec![RealtimeNotice::BotChatUpdated {
+                bot_id: "bot-dd".into(),
+                conversation_id: Some("conv-1".into()),
+                event_type: "bot.chat.message".into(),
+                progress: Some(BotChatProgress {
+                    message_id: "msg-7".into(),
+                    phase: BotChatPhase::Pass2,
+                    label: None,
+                    heartbeat: false,
+                }),
+            }]
+        );
     }
 }

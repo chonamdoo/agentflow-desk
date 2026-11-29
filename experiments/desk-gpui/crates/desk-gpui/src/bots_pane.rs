@@ -65,9 +65,10 @@ use crate::thread_pane::{
 };
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
-    BotMentionCandidate, MentionSegment, apply_at_mention, extract_at_mention_query,
-    filter_mention_candidates, parse_bot_call_events, parse_mention_segments, render_bot_call_row,
-    render_bot_execution_selector, render_bot_mention_popup, render_mcp_preview_tray,
+    BotMentionCandidate, MentionSegment, UserMessageBubbleStyle, apply_at_mention,
+    extract_at_mention_query, filter_mention_candidates, parse_bot_call_events,
+    parse_mention_segments, render_bot_call_row, render_bot_execution_selector,
+    render_bot_mention_popup, render_mcp_preview_tray, render_user_message_bubble,
     render_user_message_with_mentions, truncate_utf8_chars,
 };
 use crate::working_card::{
@@ -1148,6 +1149,7 @@ struct BotWorkingTurnState {
     last_prompt: Option<String>,
     streaming_message_id: Option<String>,
     error_detail: Option<String>,
+    phase_label: Option<String>,
 }
 
 enum BotInlineA2UiAction {
@@ -1174,6 +1176,7 @@ pub struct BotsPane {
     chat_resynced_at: Option<Instant>,
     chat_done_at: HashMap<(String, String), Instant>,
     chat_passes_by_bot: HashMap<String, HashSet<String>>,
+    finished_chat_messages_by_bot: HashMap<String, HashSet<String>>,
     settings_by_bot: HashMap<String, (Instant, BotChatSettings)>,
     updating_execution_modes: HashSet<String>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
@@ -1288,6 +1291,7 @@ impl BotsPane {
             chat_resynced_at: None,
             chat_done_at: HashMap::new(),
             chat_passes_by_bot: HashMap::new(),
+            finished_chat_messages_by_bot: HashMap::new(),
             settings_by_bot: HashMap::new(),
             updating_execution_modes: HashSet::new(),
             walkthrough_by_bot: HashMap::new(),
@@ -1533,6 +1537,7 @@ impl BotsPane {
         self.stream_cleaners_by_msg.clear();
         self.chat_done_at.clear();
         self.chat_passes_by_bot.clear();
+        self.finished_chat_messages_by_bot.clear();
     }
 
     pub fn set_messages(
@@ -1566,6 +1571,29 @@ impl BotsPane {
             }),
         );
         *previous = messages;
+        let runs = self
+            .runs_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let messages_slice = self
+            .messages_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let should_finish = reconcile_bot_messages_progress_state(
+            bot_id,
+            messages_slice,
+            runs,
+            &mut self.chat_passes_by_bot,
+            &mut self.finished_chat_messages_by_bot,
+            &self.working_turns_by_bot,
+            &self.quiet_watchers,
+        );
+        if should_finish {
+            self.finish_chat_turn(bot_id, WorkingVisualState::Done, cx);
+            self.sync_liveness_watchers(cx);
+        }
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
             self.request_scroll_to_bottom_if_following(bot_id);
@@ -1640,39 +1668,32 @@ impl BotsPane {
         progress: BotChatProgress,
         cx: &mut Context<Self>,
     ) {
-        match progress.phase {
-            BotChatPhase::Pass1 | BotChatPhase::Pass2 => {
-                self.chat_passes_by_bot
-                    .entry(bot_id.to_string())
-                    .or_default()
-                    .insert(progress.message_id);
-                let now = self.now_ms();
-                self.quiet_watchers
-                    .entry(bot_id.to_string())
-                    .or_default()
-                    .on_activity(now);
-                if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
-                    turn.last_activity_ms = now;
+        let now = self.now_ms();
+        let messages_slice = self
+            .messages_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match apply_bot_chat_progress_state(
+            bot_id,
+            &progress,
+            now,
+            messages_slice,
+            &mut self.chat_passes_by_bot,
+            &mut self.finished_chat_messages_by_bot,
+            &mut self.quiet_watchers,
+            &mut self.working_turns_by_bot,
+        ) {
+            BotChatProgressOutcome::Ignored => return,
+            BotChatProgressOutcome::Updated => {
+                if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
+                    policy.reset();
                 }
                 self.sync_liveness_watchers(cx);
             }
-            BotChatPhase::Done | BotChatPhase::Failed => {
-                if let Some(messages) = self.chat_passes_by_bot.get_mut(bot_id) {
-                    messages.remove(&progress.message_id);
-                    if !messages.is_empty() {
-                        return;
-                    }
-                    self.chat_passes_by_bot.remove(bot_id);
-                }
-                self.finish_chat_turn(
-                    bot_id,
-                    if progress.phase == BotChatPhase::Done {
-                        WorkingVisualState::Done
-                    } else {
-                        WorkingVisualState::Failed
-                    },
-                    cx,
-                );
+            BotChatProgressOutcome::Finished(outcome) => {
+                self.finish_chat_turn(bot_id, outcome, cx);
+                self.sync_liveness_watchers(cx);
             }
         }
         cx.notify();
@@ -1718,6 +1739,7 @@ impl BotsPane {
                 last_prompt: None,
                 streaming_message_id: Some(message_id.to_string()),
                 error_detail: None,
+                phase_label: None,
             });
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
             policy.reset();
@@ -1788,6 +1810,16 @@ impl BotsPane {
                 tool_events: Vec::new(),
             });
         }
+        self.finished_chat_messages_by_bot
+            .entry(bot_id.to_string())
+            .or_default()
+            .insert(message_id.to_string());
+        if let Some(passes) = self.chat_passes_by_bot.get_mut(bot_id) {
+            passes.remove(message_id);
+            if passes.is_empty() {
+                self.chat_passes_by_bot.remove(bot_id);
+            }
+        }
         self.finish_chat_turn(bot_id, WorkingVisualState::Done, cx);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
@@ -1812,6 +1844,7 @@ impl BotsPane {
             turn.outcome = Some(outcome);
             turn.streaming_message_id = None;
             turn.error_detail = None;
+            turn.phase_label = None;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -2189,6 +2222,7 @@ impl BotsPane {
                         last_prompt: Some(label.clone()),
                         streaming_message_id: None,
                         error_detail: None,
+                        phase_label: None,
                     },
                 );
                 if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
@@ -2578,6 +2612,7 @@ impl BotsPane {
                             turn.outcome = None;
                             turn.details_expanded = false;
                             turn.error_detail = None;
+                            turn.phase_label = None;
                         }
                     })
                     .or_insert_with(|| BotWorkingTurnState {
@@ -2589,6 +2624,7 @@ impl BotsPane {
                         last_prompt: runs.first().map(|r| r.prompt.clone()),
                         streaming_message_id: None,
                         error_detail: None,
+                        phase_label: None,
                     });
             } else {
                 if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
@@ -2620,6 +2656,7 @@ impl BotsPane {
                     };
                     turn.outcome = Some(next_outcome);
                     turn.streaming_message_id = None;
+                    turn.phase_label = None;
                 }
             }
         }
@@ -3108,6 +3145,7 @@ impl BotsPane {
                 last_prompt: Some(outgoing.clone()),
                 streaming_message_id: None,
                 error_detail: None,
+                phase_label: None,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
@@ -3125,11 +3163,18 @@ impl BotsPane {
         if self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id) {
             self.follow_submitted_scroll_bot_id = None;
         }
+        if let Some(passes) = self.chat_passes_by_bot.remove(bot_id) {
+            self.finished_chat_messages_by_bot
+                .entry(bot_id.to_string())
+                .or_default()
+                .extend(passes);
+        }
         let now = self.now_ms();
         if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
             turn.outcome = Some(WorkingVisualState::Stopped);
             turn.streaming_message_id = None;
+            turn.phase_label = None;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -3181,6 +3226,7 @@ impl BotsPane {
                 last_prompt: Some(prompt.clone()),
                 streaming_message_id: None,
                 error_detail: None,
+                phase_label: None,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
@@ -9691,6 +9737,7 @@ fn render_chat_message_bubble(
             .id(("bots-chat-msg", ix))
             .flex_shrink_0()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .items_end()
@@ -9710,21 +9757,13 @@ fn render_chat_message_bubble(
                 });
             })
             .child(
-                div()
-                    .relative()
-                    .max_w(px(580.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(radius::XL))
-                    .rounded_br(px(5.0))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .shadow(palette.lift_1())
-                    .text_size(px(13.0))
-                    .line_height(px(21.0))
-                    .text_color(rgb(palette.fg))
-                    .child(user_bubble_body),
+                div().w_full().min_w_0().flex().justify_end().child(
+                    render_user_message_bubble(
+                        UserMessageBubbleStyle::BOTS,
+                        palette,
+                        user_bubble_body,
+                    ),
+                ),
             )
             .child(footer);
     }
@@ -9747,6 +9786,7 @@ fn render_chat_message_bubble(
     let mut body = div()
         .w_full()
         .min_w_0()
+        .max_w_full()
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -9806,6 +9846,7 @@ fn render_chat_message_bubble(
                 div()
                     .w_full()
                     .min_w_0()
+                    .max_w_full()
                     .text_size(px(13.5))
                     .line_height(px(22.0))
                     .text_color(rgb(palette.fg))
@@ -9898,6 +9939,8 @@ fn render_chat_message_bubble(
         .relative()
         .flex_shrink_0()
         .w_full()
+        .min_w_0()
+        .max_w_full()
         .px(px(16.0))
         .py(px(13.0))
         .rounded(px(radius::LG))
@@ -10928,6 +10971,9 @@ fn build_bot_working_card_data(
         stage,
         visual_state,
         elapsed_ms,
+        phase_label: (visual_state == WorkingVisualState::Active)
+            .then(|| turn.and_then(|t| t.phase_label.clone()))
+            .flatten(),
         done_summary,
         steps,
         streaming_prose: None,
@@ -10940,6 +10986,166 @@ fn build_bot_working_card_data(
         details_expanded: turn.is_some_and(|t| t.details_expanded),
         waiting_in_room: false,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotChatProgressOutcome {
+    Ignored,
+    Updated,
+    Finished(WorkingVisualState),
+}
+
+fn is_placeholder_bot_assistant_content(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.is_empty()
+        || trimmed == "1단계 심화 프롬프트 재작성 중…"
+        || trimmed == "생각 중…"
+        || trimmed.ends_with("실행 중…")
+}
+
+fn is_finalized_bot_assistant_message(msg: &BotChatMessageView) -> bool {
+    msg.role.trim().eq_ignore_ascii_case("assistant")
+        && msg.created_label.as_deref() != Some("응답 중")
+        && !is_placeholder_bot_assistant_content(&msg.content)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bot_chat_progress_state(
+    bot_id: &str,
+    progress: &BotChatProgress,
+    now_ms: u64,
+    messages: &[BotChatMessageView],
+    chat_passes_by_bot: &mut HashMap<String, HashSet<String>>,
+    finished_chat_messages_by_bot: &mut HashMap<String, HashSet<String>>,
+    quiet_watchers: &mut HashMap<String, QuietRunWatcher>,
+    working_turns_by_bot: &mut HashMap<String, BotWorkingTurnState>,
+) -> BotChatProgressOutcome {
+    match progress.phase {
+        BotChatPhase::Pass1 | BotChatPhase::Pass2 | BotChatPhase::Single => {
+            let already_finished = finished_chat_messages_by_bot
+                .get(bot_id)
+                .is_some_and(|set| set.contains(&progress.message_id))
+                || messages.iter().any(|msg| {
+                    msg.message_id == progress.message_id && is_finalized_bot_assistant_message(msg)
+                });
+            if already_finished {
+                return BotChatProgressOutcome::Ignored;
+            }
+            chat_passes_by_bot
+                .entry(bot_id.to_string())
+                .or_default()
+                .insert(progress.message_id.clone());
+            quiet_watchers
+                .entry(bot_id.to_string())
+                .or_default()
+                .on_activity(now_ms);
+            let next_label = progress
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            working_turns_by_bot
+                .entry(bot_id.to_string())
+                .and_modify(|turn| {
+                    turn.last_activity_ms = now_ms;
+                    if turn.outcome.is_some() {
+                        turn.started_at_ms = now_ms;
+                        turn.final_elapsed_ms = None;
+                        turn.outcome = None;
+                        turn.error_detail = None;
+                    }
+                    if let Some(label) = next_label.clone() {
+                        turn.phase_label = Some(label);
+                    }
+                })
+                .or_insert_with(|| BotWorkingTurnState {
+                    started_at_ms: now_ms,
+                    last_activity_ms: now_ms,
+                    final_elapsed_ms: None,
+                    outcome: None,
+                    details_expanded: false,
+                    last_prompt: None,
+                    streaming_message_id: None,
+                    error_detail: None,
+                    phase_label: next_label,
+                });
+            BotChatProgressOutcome::Updated
+        }
+        BotChatPhase::Done | BotChatPhase::Failed => {
+            finished_chat_messages_by_bot
+                .entry(bot_id.to_string())
+                .or_default()
+                .insert(progress.message_id.clone());
+            if let Some(passes) = chat_passes_by_bot.get_mut(bot_id) {
+                passes.remove(&progress.message_id);
+                if !passes.is_empty() {
+                    return BotChatProgressOutcome::Updated;
+                }
+                chat_passes_by_bot.remove(bot_id);
+            }
+            BotChatProgressOutcome::Finished(if progress.phase == BotChatPhase::Done {
+                WorkingVisualState::Done
+            } else {
+                WorkingVisualState::Failed
+            })
+        }
+    }
+}
+
+fn reconcile_bot_messages_progress_state(
+    bot_id: &str,
+    messages: &[BotChatMessageView],
+    runs: &[BotRunItemView],
+    chat_passes_by_bot: &mut HashMap<String, HashSet<String>>,
+    finished_chat_messages_by_bot: &mut HashMap<String, HashSet<String>>,
+    working_turns_by_bot: &HashMap<String, BotWorkingTurnState>,
+    quiet_watchers: &HashMap<String, QuietRunWatcher>,
+) -> bool {
+    let mut removed_tracked_pass = false;
+    for msg in messages {
+        if is_finalized_bot_assistant_message(msg) {
+            finished_chat_messages_by_bot
+                .entry(bot_id.to_string())
+                .or_default()
+                .insert(msg.message_id.clone());
+            if let Some(passes) = chat_passes_by_bot.get_mut(bot_id)
+                && passes.remove(&msg.message_id)
+            {
+                removed_tracked_pass = true;
+            }
+        }
+    }
+    if let Some(passes) = chat_passes_by_bot.get(bot_id)
+        && passes.is_empty()
+    {
+        chat_passes_by_bot.remove(bot_id);
+    }
+
+    let has_remaining_passes = chat_passes_by_bot.contains_key(bot_id);
+    if has_remaining_passes {
+        return false;
+    }
+    if removed_tracked_pass {
+        return true;
+    }
+
+    let has_running_run = runs.iter().any(|r| {
+        matches!(
+            r.state.trim().to_ascii_uppercase().as_str(),
+            "RUNNING" | "WORKING" | "ACTIVE" | "PRECHECK" | "VERIFYING" | "QUEUED"
+        )
+    });
+    let has_active_turn_or_watcher = working_turns_by_bot
+        .get(bot_id)
+        .is_some_and(|t| t.outcome.is_none())
+        || quiet_watchers
+            .get(bot_id)
+            .is_some_and(QuietRunWatcher::is_active);
+    let latest_is_finalized_assistant = messages
+        .last()
+        .is_some_and(is_finalized_bot_assistant_message);
+    !has_running_run && has_active_turn_or_watcher && latest_is_finalized_assistant
 }
 
 /// Filters active (non-discarded) QA requests associated with a single bot or its grouped room.
@@ -11939,6 +12145,7 @@ mod tests {
             last_prompt: Some("릴리스 노트 작성".to_string()),
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
+            phase_label: None,
         };
 
         assert!(
@@ -12004,6 +12211,7 @@ mod tests {
             last_prompt: Some("릴리스 노트 작성".to_string()),
             streaming_message_id: None,
             error_detail: None,
+            phase_label: None,
         };
         assert!(
             build_bot_working_card_data(
@@ -12055,6 +12263,7 @@ mod tests {
             last_prompt: Some("요약".to_string()),
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
+            phase_label: None,
         };
         let stopped_turn = BotWorkingTurnState {
             outcome: Some(WorkingVisualState::Stopped),
@@ -12164,5 +12373,216 @@ mod tests {
         assert_eq!(room_progress_label(&standup_room), "2/3명 차례");
         assert!(room_is_terminal(&standup_room));
         assert!(standup_room.is_halted_loop());
+    }
+
+    #[test]
+    fn bot_chat_progress_keeps_liveness_fresh_displays_phase_and_rejects_late_events() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let bot = sample_bot("bot-dd", "딥 드릴", "심화 분석", None, "idle");
+        let mut passes = HashMap::new();
+        let mut finished = HashMap::new();
+        let mut watchers = HashMap::new();
+        let mut turns = HashMap::new();
+
+        let pass1 = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::Pass1,
+            label: Some("1단계 심화 프롬프트 재작성 중…".to_string()),
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                "bot-dd",
+                &pass1,
+                1_000,
+                &[],
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        assert!(passes["bot-dd"].contains("msg-1"));
+        assert!(watchers["bot-dd"].is_active());
+        assert_eq!(turns["bot-dd"].last_activity_ms, 1_000);
+        assert_eq!(
+            turns["bot-dd"].phase_label.as_deref(),
+            Some("1단계 심화 프롬프트 재작성 중…")
+        );
+
+        let pass2 = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::Pass2,
+            label: Some("2단계 심화 실행 중…".to_string()),
+            heartbeat: true,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                "bot-dd",
+                &pass2,
+                25_000,
+                &[],
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        assert_eq!(turns["bot-dd"].last_activity_ms, 25_000);
+        let card = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Active,
+            turns.get("bot-dd"),
+            30_000,
+            palette,
+        )
+        .expect("active bot card");
+        assert_eq!(card.visual_state, WorkingVisualState::Active);
+        assert_eq!(card.header_status_label(), "2단계 심화 실행 중…");
+
+        let done = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::Done,
+            label: None,
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                "bot-dd",
+                &done,
+                35_000,
+                &[],
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Finished(WorkingVisualState::Done)
+        );
+        watchers.get_mut("bot-dd").expect("watcher").stop();
+        assert!(!passes.contains_key("bot-dd"));
+
+        let late_heartbeat = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::Pass2,
+            label: Some("늦은 하트비트".to_string()),
+            heartbeat: true,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                "bot-dd",
+                &late_heartbeat,
+                40_000,
+                &[],
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Ignored
+        );
+        assert!(!passes.contains_key("bot-dd"));
+        assert!(!watchers["bot-dd"].is_active());
+    }
+
+    #[test]
+    fn bot_messages_resync_reconciles_finalized_replies_but_keeps_placeholders_active() {
+        let mut passes: HashMap<String, HashSet<String>> = HashMap::new();
+        passes
+            .entry("bot-dd".to_string())
+            .or_default()
+            .insert("msg-2".to_string());
+        let mut finished: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut watchers: HashMap<String, QuietRunWatcher> = HashMap::new();
+        watchers.insert("bot-dd".to_string(), QuietRunWatcher::started_at(1_000));
+        let mut turns: HashMap<String, BotWorkingTurnState> = HashMap::new();
+        turns.insert(
+            "bot-dd".to_string(),
+            BotWorkingTurnState {
+                started_at_ms: 1_000,
+                last_activity_ms: 1_000,
+                final_elapsed_ms: None,
+                outcome: None,
+                details_expanded: false,
+                last_prompt: None,
+                streaming_message_id: None,
+                error_detail: None,
+                phase_label: Some("1단계 심화 프롬프트 재작성 중…".to_string()),
+            },
+        );
+
+        for placeholder in [
+            "1단계 심화 프롬프트 재작성 중…",
+            "생각 중…",
+            "2단계 실행 중…",
+        ] {
+            let msgs = vec![BotChatMessageView {
+                message_id: "msg-2".to_string(),
+                role: "assistant".to_string(),
+                content: placeholder.to_string(),
+                created_label: None,
+                work_titles: Vec::new(),
+                tool_events: Vec::new(),
+            }];
+            assert!(
+                !reconcile_bot_messages_progress_state(
+                    "bot-dd",
+                    &msgs,
+                    &[],
+                    &mut passes,
+                    &mut finished,
+                    &turns,
+                    &watchers,
+                ),
+                "placeholder '{placeholder}' must not finish active turn"
+            );
+            assert!(passes["bot-dd"].contains("msg-2"));
+        }
+
+        let finalized_msgs = vec![BotChatMessageView {
+            message_id: "msg-2".to_string(),
+            role: "assistant".to_string(),
+            content: "두 봇의 협업 디자인 워크플로우를 다음과 같이 구성할 수 있습니다.".to_string(),
+            created_label: Some("14:32".to_string()),
+            work_titles: Vec::new(),
+            tool_events: Vec::new(),
+        }];
+        assert!(reconcile_bot_messages_progress_state(
+            "bot-dd",
+            &finalized_msgs,
+            &[],
+            &mut passes,
+            &mut finished,
+            &turns,
+            &watchers,
+        ));
+        assert!(!passes.contains_key("bot-dd"));
+        assert!(finished["bot-dd"].contains("msg-2"));
+
+        let late_single = BotChatProgress {
+            message_id: "msg-2".to_string(),
+            phase: BotChatPhase::Single,
+            label: Some("실행 중…".to_string()),
+            heartbeat: true,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                "bot-dd",
+                &late_single,
+                50_000,
+                &finalized_msgs,
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Ignored
+        );
+        assert!(!passes.contains_key("bot-dd"));
     }
 }
