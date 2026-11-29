@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use af_desk_db::project_config::{diagnose_project_config, project_config_schema_summary};
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -130,11 +131,64 @@ pub async fn handle(
         });
     }
 
+    if path == "/projects/config-schema" {
+        if matches!(*method, Method::GET | Method::HEAD) {
+            let summary = project_config_schema_summary();
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &summary,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        return None;
+    }
+
     if let Some(rest) = path.strip_prefix("/projects/") {
         let mut parts = rest.splitn(2, '/');
         let id = parts.next().unwrap_or_default().to_string();
         if !id.is_empty() {
             match (method, parts.next()) {
+                (&Method::GET | &Method::HEAD, Some("config-diagnostics")) => {
+                    let project = match run_db(ctx.db, move |db| db.get_project(&id)).await {
+                        Ok(proj) => proj,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let project_id = project.id.clone();
+                    let project_path = PathBuf::from(&project.path);
+                    let diag = match tokio::task::spawn_blocking(move || {
+                        diagnose_project_config(&project_path)
+                    })
+                    .await
+                    {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return Some(json_error_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "diagnostics_failed",
+                                &err.to_string(),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
+                    let payload = json!({
+                        "projectId": project_id,
+                        "exists": diag.exists,
+                        "path": diag.path,
+                        "valid": diag.valid,
+                        "errors": diag.errors,
+                        "warnings": diag.warnings,
+                        "config": diag.config,
+                        "schema": project_config_schema_summary(),
+                    });
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &payload,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 (&Method::PATCH, None) => {
                     let body = match parse_json_body(ctx.body, ctx) {
                         Ok(v) => v,

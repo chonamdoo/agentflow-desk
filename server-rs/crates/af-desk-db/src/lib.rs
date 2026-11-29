@@ -5,6 +5,7 @@ pub mod bot_policy;
 pub mod bot_turn_context;
 pub mod migrate;
 pub mod models;
+pub mod project_config;
 pub mod projection;
 pub mod qa_summary_read;
 pub mod read;

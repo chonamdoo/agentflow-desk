@@ -40,6 +40,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         });
     }
 
+    if path == "/projects/config-schema" {
+        return None;
+    }
+
     let rest = path.strip_prefix("/projects/")?;
     let mut parts = rest.splitn(2, '/');
     let id = parts.next()?.to_string();
