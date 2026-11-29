@@ -1247,6 +1247,7 @@ pub struct BotsPane {
     inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
+    pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl BotsPane {
@@ -1354,6 +1355,7 @@ impl BotsPane {
             inline_a2ui_tx,
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
+            on_refresh_models: None,
         }
     }
 
@@ -2122,6 +2124,11 @@ impl BotsPane {
         let pane_for_tab = cx.entity().clone();
         let pane_for_pick = cx.entity().clone();
         let bid_pick = bot_id.to_string();
+        let on_refresh = self.on_refresh_models.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
         render_model_picker_popover(
             "bots-model-popover",
             &self.picker_providers,
@@ -2147,6 +2154,7 @@ impl BotsPane {
                     this.close_model_picker(cx);
                 });
             }),
+            on_refresh,
         )
     }
 

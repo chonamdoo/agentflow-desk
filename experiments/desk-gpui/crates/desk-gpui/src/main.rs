@@ -940,6 +940,10 @@ impl DeskApp {
                 let _ = thread_decide_tx.try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                 backend_for_thread_decide.decide_inbox(item, approve);
             }));
+            let backend_for_thread_refresh_models = backend.clone();
+            pane.on_refresh_models = Some(Arc::new(move |pid| {
+                backend_for_thread_refresh_models.refresh_provider_models(pid);
+            }));
             pane.set_context_callbacks(
                 Arc::new(move || {
                     *thread_new_task_project_slot.lock().expect("new_task_proj") = None;
@@ -1027,8 +1031,9 @@ impl DeskApp {
         let bot_send_preview_tx = backend.ui_tx.clone();
         let bot_decide_tx = backend.ui_tx.clone();
         let bot_deny_tx = backend.ui_tx.clone();
+        let backend_for_bots_refresh_models = backend.clone();
         let bots_pane = cx.new(|cx| {
-            BotsPane::new(
+            let mut pane = BotsPane::new(
                 cx,
                 BotsPaneCallbacks {
                     on_run_prompt: Arc::new(move |bot_id, prompt| {
@@ -1200,7 +1205,11 @@ impl DeskApp {
                         backend_for_room_archive.archive_room(room_id);
                     }),
                 },
-            )
+            );
+            pane.on_refresh_models = Some(Arc::new(move |pid| {
+                backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane
         });
 
         let backend_conn_refresh = backend.clone();
@@ -1283,10 +1292,11 @@ impl DeskApp {
         });
 
         let backend_for_modal = backend.clone();
+        let backend_for_modal_refresh_models = backend.clone();
         let pending_start_for_modal = pending_start_submit.clone();
         let modal_close_tx = backend.ui_tx.clone();
         let new_session_modal = cx.new(|cx| {
-            NewSessionModal::new(
+            let mut modal = NewSessionModal::new(
                 cx,
                 Arc::new(move |submit| {
                     *pending_start_for_modal.lock().expect("pending_start") = Some(submit.clone());
@@ -1296,7 +1306,11 @@ impl DeskApp {
                     let _ = modal_close_tx
                         .try_send(BackendMsg::SessionStarted(Ok(StartSessionOutcome::Skipped)));
                 }),
-            )
+            );
+            modal.on_refresh_models = Some(Arc::new(move |pid| {
+                backend_for_modal_refresh_models.refresh_provider_models(pid);
+            }));
+            modal
         });
 
         let qa_backend_refresh = backend.clone();

@@ -345,6 +345,7 @@ pub struct NewSessionModal {
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     on_submit: SubmitSessionHandler,
     on_close: CloseModalHandler,
+    pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl NewSessionModal {
@@ -367,6 +368,7 @@ impl NewSessionModal {
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             on_submit,
             on_close,
+            on_refresh_models: None,
         }
     }
 
@@ -414,6 +416,11 @@ impl NewSessionModal {
         let modal_for_tab = cx.entity().clone();
         let modal_for_sel = cx.entity().clone();
         let current_sel = self.state.current_model_selection();
+        let on_refresh = self.on_refresh_models.clone().map(|cb| {
+            let handler: crate::model_picker::ModelTabSwitchHandler =
+                Arc::new(move |pid, _, _| cb(pid));
+            handler
+        });
         render_model_picker_popover(
             "new-session-model-popover",
             &self.state.picker_providers,
@@ -438,6 +445,7 @@ impl NewSessionModal {
                     this.close_model_picker(cx);
                 });
             }),
+            on_refresh,
         )
     }
 
