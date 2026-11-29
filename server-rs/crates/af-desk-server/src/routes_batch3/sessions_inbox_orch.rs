@@ -627,6 +627,14 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
+        if force_new
+            && let Ok(Some(active_id)) = run_db(ctx.db, |db| {
+                db.active_role_session_id("orchestrator", None)
+            })
+            .await
+        {
+            cancel_active_turn(ctx.state, &active_id);
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             ensure_role_session_with_enabled_provider(
@@ -639,6 +647,11 @@ async fn handle_orchestration(
             )
         })
         .await;
+        if let Ok((_, seq)) = &res
+            && *seq > 0
+        {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
         return Some(match res {
             Ok((session, seq)) => json_response_opts(
                 StatusCode::OK,
@@ -705,6 +718,16 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            if force_new {
+                let pid_cancel = project_id.clone();
+                if let Ok(Some(active_id)) = run_db(ctx.db, move |db| {
+                    db.active_role_session_id("pm", Some(&pid_cancel))
+                })
+                .await
+                {
+                    cancel_active_turn(ctx.state, &active_id);
+                }
+            }
             let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let _ = db.get_project(&project_id)?;
@@ -718,6 +741,11 @@ async fn handle_orchestration(
                 )
             })
             .await;
+            if let Ok((_, seq)) = &res
+                && *seq > 0
+            {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             return Some(match res {
                 Ok((session, seq)) => json_response_opts(
                     StatusCode::OK,

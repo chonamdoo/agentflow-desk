@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -107,6 +109,21 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Notification payload emitted when live model discovery updates a provider entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvidersUpdatedEvent {
+    pub provider: String,
+    pub status: String,
+    pub model_count: usize,
+    pub fetched_at: Option<String>,
+    pub reason: &'static str,
+}
+
+/// Async hook invoked after `ModelDiscoveryCache` persists an updated provider entry.
+pub type ProvidersUpdatedNotifier = Arc<
+    dyn Fn(ProvidersUpdatedEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
@@ -117,6 +134,7 @@ pub struct ModelDiscoveryCache {
     agy_lock: tokio::sync::Mutex<()>,
     home_override: Option<PathBuf>,
     path_override: Option<String>,
+    on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
 
 impl ModelDiscoveryCache {
@@ -143,6 +161,14 @@ impl ModelDiscoveryCache {
             agy_lock: tokio::sync::Mutex::new(()),
             home_override,
             path_override,
+            on_updated: Mutex::new(None),
+        }
+    }
+
+    /// Registers an async callback invoked whenever live discovery updates a cached provider entry.
+    pub fn set_on_updated(&self, notifier: Option<ProvidersUpdatedNotifier>) {
+        if let Ok(mut guard) = self.on_updated.lock() {
+            *guard = notifier;
         }
     }
 
@@ -207,6 +233,26 @@ impl ModelDiscoveryCache {
         };
         if let Ok(val) = serde_json::to_value(payload) {
             let _ = write_json_atomic(&data_dir.join(CACHE_FILE_NAME), &val);
+        }
+    }
+
+    async fn upsert_persist_and_notify(
+        &self,
+        data_dir: &Path,
+        entry: CachedProviderModels,
+        reason: &'static str,
+    ) {
+        let event = ProvidersUpdatedEvent {
+            provider: entry.provider.clone(),
+            status: entry.status.clone(),
+            model_count: entry.models.len(),
+            fetched_at: entry.fetched_at.clone(),
+            reason,
+        };
+        self.upsert_and_persist(data_dir, entry);
+        let notifier = self.on_updated.lock().ok().and_then(|guard| guard.clone());
+        if let Some(cb) = notifier {
+            cb(event).await;
         }
     }
 
@@ -287,7 +333,8 @@ impl ModelDiscoveryCache {
         } else {
             self.clear_failed_revalidation(provider);
         }
-        self.upsert_and_persist(data_dir, entry);
+        self.upsert_persist_and_notify(data_dir, entry, "discovery")
+            .await;
     }
 
     /// Spawns deduplicated non-blocking background refreshes for any installed provider whose cache is missing or stale.
@@ -430,7 +477,8 @@ impl ModelDiscoveryCache {
             error: entry.error.clone(),
             fetched_at: entry.fetched_at.clone(),
         };
-        self.upsert_and_persist(data_dir, entry);
+        self.upsert_persist_and_notify(data_dir, entry, "refresh")
+            .await;
         result
     }
 
