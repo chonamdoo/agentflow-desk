@@ -430,6 +430,41 @@ fn parse_time_of_day(raw: Option<&str>) -> Option<(u32, u32)> {
     (h <= 23 && m <= 59).then_some((h, m))
 }
 
+fn parse_cron_fixed_time(meta: &Value) -> Option<(u32, u32)> {
+    let raw = meta.get("cron").and_then(Value::as_str)?.trim();
+    let fields: Vec<&str> = raw.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let m: u32 = fields[0].parse().ok()?;
+    let h: u32 = fields[1].parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+fn parse_cron_fixed_dom(meta: &Value) -> Option<u64> {
+    let raw = meta.get("cron").and_then(Value::as_str)?.trim();
+    let fields: Vec<&str> = raw.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let d: u64 = fields[2].parse().ok()?;
+    (1..=31).contains(&d).then_some(d)
+}
+
+fn resolve_time_of_day(meta: &Value) -> (u32, u32) {
+    parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str))
+        .or_else(|| parse_cron_fixed_time(meta))
+        .unwrap_or((9, 0))
+}
+
+fn resolve_day_of_month(meta: &Value) -> u64 {
+    meta.get("dayOfMonth")
+        .and_then(Value::as_u64)
+        .filter(|&d| (1..=31).contains(&d))
+        .or_else(|| parse_cron_fixed_dom(meta))
+        .unwrap_or(1)
+}
+
 fn parse_days_of_week(meta: &Value) -> Vec<u32> {
     let Some(arr) = meta.get("daysOfWeek").and_then(Value::as_array) else {
         return Vec::new();
@@ -506,8 +541,7 @@ fn effective_cron_for_preset(mode: &str, meta: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (hour, minute) = parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str))
-        .unwrap_or((9, 0));
+    let (hour, minute) = resolve_time_of_day(meta);
 
     match mode {
         "daily" => Some(format!("{minute} {hour} * * *")),
@@ -528,11 +562,7 @@ fn effective_cron_for_preset(mode: &str, meta: &Value) -> Option<String> {
             Some(format!("{minute} {hour} * * {list}"))
         }
         "monthly" => {
-            let dom = meta
-                .get("dayOfMonth")
-                .and_then(Value::as_u64)
-                .filter(|&d| (1..=31).contains(&d))
-                .unwrap_or(1);
+            let dom = resolve_day_of_month(meta);
             Some(format!("{minute} {hour} {dom} * *"))
         }
         "custom" => explicit_cron.map(ToString::to_string),
@@ -599,9 +629,8 @@ pub fn expand_routine_occurrences(
 /// Formats a concise human-readable Korean schedule summary from `routineMeta`.
 pub fn format_schedule_summary(meta: &Value) -> String {
     let mode = resolve_schedule_mode(meta);
-    let time_label = parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str))
-        .map(|(h, m)| format!("{h:02}:{m:02}"))
-        .unwrap_or_else(|| "09:00".to_string());
+    let (hour, minute) = resolve_time_of_day(meta);
+    let time_label = format!("{hour:02}:{minute:02}");
     match mode.as_str() {
         "daily" => format!("매일 {time_label}"),
         "weekdays" => format!("평일 {time_label}"),
@@ -627,11 +656,7 @@ pub fn format_schedule_summary(meta: &Value) -> String {
             }
         }
         "monthly" => {
-            let dom = meta
-                .get("dayOfMonth")
-                .and_then(Value::as_u64)
-                .filter(|&d| (1..=31).contains(&d))
-                .unwrap_or(1);
+            let dom = resolve_day_of_month(meta);
             format!("매월 {dom}일 {time_label}")
         }
         "interval" => {
@@ -1065,7 +1090,7 @@ pub async fn handle_calendar_route(
 #[derive(Debug, Default)]
 pub struct RoutineSchedulerState {
     pub last_tick_ms: i64,
-    pub last_dispatched_slot_ms: HashMap<String, i64>,
+    pub last_dispatched_slot_ms: HashMap<(String, String), i64>,
 }
 
 impl RoutineSchedulerState {
@@ -1115,10 +1140,11 @@ pub fn run_scheduler_tick_sync(
         let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) else {
             continue;
         };
+        let cursor_key = (bot_id.to_string(), routine_id.to_string());
         let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
         let since_ms = state
             .last_dispatched_slot_ms
-            .get(routine_id)
+            .get(&cursor_key)
             .copied()
             .unwrap_or(state.last_tick_ms);
         if now_ms <= since_ms {
@@ -1152,13 +1178,13 @@ pub fn run_scheduler_tick_sync(
         if due_slots.is_empty() {
             state
                 .last_dispatched_slot_ms
-                .insert(routine_id.to_string(), latest_window_slot);
+                .insert(cursor_key, latest_window_slot);
             continue;
         }
         if db.has_active_bot_routine_run(bot_id, routine_id)? {
             state
                 .last_dispatched_slot_ms
-                .insert(routine_id.to_string(), latest_window_slot);
+                .insert(cursor_key, latest_window_slot);
             continue;
         }
         let prompt_md = meta
@@ -1179,11 +1205,11 @@ pub fn run_scheduler_tick_sync(
             }
             state
                 .last_dispatched_slot_ms
-                .insert(routine_id.to_string(), slot_ms);
+                .insert(cursor_key.clone(), slot_ms);
         }
         state
             .last_dispatched_slot_ms
-            .entry(routine_id.to_string())
+            .entry(cursor_key)
             .and_modify(|prev| {
                 if latest_window_slot > *prev {
                     *prev = latest_window_slot;
@@ -1354,6 +1380,24 @@ mod tests {
         let mo_occ = expand_routine_occurrences(&monthly, week_start, week_end, 540, 100);
         assert_eq!(mo_occ, vec![ts_ms("2026-11-25T10:15:00+09:00")]);
         assert_eq!(format_schedule_summary(&monthly), "매월 25일 10:15");
+
+        let monthly_cron_only_time = json!({
+            "scheduleMode": "monthly",
+            "dayOfMonth": 15,
+            "cron": "30 14 15 * *",
+            "timeOfDay": null,
+            "timezone": "Asia/Seoul"
+        });
+        let mo_cron_start = ts_ms("2026-11-01T00:00:00+09:00");
+        let mo_cron_end = ts_ms("2026-11-30T23:59:59+09:00");
+        assert_eq!(
+            expand_routine_occurrences(&monthly_cron_only_time, mo_cron_start, mo_cron_end, 540, 10),
+            vec![ts_ms("2026-11-15T14:30:00+09:00")]
+        );
+        assert_eq!(
+            format_schedule_summary(&monthly_cron_only_time),
+            "매월 15일 14:30"
+        );
 
         let interval = json!({
             "scheduleMode": "interval",
