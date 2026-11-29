@@ -1,0 +1,1267 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::rooms::{
+    MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomBotTurnCommit, RoomExecutionSnapshot, RoomTurnNext,
+};
+use af_desk_db::write::new_uuid;
+use af_desk_db::{DbError, DeskDb};
+use af_redact::{
+    SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
+    redacted_marker,
+};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::agy_account::resolve_user_home_dir;
+use crate::bot_chat_runner::{resolve_bot_provider, resolve_mentioned_bot};
+use crate::routes_batch1::run_db;
+use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
+use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+use crate::session_runner::{
+    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, ProviderCli,
+    build_cli_turn_invocation, resolve_agy_env_for_session,
+};
+
+const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
+const CODEX_ROOM_ISOLATION_ARGS: &[&str] = &[
+    "--sandbox",
+    "read-only",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--disable",
+    "hooks",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "skills.bundled.enabled=false",
+    "--",
+];
+const CLAUDE_ROOM_ISOLATION_ARGS: &[&str] = &[
+    "--tools",
+    "",
+    "--setting-sources",
+    "",
+    "--no-session-persistence",
+];
+const AGY_ROOM_ISOLATION_ARGS: &[&str] = &["--mode", "plan", "--sandbox"];
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_TRANSCRIPT_MESSAGES: usize = 24;
+const MAX_TRANSCRIPT_CHARS: usize = 16_384;
+const MAX_EXECUTION_HOPS: usize = PIPELINE_MAX_HOPS as usize;
+
+/// Shared server dependencies needed to run a multi-bot group room chain asynchronously.
+#[derive(Clone)]
+pub struct RoomRunnerRuntime {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
+/// Parameters describing what triggered a multi-bot room execution run.
+#[derive(Debug, Clone)]
+pub struct RoomRunRequest {
+    pub room_id: String,
+    pub chain_id: Option<String>,
+    pub trigger_message_id: Option<String>,
+    pub trigger_content: String,
+    pub explicit_target_bot_id: Option<String>,
+}
+
+struct ActiveRoomRunGuard {
+    state: Arc<Batch3State>,
+    room_id: String,
+    run_id: String,
+}
+
+impl Drop for ActiveRoomRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.active_room_runs.lock()
+            && guard
+                .get(&self.room_id)
+                .is_some_and(|handle| handle.run_id == self.run_id)
+        {
+            guard.remove(&self.room_id);
+        }
+    }
+}
+
+/// Cancels any currently running multi-bot execution task for `room_id`.
+pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+    if let Ok(mut guard) = state.active_room_runs.lock()
+        && let Some(handle) = guard.remove(room_id)
+    {
+        let _ = handle.cancel_tx.send(());
+        return true;
+    }
+    false
+}
+
+/// Registers cancellation tracking synchronously and spawns the multi-bot room runner task.
+pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
+    let run_id = format!("rrun_{}", new_uuid());
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = runtime
+            .state
+            .active_room_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = guard.remove(&req.room_id) {
+            let _ = prev.cancel_tx.send(());
+        }
+        guard.insert(
+            req.room_id.clone(),
+            ActiveRoomRunHandle {
+                run_id: run_id.clone(),
+                cancel_tx,
+            },
+        );
+    }
+
+    tokio::spawn(async move {
+        let _cleanup_guard = ActiveRoomRunGuard {
+            state: Arc::clone(&runtime.state),
+            room_id: req.room_id.clone(),
+            run_id,
+        };
+        let room_lock = runtime.state.room_lock(&req.room_id);
+        let _room_guard = room_lock.lock_owned().await;
+        if cancel_rx.try_recv().is_ok() {
+            return;
+        }
+        execute_room_chain(&runtime, &req, &mut cancel_rx).await;
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoomControlAction {
+    Complete,
+    AskOwner { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRoomResponse {
+    content: String,
+    handoff_summary: Option<String>,
+    handoff_to: Option<String>,
+    handoff_brief: Option<String>,
+    control: Option<RoomControlAction>,
+}
+
+fn extract_tag_attr(tag_inner: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag_inner.find(&needle)? + needle.len();
+    let rest = &tag_inner[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn strip_paired_tag(text: &str, open: &str, close: &str) -> (String, Option<String>) {
+    let Some(start) = text.find(open) else {
+        return (text.to_string(), None);
+    };
+    let after_open = &text[start + open.len()..];
+    let Some(rel_end) = after_open.find(close) else {
+        return (text.to_string(), None);
+    };
+    let captured = after_open[..rel_end].trim();
+    let extracted = (!captured.is_empty()).then(|| captured.to_string());
+    let mut cleaned = String::with_capacity(text.len());
+    cleaned.push_str(&text[..start]);
+    cleaned.push_str(&after_open[rel_end + close.len()..]);
+    (cleaned, extracted)
+}
+
+fn strip_self_closing_tag(text: &str, prefix: &str) -> (String, Option<String>) {
+    let Some(start) = text.find(prefix) else {
+        return (text.to_string(), None);
+    };
+    let rest = &text[start..];
+    let Some(end_offset) = rest.find("/>") else {
+        return (text.to_string(), None);
+    };
+    let tag_inner = &rest[prefix.len()..end_offset];
+    let mut cleaned = String::with_capacity(text.len());
+    cleaned.push_str(&text[..start]);
+    cleaned.push_str(&rest[end_offset + 2..]);
+    (cleaned, Some(tag_inner.to_string()))
+}
+
+fn parse_room_response(raw: &str) -> ParsedRoomResponse {
+    let (after_summary, handoff_summary) =
+        strip_paired_tag(raw, "<handoff_summary>", "</handoff_summary>");
+    let (after_handoff, handoff_inner) = strip_self_closing_tag(&after_summary, "<handoff");
+    let (after_control, control_inner) = strip_self_closing_tag(&after_handoff, "<room_control");
+
+    let handoff_to = handoff_inner
+        .as_deref()
+        .and_then(|inner| extract_tag_attr(inner, "to"));
+    let handoff_brief = handoff_inner
+        .as_deref()
+        .and_then(|inner| extract_tag_attr(inner, "brief"));
+
+    let control = control_inner.as_deref().and_then(|inner| {
+        let action = extract_tag_attr(inner, "action")?.to_ascii_lowercase();
+        match action.as_str() {
+            "complete" => Some(RoomControlAction::Complete),
+            "ask_owner" => {
+                let reason = extract_tag_attr(inner, "reason")
+                    .unwrap_or_else(|| "owner_confirmation_requested".to_string());
+                Some(RoomControlAction::AskOwner { reason })
+            }
+            _ => None,
+        }
+    });
+
+    let trimmed = after_control.trim();
+    let content = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if let Some(summary) = handoff_summary.as_ref() {
+        summary.clone()
+    } else if let Some(brief) = handoff_brief.as_ref() {
+        brief.clone()
+    } else {
+        raw.trim().to_string()
+    };
+
+    ParsedRoomResponse {
+        content,
+        handoff_summary,
+        handoff_to,
+        handoff_brief,
+        control,
+    }
+}
+
+fn mention_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || (ch.is_ascii_punctuation() && !matches!(ch, '_' | '-' | '@'))
+        || matches!(
+            ch,
+            '。' | '、'
+                | '，'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | '…'
+                | '—'
+                | '–'
+                | '·'
+                | '”'
+                | '’'
+                | '）'
+                | '」'
+                | '』'
+                | '〉'
+                | '》'
+        )
+}
+
+fn resolve_room_mentioned_bot<'a>(
+    prompt: &str,
+    member_bots: &'a [Value],
+) -> Option<(&'a Value, String)> {
+    if let Some(hit) = resolve_mentioned_bot(prompt, member_bots) {
+        return Some(hit);
+    }
+    let mut by_id: Vec<(&Value, &str)> = member_bots
+        .iter()
+        .filter(|bot| bot["state"].as_str() == Some("active"))
+        .filter_map(|bot| {
+            bot["botId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(|id| (bot, id))
+        })
+        .collect();
+    by_id.sort_by_key(|(_, id)| std::cmp::Reverse(id.len()));
+
+    for (index, _) in prompt.match_indices('@') {
+        let before = &prompt[..index];
+        if before.ends_with(|ch: char| !ch.is_whitespace()) {
+            continue;
+        }
+        let suffix = &prompt[index + 1..];
+        if let Some((bot, after)) = by_id.iter().find_map(|(bot, id)| {
+            let after = suffix.strip_prefix(id)?;
+            after
+                .chars()
+                .next()
+                .is_none_or(mention_boundary)
+                .then_some((*bot, after))
+        }) {
+            let task = if after.starts_with(char::is_whitespace) {
+                format!("{} {}", before.trim_end(), after.trim_start())
+            } else {
+                format!("{before}{after}")
+            };
+            let task = task.trim();
+            return Some((bot, if task.is_empty() { prompt } else { task }.to_owned()));
+        }
+    }
+    None
+}
+
+fn resolve_handoff_target(
+    raw_target: &str,
+    current_bot_id: &str,
+    active_members: &[String],
+    bots_by_id: &HashMap<String, Value>,
+) -> Option<String> {
+    let needle = raw_target.trim().trim_start_matches('@');
+    if needle.is_empty() {
+        return None;
+    }
+    for member_id in active_members {
+        if member_id == current_bot_id {
+            continue;
+        }
+        if member_id.eq_ignore_ascii_case(needle) {
+            return Some(member_id.clone());
+        }
+        if let Some(bot) = bots_by_id.get(member_id) {
+            let slug_match = bot["slug"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(needle));
+            let name_match = bot["displayName"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(needle));
+            if slug_match || name_match {
+                return Some(member_id.clone());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_display_name(bot: &Value, fallback: &str) -> String {
+    bot["displayName"]
+        .as_str()
+        .map(|s| s.replace(['\r', '\n'], " "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn redact_room_response(text: &str) -> String {
+    if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
+        return text.to_owned();
+    }
+    let redacted = redact_sensitive_text_untruncated(text);
+    if inspect_chat_markdown_for_persistence(&redacted) == SecretVerdict::Clean {
+        return redacted;
+    }
+    redacted_marker(text)
+}
+
+fn sanitize_room_cli_failure(message: &str) -> String {
+    if message.contains(['{', '[']) || serde_json::from_str::<Value>(message).is_ok() {
+        return "모델 제공자 CLI 실행 중 오류가 발생했습니다.".to_string();
+    }
+    let redacted = redact_sensitive_text_untruncated(message);
+    if inspect_chat_markdown_for_persistence(&redacted) != SecretVerdict::Clean {
+        return "모델 제공자 CLI 실행 중 오류가 발생했습니다.".to_string();
+    }
+    redacted
+}
+
+fn build_room_cli_invocation(
+    provider: &str,
+    prompt: &str,
+    model: Option<&str>,
+    agy_env: Option<&BTreeMap<String, String>>,
+    role_prompt: &str,
+    transcript_context: Option<&str>,
+) -> CliInvocation {
+    let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+        provider,
+        prompt,
+        resume_token: None,
+        model,
+        effort: None,
+        agy_env,
+        role_prompt: Some(role_prompt),
+        handoff_context: transcript_context,
+    });
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "codex" => {
+            invocation.args.splice(
+                invocation.args.len() - 1..invocation.args.len() - 1,
+                CODEX_ROOM_ISOLATION_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_owned()),
+            );
+        }
+        "claude" | "claude-code" => invocation.args.extend(
+            CLAUDE_ROOM_ISOLATION_ARGS
+                .iter()
+                .map(|arg| (*arg).to_owned()),
+        ),
+        "agy" | "antigravity" => invocation
+            .args
+            .extend(AGY_ROOM_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned())),
+        _ => {}
+    }
+    invocation
+}
+
+fn format_shared_room_transcript(
+    messages: &[Value],
+    bots_by_id: &HashMap<String, Value>,
+    exclude_message_id: Option<&str>,
+) -> Option<String> {
+    let mut entries = Vec::new();
+    for msg in messages {
+        if let Some(ex_id) = exclude_message_id
+            && msg["messageId"].as_str() == Some(ex_id)
+        {
+            continue;
+        }
+        let raw_content = msg["content"].as_str().unwrap_or_default().trim();
+        if raw_content.is_empty() {
+            continue;
+        }
+        let safe_content = redact_sensitive_text_untruncated(raw_content);
+        let speaker = match msg["senderRole"].as_str().unwrap_or_default() {
+            "user" => "사용자".to_string(),
+            "assistant" => {
+                let bot_id = msg["senderBotId"].as_str().unwrap_or("bot");
+                match bots_by_id.get(bot_id) {
+                    Some(bot) => format!("{} ({bot_id})", sanitize_display_name(bot, bot_id)),
+                    None => bot_id.to_string(),
+                }
+            }
+            _ => "시스템".to_string(),
+        };
+        entries.push(format!("[{speaker}]: {safe_content}"));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let start = entries.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES);
+    let mut kept = Vec::new();
+    let mut total_chars = 0usize;
+    for line in entries[start..].iter().rev() {
+        let line_len = line.chars().count() + 1;
+        if total_chars + line_len > MAX_TRANSCRIPT_CHARS && !kept.is_empty() {
+            break;
+        }
+        total_chars += line_len;
+        kept.push(line.as_str());
+    }
+    kept.reverse();
+    Some(format!("[Shared Room Transcript]\n{}", kept.join("\n")))
+}
+
+fn build_room_role_prompt(
+    bot: &Value,
+    instructions: Option<&str>,
+    snapshot: &RoomExecutionSnapshot,
+    active_members: &[String],
+    bots_by_id: &HashMap<String, Value>,
+    targeted_single: bool,
+    remaining_hops: usize,
+) -> String {
+    let bot_id = bot["botId"].as_str().unwrap_or("bot");
+    let display_name = sanitize_display_name(bot, bot_id);
+    let role = bot["role"].as_str().unwrap_or("assistant");
+    let roster_lines: Vec<String> = active_members
+        .iter()
+        .map(|member_id| {
+            let member_name = bots_by_id
+                .get(member_id)
+                .map(|b| sanitize_display_name(b, member_id))
+                .unwrap_or_else(|| member_id.clone());
+            let member_role = bots_by_id
+                .get(member_id)
+                .and_then(|b| b["role"].as_str())
+                .unwrap_or("assistant");
+            format!("- {member_name} (id: {member_id}, role: {member_role})")
+        })
+        .collect();
+
+    let mode_contract = if targeted_single {
+        "You were directly mentioned by the user in this group room. Answer directly and completely in this single turn."
+    } else {
+        match snapshot.mode.as_str() {
+            "standup" => {
+                "Standup mode: give one concise update from your role's perspective, noting any blockers or next steps."
+            }
+            "coordinator" => {
+                "Coordinator mode: answer directly or delegate to one invited member by appending <handoff to=\"bot_id\" brief=\"short handoff brief\"/>. If owner confirmation is required, append <room_control action=\"ask_owner\" reason=\"short reason\"/>."
+            }
+            _ => {
+                "Pipeline relay mode: build on prior room messages from your role's perspective. Optionally append <handoff_summary>one-line summary</handoff_summary>. To finish early append <room_control action=\"complete\"/>; to pause for user input append <room_control action=\"ask_owner\" reason=\"short reason\"/>; or to hand off explicitly to a specific room member append <handoff to=\"bot_id\" brief=\"short brief\"/>."
+            }
+        }
+    };
+
+    let mut out = format!(
+        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {}, remaining hops: {remaining_hops})\nInvited Bots:\n{}\n\n{mode_contract}",
+        snapshot.name,
+        snapshot.mode,
+        roster_lines.join("\n"),
+    );
+    if let Some(custom) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n\n[Bot Instructions]\n");
+        out.push_str(custom);
+    }
+    out
+}
+
+enum StopTrigger {
+    Estop,
+    RoomInactive,
+}
+
+async fn check_room_run_allowed(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    expected_chain_id: Option<&str>,
+    bot_id: &str,
+    estop_updated_at: i64,
+) -> Result<(), StopTrigger> {
+    let room_id = room_id.to_string();
+    let expected_chain_id = expected_chain_id.map(ToString::to_string);
+    let bot_id = bot_id.to_string();
+    let res = run_db(&runtime.db, move |db| {
+        let (estop, updated_at) = db.get_estop()?;
+        if estop || updated_at != estop_updated_at {
+            return Ok(Some(StopTrigger::Estop));
+        }
+        let bot = db.get_bot(&bot_id)?;
+        if bot["state"].as_str() != Some("active") {
+            return Ok(Some(StopTrigger::RoomInactive));
+        }
+        let snap = db.load_p4_room_execution_snapshot(&room_id)?;
+        if matches!(
+            snap.state.as_str(),
+            "HALTED_LOOP" | "HALTED_BUDGET" | "ESTOPPED" | "ARCHIVED"
+        ) {
+            return Ok(Some(StopTrigger::RoomInactive));
+        }
+        if let Some(expected) = expected_chain_id.as_deref()
+            && snap.active_chain_id.as_deref() != Some(expected)
+        {
+            return Ok(Some(StopTrigger::RoomInactive));
+        }
+        Ok(None)
+    })
+    .await;
+
+    match res {
+        Ok(None) => Ok(()),
+        Ok(Some(trigger)) => Err(trigger),
+        Err(_) => Err(StopTrigger::RoomInactive),
+    }
+}
+
+async fn wait_for_room_stop(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    expected_chain_id: Option<&str>,
+    bot_id: &str,
+    estop_updated_at: i64,
+) -> StopTrigger {
+    loop {
+        tokio::time::sleep(STOP_POLL_INTERVAL).await;
+        if let Err(trigger) =
+            check_room_run_allowed(runtime, room_id, expected_chain_id, bot_id, estop_updated_at)
+                .await
+        {
+            return trigger;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_room_progress(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    chain_id: Option<&str>,
+    bot_id: &str,
+    display_name: &str,
+    provider: &str,
+    model: Option<&str>,
+    hop: usize,
+    max_hops: usize,
+    signal: CliProgressSignal,
+) {
+    let label = format!("{display_name} 응답 생성 중…");
+    runtime.realtime.publish_ephemeral_event(
+        "room.progress",
+        Some(bot_id.to_string()),
+        None,
+        json!({
+            "roomId": room_id,
+            "chainId": chain_id,
+            "botId": bot_id,
+            "displayName": display_name,
+            "provider": provider,
+            "model": model,
+            "hop": hop,
+            "maxHops": max_hops,
+            "phase": "running",
+            "label": label,
+            "heartbeat": signal.heartbeat,
+            "hasOutput": signal.has_output,
+        }),
+    );
+}
+
+struct BotTurnOutput {
+    raw_text: String,
+    provider: String,
+    model: Option<String>,
+}
+
+struct BotTurnFailure {
+    error: CliTurnError,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+enum TurnExecutionResult {
+    Succeeded(BotTurnOutput),
+    Failed(BotTurnFailure),
+    Cancelled,
+    Stopped(StopTrigger),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_room_bot_cli(
+    runtime: &RoomRunnerRuntime,
+    snapshot: &RoomExecutionSnapshot,
+    bot: &Value,
+    active_members: &[String],
+    bots_by_id: &HashMap<String, Value>,
+    turn_prompt: &str,
+    exclude_message_id: Option<&str>,
+    targeted_single: bool,
+    hop_number: usize,
+    effective_max_hops: usize,
+    estop_updated_at: i64,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> TurnExecutionResult {
+    let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
+    if let Err(stop) = check_room_run_allowed(
+        runtime,
+        &snapshot.room_id,
+        snapshot.active_chain_id.as_deref(),
+        &bot_id,
+        estop_updated_at,
+    )
+    .await
+    {
+        return TurnExecutionResult::Stopped(stop);
+    }
+
+    let bot_id_for_db = bot_id.clone();
+    let resolved = run_db(&runtime.db, move |db| {
+        let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        Ok((provider, model, account_id, instructions))
+    })
+    .await;
+
+    let (provider, model, account_id, instructions) = match resolved {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: db_err_to_cli(err),
+                provider: None,
+                model: None,
+            });
+        }
+    };
+
+    let cli = match ProviderCli::resolve(
+        &runtime.state,
+        &provider,
+        &runtime.data_dir,
+        &runtime.data_dir,
+    ) {
+        Ok(cli) => cli,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: err,
+                provider: Some(provider),
+                model,
+            });
+        }
+    };
+
+    let agy_env = if provider == "agy" {
+        let home = resolve_user_home_dir(&runtime.data_dir);
+        Some(
+            resolve_agy_env_for_session(
+                &runtime.db,
+                &runtime.data_dir,
+                &home,
+                account_id.as_deref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
+    let display_name = sanitize_display_name(bot, &bot_id);
+    let remaining_hops = effective_max_hops.saturating_sub(hop_number);
+    let role_prompt = build_room_role_prompt(
+        bot,
+        instructions.as_deref(),
+        snapshot,
+        active_members,
+        bots_by_id,
+        targeted_single,
+        remaining_hops,
+    );
+    let transcript_context =
+        format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
+    let invocation = build_room_cli_invocation(
+        &provider,
+        turn_prompt,
+        model.as_deref(),
+        agy_env.as_ref(),
+        &role_prompt,
+        transcript_context.as_deref(),
+    );
+
+    emit_room_progress(
+        runtime,
+        &snapshot.room_id,
+        snapshot.active_chain_id.as_deref(),
+        &bot_id,
+        &display_name,
+        &provider,
+        model.as_deref(),
+        hop_number,
+        effective_max_hops,
+        CliProgressSignal::PHASE_START,
+    );
+
+    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
+    let cli_fut = cli.run_with_progress(&provider, &invocation, heartbeat_interval, |signal| {
+        emit_room_progress(
+            runtime,
+            &snapshot.room_id,
+            snapshot.active_chain_id.as_deref(),
+            &bot_id,
+            &display_name,
+            &provider,
+            model.as_deref(),
+            hop_number,
+            effective_max_hops,
+            signal,
+        );
+    });
+
+    tokio::select! {
+        biased;
+        _ = &mut *cancel_rx => TurnExecutionResult::Cancelled,
+        trigger = wait_for_room_stop(
+            runtime,
+            &snapshot.room_id,
+            snapshot.active_chain_id.as_deref(),
+            &bot_id,
+            estop_updated_at,
+        ) => TurnExecutionResult::Stopped(trigger),
+        output = cli_fut => {
+            match output {
+                Ok(out) => {
+                    if out.machine_fallback || out.parsed.text.trim().is_empty() {
+                        TurnExecutionResult::Failed(BotTurnFailure {
+                            error: CliTurnError::new(
+                                "empty_cli_response",
+                                "모델이 답변을 반환하지 않았습니다.",
+                            ),
+                            provider: Some(provider),
+                            model,
+                        })
+                    } else {
+                        TurnExecutionResult::Succeeded(BotTurnOutput {
+                            raw_text: out.parsed.text,
+                            provider,
+                            model,
+                        })
+                    }
+                }
+                Err(err) => TurnExecutionResult::Failed(BotTurnFailure {
+                    error: err,
+                    provider: Some(provider),
+                    model,
+                }),
+            }
+        }
+    }
+}
+
+fn db_err_to_cli(err: DbError) -> CliTurnError {
+    match err {
+        DbError::Conflict { code, message }
+        | DbError::Forbidden { code, message }
+        | DbError::InvalidInput { code, message }
+        | DbError::NotFound { code, message } => CliTurnError::new(code, message),
+        _ => CliTurnError::new("room_db_error", "그룹 대화 기록을 처리할 수 없습니다."),
+    }
+}
+
+async fn load_active_member_bots(
+    runtime: &RoomRunnerRuntime,
+    members: &[String],
+) -> (Vec<String>, Vec<Value>, HashMap<String, Value>) {
+    let member_ids = members.to_vec();
+    let loaded = run_db(&runtime.db, move |db| {
+        let mut active_ids = Vec::new();
+        let mut active_bots = Vec::new();
+        let mut by_id = HashMap::new();
+        for id in member_ids {
+            if let Ok(bot) = db.get_bot(&id)
+                && bot["state"].as_str() == Some("active")
+            {
+                active_ids.push(id.clone());
+                by_id.insert(id, bot.clone());
+                active_bots.push(bot);
+            }
+        }
+        Ok((active_ids, active_bots, by_id))
+    })
+    .await;
+
+    loaded.unwrap_or_default()
+}
+
+fn pick_initial_bot(
+    snapshot: &RoomExecutionSnapshot,
+    active_members: &[String],
+    req: &RoomRunRequest,
+) -> Option<String> {
+    if let Some(explicit) = req.explicit_target_bot_id.as_deref()
+        && active_members.iter().any(|id| id == explicit)
+    {
+        return Some(explicit.to_string());
+    }
+    if snapshot.mode == "standup" {
+        let idx = usize::try_from(snapshot.standup_next_index).unwrap_or(0);
+        return active_members.get(idx).cloned();
+    }
+    if snapshot.mode == "coordinator"
+        && let Some(coord) = snapshot.coordinator_bot_id.as_deref()
+        && active_members.iter().any(|id| id == coord)
+    {
+        return Some(coord.to_string());
+    }
+    if let Some(owner) = snapshot.turn_owner.as_deref()
+        && active_members.iter().any(|id| id == owner)
+    {
+        return Some(owner.to_string());
+    }
+    active_members.first().cloned()
+}
+
+async fn execute_room_chain(
+    runtime: &RoomRunnerRuntime,
+    req: &RoomRunRequest,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) {
+    let room_id = req.room_id.clone();
+    let initial_check = run_db(&runtime.db, move |db| {
+        let (estop, estop_updated_at) = db.get_estop()?;
+        let snapshot = db.load_p4_room_execution_snapshot(&room_id)?;
+        Ok((estop, estop_updated_at, snapshot))
+    })
+    .await;
+
+    let (estop_active, estop_updated_at, initial_snapshot) = match initial_check {
+        Ok(tuple) => tuple,
+        Err(_) => return,
+    };
+
+    if estop_active {
+        let room_id = req.room_id.clone();
+        let _ = run_db(&runtime.db, move |db| {
+            db.halt_p4_room(
+                &room_id,
+                &json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+            )
+        })
+        .await;
+        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+        return;
+    }
+
+    if matches!(
+        initial_snapshot.state.as_str(),
+        "HALTED_LOOP" | "HALTED_BUDGET" | "ESTOPPED" | "ARCHIVED"
+    ) {
+        return;
+    }
+
+    let expected_chain_id = req
+        .chain_id
+        .clone()
+        .or_else(|| initial_snapshot.active_chain_id.clone());
+
+    let (active_members, active_bots, bots_by_id) =
+        load_active_member_bots(runtime, &initial_snapshot.members).await;
+    if active_members.is_empty() {
+        return;
+    }
+
+    let mention_hit = resolve_room_mentioned_bot(&req.trigger_content, &active_bots);
+    let (targeted_single, mut current_bot_id, initial_task_prompt) = match mention_hit {
+        Some((bot, cleaned_task)) => {
+            let target_id = bot["botId"].as_str().unwrap_or_default().to_string();
+            (true, target_id, cleaned_task)
+        }
+        None => {
+            let Some(first_bot) = pick_initial_bot(&initial_snapshot, &active_members, req) else {
+                return;
+            };
+            (false, first_bot, req.trigger_content.clone())
+        }
+    };
+
+    let effective_max_hops =
+        usize::try_from(initial_snapshot.max_hops).unwrap_or(MAX_EXECUTION_HOPS)
+            .clamp(1, MAX_EXECUTION_HOPS);
+    let mut local_visits: BTreeMap<String, i64> = initial_snapshot.chain_visits.clone();
+    let mut turns_executed = 0usize;
+
+    loop {
+        if cancel_rx.try_recv().is_ok() {
+            return;
+        }
+        if turns_executed >= effective_max_hops {
+            let room_id = req.room_id.clone();
+            let reason = format!(
+                "max_hops_exceeded:{}>{}",
+                turns_executed + 1,
+                effective_max_hops
+            );
+            let _ = run_db(&runtime.db, move |db| {
+                db.halt_p4_room(&room_id, &json!({ "reason": reason }))
+            })
+            .await;
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return;
+        }
+
+        let current_visits = local_visits.get(&current_bot_id).copied().unwrap_or(0);
+        if current_visits >= MAX_VISITS_PER_BOT {
+            let room_id = req.room_id.clone();
+            let reason = format!(
+                "max_bot_visits_exceeded:{}:{}",
+                current_bot_id,
+                current_visits + 1
+            );
+            let _ = run_db(&runtime.db, move |db| {
+                db.halt_p4_room(&room_id, &json!({ "reason": reason }))
+            })
+            .await;
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return;
+        }
+
+        let Some(bot_record) = bots_by_id.get(&current_bot_id) else {
+            return;
+        };
+
+        let room_id_owner = req.room_id.clone();
+        let chain_for_owner = expected_chain_id.clone();
+        let bot_for_owner = current_bot_id.clone();
+        if run_db(&runtime.db, move |db| {
+            db.set_p4_room_turn_owner(&room_id_owner, chain_for_owner.as_deref(), &bot_for_owner)
+        })
+        .await
+        .is_err()
+        {
+            return;
+        }
+        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+
+        let room_id_snap = req.room_id.clone();
+        let snapshot = match run_db(&runtime.db, move |db| {
+            db.load_p4_room_execution_snapshot(&room_id_snap)
+        })
+        .await
+        {
+            Ok(snap) => snap,
+            Err(_) => return,
+        };
+
+        let hop_number = turns_executed + 1;
+        let (turn_prompt, exclude_msg_id) = if turns_executed == 0 {
+            let prompt_text = if initial_task_prompt.trim().is_empty() {
+                "Please review the shared room transcript and provide your response.".to_string()
+            } else {
+                initial_task_prompt.clone()
+            };
+            (prompt_text, req.trigger_message_id.as_deref())
+        } else {
+            let prompt_text = format!(
+                "It is now your turn in group room '{}'. Review the shared room transcript above (including the latest bot replies) and respond to the user's request: {}",
+                snapshot.name, initial_task_prompt
+            );
+            (prompt_text, None)
+        };
+
+        match execute_single_room_bot_cli(
+            runtime,
+            &snapshot,
+            bot_record,
+            &active_members,
+            &bots_by_id,
+            &turn_prompt,
+            exclude_msg_id,
+            targeted_single,
+            hop_number,
+            effective_max_hops,
+            estop_updated_at,
+            cancel_rx,
+        )
+        .await
+        {
+            TurnExecutionResult::Cancelled => return,
+            TurnExecutionResult::Stopped(StopTrigger::Estop) => {
+                let room_id = req.room_id.clone();
+                let _ = run_db(&runtime.db, move |db| {
+                    db.halt_p4_room(
+                        &room_id,
+                        &json!({ "state": "ESTOPPED", "reason": "estop_active" }),
+                    )
+                })
+                .await;
+                sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                return;
+            }
+            TurnExecutionResult::Stopped(StopTrigger::RoomInactive) => return,
+            TurnExecutionResult::Failed(BotTurnFailure {
+                error: cli_err,
+                provider,
+                model,
+            }) => {
+                let sanitized = sanitize_room_cli_failure(&cli_err.message);
+                let commit = RoomBotTurnCommit {
+                    room_id: req.room_id.clone(),
+                    expected_chain_id: expected_chain_id.clone(),
+                    bot_id: current_bot_id.clone(),
+                    content: format!("실행 실패 · {sanitized}"),
+                    provider,
+                    model,
+                    handoff_summary: None,
+                    status: "failed".to_string(),
+                    next: RoomTurnNext::Failed,
+                };
+                let _ = run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await;
+                sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                return;
+            }
+            TurnExecutionResult::Succeeded(BotTurnOutput {
+                raw_text,
+                provider,
+                model,
+            }) => {
+                let parsed = parse_room_response(&raw_text);
+                let safe_content = redact_room_response(&parsed.content);
+                let safe_summary = parsed
+                    .handoff_summary
+                    .as_deref()
+                    .map(redact_room_response);
+                let brief_text = parsed
+                    .handoff_brief
+                    .as_deref()
+                    .or(safe_summary.as_deref())
+                    .unwrap_or(&safe_content)
+                    .to_string();
+
+                let next = decide_next_transition(
+                    &snapshot,
+                    &active_members,
+                    &bots_by_id,
+                    &current_bot_id,
+                    targeted_single,
+                    &parsed,
+                    &brief_text,
+                    turns_executed,
+                    effective_max_hops,
+                );
+
+                let commit = RoomBotTurnCommit {
+                    room_id: req.room_id.clone(),
+                    expected_chain_id: expected_chain_id.clone(),
+                    bot_id: current_bot_id.clone(),
+                    content: safe_content,
+                    provider: Some(provider),
+                    model,
+                    handoff_summary: safe_summary,
+                    status: "done".to_string(),
+                    next,
+                };
+                let outcome =
+                    match run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => return,
+                    };
+                sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+
+                *local_visits.entry(current_bot_id.clone()).or_insert(0) += 1;
+                turns_executed += 1;
+
+                if outcome.halted_reason.is_some() {
+                    return;
+                }
+                match outcome.next_bot_id {
+                    Some(next_id) => current_bot_id = next_id,
+                    None => return,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_next_transition(
+    snapshot: &RoomExecutionSnapshot,
+    active_members: &[String],
+    bots_by_id: &HashMap<String, Value>,
+    current_bot_id: &str,
+    targeted_single: bool,
+    parsed: &ParsedRoomResponse,
+    brief_text: &str,
+    turns_executed: usize,
+    effective_max_hops: usize,
+) -> RoomTurnNext {
+    if targeted_single {
+        return RoomTurnNext::Completed;
+    }
+    if let Some(control) = &parsed.control {
+        return match control {
+            RoomControlAction::Complete => RoomTurnNext::Completed,
+            RoomControlAction::AskOwner { reason } => RoomTurnNext::AwaitingOwner {
+                reason: reason.clone(),
+                prompt: Some(parsed.content.clone()),
+            },
+        };
+    }
+
+    match snapshot.mode.as_str() {
+        "standup" => {
+            let cur_idx = active_members
+                .iter()
+                .position(|id| id == current_bot_id)
+                .unwrap_or(0);
+            let next_idx = cur_idx + 1;
+            if next_idx < active_members.len() && turns_executed + 1 < effective_max_hops {
+                RoomTurnNext::NextBot {
+                    bot_id: active_members[next_idx].clone(),
+                    brief: brief_text.to_string(),
+                    record_handoff: false,
+                }
+            } else {
+                RoomTurnNext::Completed
+            }
+        }
+        "coordinator" => {
+            if let Some(raw_target) = parsed.handoff_to.as_deref()
+                && let Some(target_id) =
+                    resolve_handoff_target(raw_target, current_bot_id, active_members, bots_by_id)
+            {
+                return RoomTurnNext::NextBot {
+                    bot_id: target_id,
+                    brief: brief_text.to_string(),
+                    record_handoff: true,
+                };
+            }
+            RoomTurnNext::Completed
+        }
+        _ => {
+            if let Some(raw_target) = parsed.handoff_to.as_deref()
+                && let Some(target_id) =
+                    resolve_handoff_target(raw_target, current_bot_id, active_members, bots_by_id)
+            {
+                return RoomTurnNext::NextBot {
+                    bot_id: target_id,
+                    brief: brief_text.to_string(),
+                    record_handoff: true,
+                };
+            }
+            let cur_idx = active_members
+                .iter()
+                .position(|id| id == current_bot_id)
+                .unwrap_or(0);
+            let next_idx = cur_idx + 1;
+            if next_idx < active_members.len() {
+                RoomTurnNext::NextBot {
+                    bot_id: active_members[next_idx].clone(),
+                    brief: brief_text.to_string(),
+                    record_handoff: true,
+                }
+            } else {
+                RoomTurnNext::Completed
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_handoff_and_control_tags_cleanly() {
+        let raw = "Proposal drafted.\n<handoff_summary>Drafted API plan</handoff_summary>\n<handoff to=\"bot-reviewer\" brief=\"Review edge cases\"/>";
+        let parsed = parse_room_response(raw);
+        assert_eq!(parsed.content, "Proposal drafted.");
+        assert_eq!(parsed.handoff_summary.as_deref(), Some("Drafted API plan"));
+        assert_eq!(parsed.handoff_to.as_deref(), Some("bot-reviewer"));
+        assert_eq!(parsed.handoff_brief.as_deref(), Some("Review edge cases"));
+        assert_eq!(parsed.control, None);
+
+        let ask = "Need approval before deployment.<room_control action=\"ask_owner\" reason=\"deploy_approval\"/>";
+        let parsed_ask = parse_room_response(ask);
+        assert_eq!(parsed_ask.content, "Need approval before deployment.");
+        assert_eq!(
+            parsed_ask.control,
+            Some(RoomControlAction::AskOwner {
+                reason: "deploy_approval".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn mention_resolution_matches_invited_slug_display_name_and_bot_id() {
+        let bots = vec![
+            json!({ "botId": "bot-alpha", "state": "active", "slug": "alpha", "displayName": "알파" }),
+            json!({ "botId": "bot-beta", "state": "active", "slug": "beta", "displayName": "베타" }),
+        ];
+        let (matched_slug, task_slug) =
+            resolve_room_mentioned_bot("@beta check this", &bots).expect("slug match");
+        assert_eq!(matched_slug["botId"], "bot-beta");
+        assert_eq!(task_slug, "check this");
+
+        let (matched_id, task_id) =
+            resolve_room_mentioned_bot("@bot-alpha audit cache", &bots).expect("id match");
+        assert_eq!(matched_id["botId"], "bot-alpha");
+        assert_eq!(task_id, "audit cache");
+    }
+
+    #[test]
+    fn sanitizes_raw_cli_json_and_redacts_secrets() {
+        assert_eq!(
+            sanitize_room_cli_failure(r#"{"error":{"message":"internal trace"}}"#),
+            "모델 제공자 CLI 실행 중 오류가 발생했습니다."
+        );
+        let leaked = "token is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+        let safe = redact_room_response(leaked);
+        assert!(!safe.contains("sk-ant-api03"));
+    }
+}
