@@ -27,6 +27,7 @@ mod inbox_pane;
 mod limit_switch_modal;
 mod mcp_install_modal;
 mod mcp_marketplace_pane;
+mod media_preview;
 mod model_picker;
 mod new_session_modal;
 mod provider_accounts_view;
@@ -107,6 +108,10 @@ use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
 use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
+};
+use crate::media_preview::{
+    ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightPanelSlotState,
+    render_image_preview_panel,
 };
 use crate::model_picker::{
     ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers,
@@ -712,7 +717,7 @@ struct DeskApp {
     factory_settings_busy: bool,
     factory_settings_error: Option<String>,
     show_sidebar: bool,
-    show_diff_pane: bool,
+    right_panel: RightPanelSlotState,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
     theme_mode: ThemeMode,
@@ -1072,6 +1077,17 @@ impl DeskApp {
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_thread_refresh_models.refresh_provider_models(pid);
             }));
+            let thread_open_image_tx = backend.ui_tx.clone();
+            pane.on_open_image_preview = Some(Arc::new(move |items, active_index| {
+                let _ = thread_open_image_tx.try_send(BackendMsg::OpenImagePreview {
+                    items,
+                    active_index,
+                });
+            }));
+            let thread_open_url_tx = backend.ui_tx.clone();
+            pane.on_open_loopback_url = Some(Arc::new(move |url| {
+                let _ = thread_open_url_tx.try_send(BackendMsg::OpenQaBrowserUrl(url));
+            }));
             pane.set_context_callbacks(
                 Arc::new(move || {
                     *thread_new_task_project_slot.lock().expect("new_task_proj") = None;
@@ -1349,6 +1365,21 @@ impl DeskApp {
                     on_archive_room: Arc::new(move |room_id| {
                         backend_for_room_archive.archive_room(room_id);
                     }),
+                    on_open_image_preview: {
+                        let tx = backend.ui_tx.clone();
+                        Arc::new(move |items, active_index| {
+                            let _ = tx.try_send(BackendMsg::OpenImagePreview {
+                                items,
+                                active_index,
+                            });
+                        })
+                    },
+                    on_open_loopback_url: {
+                        let tx = backend.ui_tx.clone();
+                        Arc::new(move |url| {
+                            let _ = tx.try_send(BackendMsg::OpenQaBrowserUrl(url));
+                        })
+                    },
                 },
             );
             pane.on_refresh_models = Some(Arc::new(move |pid| {
@@ -1987,7 +2018,7 @@ impl DeskApp {
             factory_settings_busy: false,
             factory_settings_error: None,
             show_sidebar: true,
-            show_diff_pane: initial_show_diff,
+            right_panel: RightPanelSlotState::new(initial_show_diff),
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -2203,7 +2234,7 @@ impl DeskApp {
         self.project_tab = ProjectTab::Chat;
         self.diff_manual_override = None;
         if !self.bench_enabled {
-            self.show_diff_pane = false;
+            self.right_panel.set_diff_open(false);
         }
         self.pending_thread_focus = true;
 
@@ -2482,7 +2513,7 @@ impl DeskApp {
         self.diff_manual_override = None;
         self.last_active_session_was_running = false;
         if !self.bench_enabled {
-            self.show_diff_pane = false;
+            self.right_panel.set_diff_open(false);
         }
         self.thread_pane.update(cx, |pane, cx| {
             pane.begin_new_task_draft(None);
@@ -2502,7 +2533,7 @@ impl DeskApp {
         session_slot: &Arc<Mutex<Option<String>>>,
         cx: &mut Context<Self>,
     ) {
-        let keep_diff_open = self.show_diff_pane;
+        let keep_diff_open = self.right_panel.diff_open;
         self.active_project_id = None;
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -2511,7 +2542,7 @@ impl DeskApp {
         self.center_mode = CenterMode::WorkspaceEmpty;
         self.last_workspace_mode = CenterMode::WorkspaceEmpty;
         self.clear_active_session_surfaces(session_slot, cx);
-        self.show_diff_pane = keep_diff_open;
+        self.right_panel.set_diff_open(keep_diff_open);
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
@@ -2714,7 +2745,7 @@ impl DeskApp {
             .get(sid)
             .is_some_and(|m| is_active_turn_status(&m.status));
         if !self.bench_enabled {
-            self.show_diff_pane = false;
+            self.right_panel.set_diff_open(false);
         }
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
@@ -3395,7 +3426,7 @@ impl DeskApp {
                 }
                 self.diff_manual_override = None;
                 if !self.bench_enabled {
-                    self.show_diff_pane = false;
+                    self.right_panel.set_diff_open(false);
                 }
 
                 let active_draft_pid = self.active_draft_project_id();
@@ -3973,17 +4004,54 @@ impl DeskApp {
                 }
             },
             BackendMsg::OpenQaBrowser => {
-                self.show_diff_pane = true;
+                self.right_panel
+                    .open_qa_browser(self.center_mode == CenterMode::Bots);
                 self.diff_manual_override = Some(true);
-                self.diff_pane.update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
+                self.diff_pane
+                    .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
+                cx.notify();
+            }
+            BackendMsg::OpenQaBrowserUrl(url) => {
+                if !crate::backend::is_allowed_local_browser_url(&url) {
+                    return;
+                }
+                self.right_panel
+                    .open_qa_browser(self.center_mode == CenterMode::Bots);
+                self.diff_manual_override = Some(true);
+                self.diff_pane
+                    .update(cx, |pane, cx| pane.open_browser_url(url, cx));
+                cx.notify();
+            }
+            BackendMsg::OpenImagePreview {
+                items,
+                active_index,
+            } => {
+                if self.right_panel.open_image_preview(items, active_index) {
+                    cx.notify();
+                }
+            }
+            BackendMsg::ImagePreviewPrev => {
+                self.right_panel.prev_image();
+                cx.notify();
+            }
+            BackendMsg::ImagePreviewNext => {
+                self.right_panel.next_image();
+                cx.notify();
+            }
+            BackendMsg::ImagePreviewSelect(ix) => {
+                self.right_panel.select_image(ix);
+                cx.notify();
+            }
+            BackendMsg::CloseImagePreview => {
+                self.right_panel.close_image_preview();
                 cx.notify();
             }
             BackendMsg::QaBrowserUpdated(id, result) => {
-                self.diff_pane.update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
+                self.diff_pane
+                    .update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
             }
             BackendMsg::ToggleDiffPane => {
-                let next = !self.show_diff_pane;
-                self.show_diff_pane = next;
+                let next = self.right_panel.toggle_diff_pane();
                 self.diff_manual_override = Some(next);
                 cx.notify();
             }
@@ -4154,11 +4222,11 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.show_diff_pane = should_show_diff_after_load(
+                        self.right_panel.set_diff_open(should_show_diff_after_load(
                             self.bench_enabled,
                             self.diff_manual_override,
                             changed_count,
-                        );
+                        ));
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -4234,11 +4302,11 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.show_diff_pane = should_show_diff_after_load(
+                self.right_panel.set_diff_open(should_show_diff_after_load(
                     self.bench_enabled,
                     self.diff_manual_override,
                     changed_count,
-                );
+                ));
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -6341,8 +6409,7 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.show_diff_pane;
-        self.show_diff_pane = next;
+        let next = self.right_panel.toggle_diff_pane();
         self.diff_manual_override = Some(next);
         if next {
             self.diff_pane.read(cx).focus_handle.focus(window);
@@ -6361,7 +6428,8 @@ impl DeskApp {
         self.center_mode = CenterMode::Project;
         self.last_workspace_mode = CenterMode::Project;
         self.project_tab = ProjectTab::TasksPr;
-        self.show_diff_pane = true;
+        self.right_panel.close_image_preview();
+        self.right_panel.set_diff_open(true);
         self.diff_manual_override = Some(true);
         if let Some(sid) = session_id {
             let _ = self.backend.ui_tx.try_send(BackendMsg::SelectSession(sid));
@@ -6645,9 +6713,45 @@ impl DeskApp {
 
         let mut right = div().flex().items_center().gap(px(7.0)).flex_shrink_0();
 
+        if self.center_mode == CenterMode::Bots
+            && self.right_panel.browser_in_bots
+            && self.right_panel.image_preview.is_none()
+        {
+            right = right.child(
+                div()
+                    .id("header-close-bots-browser-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.surface_popover))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(palette.active_border())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.right_panel.close_bots_browser();
+                        cx.notify();
+                    }))
+                    .child(icon_svg(
+                        IconName::Close,
+                        12.0,
+                        Hsla::from(rgb(palette.text_primary)),
+                    ))
+                    .child("브라우저 닫기"),
+            );
+        }
+
         if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
             if show_diff_btn {
-                let diff_open = self.show_diff_pane;
+                let diff_open =
+                    self.right_panel.diff_open && self.right_panel.image_preview.is_none();
                 let diff_count = self.diff_file_count;
                 let diff_fg = if diff_open {
                     rgb(palette.text_primary)
@@ -9002,11 +9106,15 @@ impl DeskApp {
             CenterMode::Settings => self.render_settings_body(palette, cx),
         };
 
-        let show_diff_drawer = self.show_diff_pane
-            && matches!(
-                self.center_mode,
-                CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
-            );
+        let is_chat_workspace = matches!(
+            self.center_mode,
+            CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+        );
+        let is_bots_view = self.center_mode == CenterMode::Bots;
+        let active_right_panel = self
+            .right_panel
+            .resolve_active_panel(is_chat_workspace, is_bots_view);
+        let show_diff_drawer = active_right_panel == ActiveRightPanel::DiffOrBrowser;
 
         self.diff_pane.update(cx, |pane, cx| {
             pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
@@ -9034,6 +9142,47 @@ impl DeskApp {
                         Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
                         |this, delta| {
                             this.w(px(DIFF_PANE_WIDTH_PX * (0.72 + 0.28 * delta)))
+                                .opacity(0.35 + 0.65 * delta)
+                        },
+                    ),
+            );
+        } else if active_right_panel == ActiveRightPanel::ImagePreview
+            && let Some(gallery) = &self.right_panel.image_preview
+        {
+            let prev_tx = self.backend.ui_tx.clone();
+            let next_tx = self.backend.ui_tx.clone();
+            let select_tx = self.backend.ui_tx.clone();
+            let close_tx = self.backend.ui_tx.clone();
+            let preview_panel = render_image_preview_panel(
+                gallery,
+                palette,
+                ImagePreviewPanelCallbacks {
+                    on_prev: Arc::new(move || {
+                        let _ = prev_tx.try_send(BackendMsg::ImagePreviewPrev);
+                    }),
+                    on_next: Arc::new(move || {
+                        let _ = next_tx.try_send(BackendMsg::ImagePreviewNext);
+                    }),
+                    on_select: Arc::new(move |ix| {
+                        let _ = select_tx.try_send(BackendMsg::ImagePreviewSelect(ix));
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = close_tx.try_send(BackendMsg::CloseImagePreview);
+                    }),
+                },
+            );
+            row = row.child(
+                div()
+                    .h_full()
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(preview_panel)
+                    .with_animation(
+                        "image-preview-drawer-slide",
+                        Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+                        |this, delta| {
+                            this.w(px(IMAGE_PREVIEW_PANE_WIDTH_PX * (0.76 + 0.24 * delta)))
                                 .opacity(0.35 + 0.65 * delta)
                         },
                     ),
@@ -9827,7 +9976,8 @@ impl Render for DeskApp {
                 ) {
                     this.center_mode = this.last_workspace_mode;
                 }
-                this.show_diff_pane = true;
+                this.right_panel.close_image_preview();
+                this.right_panel.set_diff_open(true);
                 this.diff_manual_override = Some(true);
                 this.sync_sidebar_selection(cx);
                 this.diff_pane.read(cx).focus_handle.focus(window);

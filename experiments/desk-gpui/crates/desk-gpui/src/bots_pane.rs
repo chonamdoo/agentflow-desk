@@ -40,6 +40,10 @@ use crate::genui_view::{
     parse_inline_a2ui_block, render_genui_block, render_genui_block_default,
 };
 use crate::icons::{IconName, icon_svg};
+use crate::media_preview::{
+    OpenImagePreviewHandler, OpenLoopbackUrlHandler, extract_chat_media_references,
+    render_chat_image_gallery, render_chat_loopback_links,
+};
 use crate::model_picker::{
     ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
     render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
@@ -334,6 +338,8 @@ pub struct BotsPaneCallbacks {
     pub on_advance_room: Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
     pub on_halt_room: Arc<dyn Fn(String) + Send + Sync>,
     pub on_archive_room: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_open_image_preview: OpenImagePreviewHandler,
+    pub on_open_loopback_url: OpenLoopbackUrlHandler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5188,6 +5194,8 @@ impl BotsPane {
                     &self.submitted_inline_a2ui_labels,
                     &self.inline_a2ui_toggle_overrides,
                     &self.inline_a2ui_tx,
+                    &self.callbacks.on_open_image_preview,
+                    &self.callbacks.on_open_loopback_url,
                     cx,
                 ));
             }
@@ -5205,6 +5213,8 @@ impl BotsPane {
                     palette,
                     self.text_selection.clone(),
                     self.focus_handle.clone(),
+                    &self.callbacks.on_open_image_preview,
+                    &self.callbacks.on_open_loopback_url,
                     cx,
                 ));
             }
@@ -6418,38 +6428,58 @@ impl BotsPane {
                 ));
             }
 
-            feed_inner = feed_inner.child(
-                div()
-                    .id(("room-msg", ix))
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .rounded(px(radius::LG))
-                    .bg(if is_user {
-                        rgb(palette.s2)
-                    } else {
-                        rgb(palette.s1)
-                    })
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(meta_row)
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(13.0))
-                            .line_height(px(19.0))
-                            .text_color(rgb(palette.fg))
-                            .child(render_inline_markdown(
-                                &msg.content,
-                                palette,
-                                rgb(palette.fg),
-                                rgb(palette.s2),
-                            )),
-                    ),
-            );
+            let room_media = extract_chat_media_references(&msg.content);
+            let mut room_card = div()
+                .id(("room-msg", ix))
+                .w_full()
+                .min_w_0()
+                .px(px(16.0))
+                .py(px(12.0))
+                .rounded(px(radius::LG))
+                .bg(if is_user {
+                    rgb(palette.s2)
+                } else {
+                    rgb(palette.s1)
+                })
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(meta_row)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(rgb(palette.fg))
+                        .child(render_inline_markdown(
+                            &msg.content,
+                            palette,
+                            rgb(palette.fg),
+                            rgb(palette.s2),
+                        )),
+                );
+            if !room_media.images.is_empty() {
+                room_card = room_card.child(render_chat_image_gallery(
+                    "bots-room-img-card",
+                    ix,
+                    &room_media.images,
+                    palette,
+                    Some(self.callbacks.on_open_image_preview.clone()),
+                ));
+            }
+            if !room_media.loopback_urls.is_empty() {
+                room_card = room_card.child(render_chat_loopback_links(
+                    "bots-room-loopback-link",
+                    ix,
+                    &room_media.loopback_urls,
+                    palette,
+                    Some(self.callbacks.on_open_loopback_url.clone()),
+                ));
+            }
+            feed_inner = feed_inner.child(room_card);
         }
 
         for (ix, req) in room_qas.iter().enumerate() {
@@ -9664,6 +9694,8 @@ fn render_chat_message_bubble(
     submitted_inline_a2ui_labels: &HashMap<String, String>,
     inline_a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
     inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
+    on_open_image_preview: &OpenImagePreviewHandler,
+    on_open_loopback_url: &OpenLoopbackUrlHandler,
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
@@ -9733,7 +9765,8 @@ fn render_chat_message_bubble(
             .into_any_element()
         };
 
-        return div()
+        let user_media = extract_chat_media_references(user_content);
+        let mut user_row = div()
             .id(("bots-chat-msg", ix))
             .flex_shrink_0()
             .w_full()
@@ -9741,6 +9774,7 @@ fn render_chat_message_bubble(
             .flex()
             .flex_col()
             .items_end()
+            .gap(px(6.0))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let id = ctx_id.clone();
@@ -9764,8 +9798,26 @@ fn render_chat_message_bubble(
                         user_bubble_body,
                     ),
                 ),
-            )
-            .child(footer);
+            );
+        if !user_media.images.is_empty() {
+            user_row = user_row.child(render_chat_image_gallery(
+                "bots-user-img-card",
+                ix,
+                &user_media.images,
+                palette,
+                Some(on_open_image_preview.clone()),
+            ));
+        }
+        if !user_media.loopback_urls.is_empty() {
+            user_row = user_row.child(render_chat_loopback_links(
+                "bots-user-loopback-link",
+                ix,
+                &user_media.loopback_urls,
+                palette,
+                Some(on_open_loopback_url.clone()),
+            ));
+        }
+        return user_row.child(footer);
     }
 
     let cleaned_assistant_content = clean_bot_response(&msg.content);
@@ -9853,6 +9905,26 @@ fn render_chat_message_bubble(
                     .child(rendered_blocks),
             )
         });
+
+    let assistant_media = extract_chat_media_references(&effective_prose);
+    if !assistant_media.images.is_empty() {
+        body = body.child(render_chat_image_gallery(
+            "bots-assistant-img-card",
+            ix,
+            &assistant_media.images,
+            palette,
+            Some(on_open_image_preview.clone()),
+        ));
+    }
+    if !assistant_media.loopback_urls.is_empty() {
+        body = body.child(render_chat_loopback_links(
+            "bots-assistant-loopback-link",
+            ix,
+            &assistant_media.loopback_urls,
+            palette,
+            Some(on_open_loopback_url.clone()),
+        ));
+    }
 
     for snippet in &untrusted_snippets {
         body = body.child(render_untrusted_web_snippet_card(snippet, palette));
@@ -9979,6 +10051,8 @@ fn render_run_card(
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
+    on_open_image_preview: &OpenImagePreviewHandler,
+    on_open_loopback_url: &OpenLoopbackUrlHandler,
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let spec = badge_for_run_state(&run.state);
@@ -10167,6 +10241,35 @@ fn render_run_card(
                                     selection,
                                     focus_handle,
                                 )),
+                        )
+                        .when_some(
+                            {
+                                let media = extract_chat_media_references(&summary);
+                                (!media.images.is_empty() || !media.loopback_urls.is_empty())
+                                    .then_some(media)
+                            },
+                            |col, media| {
+                                let mut col = col;
+                                if !media.images.is_empty() {
+                                    col = col.child(render_chat_image_gallery(
+                                        "bots-run-img-card",
+                                        ix,
+                                        &media.images,
+                                        palette,
+                                        Some(on_open_image_preview.clone()),
+                                    ));
+                                }
+                                if !media.loopback_urls.is_empty() {
+                                    col = col.child(render_chat_loopback_links(
+                                        "bots-run-loopback-link",
+                                        ix,
+                                        &media.loopback_urls,
+                                        palette,
+                                        Some(on_open_loopback_url.clone()),
+                                    ));
+                                }
+                                col
+                            },
                         ),
                 ),
         );

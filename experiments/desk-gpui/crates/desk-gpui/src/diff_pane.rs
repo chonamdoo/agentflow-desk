@@ -454,6 +454,18 @@ impl DiffPane {
         cx.notify();
     }
 
+    pub fn open_browser_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if !crate::backend::is_allowed_local_browser_url(&url) {
+            return;
+        }
+        self.active_tab = InspectorTab::Browser;
+        self.sync_browser(cx);
+        self.browser.update(cx, |browser, cx| {
+            browser.open_loopback_url(url, cx);
+        });
+        cx.notify();
+    }
+
     pub fn set_inspector_context(&mut self, visible: bool, project: Option<&str>, cx: &mut Context<Self>) {
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {

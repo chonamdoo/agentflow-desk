@@ -59,6 +59,7 @@ pub struct QaBrowserPanel {
     pending_discovery: Option<(u64, Option<String>)>,
     last_discovery: Option<Instant>,
     pending_action: Option<(u64, PendingEdit)>,
+    pending_open_url: Option<String>,
     pending_frame: Option<(u64, u64)>,
     preview_generation: u64,
     available: Option<bool>,
@@ -113,6 +114,7 @@ impl QaBrowserPanel {
             pending_discovery: None,
             last_discovery: None,
             pending_action: None,
+            pending_open_url: None,
             pending_frame: None,
             preview_generation: 0,
             available: None,
@@ -227,7 +229,9 @@ impl QaBrowserPanel {
                 .map(|(_, edit)| edit)
                 .unwrap_or_default();
             self.apply_action(result, edit, cx);
-            if self.polling.is_some() {
+            if let Some(queued_url) = self.pending_open_url.take() {
+                self.open_loopback_url(queued_url, cx);
+            } else if self.polling.is_some() {
                 self.poll_frame();
             }
         } else {
@@ -482,6 +486,28 @@ impl QaBrowserPanel {
                 cx,
             );
         }
+    }
+
+    pub fn open_loopback_url(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim().to_string();
+        if !crate::backend::is_allowed_local_browser_url(&trimmed)
+            || !crate::media_preview::is_allowed_loopback_preview_url(&trimmed)
+        {
+            self.action_error = Some(
+                "로컬 주소(127.0.0.1 또는 localhost)만 브라우저에서 열 수 있어요.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.select_device(None, cx);
+        self.address
+            .update(cx, |field, cx| field.set_text(&trimmed, cx));
+        if self.pending_action.is_some() {
+            self.pending_open_url = Some(trimmed);
+            cx.notify();
+            return;
+        }
+        self.submit_address(cx);
     }
 
     fn start_browser(&mut self, cx: &mut Context<Self>) {
