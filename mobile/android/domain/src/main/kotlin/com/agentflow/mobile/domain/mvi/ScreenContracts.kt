@@ -84,31 +84,67 @@ sealed interface HomeContentState {
     }
 }
 
+enum class HomeChatRole { USER, ASSISTANT }
+
+@Immutable
+data class HomeChatMessage(
+    val id: String,
+    val role: HomeChatRole,
+    val text: String,
+)
+
+@Immutable
 data class BriefingUiState(
     val input: String = "",
     val isSending: Boolean = false,
+    val pendingPrompt: String? = null,
     val resultMessage: String? = null,
     val resultIsError: Boolean = false,
+    val messages: List<HomeChatMessage> = emptyList(),
 )
 
 object BriefingReducer {
-    fun edit(state: BriefingUiState, text: String) = state.copy(input = text, resultMessage = null)
+    fun edit(state: BriefingUiState, text: String) =
+        state.copy(input = text, resultMessage = null, resultIsError = false)
 
     fun canSend(state: BriefingUiState, sessionId: String?): Boolean =
         sessionId != null && state.input.isNotBlank() && !state.isSending
 
-    fun sending(state: BriefingUiState) = state.copy(isSending = true, resultMessage = null)
+    fun sending(state: BriefingUiState) =
+        state.copy(
+            isSending = true,
+            pendingPrompt = state.input.trim().takeIf { it.isNotEmpty() },
+            resultMessage = null,
+            resultIsError = false,
+        )
 
-    fun sent(state: BriefingUiState, status: String) = BriefingUiState(
-        resultMessage = when (status) {
+    fun sent(state: BriefingUiState, status: String): BriefingUiState {
+        val reply = when (status) {
             "queued" -> "진행 중인 턴이 끝나면 지시를 처리합니다."
             "steered" -> "진행 중인 턴에 지시를 전달했습니다."
             else -> "지시를 보냈습니다."
-        },
-    )
+        }
+        val prompt = (state.pendingPrompt ?: state.input).trim()
+        val nextMessages = buildList {
+            addAll(state.messages)
+            if (prompt.isNotEmpty()) {
+                add(HomeChatMessage(id = "u-${state.messages.size}", role = HomeChatRole.USER, text = prompt))
+            }
+            add(HomeChatMessage(id = "a-${state.messages.size + 1}", role = HomeChatRole.ASSISTANT, text = reply))
+        }
+        return BriefingUiState(
+            resultMessage = reply,
+            messages = nextMessages,
+        )
+    }
 
     fun failed(state: BriefingUiState, message: String) =
-        state.copy(isSending = false, resultMessage = message, resultIsError = true)
+        state.copy(
+            isSending = false,
+            pendingPrompt = null,
+            resultMessage = message,
+            resultIsError = true,
+        )
 }
 
 @Stable

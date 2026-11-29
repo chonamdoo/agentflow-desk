@@ -13,6 +13,7 @@ import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
@@ -149,6 +150,22 @@ class ScreenReducersTest {
         val failed = BriefingReducer.failed(typed, "403")
         assertTrue(failed.resultIsError)
         assertEquals("주간 리포트 만들어 줘", failed.input)
+        assertNull(failed.pendingPrompt)
+
+        val sending = BriefingReducer.sending(typed)
+        assertEquals("주간 리포트 만들어 줘", sending.pendingPrompt)
+        val afterFirst = BriefingReducer.sent(sending, "steered")
+        assertEquals(2, afterFirst.messages.size)
+        assertEquals(HomeChatRole.USER, afterFirst.messages[0].role)
+        assertEquals("주간 리포트 만들어 줘", afterFirst.messages[0].text)
+        assertEquals(HomeChatRole.ASSISTANT, afterFirst.messages[1].role)
+        assertTrue(afterFirst.messages[1].text.contains("진행 중인 턴에"))
+
+        val secondSending = BriefingReducer.sending(BriefingReducer.edit(afterFirst, "상태 알려 줘"))
+        val afterSecond = BriefingReducer.sent(secondSending, "sent")
+        assertEquals(4, afterSecond.messages.size)
+        assertEquals("상태 알려 줘", afterSecond.messages[2].text)
+        assertEquals("지시를 보냈습니다.", afterSecond.messages[3].text)
     }
 
     @Test

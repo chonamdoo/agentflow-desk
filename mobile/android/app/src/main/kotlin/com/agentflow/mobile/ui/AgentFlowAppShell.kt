@@ -339,6 +339,8 @@ fun AgentFlowAppShell(
                             qaViewModel.loadRequests()
                             push(AppDestination.QaList)
                         },
+                        onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
+                        onOpenBots = { selectTab(TopLevelTab.BOTS) },
                     )
                 }
                 entry<AppDestination.Approvals> {
