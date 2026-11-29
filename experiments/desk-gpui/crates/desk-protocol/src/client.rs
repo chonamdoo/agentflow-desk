@@ -998,7 +998,14 @@ impl DeskClient {
         path: &str,
         body: &B,
     ) -> Result<T, DeskError> {
-        let url = self.config.http_url(path)?;
+        self.post_url_json(self.config.http_url(path)?, body).await
+    }
+
+    pub(crate) async fn post_url_json<B: Serialize + ?Sized, T: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        body: &B,
+    ) -> Result<T, DeskError> {
         let response = self
             .authorized_request(Method::POST, url)?
             .json(body)
@@ -1013,7 +1020,20 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    async fn get_url_json<T: serde::de::DeserializeOwned>(
+    /// Fetches a binary response through the authenticated Desk connection.
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, DeskError> {
+        let url = self.config.http_url(path)?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .header(reqwest::header::ACCEPT, "image/png")
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let bytes = response_bytes(response).await?;
+        Ok(bytes.as_ref().to_vec())
+    }
+
+    pub(crate) async fn get_url_json<T: serde::de::DeserializeOwned>(
         &self,
         url: Url,
     ) -> Result<T, DeskError> {
@@ -1062,6 +1082,10 @@ async fn get_unauthenticated_json<T: serde::de::DeserializeOwned>(
 pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, DeskError> {
+    Ok(serde_json::from_slice(response_bytes(response).await?.as_ref())?)
+}
+
+async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>, DeskError> {
     let status = response.status();
     let bytes = response
         .bytes()
@@ -1074,7 +1098,7 @@ pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
             message,
         });
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 #[cfg(test)]

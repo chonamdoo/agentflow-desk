@@ -44,6 +44,7 @@ use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
+use crate::qa_browser_backend::{BrowserCommand, BrowserUpdate};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
@@ -216,6 +217,8 @@ pub enum BackendMsg {
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
+    OpenQaBrowser,
+    QaBrowserUpdated(u64, Box<Result<BrowserUpdate, String>>),
     SessionStarted(Result<StartSessionOutcome, String>),
     DiffLoaded {
         session_id: String,
@@ -2958,6 +2961,20 @@ impl BackendController {
                     project_id,
                     result: res,
                 })
+                .await;
+        });
+    }
+
+    pub fn request_qa_browser(&self, id: u64, command: BrowserCommand) {
+        let client = self.client_slot.lock().expect("client").clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => command.execute(&client).await,
+                None => Err("서버에 연결되지 않았어요.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::QaBrowserUpdated(id, Box::new(result)))
                 .await;
         });
     }

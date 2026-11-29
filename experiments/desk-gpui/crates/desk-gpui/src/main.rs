@@ -30,6 +30,10 @@ mod mcp_marketplace_pane;
 mod model_picker;
 mod new_session_modal;
 mod provider_accounts_view;
+mod qa_browser_backend;
+mod qa_browser_field;
+mod qa_browser_frame;
+mod qa_browser_panel;
 mod qa_pane;
 mod qa_state;
 #[cfg(test)]
@@ -96,7 +100,7 @@ use crate::cli::{Args, CliDiffScope};
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
-    DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, format_badge_count,
+    DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
 };
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
@@ -1379,11 +1383,15 @@ impl DeskApp {
         let files_gen_refresh = files_gen.clone();
         let git_gen_refresh = git_status_gen.clone();
         let file_content_gen_cb = file_content_gen.clone();
+        let browser_backend = backend.clone();
         let diff_pane = cx.new(|cx| {
             DiffPane::new(
                 cx,
                 initial_diff_scope,
                 DiffPaneCallbacks {
+                    on_browser_request: Arc::new(move |id, command| {
+                        browser_backend.request_qa_browser(id, command);
+                    }),
                     on_reload: Arc::new(move |scope_choice, turn_id| {
                         if let Some(sid) = sid_for_diff_reload.lock().expect("sid").clone() {
                             let d_gen = diff_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1442,8 +1450,12 @@ impl DeskApp {
         let qa_backend_cancel = backend.clone();
         let qa_backend_rerun = backend.clone();
         let qa_backend_discard = backend.clone();
+        let qa_browser_open = backend.ui_tx.clone();
         let qa_pane = cx.new(|_| {
             QaPane::new(QaPaneCallbacks {
+                on_open_browser: Arc::new(move || {
+                    let _ = qa_browser_open.try_send(BackendMsg::OpenQaBrowser);
+                }),
                 on_refresh: Arc::new(move |pid, run| {
                     qa_backend_refresh.refresh_qa_requests(pid, run);
                 }),
@@ -3870,6 +3882,15 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::OpenQaBrowser => {
+                self.show_diff_pane = true;
+                self.diff_manual_override = Some(true);
+                self.diff_pane.update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
+                cx.notify();
+            }
+            BackendMsg::QaBrowserUpdated(id, result) => {
+                self.diff_pane.update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
+            }
             BackendMsg::ToggleDiffPane => {
                 let next = !self.show_diff_pane;
                 self.show_diff_pane = next;
@@ -6408,7 +6429,7 @@ impl DeskApp {
         let in_home = self.center_mode == CenterMode::Home;
         let in_project = self.center_mode == CenterMode::Project;
         let in_workspace = in_home || in_project;
-        let show_diff_btn = in_project || self.show_diff_pane;
+        let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
@@ -8872,6 +8893,10 @@ impl DeskApp {
                 self.center_mode,
                 CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
             );
+
+        self.diff_pane.update(cx, |pane, cx| {
+            pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
+        });
 
         let mut row = div()
             .flex_1()
