@@ -27,8 +27,9 @@ scope: agentflow-desk (web, desk-gpui)
 | **Web 토큰** | `app/apps/web/src/index.css` | `--bg`, `--sunk`, `--s1`..`--s3`, `--fg`..`--fg4`, `--line`, `--line-2`, `--hl`, `--hl-2`, `--lift-1`..`--lift-3`, `--r-xs`..`--r-2xl`/`--r-pill`, `--action`, `--action-ink`, `--ember`, 상태 토큰(`--running`, `--needs`, `--done`, `--failed`, `--idle`, `--refusal`, `--sealed`, `--human`, `--merged`) |
 | **Web 공용 컴포넌트 배럴** | `app/apps/web/src/components/ui/design-system.ts` | `app/apps/web/src/components/ui/*`의 모든 공용 프리미티브와 교차 화면 패턴의 단일 export 진입점 |
 | **Web 공용 UI 디렉터리** | `app/apps/web/src/components/ui/*` | `badge.tsx`, `card.tsx`, `approval-card.tsx`, `bot-character.tsx`, `bot-mention-popup.tsx`, `bot-call-card.tsx`, `code.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `popover.tsx`, `select.tsx`, `sheet.tsx`, `fsm.tsx`, `genui.tsx`, `ds-icon.tsx` 등 |
-| **GPUI 토큰** | `experiments/desk-gpui/crates/desk-gpui/src/theme.rs` | `ThemePalette`(라이트/다크 표면·전경·선·상태 색·`lift_1`/`lift_2`/`lift_3`), `radius`, `spacing`(채팅/컴포저 간격 상수), 단축키 힌트 상수 |
-| **GPUI 공용 컴포넌트** | `experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs` | `BotMentionCandidate`, UTF-8 안전 `@` 멘션 추출·필터·적용, `render_bot_mention_popup`, `BotCallDisplayKind`, `parse_bot_call_events`, `render_bot_call_row`, `render_user_message_with_mentions` 등 교차 화면 드롭인 컴포넌트 |
+| **GPUI 토큰** | `experiments/desk-gpui/crates/desk-gpui/src/theme.rs` | `ThemePalette`(라이트/다크 표면·전경·선·상태 색·`lift_1`/`lift_2`/`lift_3`), `radius`, `spacing`(채팅/컴포저 간격 상수), `status_pill`, `primary_action_style`, `type_scale`, 단축키 힌트 상수 |
+| **GPUI 공용 컴포넌트** | `experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs` | `BotMentionCandidate`, UTF-8 안전 `@` 멘션 추출·필터·적용, `render_bot_mention_popup`, `BotCallDisplayKind`, `parse_bot_call_events`, `render_bot_call_row`, `render_user_message_with_mentions`, `render_block_scroll_viewport`, `render_modal_scrim`, `render_delete_blocker_banner` 등 교차 화면 드롭인 컴포넌트 |
+| **GPUI 공용 아이콘·아바타** | `experiments/desk-gpui/crates/desk-gpui/src/icons.rs`, `experiments/desk-gpui/crates/desk-gpui/src/bot_avatars.rs` | `IconName`(`Calendar`, `Refresh`, `Folder`, `Plus` 등 내장 SVG 에셋)과 `icon_svg`, `resolve_bot_avatar`·`render_resolved_bot_avatar` 기반 봇 아바타 렌더링 SSOT |
 
 ---
 
@@ -47,6 +48,20 @@ scope: agentflow-desk (web, desk-gpui)
    - **주석 금지 (`ADR-0001` `no-comments`):** SSOT 컴포넌트와 호출부 코드 추가·수정 시 불필요한 주석을 남기지 않고 타입·이름·구조로 의도를 드러낸다.
    - **표시 문구 (`ADR-0003` / `ADR-0005`):** 모든 공용 UI 문구는 평문 한국어(`프로바이더`, `코딩` 등)를 유지하고, 프로토콜 식별자·원문 오류는 접힌 `진단` / `문제 해결 정보` 영역으로 격리한다.
 
+### 3.1 신규 등록 GPUI 공용 서피스·컴포넌트 및 상시 규칙 (2026-11-29 개정, `ADR-0009` 연동)
+
+| 대상 모듈 / 심볼 | 등록 역할 및 SSOT 토큰 재사용 |
+|---|---|
+| `experiments/desk-gpui/crates/desk-gpui/src/schedule_pane.rs` (`SchedulePane`, `ScheduleViewMode`) | 일간(`Day`)·주간(`Week`)·월간(`Month`) 캘린더와 우측 `예정된 실행` 사이드바. `theme.rs`(`ThemePalette`, `status_pill`, `primary_action_style`, `radius`, `type_scale`), `ui_components.rs`(`render_block_scroll_viewport`), `icons.rs`(`IconName::Calendar`), `bot_avatars.rs`(`render_resolved_bot_avatar`)를 조합해 렌더링한다. |
+| `experiments/desk-gpui/crates/desk-gpui/src/icons.rs` (`IconName::Calendar`, `assets/icons/calendar.svg`) | 사이드바 `일정` 내비게이션(`task_pane.rs`)과 `SchedulePane` 헤더·빈 상태가 공유하는 정본 캘린더 아이콘. |
+| `experiments/desk-gpui/crates/desk-gpui/src/main.rs` (`CenterMode::WorkspaceEmpty`, `render_workspace_empty_body`, `render_shortcut_hint_row`) | 활성 프로젝트 제거 및 마지막 대화 삭제 후 진입하는 중립 빈 워크스페이스 랜딩 서피스. `ThemePalette`(`bg`, `s1`, `s2`, `line`, `line2`, `fg`, `fg2`, `fg3`), `radius`, `MONO_FONT_FAMILY`, `IconName::Folder`/`Plus`를 재사용하고 좁은 창 폭에서 `flex_wrap`으로 줄바꿈한다. |
+| `experiments/desk-gpui/crates/desk-gpui/src/diff_pane.rs` (`DiffPane::is_no_workspace_state`) | 활성 워크스페이스가 없을 때 Git 헤더·오류 배너 없이 `palette.sunk`·`panel_border`·`palette.fg3` 토큰만으로 조용한 안내를 표시하는 공용 빈 상태 분기. |
+| `experiments/desk-gpui/crates/desk-gpui/src/model_picker.rs` (`render_model_picker_popover` `on_refresh`) | 팝오버 헤더 우측에 `IconName::Refresh`와 `palette.s2`/`s3`/`line`/`fg2` 토큰으로 배치되는 인라인 모델 새로고침 트리거. 프로젝트 대화·봇 대화·새 작업 모달·`af` 워크플로우 모달 전역에서 동일한 수동 재탐색 UX를 제공한다. |
+
+- **상시 규칙 (Standing Rule — 모든 신규 UI 컴포넌트 의무):**
+  1. 새로 작성하는 모든 UI 컴포넌트·패널·모달은 예외 없이 기존 디자인 시스템 SSOT(`theme.rs`, `ui_components.rs`, `icons.rs`, `bot_avatars.rs` 및 Web `index.css`·`design-system.ts`)의 토큰과 프리미티브만 재사용해야 하며, 컴포넌트 파일 내부에 raw hex 색상값(`0x...`, `#...`)을 직접 하드코딩하는 것을 절대 금지한다.
+  2. 모든 신규·수정 UI 컴포넌트는 완료 보고 전에 **다크(Dark) 및 라이트(Light) 테마 양쪽 전환 검증**과 **`ADR-0001`의 시각·레이아웃 실측 검증**(오버플로·클리핑·좁은 폭 줄바꿈·대칭 패딩 `|top_padding - bottom_padding| <= 1.5px`)을 반드시 통과해야 한다.
+
 ---
 
 ## 4. 외부 레퍼런스 참고 및 코드단 흔적 금지 원칙
@@ -58,5 +73,5 @@ scope: agentflow-desk (web, desk-gpui)
 
 ## 5. 결과 및 검토 기준 (Consequences)
 
-- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 새 교차 화면 UI가 Web(`design-system.ts` / `components/ui/*` / `index.css`) 또는 GPUI(`theme.rs` / `ui_components.rs`) SSOT에 배치되었는지, ② 각 화면이 복붙·색상 하드코딩 없이 드롭인으로 마운트하는지, ③ `|Δ| <= 1.5px` 실측과 `no-comments` 규칙을 통과했는지 확인한다.
+- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 새 교차 화면 UI가 Web(`design-system.ts` / `components/ui/*` / `index.css`) 또는 GPUI(`theme.rs` / `ui_components.rs` / `icons.rs` / `bot_avatars.rs`) SSOT에 배치·연결되었는지, ② 각 화면이 복붙 및 raw hex 색상 하드코딩(0건) 없이 기존 토큰과 드롭인 컴포넌트로 마운트하는지, ③ 다크/라이트 테마 양쪽 검증, `|Δ| <= 1.5px` 시각·레이아웃 실측 검증, `no-comments` 규칙을 통과했는지 확인한다.
 - **예외 제한:** 특정 화면 한 곳에서만 쓰이는 일회성 배치는 해당 화면 내부에 둘 수 있으나, 2곳 이상에서 쓰이거나 본 ADR §3에 열거된 교차 화면 패턴에 해당하면 즉시 SSOT 모듈로 승격한다.
