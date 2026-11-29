@@ -4970,17 +4970,28 @@ impl DeskApp {
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_text_slot.lock().expect("draft_text") = None;
+                    *self.draft_model_slot.lock().expect("draft_model") = None;
                     if let Some(next_sid) = next_session_for_project(&self.projects, &project_id, None)
                     {
                         self.active_session_id = Some(next_sid.clone());
                         *session_slot.lock().expect("sid") = Some(next_sid.clone());
                         self.load_session_surfaces(&next_sid, cx);
+                        self.sync_sidebar_projects(cx);
+                        self.sync_thread_pending_approvals(cx);
+                        self.sync_sidebar_selection(cx);
+                    } else if resolve_empty_project_session_fallback(
+                        self.center_mode,
+                        self.active_project_id.as_deref(),
+                        Some(project_id.as_str()),
+                    ) == EmptyProjectSessionFallback::EnterWorkspaceEmpty
+                    {
+                        self.enter_workspace_empty(session_slot, cx);
                     } else {
                         self.clear_active_session_surfaces(session_slot, cx);
+                        self.sync_sidebar_projects(cx);
+                        self.sync_thread_pending_approvals(cx);
+                        self.sync_sidebar_selection(cx);
                     }
-                    self.sync_sidebar_projects(cx);
-                    self.sync_thread_pending_approvals(cx);
-                    self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
             }
@@ -5017,12 +5028,14 @@ impl DeskApp {
                             self.active_session_id = Some(next_sid.clone());
                             *session_slot.lock().expect("sid") = Some(next_sid.clone());
                             self.load_session_surfaces(&next_sid, cx);
-                        } else if self.center_mode == CenterMode::Project
-                            && self.active_project_id.as_deref() == Some(project_id.as_str())
-                            && self.surface_state.can_start_work()
+                        } else if resolve_empty_project_session_fallback(
+                            self.center_mode,
+                            self.active_project_id.as_deref(),
+                            Some(project_id.as_str()),
+                        ) == EmptyProjectSessionFallback::EnterWorkspaceEmpty
                         {
-                            self.clear_active_session_surfaces(session_slot, cx);
-                            self.begin_new_project_task(Some(project_id), None, cx);
+                            self.enter_workspace_empty(session_slot, cx);
+                            cx.notify();
                             return;
                         } else {
                             self.clear_active_session_surfaces(session_slot, cx);
@@ -5563,12 +5576,13 @@ impl DeskApp {
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
                 self.load_session_surfaces(&sid, cx);
-            } else if self.center_mode == CenterMode::Project
-                && self.surface_state.can_start_work()
-                && let Some(pid) = self.active_project_id.clone()
+            } else if resolve_empty_project_session_fallback(
+                self.center_mode,
+                self.active_project_id.as_deref(),
+                None,
+            ) == EmptyProjectSessionFallback::EnterWorkspaceEmpty
             {
-                self.clear_active_session_surfaces(session_slot, cx);
-                self.begin_new_project_task(Some(pid), None, cx);
+                self.enter_workspace_empty(session_slot, cx);
             } else {
                 self.clear_active_session_surfaces(session_slot, cx);
             }
@@ -8916,6 +8930,28 @@ fn cycle_project_id(
     Some(projects[target_index].id.clone())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyProjectSessionFallback {
+    EnterWorkspaceEmpty,
+    ClearSessionOnly,
+}
+
+fn resolve_empty_project_session_fallback(
+    center_mode: CenterMode,
+    active_project_id: Option<&str>,
+    target_project_id: Option<&str>,
+) -> EmptyProjectSessionFallback {
+    let matches_target = match target_project_id {
+        Some(target) => active_project_id == Some(target),
+        None => true,
+    };
+    if center_mode == CenterMode::Project && matches_target {
+        EmptyProjectSessionFallback::EnterWorkspaceEmpty
+    } else {
+        EmptyProjectSessionFallback::ClearSessionOnly
+    }
+}
+
 fn should_enter_workspace_empty_on_project_remove(
     center_mode: CenterMode,
     removed_project_id: &str,
@@ -10782,6 +10818,57 @@ mod tests {
                 Some("proj-a"),
                 true,
             ));
+        }
+    }
+
+    #[test]
+    fn enters_workspace_empty_without_ghost_draft_when_last_project_session_or_draft_clears() {
+        assert_eq!(
+            resolve_empty_project_session_fallback(
+                CenterMode::Project,
+                Some("proj-a"),
+                Some("proj-a"),
+            ),
+            EmptyProjectSessionFallback::EnterWorkspaceEmpty
+        );
+        assert_eq!(
+            resolve_empty_project_session_fallback(CenterMode::Project, Some("proj-a"), None),
+            EmptyProjectSessionFallback::EnterWorkspaceEmpty
+        );
+        assert_eq!(
+            resolve_empty_project_session_fallback(CenterMode::Project, None, None),
+            EmptyProjectSessionFallback::EnterWorkspaceEmpty
+        );
+        assert_eq!(
+            resolve_empty_project_session_fallback(
+                CenterMode::Project,
+                Some("proj-b"),
+                Some("proj-a"),
+            ),
+            EmptyProjectSessionFallback::ClearSessionOnly
+        );
+
+        for non_project_mode in [
+            CenterMode::Home,
+            CenterMode::Bots,
+            CenterMode::Settings,
+            CenterMode::Confirm,
+            CenterMode::Connections,
+            CenterMode::Schedule,
+            CenterMode::WorkspaceEmpty,
+        ] {
+            assert_eq!(
+                resolve_empty_project_session_fallback(
+                    non_project_mode,
+                    Some("proj-a"),
+                    Some("proj-a"),
+                ),
+                EmptyProjectSessionFallback::ClearSessionOnly
+            );
+            assert_eq!(
+                resolve_empty_project_session_fallback(non_project_mode, Some("proj-a"), None),
+                EmptyProjectSessionFallback::ClearSessionOnly
+            );
         }
     }
 
