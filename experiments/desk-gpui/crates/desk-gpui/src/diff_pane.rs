@@ -247,6 +247,16 @@ impl DiffPane {
         self.changed_baseline_initialized = false;
     }
 
+    pub fn is_no_workspace_state(&self) -> bool {
+        has_no_workspace_state(
+            self.session_id.is_some(),
+            self.file_list.is_some(),
+            !self.files.is_empty(),
+            self.loading,
+            self.files_loading,
+        )
+    }
+
     pub fn set_workspace_context(
         &mut self,
         repo_label: Option<String>,
@@ -1333,6 +1343,36 @@ impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
+        if self.is_no_workspace_state() {
+            return div()
+                .id("diff-pane")
+                .key_context("DiffPane")
+                .track_focus(&self.focus_handle)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.filter_focused = false;
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px_6()
+                .bg(rgb(palette.sunk))
+                .border_l_1()
+                .border_color(panel_border(palette, is_focused))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(palette.fg3))
+                        .text_center()
+                        .child("파일을 찾아보려면 프로젝트를 선택하세요."),
+                );
+        }
         let changed_files = self.changed_files();
         let changed_count = changed_files.len();
         let (total_add, total_del) = self.total_stats();
@@ -3211,6 +3251,16 @@ fn render_virtual_row(
     }
 }
 
+fn has_no_workspace_state(
+    has_session_id: bool,
+    has_file_list: bool,
+    has_diff_files: bool,
+    loading: bool,
+    files_loading: bool,
+) -> bool {
+    !has_session_id && !has_file_list && !has_diff_files && !loading && !files_loading
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3397,5 +3447,15 @@ mod tests {
         assert!(md_preview);
 
         assert!(!is_markdown_path("src/lib.rs"));
+    }
+
+    #[test]
+    fn no_workspace_state_only_active_when_cleared_and_idle() {
+        assert!(has_no_workspace_state(false, false, false, false, false));
+        assert!(!has_no_workspace_state(true, false, false, false, false));
+        assert!(!has_no_workspace_state(false, true, false, false, false));
+        assert!(!has_no_workspace_state(false, false, true, false, false));
+        assert!(!has_no_workspace_state(false, false, false, true, false));
+        assert!(!has_no_workspace_state(false, false, false, false, true));
     }
 }
