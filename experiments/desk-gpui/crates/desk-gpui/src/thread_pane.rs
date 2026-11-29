@@ -5397,6 +5397,8 @@ mod tests {
                 id: "claude".to_string(),
                 display_name: "Claude".to_string(),
                 supports_effort: true,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "opus".to_string(),
                     label: "Claude Opus".to_string(),
@@ -5410,6 +5412,8 @@ mod tests {
                 id: "codex".to_string(),
                 display_name: "Codex".to_string(),
                 supports_effort: true,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "gpt-5.4".to_string(),
                     label: "GPT-5.4".to_string(),
@@ -5423,6 +5427,8 @@ mod tests {
                 id: "agy".to_string(),
                 display_name: "AGY".to_string(),
                 supports_effort: false,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "gemini-4-carbon-medium".to_string(),
                     label: "Gemini 4 Carbon Medium".to_string(),

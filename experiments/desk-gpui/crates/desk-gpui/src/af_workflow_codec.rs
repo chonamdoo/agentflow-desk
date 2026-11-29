@@ -8,37 +8,61 @@ pub const ACTIVE_RUN_IMMUTABILITY_NOTICE_KO: &str = "변경한 흐름은 다음 
 pub const MODEL_PRIORITY_SUMMARY_KO: &str =
     "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
 pub const AF_PROVIDER_SCOPE_HINT_KO: &str =
-    "코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다. (Antigravity는 홈·봇 대화에서 사용)";
+    "워크플로우 기본 모델과 단계별 개별 모델(Claude·Codex·Antigravity 포함)을 선택할 수 있습니다. 단계별 설정이 워크플로우 기본값보다 우선합니다.";
 pub const BUILTIN_APPROVAL_LOCK_NOTICE_KO: &str =
     "조사 보고서 확인과 사람 승인 단계는 내장 흐름 전용입니다.";
 pub const YAML_INVALID_FORM_LOCK_KO: &str =
     "YAML 원문에 문법 오류가 있어 단계 구성으로 덮어쓰지 않았습니다. 원문을 먼저 고쳐 주세요.";
 
+pub fn normalize_af_provider_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "claude-code" => Some("claude".to_string()),
+        "antigravity" => Some("agy".to_string()),
+        _ => Some(lower),
+    }
+}
+
+pub fn af_provider_display_name(provider_id: &str, providers: &[PickerProvider]) -> String {
+    let target = normalize_af_provider_id(provider_id);
+    if let Some(found) = providers.iter().find(|p| {
+        p.id.eq_ignore_ascii_case(provider_id.trim())
+            || (target.is_some() && normalize_af_provider_id(&p.id) == target)
+    }) && !found.display_name.trim().is_empty()
+    {
+        return found.display_name.clone();
+    }
+    match target.as_deref().unwrap_or(provider_id.trim()) {
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "agy" => "Antigravity".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        "cursor" => "Cursor".to_string(),
+        "gemini" => "Gemini".to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct AfWorkflowModelDefault {
-    #[serde(default)]
+pub struct AfStepModelOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
 
-impl AfWorkflowModelDefault {
+impl AfStepModelOverride {
     pub fn normalized(self) -> Self {
-        let provider = self
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .and_then(|p| {
-                if p.eq_ignore_ascii_case("claude") {
-                    Some("claude".to_string())
-                } else if p.eq_ignore_ascii_case("codex") {
-                    Some("codex".to_string())
-                } else {
-                    None
-                }
-            });
+        let provider = self.provider.as_deref().and_then(normalize_af_provider_id);
         let model = self
             .model
             .as_deref()
@@ -64,35 +88,204 @@ impl AfWorkflowModelDefault {
     pub fn is_empty(&self) -> bool {
         self.provider.is_none() && self.model.is_none() && self.effort.is_none()
     }
+}
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct AfWorkflowModelDefault {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub steps: HashMap<String, AfStepModelOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EffectiveStepModel {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub inherited: bool,
+}
+
+pub fn resolve_effective_step_model(
+    workflow_default: Option<&AfWorkflowModelDefault>,
+    step_id: &str,
+) -> EffectiveStepModel {
+    let wf_norm = workflow_default
+        .cloned()
+        .map(AfWorkflowModelDefault::normalized);
+    let clean_step = step_id.trim();
+    let step_ov = wf_norm
+        .as_ref()
+        .and_then(|d| d.steps.get(clean_step))
+        .filter(|ov| !ov.is_empty());
+
+    let Some(ov) = step_ov else {
+        return EffectiveStepModel {
+            provider: wf_norm.as_ref().and_then(|d| d.provider.clone()),
+            model: wf_norm.as_ref().and_then(|d| d.model.clone()),
+            effort: wf_norm.as_ref().and_then(|d| d.effort.clone()),
+            inherited: true,
+        };
+    };
+
+    if let Some(step_provider) = ov.provider.clone() {
+        return EffectiveStepModel {
+            provider: Some(step_provider),
+            model: ov.model.clone(),
+            effort: ov.effort.clone(),
+            inherited: false,
+        };
+    }
+
+    if let Some(step_model) = ov.model.clone() {
+        return EffectiveStepModel {
+            provider: wf_norm.as_ref().and_then(|d| d.provider.clone()),
+            model: Some(step_model),
+            effort: ov
+                .effort
+                .clone()
+                .or_else(|| wf_norm.as_ref().and_then(|d| d.effort.clone())),
+            inherited: false,
+        };
+    }
+
+    EffectiveStepModel {
+        provider: wf_norm.as_ref().and_then(|d| d.provider.clone()),
+        model: wf_norm.as_ref().and_then(|d| d.model.clone()),
+        effort: ov
+            .effort
+            .clone()
+            .or_else(|| wf_norm.as_ref().and_then(|d| d.effort.clone())),
+        inherited: false,
+    }
+}
+
+fn resolve_af_model_display_label(
+    model_id: &str,
+    provider_id: Option<&str>,
+    providers: &[PickerProvider],
+) -> String {
+    let target = model_id.trim();
+    let norm_prov = provider_id.and_then(normalize_af_provider_id);
+    for prov in providers {
+        if let Some(ref np) = norm_prov
+            && normalize_af_provider_id(&prov.id).as_deref() != Some(np.as_str())
+        {
+            continue;
+        }
+        if let Some(matched) = prov
+            .models
+            .iter()
+            .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
+        {
+            return matched.label.clone();
+        }
+    }
+    match target {
+        "opus" => "Opus".to_string(),
+        "sonnet" => "Sonnet".to_string(),
+        "haiku" => "Haiku".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl AfWorkflowModelDefault {
+    pub fn normalized(self) -> Self {
+        let provider = self.provider.as_deref().and_then(normalize_af_provider_id);
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(str::to_string);
+        let effort = if model.is_some() {
+            self.effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let mut steps = HashMap::new();
+        for (raw_step, raw_ov) in self.steps {
+            let clean_step = raw_step.trim().to_string();
+            if clean_step.is_empty() {
+                continue;
+            }
+            let norm_ov = raw_ov.normalized();
+            if !norm_ov.is_empty() {
+                steps.insert(clean_step, norm_ov);
+            }
+        }
+        Self {
+            provider,
+            model,
+            effort,
+            steps,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.steps.is_empty()
+    }
+
+    #[allow(dead_code)]
     pub fn badge_label_ko(&self) -> Option<String> {
+        self.badge_label_with_providers_ko(&[])
+    }
+
+    pub fn badge_label_with_providers_ko(&self, providers: &[PickerProvider]) -> Option<String> {
         let norm = self.clone().normalized();
         if norm.is_empty() {
             return None;
         }
-        let provider_label = norm.provider.as_deref().map(|p| {
-            if p == "codex" { "Codex" } else { "Claude" }
-        });
-        let model_label = norm.model.as_deref().map(|m| match m {
-            "opus" => "Opus".to_string(),
-            "sonnet" => "Sonnet".to_string(),
-            "haiku" => "Haiku".to_string(),
-            other => other.to_string(),
-        });
+        let provider_label = norm
+            .provider
+            .as_deref()
+            .map(|p| af_provider_display_name(p, providers));
+        let model_label = norm
+            .model
+            .as_deref()
+            .map(|m| resolve_af_model_display_label(m, norm.provider.as_deref(), providers));
         match (provider_label, model_label) {
             (Some(p), Some(m)) => Some(format!("{p} · {m}")),
-            (Some(p), None) => Some(p.to_string()),
+            (Some(p), None) => Some(p),
             (None, Some(m)) => Some(m),
-            (None, None) => None,
+            (None, None) => {
+                (!norm.steps.is_empty()).then(|| format!("{}개 단계 개별 모델", norm.steps.len()))
+            }
         }
     }
 
+    #[allow(dead_code)]
     pub fn summary_label_ko(&self) -> Option<String> {
-        let base = self.badge_label_ko()?;
-        if let Some(eff) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(format!("{base} · {}", effort_label_ko(eff)))
+        self.summary_label_with_providers_ko(&[])
+    }
+
+    pub fn summary_label_with_providers_ko(&self, providers: &[PickerProvider]) -> Option<String> {
+        let norm = self.clone().normalized();
+        let base = norm.badge_label_with_providers_ko(providers)?;
+        if norm.provider.is_none() && norm.model.is_none() {
+            return Some(base);
+        }
+        let with_effort =
+            if let Some(eff) = norm.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("{base} · {}", effort_label_ko(eff))
+            } else {
+                base
+            };
+        if norm.steps.is_empty() {
+            Some(with_effort)
         } else {
-            Some(base)
+            Some(format!("{with_effort} (+{}단계)", norm.steps.len()))
         }
     }
 }
@@ -158,11 +351,16 @@ pub fn lookup_workflow_default<'a>(
 
 fn workflow_default_patch_entry(default: Option<&AfWorkflowModelDefault>) -> serde_json::Value {
     match default.cloned().map(AfWorkflowModelDefault::normalized) {
-        Some(norm) if !norm.is_empty() => serde_json::json!({
-            "provider": norm.provider,
-            "model": norm.model,
-            "effort": norm.effort,
-        }),
+        Some(norm) if !norm.is_empty() => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("provider".to_string(), serde_json::json!(norm.provider));
+            obj.insert("model".to_string(), serde_json::json!(norm.model));
+            obj.insert("effort".to_string(), serde_json::json!(norm.effort));
+            if !norm.steps.is_empty() {
+                obj.insert("steps".to_string(), serde_json::json!(norm.steps));
+            }
+            serde_json::Value::Object(obj)
+        }
         _ => serde_json::Value::Null,
     }
 }
@@ -201,114 +399,23 @@ pub fn build_bulk_workflow_defaults_settings_patch(
     })
 }
 
-pub fn fallback_af_picker_providers() -> Vec<PickerProvider> {
-    vec![
-        PickerProvider {
-            id: "claude".to_string(),
-            display_name: "Claude".to_string(),
-            supports_effort: true,
-            models: vec![
-                PickerModelOption {
-                    id: "opus".to_string(),
-                    label: "Opus".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high", "xhigh", "max"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: true,
-                },
-                PickerModelOption {
-                    id: "sonnet".to_string(),
-                    label: "Sonnet".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: false,
-                },
-                PickerModelOption {
-                    id: "haiku".to_string(),
-                    label: "Haiku".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: false,
-                },
-            ],
-        },
-        PickerProvider {
-            id: "codex".to_string(),
-            display_name: "Codex".to_string(),
-            supports_effort: true,
-            models: vec![
-                PickerModelOption {
-                    id: "gpt-6.1-sol".to_string(),
-                    label: "gpt-6.1-sol".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high", "xhigh", "max"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: true,
-                },
-                PickerModelOption {
-                    id: "gpt-6.1-sol-mini".to_string(),
-                    label: "gpt-6.1-sol-mini".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high", "xhigh", "max"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: false,
-                },
-                PickerModelOption {
-                    id: "gpt-6-astra".to_string(),
-                    label: "gpt-6-astra".to_string(),
-                    resolved_id: None,
-                    efforts: ["low", "medium", "high", "xhigh", "max"]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    default_effort: None,
-                    is_default: false,
-                },
-            ],
-        },
-    ]
-}
-
 pub fn resolve_af_models_for_provider(
     providers: &[PickerProvider],
     provider_id: &str,
 ) -> Vec<PickerModelOption> {
-    if let Some(found) = providers
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(provider_id))
-    {
-        let filtered: Vec<PickerModelOption> = found
+    let target_norm = normalize_af_provider_id(provider_id);
+    if let Some(found) = providers.iter().find(|p| {
+        p.id.eq_ignore_ascii_case(provider_id.trim())
+            || (target_norm.is_some() && normalize_af_provider_id(&p.id) == target_norm)
+    }) {
+        return found
             .models
             .iter()
             .filter(|m| !m.id.trim().eq_ignore_ascii_case("default"))
             .cloned()
             .collect();
-        if !filtered.is_empty() {
-            return filtered;
-        }
     }
-    fallback_af_picker_providers()
-        .into_iter()
-        .find(|p| p.id.eq_ignore_ascii_case(provider_id))
-        .map(|p| p.models)
-        .unwrap_or_default()
+    Vec::new()
 }
 
 pub fn available_af_efforts_for_model(
@@ -320,16 +427,11 @@ pub fn available_af_efforts_for_model(
         return Vec::new();
     };
     let models = resolve_af_models_for_provider(providers, provider_id);
-    if let Some(matched) = models
+    models
         .iter()
         .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
-    {
-        return matched.efforts.clone();
-    }
-    ["low", "medium", "high", "xhigh", "max"]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+        .map(|m| m.efforts.clone())
+        .unwrap_or_default()
 }
 
 pub fn clamp_af_effort_for_model(
@@ -1863,6 +1965,7 @@ edges:
                 provider: Some("codex".to_string()),
                 model: Some("gpt-6.1-sol".to_string()),
                 effort: Some("high".to_string()),
+                steps: HashMap::new(),
             })
         );
         assert_eq!(
@@ -1871,6 +1974,7 @@ edges:
                 provider: Some("claude".to_string()),
                 model: None,
                 effort: None,
+                steps: HashMap::new(),
             })
         );
 
@@ -1880,6 +1984,7 @@ edges:
                 provider: Some("claude".to_string()),
                 model: Some("opus".to_string()),
                 effort: Some("high".to_string()),
+                steps: HashMap::new(),
             }),
         );
         assert_eq!(
@@ -1917,6 +2022,7 @@ edges:
             provider: Some("Claude".to_string()),
             model: Some(" default ".to_string()),
             effort: Some("high".to_string()),
+            steps: HashMap::new(),
         }
         .normalized();
         assert_eq!(normalized_default.provider.as_deref(), Some("claude"));
@@ -1927,6 +2033,7 @@ edges:
             provider: Some("codex".to_string()),
             model: Some("DEFAULT".to_string()),
             effort: Some("medium".to_string()),
+            steps: HashMap::new(),
         }
         .normalized();
         assert_eq!(normalized_upper.model, None);
@@ -1937,6 +2044,8 @@ edges:
                 id: "claude".to_string(),
                 display_name: "Claude".to_string(),
                 supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
                 models: vec![
                     PickerModelOption {
                         id: "default".to_string(),
@@ -1960,6 +2069,8 @@ edges:
                 id: "codex".to_string(),
                 display_name: "Codex".to_string(),
                 supports_effort: true,
+                discovery_status: Some("pending".to_string()),
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: " DEFAULT ".to_string(),
                     label: "Default".to_string(),
@@ -1977,9 +2088,13 @@ edges:
         assert!(!claude_models.iter().any(|m| m.id.eq_ignore_ascii_case("default")));
 
         let codex_models = resolve_af_models_for_provider(&providers_with_virtual, "codex");
-        assert!(!codex_models.is_empty());
-        assert!(!codex_models.iter().any(|m| m.id.trim().eq_ignore_ascii_case("default")));
-        assert_eq!(codex_models[0].id, "gpt-6.1-sol");
+        assert!(codex_models.is_empty());
+        assert!(resolve_af_models_for_provider(&[], "claude").is_empty());
+        assert!(available_af_efforts_for_model(&providers_with_virtual, "codex", Some("gpt-6.2-sol")).is_empty());
+        assert_eq!(
+            available_af_efforts_for_model(&providers_with_virtual, "claude", Some("opus")),
+            vec!["low".to_string(), "high".to_string()]
+        );
 
         let bulk_patch = build_bulk_workflow_defaults_settings_patch(
             &[
@@ -1991,6 +2106,7 @@ edges:
                 provider: Some("codex".to_string()),
                 model: Some("gpt-6.1-sol".to_string()),
                 effort: Some("medium".to_string()),
+                steps: HashMap::new(),
             }),
         );
         assert_eq!(
@@ -2033,5 +2149,117 @@ edges:
                 }
             })
         );
+    }
+
+    #[test]
+    fn resolves_per_step_overrides_inheritance_and_agy_provider_display_labels() {
+        let providers = vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "opus-5-5".to_string(),
+                    label: "Opus 5.5".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("medium".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "gpt-6.2-sol".to_string(),
+                    label: "GPT-6.2-Sol".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["medium".to_string(), "high".to_string()],
+                    default_effort: Some("high".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "gemini-4-neon-high".to_string(),
+                    label: "Gemini 4 Neon (High)".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string(), "ultra".to_string()],
+                    default_effort: Some("high".to_string()),
+                    is_default: true,
+                }],
+            },
+        ];
+
+        let mut steps = HashMap::new();
+        steps.insert(
+            "work".to_string(),
+            AfStepModelOverride {
+                provider: Some("antigravity".to_string()),
+                model: Some("gemini-4-neon-high".to_string()),
+                effort: Some("ultra".to_string()),
+            },
+        );
+        steps.insert(
+            "review".to_string(),
+            AfStepModelOverride {
+                provider: Some("codex".to_string()),
+                model: Some("gpt-6.2-sol".to_string()),
+                effort: Some("high".to_string()),
+            },
+        );
+        let wf = AfWorkflowModelDefault {
+            provider: Some("claude-code".to_string()),
+            model: Some("opus-5-5".to_string()),
+            effort: Some("medium".to_string()),
+            steps,
+        };
+
+        let patch = build_workflow_default_settings_patch("core-stage1", Some(&wf));
+        let round_trip = parse_workflow_defaults_from_settings(&patch);
+        let parsed = lookup_workflow_default(&round_trip, "core-stage1").expect("round-trip default");
+
+        assert_eq!(parsed.provider.as_deref(), Some("claude"));
+        assert_eq!(parsed.badge_label_ko().as_deref(), Some("Claude · opus-5-5"));
+        assert_eq!(
+            parsed.summary_label_ko().as_deref(),
+            Some("Claude · opus-5-5 · 중간 (+2단계)")
+        );
+        assert_eq!(
+            parsed.badge_label_with_providers_ko(&providers).as_deref(),
+            Some("Claude · Opus 5.5")
+        );
+        assert_eq!(
+            parsed.summary_label_with_providers_ko(&providers).as_deref(),
+            Some("Claude · Opus 5.5 · 중간 (+2단계)")
+        );
+
+        let spec_eff = resolve_effective_step_model(Some(parsed), "spec");
+        assert!(spec_eff.inherited);
+        assert_eq!(spec_eff.provider.as_deref(), Some("claude"));
+        assert_eq!(spec_eff.model.as_deref(), Some("opus-5-5"));
+        assert_eq!(spec_eff.effort.as_deref(), Some("medium"));
+
+        let work_eff = resolve_effective_step_model(Some(parsed), "work");
+        assert!(!work_eff.inherited);
+        assert_eq!(work_eff.provider.as_deref(), Some("agy"));
+        assert_eq!(work_eff.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(work_eff.effort.as_deref(), Some("ultra"));
+
+        let review_eff = resolve_effective_step_model(Some(parsed), "review");
+        assert!(!review_eff.inherited);
+        assert_eq!(review_eff.provider.as_deref(), Some("codex"));
+        assert_eq!(review_eff.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(review_eff.effort.as_deref(), Some("high"));
     }
 }

@@ -29,6 +29,8 @@ pub struct PickerProvider {
     pub id: String,
     pub display_name: String,
     pub supports_effort: bool,
+    pub discovery_status: Option<String>,
+    pub discovery_error: Option<String>,
     pub models: Vec<PickerModelOption>,
 }
 
@@ -48,6 +50,20 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 .get("reasoningEffort")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let discovery_status = provider
+                .capabilities
+                .get("discoveryStatus")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let discovery_error = provider
+                .capabilities
+                .get("discoveryError")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let models = provider
                 .models
                 .iter()
@@ -104,6 +120,8 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 id: provider.id.clone(),
                 display_name: provider.display_name.clone(),
                 supports_effort,
+                discovery_status,
+                discovery_error,
                 models,
             }
         })
@@ -118,6 +136,7 @@ pub fn effort_label_ko(effort: &str) -> &'static str {
         "high" => "높음",
         "xhigh" => "매우 높음",
         "max" => "최대",
+        "ultra" => "울트라",
         _ => "기본",
     }
 }
@@ -451,13 +470,26 @@ pub fn render_model_picker_popover(
 
     if let Some(provider) = active_provider {
         if provider.models.is_empty() {
+            let empty_notice = if provider.discovery_status.as_deref() == Some("pending") {
+                "모델 목록을 불러오는 중...".to_string()
+            } else if provider.discovery_status.as_deref() == Some("failed") {
+                provider.discovery_error.clone().unwrap_or_else(|| {
+                    "모델 목록을 불러오지 못했습니다. 설정에서 모델 새로고침을 눌러 주세요."
+                        .to_string()
+                })
+            } else {
+                provider.discovery_error.clone().unwrap_or_else(|| {
+                    "사용 가능한 모델 정보가 없습니다. 설정에서 모델 새로고침을 눌러 주세요."
+                        .to_string()
+                })
+            };
             card = card.child(
                 div()
                     .px(px(8.0))
                     .py(px(10.0))
                     .text_size(px(11.5))
                     .text_color(rgb(palette.fg3))
-                    .child("사용 가능한 모델 정보가 없습니다."),
+                    .child(empty_notice),
             );
         } else {
             let active_model_in_tab = if selected_provider_id == Some(provider.id.as_str()) {
@@ -810,5 +842,55 @@ mod tests {
             .next()
             .unwrap_or("");
         assert!(!prod_source.contains(forbidden));
+    }
+
+    #[test]
+    fn parses_discovery_status_error_and_ultra_effort_label() {
+        assert_eq!(effort_label_ko("ultra"), "울트라");
+        let parsed = parse_picker_providers(&[
+            ProviderInfo {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                capabilities: json!({
+                    "reasoningEffort": true,
+                    "discoveryStatus": "live"
+                }),
+                models: vec![json!({
+                    "id": "gemini-4-neon-high",
+                    "label": "Gemini 4 Neon (High)",
+                    "efforts": ["low", "medium", "high", "ultra"],
+                    "defaultEffort": "medium",
+                    "isDefault": true
+                })],
+            },
+            ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: json!({
+                    "reasoningEffort": true,
+                    "discoveryStatus": "failed",
+                    "discoveryError": "binary not found"
+                }),
+                models: Vec::new(),
+            },
+        ]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].discovery_status.as_deref(), Some("live"));
+        assert_eq!(parsed[0].discovery_error, None);
+        assert_eq!(
+            format_picker_trigger_label(
+                &parsed,
+                Some(&ModelSelection {
+                    provider: "agy".to_string(),
+                    model: Some("gemini-4-neon-high".to_string()),
+                    effort: Some("ultra".to_string()),
+                }),
+                true
+            ),
+            "Gemini 4 Neon (High) · 울트라"
+        );
+        assert_eq!(parsed[1].discovery_status.as_deref(), Some("failed"));
+        assert_eq!(parsed[1].discovery_error.as_deref(), Some("binary not found"));
+        assert!(parsed[1].models.is_empty());
     }
 }

@@ -1505,6 +1505,7 @@ impl DeskApp {
         });
 
         let backend_af_wf_refresh = backend.clone();
+        let backend_af_wf_refresh_models = backend.clone();
         let backend_af_wf_check = backend.clone();
         let backend_af_wf_save = backend.clone();
         let backend_af_wf_delete = backend.clone();
@@ -1518,6 +1519,9 @@ impl DeskApp {
                 AfWorkflowModalCallbacks {
                     on_refresh: Arc::new(move |pid| {
                         backend_af_wf_refresh.list_af_compositions(pid);
+                    }),
+                    on_refresh_models: Arc::new(move |provider_id| {
+                        backend_af_wf_refresh_models.refresh_provider_models(provider_id);
                     }),
                     on_check: Arc::new(move |pid, yaml| {
                         backend_af_wf_check.check_af_composition(pid, yaml);
@@ -4126,7 +4130,7 @@ impl DeskApp {
                     .unwrap_or_else(|| project_id.clone());
                 let project_default = self.project_defaults.get(&project_id).cloned();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
-                let picker_providers = self.picker_providers.clone();
+                let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
@@ -4258,7 +4262,7 @@ impl DeskApp {
                     .and_then(|d| d.provider.clone())
                     .unwrap_or_else(|| "claude".to_string());
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
-                let picker_providers = self.picker_providers.clone();
+                let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
@@ -5428,14 +5432,14 @@ impl DeskApp {
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_picker_providers(bot_picker_providers, cx);
         });
-        let af_start_picker_providers = self.picker_providers.clone();
+        let af_start_picker_providers = self.enabled_picker_providers();
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_picker_providers(af_start_picker_providers);
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();
         });
-        let af_wf_picker_providers = self.picker_providers.clone();
+        let af_wf_picker_providers = self.enabled_picker_providers();
         let af_wf_defaults = self.af_workflow_defaults.clone();
         self.af_workflow_modal.update(cx, |modal, cx| {
             modal.state.set_picker_providers(af_wf_picker_providers);
@@ -10401,6 +10405,8 @@ mod tests {
                 id: "claude".to_string(),
                 display_name: "Claude".to_string(),
                 supports_effort: true,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "opus".to_string(),
                     label: "Claude Opus".to_string(),
@@ -10414,6 +10420,8 @@ mod tests {
                 id: "agy".to_string(),
                 display_name: "AGY".to_string(),
                 supports_effort: false,
+                discovery_status: None,
+                discovery_error: None,
                 models: vec![PickerModelOption {
                     id: "gemini-3".to_string(),
                     label: "Gemini 3".to_string(),
