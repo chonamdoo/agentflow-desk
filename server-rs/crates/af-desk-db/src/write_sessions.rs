@@ -657,14 +657,21 @@ impl DeskDb {
                     }));
                 }
 
+                let text = extract_message_text(&payload);
+                let attachments = extract_message_attachments(&payload);
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return Err(DbError::InvalidInput {
+                        code: "empty_message",
+                        message: "Message text or attachment is required".to_string(),
+                    });
+                }
+
                 tx.execute(
                     "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
                      WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
                     params![sid, now],
                 )?;
 
-                let text = extract_message_text(&payload);
-                let attachments = extract_message_attachments(&payload);
                 let turn_id = new_uuid();
                 let item_id = new_uuid();
 

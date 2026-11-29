@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
-use crate::routes_batch3::Batch3State;
+use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
@@ -423,9 +423,9 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     if let Ok(mut guard) = state.active_turns.lock()
-        && let Some(tx) = guard.remove(session_id)
+        && let Some(handle) = guard.remove(session_id)
     {
-        let _ = tx.send(());
+        let _ = handle.cancel_tx.send(());
     }
 }
 
@@ -450,6 +450,7 @@ async fn read_pipe_to_string(pipe: Option<impl tokio::io::AsyncRead + Unpin>) ->
 fn finish_active_turn_handle(
     state: &Batch3State,
     session_id: &str,
+    turn_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> bool {
     let Ok(mut guard) = state.active_turns.lock() else {
@@ -458,7 +459,12 @@ fn finish_active_turn_handle(
     if cancel_rx.try_recv().is_ok() {
         return true;
     }
-    guard.remove(session_id);
+    if guard
+        .get(session_id)
+        .is_some_and(|entry| entry.turn_id == turn_id)
+    {
+        guard.remove(session_id);
+    }
     false
 }
 
@@ -516,9 +522,15 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     if let Ok(mut guard) = params.state.active_turns.lock() {
         if let Some(prev) = guard.remove(&params.session.id) {
-            let _ = prev.send(());
+            let _ = prev.cancel_tx.send(());
         }
-        guard.insert(params.session.id.clone(), cancel_tx);
+        guard.insert(
+            params.session.id.clone(),
+            ActiveTurnHandle {
+                turn_id: params.turn_id.clone(),
+                cancel_tx,
+            },
+        );
     }
 
     tokio::spawn(async move {
@@ -541,9 +553,15 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
                 .await
                 .unwrap_or(false);
-            if started {
-                sync_db_events_and_notify(&db, &realtime).await;
+            if !started {
+                finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
+                return;
             }
+            sync_db_events_and_notify(&db, &realtime).await;
+        }
+
+        if cancel_rx.try_recv().is_ok() {
+            return;
         }
 
         let home_dir = resolve_user_home_dir(&data_dir);
@@ -552,7 +570,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
         let Some(binary) =
             resolve_test_or_system_binary(&state, &session.provider, &home_dir, env_path.as_deref())
         else {
-            if finish_active_turn_handle(&state, &session.id, &mut cancel_rx) {
+            if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                 return;
             }
             fail_turn_and_notify(
@@ -622,10 +640,14 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             cmd.current_dir(&data_dir);
         }
 
+        if cancel_rx.try_recv().is_ok() {
+            return;
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                if finish_active_turn_handle(&state, &session.id, &mut cancel_rx) {
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
                 fail_turn_and_notify(
@@ -674,7 +696,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             WaitOutcome::TimedOut => {
                 stdout_task.abort();
                 stderr_task.abort();
-                if finish_active_turn_handle(&state, &session.id, &mut cancel_rx) {
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
                 fail_turn_and_notify(
@@ -691,7 +713,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             WaitOutcome::Exited(wait_res) => {
                 let stdout_str = stdout_task.await.unwrap_or_default();
                 let stderr_str = stderr_task.await.unwrap_or_default();
-                if finish_active_turn_handle(&state, &session.id, &mut cancel_rx) {
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
                 match wait_res {
@@ -702,10 +724,23 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         let trid = turn_id.clone();
                         let text = parsed.text;
                         let resume = parsed.resume_token;
-                        let _ = run_db(&db, move |d| {
+                        if let Err(err) = run_db(&db, move |d| {
                             d.complete_session_turn(&sid, &tid, &trid, &text, resume.as_deref())
                         })
-                        .await;
+                        .await
+                        {
+                            fail_turn_and_notify(
+                                &db,
+                                &realtime,
+                                &session.id,
+                                &thread_id,
+                                &turn_id,
+                                "turn_commit_failed",
+                                &err.to_string(),
+                            )
+                            .await;
+                            return;
+                        }
                         sync_db_events_and_notify(&db, &realtime).await;
                     }
                     Ok(status) => {

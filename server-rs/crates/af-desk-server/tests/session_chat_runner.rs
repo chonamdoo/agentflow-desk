@@ -946,3 +946,221 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn empty_message_returns_400_without_interrupting_and_attachment_only_executes() {
+    let root = unique_temp_dir("empty-and-attach");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let calls_log = root.join("calls.log");
+    let fake_cli = root.join("fake-claude");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$@\" >> \"{}\"\n\
+         echo '{{\"result\":\"첨부 확인 완료\",\"session_id\":\"att-sess-1\"}}'\n",
+        calls_log.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "empty-attach-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "provider": "claude", "cwd": repo_dir.display().to_string() })),
+    )
+    .await
+    .expect("create idle session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let (st, empty_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({})),
+    )
+    .await
+    .expect("empty message");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_err["error"]["code"], "empty_message");
+
+    let (st, blank_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/respond"),
+        Some(json!({ "input": { "text": "   ", "attachments": [] } })),
+    )
+    .await
+    .expect("blank respond");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(blank_err["error"]["code"], "empty_message");
+
+    let (st, snap_after_err) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("snapshot");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap_after_err["session"]["status"], "idle");
+    assert!(snap_after_err["turns"].as_array().expect("turns").is_empty());
+
+    let (st, att_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "",
+                "attachments": [{ "name": "trace.log", "kind": "file" }]
+            }
+        })),
+    )
+    .await
+    .expect("attachment-only message");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att_resp["status"], "running");
+
+    let snap = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(snap["session"]["status"], "idle");
+    assert_eq!(snap["turns"][0]["status"], "completed");
+    assert_eq!(snap["items"][0]["item"]["kind"], "user_message");
+    assert_eq!(snap["items"][1]["item"]["kind"], "assistant_message");
+    assert_eq!(snap["items"][1]["item"]["text"], "첨부 확인 완료");
+    let log_text = fs::read_to_string(&calls_log).expect("read calls");
+    assert!(log_text.contains("trace.log"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
+    let root = unique_temp_dir("concurrent-race");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let fake_cli = root.join("fake-claude");
+    write_executable(
+        &fake_cli,
+        "#!/bin/sh\nsleep 0.15\necho '{\"result\":\"최신 응답\",\"session_id\":\"race-sess\"}'\n",
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "race-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "provider": "claude", "cwd": repo_dir.display().to_string() })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let msg_path = format!("/api/sessions/{sid}/messages");
+    let int_path = format!("/api/sessions/{sid}/interrupt");
+    let (r1, r2) = tokio::join!(
+        http_req(
+            port,
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "첫번째" })),
+        ),
+        http_req(
+            port,
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "두번째" })),
+        ),
+    );
+    assert_eq!(r1.expect("r1").0, StatusCode::OK);
+    assert_eq!(r2.expect("r2").0, StatusCode::OK);
+
+    let snap = wait_for_session_idle(port, &sid, 2).await;
+    assert_eq!(snap["session"]["status"], "idle");
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert_eq!(turns[1]["status"], "completed");
+
+    let (rm, ri) = tokio::join!(
+        http_req(
+            port,
+            Method::POST,
+            &msg_path,
+            Some(json!({ "text": "경합 메시지" })),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            http_req(port, Method::POST, &int_path, Some(json!({}))).await
+        },
+    );
+    assert_eq!(rm.expect("rm").0, StatusCode::OK);
+    assert_eq!(ri.expect("ri").0, StatusCode::OK);
+
+    let snap_after_int = wait_for_session_idle(port, &sid, 3).await;
+    assert_eq!(snap_after_int["session"]["status"], "idle");
+    let turns_after = snap_after_int["turns"].as_array().expect("turns_after");
+    assert_eq!(turns_after.len(), 3);
+    assert!(
+        turns_after
+            .iter()
+            .all(|t| matches!(t["status"].as_str(), Some("completed" | "interrupted")))
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

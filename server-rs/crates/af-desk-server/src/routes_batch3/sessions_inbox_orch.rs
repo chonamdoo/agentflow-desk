@@ -17,13 +17,99 @@ use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
-    body.get("input")
+    if let Some(text) = body
+        .get("input")
         .and_then(|v| v.get("text"))
         .or_else(|| body.get("text"))
         .or_else(|| body.get("content"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
+    {
+        return Some(text.to_string());
+    }
+    let attachments = body
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())?;
+    let labels: Vec<String> = attachments
+        .iter()
+        .filter_map(|att| {
+            att.get("name")
+                .or_else(|| att.get("filename"))
+                .or_else(|| att.get("path"))
+                .or_else(|| att.get("url"))
+                .or_else(|| att.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .collect();
+    if labels.is_empty() {
+        Some(format!("User sent {} attachment(s).", attachments.len()))
+    } else {
+        Some(format!(
+            "User sent {} attachment(s): {}",
+            attachments.len(),
+            labels.join(", ")
+        ))
+    }
+}
+
+async fn dispatch_session_turn_action(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    action: String,
+    body: Value,
+) -> Result<Value, DbError> {
+    let lock = ctx.state.session_lock(&sid);
+    let _guard = lock.lock().await;
+
+    if matches!(action.as_str(), "interrupt" | "stop" | "compact") {
+        cancel_active_turn(ctx.state, &sid);
+    }
+    let act = action.clone();
+    let sid_c = sid.clone();
+    let (val, spawn_info) = run_db(ctx.db, move |db| {
+        let val = db.append_session_turn_message(&sid_c, &act, &body)?;
+        if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
+            && let Some(prompt) = extract_prompt_text(&body)
+        {
+            let session = db.get_session(&sid_c)?;
+            let thread_id = val
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or(&sid_c)
+                .to_string();
+            let turn_id = val
+                .get("turnId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok((val, Some((session, thread_id, turn_id, prompt))))
+        } else {
+            Ok((val, None))
+        }
+    })
+    .await?;
+
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
+        spawn_session_turn(SpawnTurnParams {
+            db: Arc::clone(ctx.db),
+            state: Arc::clone(ctx.state),
+            realtime: Arc::clone(ctx.realtime),
+            data_dir: ctx.data_dir.to_path_buf(),
+            session,
+            thread_id,
+            turn_id,
+            prompt,
+            is_queued_recovery: false,
+        });
+    }
+    Ok(val)
 }
 
 fn find_last_user_prompt(db: &DeskDb, session_id: &str) -> String {
@@ -73,8 +159,9 @@ pub async fn handle(
             Err(r) => return Some(*r),
         };
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| {
-            let project_id = body
+        let body_create = body.clone();
+        let created_res = run_db(ctx.db, move |db| {
+            let project_id = body_create
                 .get("projectId")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -84,40 +171,52 @@ pub async fn handle(
             } else {
                 "worker"
             };
-            let role = body
+            let role = body_create
                 .get("role")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_role);
             let resolved = resolve_session_body_with_enabled_provider(
-                db, &data_dir, role, project_id, None, &body,
+                db,
+                &data_dir,
+                role,
+                project_id,
+                None,
+                &body_create,
             )?;
-            let (mut session, mut seq) = db.create_session(&resolved)?;
-            if let Some(prompt) = extract_prompt_text(&body) {
-                let turn_val = db.append_session_turn_message(&session.id, "messages", &body)?;
-                session = db.get_session(&session.id)?;
-                seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
-                let thread_id = turn_val
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&session.id)
-                    .to_string();
-                let turn_id = turn_val
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                Ok((session, seq, Some((thread_id, turn_id, prompt))))
-            } else {
-                Ok((session, seq, None))
-            }
+            db.create_session(&resolved)
         })
         .await;
-        return Some(match res {
-            Ok((session, seq, spawn_info)) => {
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                if let Some((thread_id, turn_id, prompt)) = spawn_info {
+        let (mut session, mut seq) = match created_res {
+            Ok(pair) => pair,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if let Some(prompt) = extract_prompt_text(&body) {
+            let lock = ctx.state.session_lock(&session.id);
+            let _guard = lock.lock().await;
+            let sid_c = session.id.clone();
+            let turn_res = run_db(ctx.db, move |db| {
+                let turn_val = db.append_session_turn_message(&sid_c, "messages", &body)?;
+                let refreshed = db.get_session(&sid_c)?;
+                Ok((refreshed, turn_val))
+            })
+            .await;
+            match turn_res {
+                Ok((refreshed, turn_val)) => {
+                    session = refreshed;
+                    seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
+                    let thread_id = turn_val
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&session.id)
+                        .to_string();
+                    let turn_id = turn_val
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     spawn_session_turn(SpawnTurnParams {
                         db: Arc::clone(ctx.db),
                         state: Arc::clone(ctx.state),
@@ -130,20 +229,22 @@ pub async fn handle(
                         is_queued_recovery: false,
                     });
                 }
-                json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({
-                        "status": "started",
-                        "sessionId": session.id,
-                        "session": session,
-                        "seq": seq
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
+                Err(err) => return Some(db_error_response(err, &b1)),
             }
-            Err(err) => db_error_response(err, &b1),
-        });
+        } else {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
+        return Some(json_response_opts(
+            StatusCode::CREATED,
+            &json!({
+                "status": "started",
+                "sessionId": session.id,
+                "session": session,
+                "seq": seq
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if let Some(rest) = path.strip_prefix("/sessions/") {
@@ -170,6 +271,8 @@ pub async fn handle(
 
         if let Some(action) = sub {
             if action == "resume-recovery" && *method == Method::POST {
+                let lock = ctx.state.session_lock(&sid);
+                let _guard = lock.lock().await;
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
                     let val = db.resume_session_recovery(&sid_c)?;
@@ -235,53 +338,14 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if matches!(action, "interrupt" | "stop" | "compact") {
-                    cancel_active_turn(ctx.state, &sid);
-                }
-                let act = action.to_string();
-                let sid_c = sid.clone();
-                let res = run_db(ctx.db, move |db| {
-                    let val = db.append_session_turn_message(&sid_c, &act, &body)?;
-                    if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
-                        && let Some(prompt) = extract_prompt_text(&body)
-                    {
-                        let session = db.get_session(&sid_c)?;
-                        let thread_id = val
-                            .get("threadId")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&sid_c)
-                            .to_string();
-                        let turn_id = val
-                            .get("turnId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        Ok((val, Some((session, thread_id, turn_id, prompt))))
-                    } else {
-                        Ok((val, None))
-                    }
-                })
-                .await;
-                return Some(match res {
-                    Ok((val, spawn_info)) => {
-                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
-                            spawn_session_turn(SpawnTurnParams {
-                                db: Arc::clone(ctx.db),
-                                state: Arc::clone(ctx.state),
-                                realtime: Arc::clone(ctx.realtime),
-                                data_dir: ctx.data_dir.to_path_buf(),
-                                session,
-                                thread_id,
-                                turn_id,
-                                prompt,
-                                is_queued_recovery: false,
-                            });
+                return Some(
+                    match dispatch_session_turn_action(ctx, sid, action.to_string(), body).await {
+                        Ok(val) => {
+                            json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                         }
-                        json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
-                    }
-                    Err(err) => db_error_response(err, &b1),
-                });
+                        Err(err) => db_error_response(err, &b1),
+                    },
+                );
             }
             if action == "fork" && *method == Method::POST {
                 let body = match ctx.parse_json_or_empty() {
@@ -314,10 +378,16 @@ pub async fn handle(
             }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
+                let lock = ctx.state.session_lock(&sid);
+                let _guard = lock.lock().await;
                 if archive {
                     cancel_active_turn(ctx.state, &sid);
                 }
-                let res = run_db(ctx.db, move |db| db.set_session_archived(&sid, archive)).await;
+                let sid_c = sid.clone();
+                let res = run_db(ctx.db, move |db| db.set_session_archived(&sid_c, archive)).await;
+                if res.is_ok() {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                }
                 return Some(match res {
                     Ok((session, seq)) => json_response_opts(
                         StatusCode::OK,
@@ -562,22 +632,27 @@ async fn handle_orchestration(
             Err(r) => return Some(*r),
         };
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| {
-            let (session, _) = ensure_role_session_with_enabled_provider(
+        let ensured = run_db(ctx.db, move |db| {
+            ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
                 "orchestrator",
                 None,
                 false,
                 &json!({}),
-            )?;
-            db.append_session_turn_message(&session.id, "messages", &body)
+            )
         })
         .await;
-        return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(err) => db_error_response(err, &b1),
-        });
+        let session = match ensured {
+            Ok((session, _)) => session,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        return Some(
+            match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await {
+                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            },
+        );
     }
     if let Some(rest) = sub.strip_prefix("/projects/")
         && let Some((pid, tail)) = rest.split_once('/')
@@ -635,22 +710,29 @@ async fn handle_orchestration(
                 Err(r) => return Some(*r),
             };
             let data_dir = ctx.data_dir.to_path_buf();
-            let res = run_db(ctx.db, move |db| {
-                let (session, _) = ensure_role_session_with_enabled_provider(
+            let ensured = run_db(ctx.db, move |db| {
+                ensure_role_session_with_enabled_provider(
                     db,
                     &data_dir,
                     "pm",
                     Some(&project_id),
                     false,
                     &json!({}),
-                )?;
-                db.append_session_turn_message(&session.id, "messages", &body)
+                )
             })
             .await;
-            return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
-            });
+            let session = match ensured {
+                Ok((session, _)) => session,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            return Some(
+                match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body)
+                    .await
+                {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                },
+            );
         }
     }
     if sub == "/overview" && *method == Method::GET {

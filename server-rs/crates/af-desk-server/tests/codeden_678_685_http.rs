@@ -113,7 +113,17 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
         resume_cmd: None,
     };
 
+    let fake_cli = temp.join("fake-provider");
+    fs::write(&fake_cli, "#!/bin/sh\nsleep 5\necho '{\"result\":\"ok\"}'\n")
+        .expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
     let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
     let (st, proj_resp) = http_req(
