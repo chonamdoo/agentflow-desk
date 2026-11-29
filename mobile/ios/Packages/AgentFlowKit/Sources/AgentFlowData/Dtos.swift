@@ -1029,7 +1029,7 @@ public struct BotIntegrationsResponseDTO: Decodable, Sendable {
 
     public init(from decoder: Decoder) throws {
         if let singleArray = try? decoder.singleValueContainer().decode([BotIntegrationItemDTO].self) {
-            self.integrations = singleArray
+            self.integrations = Self.deduplicate(singleArray)
             return
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -1046,7 +1046,37 @@ public struct BotIntegrationsResponseDTO: Decodable, Sendable {
         if let connectors = try container.decodeIfPresent([BotIntegrationItemDTO].self, forKey: .connectors) {
             combined.append(contentsOf: connectors)
         }
-        self.integrations = combined
+        self.integrations = Self.deduplicate(combined)
+    }
+
+    private static func deduplicate(_ items: [BotIntegrationItemDTO]) -> [BotIntegrationItemDTO] {
+        var seenKeys = Set<String>()
+        var result: [BotIntegrationItemDTO] = []
+        result.reserveCapacity(items.count)
+        for item in items {
+            let keys = deduplicationKeys(for: item)
+            if !keys.isEmpty, keys.contains(where: { seenKeys.contains($0) }) {
+                continue
+            }
+            for key in keys {
+                seenKeys.insert(key)
+            }
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func deduplicationKeys(for item: BotIntegrationItemDTO) -> [String] {
+        let primary = [item.id, item.installId, item.connectorId, item.slot]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if !primary.isEmpty {
+            return primary
+        }
+        return [item.name, item.displayName, item.label, item.titleKo]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .map { "name:\($0)" }
     }
 }
 

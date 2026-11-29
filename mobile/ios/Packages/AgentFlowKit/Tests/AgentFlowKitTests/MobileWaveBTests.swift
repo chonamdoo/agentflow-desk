@@ -328,6 +328,47 @@ final class MobileWaveBTests: XCTestCase {
         XCTAssertEqual(loadedAuto.state.automationsByBotId["bot-1"]?.count, 1)
     }
 
+    func testO4BotIntegrationsDeduplicatesOverlappingKeysAndSingleArray() throws {
+        let overlappingJson = """
+        {
+          "integrations": [
+            { "id": "filesystem-mcp", "name": "filesystem-mcp", "kind": "mcp", "transport": "stdio", "authKind": "header_or_key", "state": "connected" }
+          ],
+          "items": [
+            { "id": "filesystem-mcp", "name": "filesystem-mcp", "kind": "mcp", "transport": "stdio", "authKind": "header_or_key", "state": "connected" },
+            { "connectorId": "slack-main", "name": "Slack", "kind": "slack", "authKind": "oauth", "state": "connected" }
+          ],
+          "mcpServers": [
+            { "installId": "filesystem-mcp", "name": "filesystem-mcp", "transport": "stdio", "authKind": "header_or_key", "state": "connected" },
+            { "installId": "linear-mcp", "name": "Linear MCP", "transport": "streamable-http", "authKind": "header_or_key", "state": "connected" }
+          ],
+          "connectors": [
+            { "id": "slack-main", "name": "Slack", "kind": "slack", "authKind": "oauth", "state": "connected" }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(BotIntegrationsResponseDTO.self, from: Data(overlappingJson.utf8))
+        let mapped = decoded.integrations.enumerated().map { index, item in
+            DtoMapper.mapBotIntegration(item, fallbackIndex: index)
+        }
+        XCTAssertEqual(mapped.map(\.id), ["filesystem-mcp", "slack-main", "linear-mcp"])
+
+        let singleArrayJson = """
+        [
+          { "id": "filesystem-mcp", "name": "filesystem-mcp", "authKind": "header_or_key" },
+          { "installId": "filesystem-mcp", "name": "filesystem-mcp", "authKind": "header_or_key" },
+          { "name": "Unnamed Custom" },
+          { "name": "Unnamed Custom" }
+        ]
+        """
+        let decodedArray = try JSONDecoder().decode(BotIntegrationsResponseDTO.self, from: Data(singleArrayJson.utf8))
+        let mappedArray = decodedArray.integrations.enumerated().map { index, item in
+            DtoMapper.mapBotIntegration(item, fallbackIndex: index)
+        }
+        XCTAssertEqual(mappedArray.count, 2)
+        XCTAssertEqual(mappedArray.map(\.name), ["filesystem-mcp", "Unnamed Custom"])
+    }
+
     @MainActor
     func testO7QaNodesSimulatorsDecodingReducerAndSummaryCard() async throws {
         let (_, qaRepo, _) = try await Self.makeRepos()
