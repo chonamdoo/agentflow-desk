@@ -69,10 +69,7 @@ impl NewSessionState {
             self.selected_provider_id = None;
         }
         if let Some(aid) = &self.selected_account_id
-            && !self
-                .accounts_for_selected_provider()
-                .iter()
-                .any(|a| &a.account.id == aid)
+            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -130,10 +127,7 @@ impl NewSessionState {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self
-                .accounts_for_selected_provider()
-                .iter()
-                .any(|a| &a.account.id == aid)
+            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -447,11 +441,9 @@ impl EntityInputHandler for NewSessionModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.composer.replace_and_mark_text_in_range(
-            range_utf16,
-            new_text,
-            new_selected_range,
-        );
+        self.state
+            .composer
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }

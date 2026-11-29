@@ -1118,9 +1118,10 @@ impl AddBotModalState {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self.accounts.iter().any(|a| {
-                a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid
-            })
+            && !self
+                .accounts
+                .iter()
+                .any(|a| a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid)
         {
             self.selected_account_id = None;
         }
@@ -1422,13 +1423,7 @@ impl AddBotModal {
         self.state.import_state.error_message = None;
         match self.state.import_state.import_mode {
             ImportInputMode::Link => {
-                let url = self
-                    .state
-                    .import_state
-                    .url_composer
-                    .text()
-                    .trim()
-                    .to_string();
+                let url = self.state.import_state.url_composer.text().trim().to_string();
                 if url.is_empty() {
                     self.state.import_state.preview_loading = false;
                     self.state.import_state.error_message =
@@ -3941,32 +3936,23 @@ impl AddBotModal {
                                     .px_2p5()
                                     .py_1p5()
                                     .rounded(px(radius::SM))
-                                    .bg(
-                                        if self.state.browser_enabled && self.state.browser_interact
-                                        {
-                                            rgb(palette.s2)
-                                        } else {
-                                            crate::theme::transparent()
-                                        },
-                                    )
+                                    .bg(if self.state.browser_enabled && self.state.browser_interact {
+                                        rgb(palette.s2)
+                                    } else {
+                                        crate::theme::transparent()
+                                    })
                                     .border_1()
-                                    .border_color(
-                                        if self.state.browser_enabled && self.state.browser_interact
-                                        {
-                                            palette.active_border()
-                                        } else {
-                                            rgba(palette.line)
-                                        },
-                                    )
+                                    .border_color(if self.state.browser_enabled && self.state.browser_interact {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line)
+                                    })
                                     .text_xs()
-                                    .font_weight(
-                                        if self.state.browser_enabled && self.state.browser_interact
-                                        {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        },
-                                    )
+                                    .font_weight(if self.state.browser_enabled && self.state.browser_interact {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(if !self.state.browser_enabled {
                                         rgb(palette.fg4)
                                     } else if self.state.browser_interact {
@@ -3977,19 +3963,15 @@ impl AddBotModal {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.state.browser_enabled {
-                                            this.state.browser_interact =
-                                                !this.state.browser_interact;
+                                            this.state.browser_interact = !this.state.browser_interact;
                                             cx.notify();
                                         }
                                     }))
-                                    .child(
-                                        if self.state.browser_enabled && self.state.browser_interact
-                                        {
-                                            "✓ 페이지 조작 (매번 확인)"
-                                        } else {
-                                            "페이지 조작 (매번 확인)"
-                                        },
-                                    ),
+                                    .child(if self.state.browser_enabled && self.state.browser_interact {
+                                        "✓ 페이지 조작 (매번 확인)"
+                                    } else {
+                                        "페이지 조작 (매번 확인)"
+                                    }),
                             ),
                     ),
             )
@@ -4369,7 +4351,12 @@ impl AddBotModal {
             )
             .child(tab_bar.flex_shrink_0());
 
-        let mut import_scroll_body = div().w_full().py(px(8.0)).flex().flex_col().gap_3();
+        let mut import_scroll_body = div()
+            .w_full()
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap_3();
 
         match active_tab {
             AddBotTab::Gallery => {
@@ -4443,11 +4430,7 @@ impl AddBotModal {
                                 this.trigger_import_commit(cx);
                             }))
                         })
-                        .child(if submitting {
-                            "설치 중…"
-                        } else {
-                            "승인"
-                        }),
+                        .child(if submitting { "설치 중…" } else { "승인" }),
                 ),
         )
     }
@@ -4670,9 +4653,7 @@ mod tests {
     #[test]
     fn browser_capability_toggles_emit_read_and_interact_only_when_enabled() {
         let mut state = AddBotModalState::default();
-        state
-            .name_composer
-            .replace_text_in_range(None, "브라우저 봇");
+        state.name_composer.replace_text_in_range(None, "브라우저 봇");
         let disabled_req = state.build_request().expect("valid");
         assert!(disabled_req.capabilities.is_none());
 

@@ -23,7 +23,9 @@ use gpui::{
     px, rgb, rgba, size,
 };
 
-use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar};
+use crate::bot_avatars::{
+    ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar,
+};
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
     add_composer_attachments, build_composer_text_runs, clamp_composer_scroll,
@@ -1227,7 +1229,8 @@ pub struct BotsPane {
 
 impl BotsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: BotsPaneCallbacks) -> Self {
-        let (inline_a2ui_tx, inline_a2ui_rx) = async_channel::unbounded::<BotInlineA2UiAction>();
+        let (inline_a2ui_tx, inline_a2ui_rx) =
+            async_channel::unbounded::<BotInlineA2UiAction>();
         let inline_a2ui_task = cx.spawn(async move |this, cx| {
             while let Ok(action) = inline_a2ui_rx.recv().await {
                 if this
@@ -1862,7 +1865,8 @@ impl BotsPane {
                 model: resolved_model,
                 effort: None,
             };
-            self.bot_model_pref_by_bot.insert(bot_id.to_string(), sel);
+            self.bot_model_pref_by_bot
+                .insert(bot_id.to_string(), sel);
         } else {
             self.bot_model_pref_by_bot.remove(bot_id);
         }
@@ -1883,7 +1887,11 @@ impl BotsPane {
         }
     }
 
-    fn handle_inline_a2ui_action(&mut self, action: BotInlineA2UiAction, cx: &mut Context<Self>) {
+    fn handle_inline_a2ui_action(
+        &mut self,
+        action: BotInlineA2UiAction,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             BotInlineA2UiAction::SelectChoice {
                 bot_id,
@@ -1984,8 +1992,7 @@ impl BotsPane {
     }
 
     fn select_bot_model(&mut self, bot_id: &str, next: ModelSelection, cx: &mut Context<Self>) {
-        let normalized =
-            normalize_selection(&self.picker_providers, &next, false, false).unwrap_or(next);
+        let normalized = normalize_selection(&self.picker_providers, &next, false, false).unwrap_or(next);
         self.optimistic_bot_models
             .insert(bot_id.to_string(), normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
@@ -2088,7 +2095,11 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn set_bot_approval_cards(&mut self, cards: Vec<BotApprovalCard>, cx: &mut Context<Self>) {
+    pub fn set_bot_approval_cards(
+        &mut self,
+        cards: Vec<BotApprovalCard>,
+        cx: &mut Context<Self>,
+    ) {
         self.approval_cards_by_bot.clear();
         for card in cards {
             self.approval_cards_by_bot
@@ -2105,7 +2116,11 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn remove_bot_approval_card_optimistic(&mut self, card_id: &str, cx: &mut Context<Self>) {
+    pub fn remove_bot_approval_card_optimistic(
+        &mut self,
+        card_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
         for cards in self.approval_cards_by_bot.values_mut() {
             let before = cards.len();
@@ -2114,13 +2129,8 @@ impl BotsPane {
                 changed = true;
             }
         }
-        self.approval_cards_by_bot
-            .retain(|_, cards| !cards.is_empty());
-        if !self
-            .dismissed_confirm_card_ids
-            .iter()
-            .any(|id| id == card_id)
-        {
+        self.approval_cards_by_bot.retain(|_, cards| !cards.is_empty());
+        if !self.dismissed_confirm_card_ids.iter().any(|id| id == card_id) {
             self.dismissed_confirm_card_ids.push(card_id.to_string());
             changed = true;
         }
@@ -4128,11 +4138,7 @@ impl Render for BotsPane {
         if self.model_picker_open
             && !self.picker_providers.is_empty()
             && let Some(bot) = active_bot.as_ref()
-            && let Some(bounds) = self
-                .model_picker_trigger_bounds
-                .lock()
-                .ok()
-                .and_then(|g| *g)
+            && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
         {
             let popover = self.build_model_picker_popover(&bot.bot_id, palette, cx);
             root = root.child(render_model_picker_anchored_overlay(bounds, popover));
@@ -4345,9 +4351,7 @@ impl BotsPane {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_bot_avatar_picker(bot_id_for_avatar.clone(), cx);
             }))
-            .child(render_bot_avatar(
-                bot, state_tone, 36.0, palette.s1, palette,
-            ))
+            .child(render_bot_avatar(bot, state_tone, 36.0, palette.s1, palette))
             .child(
                 div()
                     .absolute()
@@ -4683,11 +4687,16 @@ impl BotsPane {
 
         if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
             if !browser_state.steps.is_empty() || browser_state.latest_screenshot.is_some() {
-                feed_inner = feed_inner.child(render_browser_activity_card(browser_state, palette));
+                feed_inner =
+                    feed_inner.child(render_browser_activity_card(browser_state, palette));
             }
             if let Some(wall) = &browser_state.active_wall {
-                feed_inner =
-                    feed_inner.child(self.render_browser_wall_card(&bot.bot_id, wall, palette, cx));
+                feed_inner = feed_inner.child(self.render_browser_wall_card(
+                    &bot.bot_id,
+                    wall,
+                    palette,
+                    cx,
+                ));
             }
         }
 
@@ -4768,10 +4777,12 @@ impl BotsPane {
                     continue;
                 }
                 let copied = self.copied_item_id.as_deref() == Some(msg.message_id.as_str());
-                let has_later_user_message = messages.get(ix + 1..).is_some_and(|rest| {
-                    rest.iter()
-                        .any(|later| later.role.trim().eq_ignore_ascii_case("user"))
-                });
+                let has_later_user_message = messages
+                    .get(ix + 1..)
+                    .is_some_and(|rest| {
+                        rest.iter()
+                            .any(|later| later.role.trim().eq_ignore_ascii_case("user"))
+                    });
                 feed_inner = feed_inner.child(render_chat_message_bubble(
                     ix,
                     bot,
@@ -4810,8 +4821,7 @@ impl BotsPane {
             }
         }
 
-        if let Some(room_data) =
-            self.build_concurrent_working_room("동시 응답 중인 봇", palette, cx)
+        if let Some(room_data) = self.build_concurrent_working_room("동시 응답 중인 봇", palette, cx)
         {
             feed_inner = feed_inner.child(render_working_room(&room_data, palette));
         } else if let Some(card_data) = working_card {
@@ -4837,11 +4847,16 @@ impl BotsPane {
                     cx.write_to_clipboard(ClipboardItem::new_string(cmd));
                 })),
             };
-            feed_inner =
-                feed_inner.child(render_working_card(&card_data, &callbacks, palette, false));
+            feed_inner = feed_inner.child(render_working_card(
+                &card_data,
+                &callbacks,
+                palette,
+                false,
+            ));
         }
 
-        let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        let gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
         for (ix, card) in inline_confirm_cards.iter().take(3).enumerate() {
             let on_decide_approve = self.callbacks.on_decide_bot_approval.clone();
             let on_decide_deny = self.callbacks.on_decide_bot_approval.clone();
@@ -4911,20 +4926,8 @@ impl BotsPane {
                                     .px(px(12.0))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .hover(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_2())
-                                        }
-                                    })
-                                    .active(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_1())
-                                        }
-                                    })
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                                    .active(|s| if gate_blocked { s } else { s.shadow(palette.lift_1()) })
                                     .shadow(palette.lift_1())
                                     .flex()
                                     .items_center()
@@ -4949,13 +4952,7 @@ impl BotsPane {
                                     .px(px(12.0))
                                     .rounded(px(radius::MD))
                                     .bg(danger_bg)
-                                    .hover(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_2())
-                                        }
-                                    })
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
                                     .border_1()
                                     .border_color(danger_border)
                                     .shadow(palette.lift_1())
@@ -5106,15 +5103,20 @@ impl BotsPane {
                             .flex_col()
                             .gap(px(4.0))
                             .text_size(px(11.5))
-                            .child(div().text_color(rgb(palette.fg2)).child(format!(
-                                "전송 대상: [{}] {}",
-                                connector_kind_label(preview.kind),
-                                preview.recipients_or_target.join(", ")
-                            )))
-                            .child(div().text_color(rgb(palette.fg3)).child(format!(
-                                "계정: {} · 첨부 {}건",
-                                preview.account_label, preview.attachment_count
-                            )))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!(
+                                        "전송 대상: [{}] {}",
+                                        connector_kind_label(preview.kind),
+                                        preview.recipients_or_target.join(", ")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("계정: {} · 첨부 {}건", preview.account_label, preview.attachment_count)),
+                            )
                             .when_some(preview.subject.clone(), |d, subj| {
                                 d.child(
                                     div()
@@ -5464,10 +5466,12 @@ impl BotsPane {
                 },
             ))
             .child(crate::ui_components::render_composer_hint_chip(
-                palette, "@ 멘션",
+                palette,
+                "@ 멘션",
             ))
             .child(crate::ui_components::render_composer_hint_chip(
-                palette, "/ 스킬",
+                palette,
+                "/ 스킬",
             ))
             .child({
                 let on_open_new_session = self.callbacks.on_open_new_session.clone();
@@ -5626,8 +5630,7 @@ impl BotsPane {
                             .gap(px(8.0))
                             .when(!self.picker_providers.is_empty(), |d| {
                                 let bot_id_for_sel = bot.bot_id.clone();
-                                let current_sel =
-                                    self.effective_bot_model_selection(&bot_id_for_sel);
+                                let current_sel = self.effective_bot_model_selection(&bot_id_for_sel);
                                 let label = format_picker_trigger_label(
                                     &self.picker_providers,
                                     current_sel.as_ref(),
@@ -5903,9 +5906,7 @@ impl BotsPane {
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_browser_capability_card(bot, palette, cx))
                 .child(render_inspector_permissions_summary_card(bot, palette)),
-            BotsInspectorTab::History => {
-                body_col.child(render_inspector_history_card(runs, palette))
-            }
+            BotsInspectorTab::History => body_col.child(render_inspector_history_card(runs, palette)),
         };
 
         let scroll_body = crate::ui_components::render_block_scroll_viewport(
@@ -6122,8 +6123,12 @@ impl BotsPane {
                 None => BotChannelBindingMode::ReadOnly,
                 Some(BotChannelBindingMode::ReadOnly) => BotChannelBindingMode::DraftOnly,
                 Some(BotChannelBindingMode::DraftOnly) => BotChannelBindingMode::OwnerChat,
-                Some(BotChannelBindingMode::OwnerChat) => BotChannelBindingMode::SendWithApproval,
-                Some(BotChannelBindingMode::SendWithApproval) => BotChannelBindingMode::ReadOnly,
+                Some(BotChannelBindingMode::OwnerChat) => {
+                    BotChannelBindingMode::SendWithApproval
+                }
+                Some(BotChannelBindingMode::SendWithApproval) => {
+                    BotChannelBindingMode::ReadOnly
+                }
             };
             let bot_id = bot.bot_id.clone();
             let conn_id = conn.id.clone();
@@ -6151,10 +6156,7 @@ impl BotsPane {
                             .min_w_0()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg))
-                            .child(format!(
-                                "{} · {mode_label}",
-                                connector_kind_label(conn.kind)
-                            )),
+                            .child(format!("{} · {mode_label}", connector_kind_label(conn.kind))),
                     )
                     .child(
                         div()
@@ -6182,11 +6184,7 @@ impl BotsPane {
                                             );
                                         })
                                     })
-                                    .child(if bound.is_some() {
-                                        "전환"
-                                    } else {
-                                        "+ 연결"
-                                    }),
+                                    .child(if bound.is_some() { "전환" } else { "+ 연결" }),
                             )
                             .when(bound.is_some(), |row| {
                                 row.child(
@@ -6709,9 +6707,7 @@ impl BotsPane {
         }
 
         for (idx, rt) in routine_list.iter().enumerate() {
-            let is_paused = rt
-                .paused
-                .unwrap_or(rt.watch_disabled || rt.state == "paused");
+            let is_paused = rt.paused.unwrap_or(rt.watch_disabled || rt.state == "paused");
             let title = rt
                 .title
                 .as_deref()
@@ -6832,11 +6828,7 @@ impl BotsPane {
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
                                         if !(blocked && is_paused) {
-                                            on_toggle(
-                                                bot_id_t.clone(),
-                                                rt_id_t.clone(),
-                                                !is_paused,
-                                            );
+                                            on_toggle(bot_id_t.clone(), rt_id_t.clone(), !is_paused);
                                         }
                                     })
                                     .child(if is_paused { "재개" } else { "일시정지" }),
@@ -7142,8 +7134,10 @@ impl BotsPane {
                 let run_id_i = run.workflow_run_id.clone();
                 let run_id_c = run.workflow_run_id.clone();
                 let bot_c = bot.bot_id.clone();
-                let active_run =
-                    !matches!(run.status.as_str(), "completed" | "failed" | "cancelled");
+                let active_run = !matches!(
+                    run.status.as_str(),
+                    "completed" | "failed" | "cancelled"
+                );
                 card = card.child(
                     div()
                         .id(("bots-wf-run-row", ridx))
@@ -7764,11 +7758,7 @@ fn render_bot_avatar(
     palette: &'static ThemePalette,
 ) -> gpui::Div {
     let fallback_key = format!("{}{}", bot.bot_id, bot.role);
-    let resolved = resolve_bot_avatar(
-        bot.avatar_seed.as_deref(),
-        &fallback_key,
-        palette.agents.len(),
-    );
+    let resolved = resolve_bot_avatar(bot.avatar_seed.as_deref(), &fallback_key, palette.agents.len());
     let pip_hex = palette.tone_hex(state_tone);
     render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex)
 }
@@ -7918,9 +7908,10 @@ fn render_bot_assistant_markdown_blocks(
                 content: code,
                 closed,
             } => {
-                if lang.as_deref().is_some_and(|l| {
-                    l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui")
-                }) {
+                if lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
+                {
                     let block_id = format!("{message_id}:a2ui:{b_ix}");
                     if is_streaming_msg && !closed {
                         container = container.child(
@@ -9932,26 +9923,21 @@ mod tests {
             created_at: 1_700_000_000,
         }];
         assert_eq!(roster_status_badge(&bot, &stale_waiting, &[]).label, "대기");
-        assert_eq!(
-            roster_status_badge(&bot, &stale_waiting, &[]).tone,
-            StatusTone::Done
-        );
+        assert_eq!(roster_status_badge(&bot, &stale_waiting, &[]).tone, StatusTone::Done);
         assert!(filter_inline_confirm_cards(&[], &[]).is_empty());
 
-        let active_approval = vec![
-            serde_json::from_value::<BotApprovalCard>(serde_json::json!({
-                "cardId": "needs_you:run-2",
-                "approvalId": "needs_you:run-2",
-                "kind": "question",
-                "botId": "b1",
-                "botName": "Bot",
-                "runId": "run-2",
-                "payloadSha256": "a".repeat(64),
-                "policyEpoch": 1,
-                "source": "needs_you_run"
-            }))
-            .unwrap(),
-        ];
+        let active_approval = vec![serde_json::from_value::<BotApprovalCard>(serde_json::json!({
+            "cardId": "needs_you:run-2",
+            "approvalId": "needs_you:run-2",
+            "kind": "question",
+            "botId": "b1",
+            "botName": "Bot",
+            "runId": "run-2",
+            "payloadSha256": "a".repeat(64),
+            "policyEpoch": 1,
+            "source": "needs_you_run"
+        }))
+        .unwrap()];
         assert_eq!(
             roster_status_badge(&bot, &stale_waiting, &active_approval).label,
             "확인 필요"
@@ -10304,13 +10290,7 @@ mod tests {
     #[test]
     fn bot_working_card_tracks_streaming_late_stopped_failed_and_done_states() {
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
-        let bot = sample_bot(
-            "bot-1",
-            "Content Studio",
-            "content",
-            Some("content_studio"),
-            "running",
-        );
+        let bot = sample_bot("bot-1", "Content Studio", "content", Some("content_studio"), "running");
 
         let streaming_msgs = vec![BotChatMessageView {
             message_id: "m-1".to_string(),
@@ -10483,11 +10463,6 @@ mod tests {
             SessionLiveness::Active,
             Some(&stopped_turn),
         ));
-        assert!(!is_bot_working_active(
-            &[],
-            &[],
-            SessionLiveness::Idle,
-            None
-        ));
+        assert!(!is_bot_working_active(&[], &[], SessionLiveness::Idle, None));
     }
 }

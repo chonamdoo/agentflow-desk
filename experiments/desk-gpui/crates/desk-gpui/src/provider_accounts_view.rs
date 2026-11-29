@@ -241,20 +241,18 @@ impl ProviderAccountsViewState {
                 .account_id
                 .clone()
                 .unwrap_or_else(|| format!("default:{}", w.provider));
-            let next_used =
-                w.used_percent
-                    .unwrap_or(if w.status == "limited" { 100.0 } else { -1.0 });
+            let next_used = w
+                .used_percent
+                .unwrap_or(if w.status == "limited" { 100.0 } else { -1.0 });
             match worst_by_account.get(&key) {
                 None => {
                     window_order.push(key.clone());
                     worst_by_account.insert(key, w);
                 }
                 Some(prev) => {
-                    let prev_used = prev.used_percent.unwrap_or(if prev.status == "limited" {
-                        100.0
-                    } else {
-                        -1.0
-                    });
+                    let prev_used = prev
+                        .used_percent
+                        .unwrap_or(if prev.status == "limited" { 100.0 } else { -1.0 });
                     if next_used > prev_used {
                         worst_by_account.insert(key, w);
                     }
@@ -308,11 +306,7 @@ impl ProviderAccountsViewState {
         for item in visible_accounts {
             let provider_kind = &item.account.provider_kind;
             let base_name = display_provider_name(provider_kind);
-            let multi = provider_counts
-                .get(provider_kind.as_str())
-                .copied()
-                .unwrap_or(0)
-                > 1;
+            let multi = provider_counts.get(provider_kind.as_str()).copied().unwrap_or(0) > 1;
             let trimmed_label = item.account.label.trim();
             let label = if multi && !trimmed_label.is_empty() {
                 format!("{base_name} · {trimmed_label}")
@@ -360,18 +354,9 @@ impl ProviderAccountsViewState {
             let is_limited = w.status == "limited" || remaining == Some(0);
             let is_warning =
                 !is_limited && (w.status == "warning" || remaining.is_some_and(|pct| pct <= 20));
-            let multi = provider_counts
-                .get(w.provider.as_str())
-                .copied()
-                .unwrap_or(0)
-                > 1;
+            let multi = provider_counts.get(w.provider.as_str()).copied().unwrap_or(0) > 1;
             let base_name = display_provider_name(&w.provider);
-            let label = match w
-                .account_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let label = match w.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(acct) if multi => format!("{base_name} · {acct}"),
                 _ => base_name.to_string(),
             };
@@ -398,7 +383,11 @@ impl ProviderAccountsViewState {
         if target < 0 || (target as usize) >= self.accounts.len() {
             return None;
         }
-        let mut ids: Vec<String> = self.accounts.iter().map(|a| a.account.id.clone()).collect();
+        let mut ids: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.account.id.clone())
+            .collect();
         ids.swap(index, target as usize);
         Some(ids)
     }
@@ -461,14 +450,13 @@ pub fn display_provider_name(kind: &str) -> &str {
 }
 
 fn window_remaining_percent(w: &RateLimitWindow) -> Option<u8> {
-    let used = w
-        .used_percent
-        .map(|u| u.round().clamp(0.0, 100.0) as u8)
-        .or(if w.status == "limited" {
+    let used = w.used_percent.map(|u| u.round().clamp(0.0, 100.0) as u8).or(
+        if w.status == "limited" {
             Some(100)
         } else {
             None
-        });
+        },
+    );
     used.map(|u| 100u8.saturating_sub(u))
 }
 
@@ -580,7 +568,9 @@ pub fn render_provider_accounts_settings(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()
-                                .on_click(move |_, _, _| cb(ProviderSettingsAction::OpenAddAccount))
+                                .on_click(move |_, _, _| {
+                                    cb(ProviderSettingsAction::OpenAddAccount)
+                                })
                                 .child("+ 계정 추가"),
                         )
                 }),
@@ -686,17 +676,21 @@ pub fn render_provider_accounts_settings(
             let mut actions_row = div().flex().items_center().gap(px(6.0));
             if let Some(reordered) = state.reorder_accounts_ids(idx, -1) {
                 let cb = on_action.clone();
-                actions_row =
-                    actions_row.child(small_btn(palette, ("acct-up", idx), "↑", move || {
-                        cb(ProviderSettingsAction::ReorderAccounts(reordered.clone()))
-                    }));
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-up", idx),
+                    "↑",
+                    move || cb(ProviderSettingsAction::ReorderAccounts(reordered.clone())),
+                ));
             }
             if let Some(reordered) = state.reorder_accounts_ids(idx, 1) {
                 let cb = on_action.clone();
-                actions_row =
-                    actions_row.child(small_btn(palette, ("acct-down", idx), "↓", move || {
-                        cb(ProviderSettingsAction::ReorderAccounts(reordered.clone()))
-                    }));
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-down", idx),
+                    "↓",
+                    move || cb(ProviderSettingsAction::ReorderAccounts(reordered.clone())),
+                ));
             }
             if acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 let cb = on_action.clone();
@@ -727,11 +721,7 @@ pub fn render_provider_accounts_settings(
                 let cb = on_action.clone();
                 let id = acct.id.clone();
                 let next_enabled = !acct.enabled;
-                let toggle_label = if acct.enabled {
-                    "사용 중"
-                } else {
-                    "비활성"
-                };
+                let toggle_label = if acct.enabled { "사용 중" } else { "비활성" };
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-toggle", idx),
@@ -747,10 +737,12 @@ pub fn render_provider_accounts_settings(
             if !acct.id.starts_with("default:") {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
-                actions_row =
-                    actions_row.child(small_btn(palette, ("acct-del", idx), "삭제", move || {
-                        cb(ProviderSettingsAction::DeleteAccount(id.clone()))
-                    }));
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-del", idx),
+                    "삭제",
+                    move || cb(ProviderSettingsAction::DeleteAccount(id.clone())),
+                ));
             }
 
             row = row.child(actions_row);
@@ -782,12 +774,9 @@ pub fn render_provider_accounts_settings(
                                 .text_color(rgb(palette.text_primary))
                                 .child("격리 프로필 로그인 명령"),
                         )
-                        .child(small_btn(
-                            palette,
-                            "acct-login-close",
-                            "닫기",
-                            move || cb(ProviderSettingsAction::DismissLoginCommand),
-                        )),
+                        .child(small_btn(palette, "acct-login-close", "닫기", move || {
+                            cb(ProviderSettingsAction::DismissLoginCommand)
+                        })),
                 )
                 .child(
                     div()
@@ -890,17 +879,11 @@ pub fn render_provider_accounts_settings(
                 .child({
                     let cb = on_action.clone();
                     let next = !state.scopes.roles;
-                    toggle_chip(
-                        palette,
-                        "scope-roles",
-                        "역할 세션",
-                        state.scopes.roles,
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                                "providers": { "autoFailoverScopes": { "roles": next } }
-                            })))
-                        },
-                    )
+                    toggle_chip(palette, "scope-roles", "역할 세션", state.scopes.roles, move || {
+                        cb(ProviderSettingsAction::PatchFailoverSettings(json!({
+                            "providers": { "autoFailoverScopes": { "roles": next } }
+                        })))
+                    })
                 })
                 .child({
                     let cb = on_action.clone();
@@ -1004,16 +987,11 @@ pub fn render_provider_accounts_settings(
             {
                 let next_chain = state.remove_chain(idx);
                 let cb = on_action.clone();
-                btns = btns.child(small_btn(
-                    palette,
-                    ("chain-del", idx),
-                    "제거",
-                    move || {
-                        cb(ProviderSettingsAction::PatchFailoverSettings(json!({
-                            "providers": { "failoverChain": next_chain }
-                        })))
-                    },
-                ));
+                btns = btns.child(small_btn(palette, ("chain-del", idx), "제거", move || {
+                    cb(ProviderSettingsAction::PatchFailoverSettings(json!({
+                        "providers": { "failoverChain": next_chain }
+                    })))
+                }));
             }
             row = row.child(btns);
             failover_card = failover_card.child(row);
@@ -1227,7 +1205,11 @@ fn toggle_chip(
         .text_color(text)
         .cursor_pointer()
         .on_click(move |_, _, _| on_click())
-        .child(format!("{} {}", if active { "●" } else { "○" }, label))
+        .child(format!(
+            "{} {}",
+            if active { "●" } else { "○" },
+            label
+        ))
 }
 
 #[cfg(test)]

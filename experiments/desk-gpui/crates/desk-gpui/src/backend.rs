@@ -8,21 +8,22 @@ use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, AfCheckCompositionResponse,
     AfCompositionListResponse, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
     AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest, ApprovalDecider,
-    ApprovalDecision, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
-    BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
-    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
-    BotLinkPreviewRequest, BotPatchRequest, BotProviderBinding, BotProviderPreference,
-    BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
-    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
-    CreateProviderAccountRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError,
-    DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
-    ExternalConnectorStatus, FactorySettings, GenUiBlock, HostMode, HostResumeResponse,
-    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
+    ApprovalDecision,
+    BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
+    BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
+    BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
+    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
+    CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    CreateProviderAccountRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
+    FactorySettings, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse,
+    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
     McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
     OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
-    ProjectAddFailure, ProviderAccountsListResponse, ProviderFailoverEvent, QaPlatform, QaRequest,
+    ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, QaPlatform, QaRequest,
     RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse,
     SendExecuteRequest, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
     ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse, UpdateProviderAccountRequest,
@@ -272,13 +273,7 @@ pub enum BackendMsg {
     },
     CloseMcpMarketplaceInstall,
     McpMarketplaceLoaded(
-        Result<
-            (
-                McpMarketplaceCatalogResponse,
-                Vec<McpMarketplaceInstallView>,
-            ),
-            String,
-        >,
+        Result<(McpMarketplaceCatalogResponse, Vec<McpMarketplaceInstallView>), String>,
     ),
     McpMarketplacePreviewLoaded(Result<Box<McpMarketplacePreviewResponse>, String>),
     McpMarketplacePreviewTestLoaded(Result<Box<McpServerTestResult>, String>),
@@ -407,7 +402,10 @@ fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
 }
 
 #[cfg(test)]
-fn format_discovered_server_label(home_dir: &std::path::Path, managed_pid: Option<u32>) -> String {
+fn format_discovered_server_label(
+    home_dir: &std::path::Path,
+    managed_pid: Option<u32>,
+) -> String {
     match managed_pid {
         Some(pid) => format!("standalone: {} (pid {pid})", home_dir.display()),
         None => format!("auto: {}", home_dir.display()),
@@ -522,7 +520,10 @@ impl BackendController {
 
     pub fn set_remote_tunnel(&self, tunnel: Option<ManagedSshTunnel>) {
         let prev = {
-            let mut guard = self.remote_tunnel_slot.lock().expect("remote tunnel slot");
+            let mut guard = self
+                .remote_tunnel_slot
+                .lock()
+                .expect("remote tunnel slot");
             std::mem::replace(&mut *guard, tunnel)
         };
         if let Some(mut old) = prev {
@@ -643,7 +644,8 @@ impl BackendController {
                                 initial_host_mode: attached.host_mode,
                             })
                             .await;
-                        start_realtime_on(attached.client, rt_slot, rt_gen, expected_gen, tx).await;
+                        start_realtime_on(attached.client, rt_slot, rt_gen, expected_gen, tx)
+                            .await;
                     }
                     Err(err) => {
                         let _ = tx
@@ -880,12 +882,7 @@ impl BackendController {
         let draft = text.clone();
         self.runtime.spawn(async move {
             let res = client
-                .send_session_message_with_attachments(
-                    &session_id,
-                    &text,
-                    &attachments,
-                    WhenBusy::Queue,
-                )
+                .send_session_message_with_attachments(&session_id, &text, &attachments, WhenBusy::Queue)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
@@ -1012,11 +1009,9 @@ impl BackendController {
 
     pub fn add_project(&self, source: AddProjectSource) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::AddProjectResult(Err(Box::new(
-                    ProjectAddFailure::plain("Desk 서버에 연결되지 않았습니다."),
-                ))));
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult(Err(Box::new(
+                ProjectAddFailure::plain("Desk 서버에 연결되지 않았습니다."),
+            ))));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1093,10 +1088,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let result = match client
-                .start_fresh_project_pm(&project_id, &session_id)
-                .await
-            {
+            let result = match client.start_fresh_project_pm(&project_id, &session_id).await {
                 Ok(new_session_id) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok((project_id, new_session_id))
@@ -1300,9 +1292,11 @@ impl BackendController {
 
     pub fn create_provider_account(&self, req: CreateProviderAccountRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ProviderAccountCreated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::ProviderAccountCreated(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1470,11 +1464,7 @@ impl BackendController {
         });
     }
 
-    pub fn update_factory_settings(
-        &self,
-        enabled: Option<bool>,
-        lessons_auto_inject: Option<bool>,
-    ) {
+    pub fn update_factory_settings(&self, enabled: Option<bool>, lessons_auto_inject: Option<bool>) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::FactorySettingsLoaded(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -1516,8 +1506,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             match client.create_bot(&req).await {
                 Ok(created) => {
-                    *active_bot_slot.lock().expect("active bot slot") =
-                        Some(created.bot_id.clone());
+                    *active_bot_slot.lock().expect("active bot slot") = Some(created.bot_id.clone());
                     let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
                     let _ = tx.send(BackendMsg::BotCreated(Ok(Box::new(created)))).await;
                 }
@@ -1733,12 +1722,12 @@ impl BackendController {
                 .await
             {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
-                Err(DeskError::HttpStatus {
-                    status: 404 | 405, ..
-                }) => match client.create_bot_run(&bot_id, &prompt, None).await {
-                    Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
-                    Err(err) => Err(err.to_string()),
-                },
+                Err(DeskError::HttpStatus { status: 404 | 405, .. }) => {
+                    match client.create_bot_run(&bot_id, &prompt, None).await {
+                        Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -1784,7 +1773,12 @@ impl BackendController {
         });
     }
 
-    pub fn patch_bot_model(&self, bot_id: String, harness: Option<String>, model: Option<String>) {
+    pub fn patch_bot_model(
+        &self,
+        bot_id: String,
+        harness: Option<String>,
+        model: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotModelPatchFailed {
                 bot_id,
@@ -1944,7 +1938,12 @@ impl BackendController {
         });
     }
 
-    pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
+    pub fn resolve_bot_browser_wall(
+        &self,
+        bot_id: String,
+        action: String,
+        run_id: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
@@ -2113,7 +2112,9 @@ impl BackendController {
                     .await;
             }
             let _ = fetch_and_emit_connectors(&client, &tx).await;
-            let _ = tx.send(BackendMsg::BotsActionResult(res.map(|_| ()))).await;
+            let _ = tx
+                .send(BackendMsg::BotsActionResult(res.map(|_| ())))
+                .await;
         });
     }
 
@@ -2232,9 +2233,9 @@ impl BackendController {
 
     pub fn create_bot_routine(&self, bot_id: String, req: CreateBotRoutineRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::RoutineSaved(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::RoutineSaved(Err("Desk 서버에 연결되지 않았습니다.".to_string())));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -2278,7 +2279,9 @@ impl BackendController {
             if from_modal {
                 let _ = tx.send(BackendMsg::RoutineSaved(res)).await;
             } else {
-                let _ = tx.send(BackendMsg::BotsActionResult(res.map(|_| ()))).await;
+                let _ = tx
+                    .send(BackendMsg::BotsActionResult(res.map(|_| ())))
+                    .await;
             }
         });
     }
@@ -2358,10 +2361,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = match client
-                .patch_bot_workflow(&bot_id, &workflow_id, &patch)
-                .await
-            {
+            let res = match client.patch_bot_workflow(&bot_id, &workflow_id, &patch).await {
                 Ok(saved) => {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     Ok(saved.workflow_id)
@@ -2660,10 +2660,7 @@ impl BackendController {
                 Ok(op) => Err(if !op.stderr.trim().is_empty() {
                     op.stderr.trim().to_string()
                 } else {
-                    format!(
-                        "프로젝트 엔진 업데이트에 실패했습니다 (종료 코드 {}).",
-                        op.code
-                    )
+                    format!("프로젝트 엔진 업데이트에 실패했습니다 (종료 코드 {}).", op.code)
                 }),
                 Err(e) => Err(e.to_string()),
             };
@@ -2709,11 +2706,9 @@ impl BackendController {
 
     pub fn preview_mcp_marketplace(&self, req: McpMarketplacePreviewRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::McpMarketplacePreviewLoaded(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
-                )));
+            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplacePreviewLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -2729,11 +2724,9 @@ impl BackendController {
 
     pub fn preview_test_mcp_marketplace(&self, req: McpMarketplacePreviewTestRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
-                )));
+            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -2743,9 +2736,7 @@ impl BackendController {
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::McpMarketplacePreviewTestLoaded(res))
-                .await;
+            let _ = tx.send(BackendMsg::McpMarketplacePreviewTestLoaded(res)).await;
         });
     }
 
@@ -2806,9 +2797,7 @@ impl BackendController {
                 target_bot_ids: None,
                 bot_id: None,
             };
-            let action = client
-                .toggle_mcp_marketplace_install(&install_id, &req)
-                .await;
+            let action = client.toggle_mcp_marketplace_install(&install_id, &req).await;
             let message = match action {
                 Ok(env) => Some(if env.install.enabled {
                     format!("{} 활성화됨", env.install.title_ko)
@@ -3085,11 +3074,7 @@ async fn fetch_and_emit_bot_scope(
                 capabilities: detail.capabilities,
             })
             .await;
-        (
-            detail.routines,
-            detail.provider_preference,
-            detail.provider_binding,
-        )
+        (detail.routines, detail.provider_preference, detail.provider_binding)
     } else {
         (Vec::new(), None, None)
     };
@@ -3327,9 +3312,8 @@ async fn execute_remove_project(
                 match client.remove_af_project(project_id).await {
                     Ok(op) => match classify_project_remove_op(&op) {
                         AfProjectRemoveOutcome::Removed => Ok(()),
-                        AfProjectRemoveOutcome::Busy(msg) | AfProjectRemoveOutcome::Failed(msg) => {
-                            Err(msg)
-                        }
+                        AfProjectRemoveOutcome::Busy(msg)
+                        | AfProjectRemoveOutcome::Failed(msg) => Err(msg),
                         AfProjectRemoveOutcome::NotRegistered => {
                             Err("프로젝트를 찾을 수 없습니다.".to_string())
                         }
@@ -3483,7 +3467,9 @@ async fn start_realtime_with_policy(
                                     .await;
                             }
                             Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {
-                                let _ = tx_notices.send(BackendMsg::BotChatChanged(bot_id)).await;
+                                let _ = tx_notices
+                                    .send(BackendMsg::BotChatChanged(bot_id))
+                                    .await;
                             }
                             Ok(RealtimeNotice::Resynced { .. }) => {
                                 let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
@@ -3540,7 +3526,8 @@ async fn start_realtime_with_policy(
             Err(err) => {
                 let has_more = attempt + 1 < max_attempts;
                 if has_more && is_transient_snapshot_error(&err) {
-                    let delay = jittered_snapshot_backoff(attempt, policy, snapshot_jitter_seed());
+                    let delay =
+                        jittered_snapshot_backoff(attempt, policy, snapshot_jitter_seed());
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -4794,8 +4781,7 @@ Idle: 2
             max_delay: Duration::from_millis(20),
         };
 
-        start_realtime_with_policy(client_401, rt_slot.clone(), rt_gen.clone(), 1, tx, policy)
-            .await;
+        start_realtime_with_policy(client_401, rt_slot.clone(), rt_gen.clone(), 1, tx, policy).await;
         let msg = rx.recv().await.expect("StateError on 401");
         assert!(matches!(msg, BackendMsg::StateError(_)));
         assert_eq!(calls_401.load(Ordering::SeqCst), 1);
@@ -4812,10 +4798,7 @@ Idle: 2
         };
         start_realtime_with_policy(client_503, rt_slot.clone(), rt_gen.clone(), 1, tx2, policy3)
             .await;
-        let err_msg = rx2
-            .recv()
-            .await
-            .expect("StateError after exhausted retries");
+        let err_msg = rx2.recv().await.expect("StateError after exhausted retries");
         assert!(matches!(err_msg, BackendMsg::StateError(_)));
         assert_eq!(calls_503.load(Ordering::SeqCst), 3);
         task_503.abort();
@@ -4841,14 +4824,8 @@ Idle: 2
             "requestId": "req-1",
             "action": "exec"
         });
-        assert_eq!(
-            classify_approval_request_badge(&pending_val, false),
-            "승인 요청"
-        );
-        assert_eq!(
-            classify_approval_request_badge(&pending_val, true),
-            "승인 종료"
-        );
+        assert_eq!(classify_approval_request_badge(&pending_val, false), "승인 요청");
+        assert_eq!(classify_approval_request_badge(&pending_val, true), "승인 종료");
 
         let approved_val = serde_json::json!({
             "kind": "approval_request",
@@ -4856,10 +4833,7 @@ Idle: 2
             "decision": "allow_once",
             "title": "Run `ls -la ~/.claude/skills`"
         });
-        assert_eq!(
-            classify_approval_request_badge(&approved_val, true),
-            "승인됨"
-        );
+        assert_eq!(classify_approval_request_badge(&approved_val, true), "승인됨");
 
         let denied_val = serde_json::json!({
             "kind": "approval_request",
@@ -4867,29 +4841,22 @@ Idle: 2
             "decision": "deny",
             "title": "Run `ls -la ~/.claude/skills`"
         });
-        assert_eq!(
-            classify_approval_request_badge(&denied_val, false),
-            "거절됨"
-        );
+        assert_eq!(classify_approval_request_badge(&denied_val, false), "거절됨");
 
         let cancelled_val = serde_json::json!({
             "kind": "approval_request",
             "status": "cancelled",
             "title": "Run `ls -la ~/.claude/skills`"
         });
-        assert_eq!(
-            classify_approval_request_badge(&cancelled_val, true),
-            "취소됨"
-        );
+        assert_eq!(classify_approval_request_badge(&cancelled_val, true), "취소됨");
     }
 
     #[test]
     fn formats_session_archive_errors_in_plain_korean_without_jargon() {
         let running_err = DeskError::HttpStatus {
             status: 409,
-            message:
-                r#"{"error":{"code":"af_run_not_ended","message":"Cannot archive af session"}}"#
-                    .to_string(),
+            message: r#"{"error":{"code":"af_run_not_ended","message":"Cannot archive af session"}}"#
+                .to_string(),
         };
         let running_msg = format_archive_session_error(&running_err);
         assert!(running_msg.contains("진행 중인 작업"));
@@ -4983,9 +4950,10 @@ Idle: 2
             }
         });
 
-        let client =
-            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
-                .unwrap();
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://{addr}"), "test-token").unwrap(),
+        )
+        .unwrap();
 
         execute_remove_project(&client, "proj-af", true)
             .await

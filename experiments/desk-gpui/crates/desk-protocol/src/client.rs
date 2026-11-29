@@ -747,9 +747,13 @@ impl DeskClient {
 
         match self.config.credential() {
             AuthCredential::InstallToken(_) => {
-                let bearer = self.config.bearer_header_value().parse().map_err(|err| {
-                    DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
-                })?;
+                let bearer = self
+                    .config
+                    .bearer_header_value()
+                    .parse()
+                    .map_err(|err| {
+                        DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
+                    })?;
                 request.headers_mut().insert(AUTHORIZATION, bearer);
             }
             AuthCredential::AttachSessionCookie {
@@ -769,15 +773,11 @@ impl DeskClient {
         Ok(request)
     }
 
-    pub async fn get_mcp_marketplace_catalog(
-        &self,
-    ) -> Result<McpMarketplaceCatalogResponse, DeskError> {
+    pub async fn get_mcp_marketplace_catalog(&self) -> Result<McpMarketplaceCatalogResponse, DeskError> {
         self.get_json("api/mcp-marketplace/catalog").await
     }
 
-    pub async fn list_mcp_marketplace_installs(
-        &self,
-    ) -> Result<McpMarketplaceInstallsResponse, DeskError> {
+    pub async fn list_mcp_marketplace_installs(&self) -> Result<McpMarketplaceInstallsResponse, DeskError> {
         self.get_json("api/mcp-marketplace/installs").await
     }
 
@@ -792,8 +792,7 @@ impl DeskClient {
         &self,
         req: &McpMarketplacePreviewTestRequest,
     ) -> Result<McpServerTestResult, DeskError> {
-        self.post_json("api/mcp-marketplace/preview-test", req)
-            .await
+        self.post_json("api/mcp-marketplace/preview-test", req).await
     }
 
     pub async fn install_mcp_marketplace(
@@ -923,7 +922,10 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    async fn get_url_json<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T, DeskError> {
+    async fn get_url_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+    ) -> Result<T, DeskError> {
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
@@ -1299,18 +1301,8 @@ mod tests {
         let client = DeskClient::new(cfg).unwrap();
 
         assert!(client.start_fresh_project_pm("", "sess-1").await.is_err());
-        assert!(
-            client
-                .start_fresh_project_pm("proj/bad", "sess-1")
-                .await
-                .is_err()
-        );
-        assert!(
-            client
-                .start_fresh_project_pm("proj-1", "   ")
-                .await
-                .is_err()
-        );
+        assert!(client.start_fresh_project_pm("proj/bad", "sess-1").await.is_err());
+        assert!(client.start_fresh_project_pm("proj-1", "   ").await.is_err());
 
         assert_eq!(
             client

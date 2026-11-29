@@ -67,9 +67,14 @@ use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
 use crate::af_start_modal::{AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal};
 use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste};
+use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
+};
+use crate::failover_toast::{FailoverToastState, render_failover_toast};
+use crate::provider_accounts_view::{
+    ProviderAccountsViewState, ProviderSettingsAction, render_provider_accounts_settings,
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
@@ -77,7 +82,6 @@ use crate::banners::{
     render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
-use crate::bot_import_views::AddBotImportHandlers;
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotRunItemView, BotWalkthroughNodeView,
     BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsFindInChat, BotsPane,
@@ -89,12 +93,9 @@ use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, format_badge_count,
 };
-use crate::failover_toast::{FailoverToastState, render_failover_toast};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
-use crate::mcp_install_modal::{
-    McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep,
-};
+use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
 use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
@@ -104,9 +105,6 @@ use crate::model_picker::{
 };
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, NewSessionSubmit, ProjectOption, format_conflict_feedback,
-};
-use crate::provider_accounts_view::{
-    ProviderAccountsViewState, ProviderSettingsAction, render_provider_accounts_settings,
 };
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
@@ -525,8 +523,7 @@ impl DeskApp {
                         let _ = task_project_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_delete_project: Arc::new(move |pid| {
-                        let _ =
-                            task_delete_project_tx.try_send(BackendMsg::RequestRemoveProject(pid));
+                        let _ = task_delete_project_tx.try_send(BackendMsg::RequestRemoveProject(pid));
                     }),
                     on_delete_project_task: Arc::new(move |pid, sid, is_pm_role| {
                         let msg = if is_pm_role {
@@ -543,8 +540,7 @@ impl DeskApp {
                         let _ = task_delete_project_task_tx.try_send(msg);
                     }),
                     on_discard_draft: Arc::new(move |pid| {
-                        let _ =
-                            task_discard_draft_tx.try_send(BackendMsg::DiscardProjectDraft(pid));
+                        let _ = task_discard_draft_tx.try_send(BackendMsg::DiscardProjectDraft(pid));
                     }),
                     on_add_project: Arc::new(move || {
                         let _ = task_add_project_tx.try_send(BackendMsg::OpenAddProjectModal);
@@ -723,8 +719,7 @@ impl DeskApp {
             }));
             let thread_decide_tx = backend.ui_tx.clone();
             pane.set_on_decide_approval(Arc::new(move |item, approve| {
-                let _ = thread_decide_tx
-                    .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
+                let _ = thread_decide_tx.try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                 backend_for_thread_decide.decide_inbox(item, approve);
             }));
             pane.set_context_callbacks(
@@ -763,9 +758,8 @@ impl DeskApp {
                     let _ = jump_ui_tx.try_send(BackendMsg::SelectSession(sid));
                 }),
                 Arc::new(move |card, approve| {
-                    let _ = inbox_bot_decide_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
-                        card.card_id.clone(),
-                    ));
+                    let _ = inbox_bot_decide_tx
+                        .try_send(BackendMsg::OptimisticRemoveBotApproval(card.card_id.clone()));
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
@@ -857,15 +851,18 @@ impl DeskApp {
                         },
                     ),
                     on_resolve_browser_wall: Arc::new(move |bot_id, action, run_id| {
-                        backend_for_bot_browser_wall
-                            .resolve_bot_browser_wall(bot_id, action, run_id);
+                        backend_for_bot_browser_wall.resolve_bot_browser_wall(
+                            bot_id, action, run_id,
+                        );
                     }),
                     on_open_mcp_settings: Arc::new(move || {
                         let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
                     }),
                     on_open_routine_modal: Arc::new(move |bot_id, routine| {
-                        let _ = bot_routine_modal_tx
-                            .try_send(BackendMsg::OpenRoutineModal { bot_id, routine });
+                        let _ = bot_routine_modal_tx.try_send(BackendMsg::OpenRoutineModal {
+                            bot_id,
+                            routine,
+                        });
                     }),
                     on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
                         backend_for_rt_toggle.patch_bot_routine(
@@ -885,8 +882,10 @@ impl DeskApp {
                         backend_for_rt_dry.dry_run_bot_routine(bot_id, routine_id);
                     }),
                     on_open_workflow_modal: Arc::new(move |bot_id, workflow| {
-                        let _ = bot_workflow_modal_tx
-                            .try_send(BackendMsg::OpenWorkflowModal { bot_id, workflow });
+                        let _ = bot_workflow_modal_tx.try_send(BackendMsg::OpenWorkflowModal {
+                            bot_id,
+                            workflow,
+                        });
                     }),
                     on_dry_run_workflow: Arc::new(move |bot_id, workflow_id| {
                         backend_for_wf_dry.dry_run_bot_workflow(bot_id, workflow_id);
@@ -905,8 +904,9 @@ impl DeskApp {
                     }),
                     on_complete_workflow_handoff: Arc::new(
                         move |bot_id, run_id, handoff_id, approved| {
-                            backend_for_wf_handoff
-                                .complete_workflow_handoff(bot_id, run_id, handoff_id, approved);
+                            backend_for_wf_handoff.complete_workflow_handoff(
+                                bot_id, run_id, handoff_id, approved,
+                            );
                         },
                     ),
                     on_upsert_binding: Arc::new(
@@ -1272,10 +1272,11 @@ impl DeskApp {
                         backend_af_wf_kit.install_project_kit(pid);
                     }),
                     on_save_model_default: Arc::new(move |key, default| {
-                        let patch = crate::af_workflow_codec::build_workflow_default_settings_patch(
-                            &key,
-                            default.as_ref(),
-                        );
+                        let patch =
+                            crate::af_workflow_codec::build_workflow_default_settings_patch(
+                                &key,
+                                default.as_ref(),
+                            );
                         backend_af_wf_model_default.patch_provider_settings(patch);
                     }),
                     on_apply_all_model_defaults: Arc::new(move |keys, default| {
@@ -1554,9 +1555,7 @@ impl DeskApp {
 
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(60)).await;
                 let alive = this.update(cx, |app, cx| {
                     if app.surface_state.connection.connected && !app.refreshing_usage {
                         app.refresh_provider_usage(cx);
@@ -1966,8 +1965,9 @@ impl DeskApp {
                 .and_then(|p| resolve_selected_model(p, None))
                 .map(|m| m.id.clone())
         });
-        let resolved_effort = provider_info
-            .and_then(|p| clamp_effort_for_model(p, resolved_model.as_deref(), effort.as_deref()));
+        let resolved_effort = provider_info.and_then(|p| {
+            clamp_effort_for_model(p, resolved_model.as_deref(), effort.as_deref())
+        });
         Some(ModelSelection {
             provider,
             model: resolved_model,
@@ -1977,96 +1977,98 @@ impl DeskApp {
 
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
         let enabled_providers = self.enabled_picker_providers();
-        let (selection, lock_provider_for_session) = if let Some(sid) =
-            self.active_session_id.as_deref()
-            && let Some(meta) = self.sessions_meta.get(sid)
-        {
-            let role_def = self.resolve_role_default(&meta.role);
-            let provider = if !meta.provider.trim().is_empty() {
-                meta.provider.clone()
-            } else if let Some(def) = &role_def {
-                def.provider.clone()
-            } else {
-                String::new()
-            };
-            if provider.is_empty() {
-                (None, true)
-            } else {
-                let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
-                let role_matches = role_def.as_ref().filter(|d| d.provider == provider);
-                let model = meta
-                    .model
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| role_matches.and_then(|d| d.model.clone()))
-                    .or_else(|| {
-                        provider_info
-                            .and_then(|p| resolve_selected_model(p, None))
-                            .map(|m| m.id.clone())
-                    });
-                let req_effort = meta
-                    .effort
-                    .as_deref()
-                    .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
-                let effort = provider_info
-                    .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort))
-                    .or_else(|| meta.effort.clone());
-                (
-                    Some(ModelSelection {
-                        provider,
-                        model,
-                        effort,
-                    }),
-                    true,
-                )
-            }
-        } else if self.center_mode == CenterMode::Project
-            && let Some(pid) = self.active_project_id.as_deref()
-        {
-            let saved_project_draft = self
-                .draft_models_by_project
-                .lock()
-                .expect("draft_models_by_project")
-                .get(pid)
-                .filter(|saved| !self.is_provider_disabled(&saved.provider))
-                .cloned();
-            if let Some(saved) = saved_project_draft {
-                (Some(saved), false)
-            } else {
-                let role_def = self.resolve_role_default("pm");
-                let proj_def = self.project_defaults.get(pid);
-                let provider = proj_def
-                    .and_then(|d| d.provider.clone())
-                    .filter(|p| !self.is_provider_disabled(p))
-                    .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
-                    .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
-                let sel = provider.map(|prov| {
-                    let provider_info = enabled_providers.iter().find(|p| p.id == prov);
-                    let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
-                    let model = proj_def
-                        .and_then(|d| d.model.clone())
+        let (selection, lock_provider_for_session) =
+            if let Some(sid) = self.active_session_id.as_deref()
+                && let Some(meta) = self.sessions_meta.get(sid)
+            {
+                let role_def = self.resolve_role_default(&meta.role);
+                let provider = if !meta.provider.trim().is_empty() {
+                    meta.provider.clone()
+                } else if let Some(def) = &role_def {
+                    def.provider.clone()
+                } else {
+                    String::new()
+                };
+                if provider.is_empty() {
+                    (None, true)
+                } else {
+                    let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
+                    let role_matches = role_def
+                        .as_ref()
+                        .filter(|d| d.provider == provider);
+                    let model = meta
+                        .model
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
                         .or_else(|| role_matches.and_then(|d| d.model.clone()))
                         .or_else(|| {
                             provider_info
                                 .and_then(|p| resolve_selected_model(p, None))
                                 .map(|m| m.id.clone())
                         });
-                    let req_effort = proj_def
-                        .and_then(|d| d.effort.as_deref())
+                    let req_effort = meta
+                        .effort
+                        .as_deref()
                         .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
                     let effort = provider_info
-                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
-                    ModelSelection {
-                        provider: prov,
-                        model,
-                        effort,
-                    }
-                });
-                (sel, false)
-            }
-        } else {
-            (self.resolve_role_default("orchestrator"), false)
-        };
+                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort))
+                        .or_else(|| meta.effort.clone());
+                    (
+                        Some(ModelSelection {
+                            provider,
+                            model,
+                            effort,
+                        }),
+                        true,
+                    )
+                }
+            } else if self.center_mode == CenterMode::Project
+                && let Some(pid) = self.active_project_id.as_deref()
+            {
+                let saved_project_draft = self
+                    .draft_models_by_project
+                    .lock()
+                    .expect("draft_models_by_project")
+                    .get(pid)
+                    .filter(|saved| !self.is_provider_disabled(&saved.provider))
+                    .cloned();
+                if let Some(saved) = saved_project_draft {
+                    (Some(saved), false)
+                } else {
+                    let role_def = self.resolve_role_default("pm");
+                    let proj_def = self.project_defaults.get(pid);
+                    let provider = proj_def
+                        .and_then(|d| d.provider.clone())
+                        .filter(|p| !self.is_provider_disabled(p))
+                        .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
+                        .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
+                    let sel = provider.map(|prov| {
+                        let provider_info = enabled_providers.iter().find(|p| p.id == prov);
+                        let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
+                        let model = proj_def
+                            .and_then(|d| d.model.clone())
+                            .or_else(|| role_matches.and_then(|d| d.model.clone()))
+                            .or_else(|| {
+                                provider_info
+                                    .and_then(|p| resolve_selected_model(p, None))
+                                    .map(|m| m.id.clone())
+                            });
+                        let req_effort = proj_def
+                            .and_then(|d| d.effort.as_deref())
+                            .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
+                        let effort = provider_info
+                            .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
+                        ModelSelection {
+                            provider: prov,
+                            model,
+                            effort,
+                        }
+                    });
+                    (sel, false)
+                }
+            } else {
+                (self.resolve_role_default("orchestrator"), false)
+            };
 
         if !lock_provider_for_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
@@ -2559,10 +2561,7 @@ impl DeskApp {
                     });
                 } else if matches!(
                     self.center_mode,
-                    CenterMode::Confirm
-                        | CenterMode::Bots
-                        | CenterMode::Connections
-                        | CenterMode::Settings
+                    CenterMode::Confirm | CenterMode::Bots | CenterMode::Connections | CenterMode::Settings
                 ) {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
@@ -2780,8 +2779,7 @@ impl DeskApp {
                     self.connections_pane.update(cx, |pane, cx| {
                         pane.busy = false;
                         pane.error_message = None;
-                        pane.status_banner =
-                            Some(format!("{} 연결이 저장되었습니다.", connector.label));
+                        pane.status_banner = Some(format!("{} 연결이 저장되었습니다.", connector.label));
                         cx.notify();
                     });
                 }
@@ -2878,8 +2876,9 @@ impl DeskApp {
                                             app.connections_pane.update(cx, |pane, cx| {
                                                 pane.busy = false;
                                                 pane.error_message = None;
-                                                pane.status_banner =
-                                                    Some(format!("{label} 연결이 완료되었습니다."));
+                                                pane.status_banner = Some(format!(
+                                                    "{label} 연결이 완료되었습니다."
+                                                ));
                                                 cx.notify();
                                             });
                                             cx.notify();
@@ -3548,9 +3547,12 @@ impl DeskApp {
                 self.show_workflow_modal = true;
                 self.pending_workflow_focus = true;
                 self.workflow_modal.update(cx, |modal, cx| {
-                    modal
-                        .state
-                        .reset_for_bot(bot_id, workflow.as_ref(), host_mode, estop_active);
+                    modal.state.reset_for_bot(
+                        bot_id,
+                        workflow.as_ref(),
+                        host_mode,
+                        estop_active,
+                    );
                     cx.notify();
                 });
                 cx.notify();
@@ -3584,10 +3586,12 @@ impl DeskApp {
                     modal
                         .state
                         .reset_for_project(project_id.clone(), project_name);
-                    modal.state.default_provider =
-                        project_default.as_ref().and_then(|d| d.provider.clone());
-                    modal.state.default_model =
-                        project_default.as_ref().and_then(|d| d.model.clone());
+                    modal.state.default_provider = project_default
+                        .as_ref()
+                        .and_then(|d| d.provider.clone());
+                    modal.state.default_model = project_default
+                        .as_ref()
+                        .and_then(|d| d.model.clone());
                     modal.state.set_picker_providers(picker_providers);
                     modal.state.sync_workflow_defaults(af_wf_defaults);
                     if let Some(sel) = select_id {
@@ -3927,7 +3931,9 @@ impl DeskApp {
                 self.show_mcp_install_modal = true;
                 self.pending_mcp_install_focus = true;
                 self.mcp_install_modal.update(cx, |modal, cx| {
-                    modal.state.open(*entry, existing.map(|e| *e), bot_opts);
+                    modal
+                        .state
+                        .open(*entry, existing.map(|e| *e), bot_opts);
                     cx.notify();
                 });
                 cx.notify();
@@ -4001,8 +4007,7 @@ impl DeskApp {
                         cx.notify();
                     });
                     self.mcp_marketplace_pane.update(cx, |pane, cx| {
-                        pane.status_message =
-                            Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
+                        pane.status_message = Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
                         pane.error_message = None;
                         cx.notify();
                     });
@@ -4183,8 +4188,7 @@ impl DeskApp {
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_text_slot.lock().expect("draft_text") = None;
-                    if let Some(next_sid) =
-                        next_session_for_project(&self.projects, &project_id, None)
+                    if let Some(next_sid) = next_session_for_project(&self.projects, &project_id, None)
                     {
                         self.active_session_id = Some(next_sid.clone());
                         *session_slot.lock().expect("sid") = Some(next_sid.clone());
@@ -4218,8 +4222,7 @@ impl DeskApp {
                             p.id == project_id
                                 && p.tasks.iter().any(|t| {
                                     t.is_pm_role
-                                        && t.session_id.as_deref()
-                                            == self.active_session_id.as_deref()
+                                        && t.session_id.as_deref() == self.active_session_id.as_deref()
                                 })
                         });
                     let already_on_new = new_session_id
@@ -4277,9 +4280,11 @@ impl DeskApp {
                     }
                     prune_pending_delete_confirm(&mut self.pending_delete_confirm, &self.projects);
                     if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                        if let Some(next_sid) =
-                            next_session_for_project(&self.projects, &project_id, Some(&session_id))
-                        {
+                        if let Some(next_sid) = next_session_for_project(
+                            &self.projects,
+                            &project_id,
+                            Some(&session_id),
+                        ) {
                             self.active_session_id = Some(next_sid.clone());
                             *session_slot.lock().expect("sid") = Some(next_sid.clone());
                             self.load_session_surfaces(&next_sid, cx);
@@ -4313,8 +4318,10 @@ impl DeskApp {
                             || self.active_draft_project_id().as_deref()
                                 == Some(project_id.as_str())
                             || (was_pending_remove && self.center_mode == CenterMode::Project);
-                        let active_session_in_project =
-                            self.active_session_id.as_deref().is_some_and(|sid| {
+                        let active_session_in_project = self
+                            .active_session_id
+                            .as_deref()
+                            .is_some_and(|sid| {
                                 self.projects.iter().any(|p| {
                                     p.id == project_id
                                         && (p.primary_session_id.as_deref() == Some(sid)
@@ -4329,7 +4336,8 @@ impl DeskApp {
                             &self.projects,
                         );
                         self.ensured_pm_projects.remove(&project_id);
-                        if self.auto_opening_pm_project_id.as_deref() == Some(project_id.as_str()) {
+                        if self.auto_opening_pm_project_id.as_deref() == Some(project_id.as_str())
+                        {
                             self.auto_opening_pm_project_id = None;
                         }
                         self.task_pane.update(cx, |pane, _| {
@@ -4753,9 +4761,9 @@ impl DeskApp {
             let next_sid = if self.center_mode == CenterMode::Home {
                 self.orchestrator_session_id.clone()
             } else if self.center_mode == CenterMode::Project {
-                self.active_project_id.as_deref().and_then(|pid| {
-                    next_session_for_project(&self.projects, pid, Some(&active_sid))
-                })
+                self.active_project_id
+                    .as_deref()
+                    .and_then(|pid| next_session_for_project(&self.projects, pid, Some(&active_sid)))
             } else {
                 None
             };
@@ -4801,9 +4809,7 @@ impl DeskApp {
             .as_deref()
             .is_some_and(|cli_sid| self.active_session_id.as_deref() == Some(cli_sid));
 
-        if self.center_mode == CenterMode::Home
-            && !self.new_task_draft_mode
-            && !preserve_cli_session
+        if self.center_mode == CenterMode::Home && !self.new_task_draft_mode && !preserve_cli_session
         {
             if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
@@ -5149,7 +5155,8 @@ impl DeskApp {
     fn sync_safety_gates(&self, cx: &mut Context<Self>) {
         let host_mode = self.surface_state.host_mode.mode;
         let estop = self.bots_estop;
-        let gate_blocked = host_mode != HostMode::Normal || estop || self.latest_gate.blocked;
+        let gate_blocked =
+            host_mode != HostMode::Normal || estop || self.latest_gate.blocked;
         self.connections_pane.update(cx, |pane, cx| {
             pane.set_runtime_safety(host_mode, estop, cx);
         });
@@ -5347,7 +5354,9 @@ impl DeskApp {
                     .text_color(rgb(palette.text_primary))
                     .child(context_label),
             )
-            .child(status_pill(palette, status_glyph, status_label, status_tone).flex_shrink_0());
+            .child(
+                status_pill(palette, status_glyph, status_label, status_tone).flex_shrink_0(),
+            );
 
         if in_home {
             left = left.child(
@@ -6188,10 +6197,7 @@ impl DeskApp {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg3))
-                                    .child(format!(
-                                        "내장 흐름 {}종 사용 가능",
-                                        list.builtins.len()
-                                    )),
+                                    .child(format!("내장 흐름 {}종 사용 가능", list.builtins.len())),
                             );
                         }
                     } else {
@@ -6553,10 +6559,9 @@ impl DeskApp {
                         );
                         if has_bottom_divider {
                             grouped = grouped.child(
-                                div()
-                                    .px(px(12.0))
-                                    .w_full()
-                                    .child(div().w_full().h(px(1.0)).bg(rgba(palette.line))),
+                                div().px(px(12.0)).w_full().child(
+                                    div().w_full().h(px(1.0)).bg(rgba(palette.line)),
+                                ),
                             );
                         }
                     }
@@ -6674,7 +6679,8 @@ impl DeskApp {
                 }
                 this.factory_settings_busy = true;
                 this.factory_settings_error = None;
-                this.backend.update_factory_settings(Some(!enabled), None);
+                this.backend
+                    .update_factory_settings(Some(!enabled), None);
                 cx.notify();
             }))
             .child(if enabled {
@@ -6776,11 +6782,7 @@ impl DeskApp {
                         .update_factory_settings(None, Some(!lessons_auto_inject));
                     cx.notify();
                 }))
-                .child(if lessons_auto_inject {
-                    "켜짐"
-                } else {
-                    "꺼짐"
-                });
+                .child(if lessons_auto_inject { "켜짐" } else { "꺼짐" });
 
             card = card
                 .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
@@ -6947,10 +6949,9 @@ impl DeskApp {
             );
             if has_divider {
                 web_links_box = web_links_box.child(
-                    div()
-                        .px(px(12.0))
-                        .w_full()
-                        .child(div().w_full().h(px(1.0)).bg(rgba(palette.line))),
+                    div().px(px(12.0)).w_full().child(
+                        div().w_full().h(px(1.0)).bg(rgba(palette.line)),
+                    ),
                 );
             }
         }
@@ -6958,10 +6959,8 @@ impl DeskApp {
         let provider_accounts_section = {
             let backend = self.backend.clone();
             let ui_tx = self.backend.ui_tx.clone();
-            render_provider_accounts_settings(
-                &self.provider_accounts_state,
-                palette,
-                move |action| match action {
+            render_provider_accounts_settings(&self.provider_accounts_state, palette, move |action| {
+                match action {
                     ProviderSettingsAction::OpenAddAccount => {
                         let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal);
                     }
@@ -6984,14 +6983,15 @@ impl DeskApp {
                         backend.delete_provider_account(id);
                     }
                     ProviderSettingsAction::DismissLoginCommand => {
-                        let _ = ui_tx
-                            .try_send(BackendMsg::AccountLoginCommandLoaded(Err(String::new())));
+                        let _ = ui_tx.try_send(BackendMsg::AccountLoginCommandLoaded(Err(
+                            String::new(),
+                        )));
                     }
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
                         backend.patch_provider_settings(patch);
                     }
-                },
-            )
+                }
+            })
         };
 
         let connections_card = {
@@ -7095,33 +7095,14 @@ impl DeskApp {
 
         let shortcuts_card = {
             let shortcut_rows: Vec<(&'static str, String)> = vec![
-                (
-                    "검색 · 명령",
-                    crate::theme::SHORTCUT_SEARCH_HINT.to_string(),
-                ),
-                (
-                    "새 작업 시작",
-                    crate::theme::SHORTCUT_NEW_SESSION_HINT.to_string(),
-                ),
-                (
-                    "사이드바 토글",
-                    crate::theme::SHORTCUT_SIDEBAR_HINT.to_string(),
-                ),
+                ("검색 · 명령", crate::theme::SHORTCUT_SEARCH_HINT.to_string()),
+                ("새 작업 시작", crate::theme::SHORTCUT_NEW_SESSION_HINT.to_string()),
+                ("사이드바 토글", crate::theme::SHORTCUT_SIDEBAR_HINT.to_string()),
                 ("화면 전환", crate::theme::primary_shortcut_hint("1–6")),
-                (
-                    "복사 · 붙여넣기",
-                    format!(
-                        "{} / {}",
-                        crate::theme::SHORTCUT_COPY_HINT,
-                        crate::theme::SHORTCUT_PASTE_HINT
-                    ),
-                ),
+                ("복사 · 붙여넣기", format!("{} / {}", crate::theme::SHORTCUT_COPY_HINT, crate::theme::SHORTCUT_PASTE_HINT)),
                 ("대화 내 찾기", crate::theme::SHORTCUT_FIND_HINT.to_string()),
                 ("테마 전환", crate::theme::SHORTCUT_THEME_HINT.to_string()),
-                (
-                    "웹 콘솔 열기",
-                    crate::theme::SHORTCUT_WEB_UI_HINT.to_string(),
-                ),
+                ("웹 콘솔 열기", crate::theme::SHORTCUT_WEB_UI_HINT.to_string()),
                 ("앱 종료", crate::theme::SHORTCUT_QUIT_HINT.to_string()),
             ];
             let mut rows_col = div().w_full().flex().flex_col().gap(px(4.0));
@@ -7989,10 +7970,7 @@ impl Render for DeskApp {
         }
         if self.pending_wizard_focus {
             self.pending_wizard_focus = false;
-            self.connect_wizard_modal
-                .read(cx)
-                .focus_handle
-                .focus(window);
+            self.connect_wizard_modal.read(cx).focus_handle.focus(window);
         }
         if self.pending_add_account_focus {
             self.pending_add_account_focus = false;
@@ -8314,10 +8292,7 @@ impl Render for DeskApp {
             root = root.child(render_modal_scrim(palette, self.af_start_modal.clone()));
         }
         if self.show_connect_wizard {
-            root = root.child(render_modal_scrim(
-                palette,
-                self.connect_wizard_modal.clone(),
-            ));
+            root = root.child(render_modal_scrim(palette, self.connect_wizard_modal.clone()));
         }
         if self.show_add_account_modal {
             root = root.child(render_modal_scrim(palette, self.add_account_modal.clone()));
@@ -8949,8 +8924,12 @@ mod tests {
         ];
 
         assert_eq!(
-            resolve_new_task_target_project(Some("p-beta".to_string()), Some("p-alpha"), &projects)
-                .as_deref(),
+            resolve_new_task_target_project(
+                Some("p-beta".to_string()),
+                Some("p-alpha"),
+                &projects
+            )
+            .as_deref(),
             Some("p-beta")
         );
         assert_eq!(
@@ -8962,8 +8941,12 @@ mod tests {
             Some("p-alpha")
         );
         assert_eq!(
-            resolve_new_task_target_project(Some("missing".to_string()), Some("p-beta"), &projects)
-                .as_deref(),
+            resolve_new_task_target_project(
+                Some("missing".to_string()),
+                Some("p-beta"),
+                &projects
+            )
+            .as_deref(),
             Some("p-beta")
         );
         assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
@@ -9061,13 +9044,7 @@ mod tests {
         let ids: Vec<&str> = items[0].tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                "draft:p-alpha",
-                "card-needs",
-                "s-running",
-                "s-idle",
-                "card-merged"
-            ]
+            vec!["draft:p-alpha", "card-needs", "s-running", "s-idle", "card-merged"]
         );
         assert!(items[0].tasks[0].is_draft);
         assert_eq!(items[0].tasks[0].title, "새 작업");
@@ -9149,38 +9126,37 @@ mod tests {
 
     #[test]
     fn resolves_orchestrator_session_id_without_leaking_project_sessions() {
-        let make_session =
-            |id: &str, role: &str, updated_at: &str, archived: bool| desk_protocol::Session {
-                id: id.to_string(),
-                project_id: if role == "orchestrator" {
-                    None
-                } else {
-                    Some("proj-1".to_string())
-                },
-                role: role.to_string(),
-                session_mode: None,
-                parent_session_id: None,
-                purpose: String::new(),
-                work_key: None,
-                scope: None,
-                title: None,
-                provider: "claude".to_string(),
-                model: None,
-                effort: None,
-                autonomy: None,
-                status: desk_protocol::SessionStatus::Idle,
-                cwd: "/tmp".to_string(),
-                worktree_path: None,
-                branch: None,
-                base_branch: None,
-                runner_id: None,
-                root_thread_id: None,
-                archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
-                af_run: None,
-                created_at: updated_at.to_string(),
-                updated_at: updated_at.to_string(),
-                ended_at: None,
-            };
+        let make_session = |id: &str, role: &str, updated_at: &str, archived: bool| desk_protocol::Session {
+            id: id.to_string(),
+            project_id: if role == "orchestrator" {
+                None
+            } else {
+                Some("proj-1".to_string())
+            },
+            role: role.to_string(),
+            session_mode: None,
+            parent_session_id: None,
+            purpose: String::new(),
+            work_key: None,
+            scope: None,
+            title: None,
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+            autonomy: None,
+            status: desk_protocol::SessionStatus::Idle,
+            cwd: "/tmp".to_string(),
+            worktree_path: None,
+            branch: None,
+            base_branch: None,
+            runner_id: None,
+            root_thread_id: None,
+            archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
+            af_run: None,
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+            ended_at: None,
+        };
 
         let mut snap = desk_protocol::Snapshot {
             seq: 1,
@@ -9188,12 +9164,7 @@ mod tests {
             generated_at: "2026-11-27T00:00:00Z".to_string(),
             settings: serde_json::json!({}),
             projects: Vec::new(),
-            sessions: vec![make_session(
-                "proj-sess-1",
-                "pm",
-                "2026-11-27T01:00:00Z",
-                false,
-            )],
+            sessions: vec![make_session("proj-sess-1", "pm", "2026-11-27T01:00:00Z", false)],
             archived_session_counts: Default::default(),
             inbox: Vec::new(),
             af_inbox_version: None,
@@ -9215,24 +9186,12 @@ mod tests {
         };
         assert_eq!(resolve_orchestrator_session_id(&snap), None);
 
-        snap.sessions.push(make_session(
-            "orch-old",
-            "orchestrator",
-            "2026-11-27T01:00:00Z",
-            true,
-        ));
-        snap.sessions.push(make_session(
-            "orch-1",
-            "orchestrator",
-            "2026-11-27T02:00:00Z",
-            false,
-        ));
-        snap.sessions.push(make_session(
-            "orch-2",
-            "orchestrator",
-            "2026-11-27T03:00:00Z",
-            false,
-        ));
+        snap.sessions
+            .push(make_session("orch-old", "orchestrator", "2026-11-27T01:00:00Z", true));
+        snap.sessions
+            .push(make_session("orch-1", "orchestrator", "2026-11-27T02:00:00Z", false));
+        snap.sessions
+            .push(make_session("orch-2", "orchestrator", "2026-11-27T03:00:00Z", false));
         assert_eq!(
             resolve_orchestrator_session_id(&snap).as_deref(),
             Some("orch-2")
