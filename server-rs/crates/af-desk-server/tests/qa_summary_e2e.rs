@@ -175,7 +175,8 @@ async fn seed_qa_fixtures(port: u16, token: &str, data_dir: &Path) {
         "requiredPlatforms": ["android", "ios"]
     }))
     .expect("req-pass");
-    db.approve_qa_request("req-pass", "owner").expect("approve");
+    db.approve_qa_request("req-pass", "owner", None)
+        .expect("approve");
     db.update_qa_attempt_state("req-pass", "android", 1, "reported", Some("PASS"))
         .expect("pass android");
     db.update_qa_attempt_state("req-pass", "ios", 1, "reported", Some("PASS"))
@@ -190,7 +191,7 @@ async fn seed_qa_fixtures(port: u16, token: &str, data_dir: &Path) {
         "requiredPlatforms": ["android", "ios"]
     }))
     .expect("req-ios-cancelled");
-    db.approve_qa_request("req-ios-cancelled", "owner")
+    db.approve_qa_request("req-ios-cancelled", "owner", None)
         .expect("approve");
     db.update_qa_attempt_state("req-ios-cancelled", "android", 1, "reported", Some("PASS"))
         .expect("pass android");
@@ -216,7 +217,8 @@ async fn seed_qa_fixtures(port: u16, token: &str, data_dir: &Path) {
         "requiredPlatforms": ["android"]
     }))
     .expect("req-b");
-    db.approve_qa_request("req-b", "owner").expect("approve b");
+    db.approve_qa_request("req-b", "owner", None)
+        .expect("approve b");
 }
 
 #[tokio::test]

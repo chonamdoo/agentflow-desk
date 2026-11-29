@@ -118,7 +118,9 @@ fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactional
         }))
         .expect("create qa");
     let qid = qa["requestId"].as_str().expect("qid");
-    let approved = db.approve_qa_request(qid, "tester").expect("approve qa");
+    let approved = db
+        .approve_qa_request(qid, "tester", None)
+        .expect("approve qa");
     assert_eq!(approved["state"], "approved");
     assert_eq!(approved["attempts"].as_array().expect("attempts").len(), 2);
 

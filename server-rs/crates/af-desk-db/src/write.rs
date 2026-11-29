@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -1305,68 +1306,19 @@ impl DeskDb {
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT request_id, project_id, af_run, card_key, af_request_id, commit_sha,
-                        suite_id, suite_version, required_platforms_json, payload_sha256,
-                        state, requested_by, approved_by, approved_at, created_at, updated_at
-                 FROM qa_requests ORDER BY created_at DESC",
-            )?;
+            let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests ORDER BY created_at DESC");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_qa_request_json)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                out.push(hydrate_qa_request_on_conn(conn, row?)?);
             }
             Ok(out)
         })
     }
 
     pub fn get_qa_request(&self, request_id: &str) -> Result<Value, DbError> {
-        self.with_conn(|conn| {
-            let mut req = conn
-                .query_row(
-                    "SELECT request_id, project_id, af_run, card_key, af_request_id, commit_sha,
-                            suite_id, suite_version, required_platforms_json, payload_sha256,
-                            state, requested_by, approved_by, approved_at, created_at, updated_at
-                     FROM qa_requests WHERE request_id = ?1 LIMIT 1",
-                    [request_id],
-                    row_to_qa_request_json,
-                )
-                .optional()?
-                .ok_or_else(|| DbError::NotFound {
-                    code: "qa_request_not_found",
-                    message: format!("No QA request {request_id}"),
-                })?;
-
-            let mut stmt = conn.prepare(
-                "SELECT platform, attempt, cause, state, verdict, code, lease_id, leased_by_node_id,
-                        failed_step, created_at, updated_at
-                 FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC",
-            )?;
-            let attempts_rows = stmt.query_map([request_id], |r| {
-                Ok(json!({
-                    "requestId": request_id,
-                    "platform": r.get::<_, String>(0)?,
-                    "attempt": r.get::<_, i64>(1)?,
-                    "cause": r.get::<_, String>(2)?,
-                    "state": r.get::<_, String>(3)?,
-                    "verdict": r.get::<_, Option<String>>(4)?,
-                    "code": r.get::<_, Option<String>>(5)?,
-                    "leaseId": r.get::<_, Option<String>>(6)?,
-                    "leasedByNodeId": r.get::<_, Option<String>>(7)?,
-                    "failedStep": r.get::<_, Option<String>>(8)?,
-                    "createdAt": r.get::<_, String>(9)?,
-                    "updatedAt": r.get::<_, String>(10)?,
-                }))
-            })?;
-            let mut attempts = Vec::new();
-            for row in attempts_rows {
-                attempts.push(row?);
-            }
-            if let Some(obj) = req.as_object_mut() {
-                obj.insert("attempts".to_string(), Value::Array(attempts));
-            }
-            Ok(req)
-        })
+        self.with_conn(|conn| get_qa_request_on_conn(conn, request_id))
     }
 
     pub fn create_qa_request(&self, input: &Value) -> Result<Value, DbError> {
@@ -1451,27 +1403,47 @@ impl DeskDb {
         &self,
         request_id: &str,
         approved_by: &str,
+        expected_payload_sha256: Option<&str>,
     ) -> Result<Value, DbError> {
-        let req = self.get_qa_request(request_id)?;
-        let platforms = req
-            .get("requiredPlatforms")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_else(|| vec![json!("android")]);
         let now = now_iso();
         let rid = request_id.to_string();
         let approver = approved_by.to_string();
+        let expected_sha = expected_payload_sha256.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let (stored_sha, platforms_json): (String, String) = tx
+                    .query_row(
+                        "SELECT payload_sha256, required_platforms_json
+                         FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                        [&rid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "qa_request_not_found",
+                        message: format!("No QA request {rid}"),
+                    })?;
+
+                if let Some(expected) = expected_sha.as_deref()
+                    && expected != stored_sha
+                {
+                    return Err(DbError::Conflict {
+                        code: "payload_sha256_mismatch",
+                        message: format!(
+                            "Expected payload SHA-256 does not match QA request {rid}"
+                        ),
+                    });
+                }
+
                 tx.execute(
                     "UPDATE qa_requests SET state = 'approved', approved_by = ?1, approved_at = ?2, updated_at = ?2
                      WHERE request_id = ?3",
                     params![approver, now, rid],
                 )?;
-                for plat in platforms {
-                    if let Some(pstr) = plat.as_str()
-                        && (pstr == "android" || pstr == "ios")
-                    {
+                let platforms: Vec<String> = serde_json::from_str(&platforms_json)
+                    .unwrap_or_else(|_| vec!["android".to_string()]);
+                for pstr in platforms {
+                    if pstr == "android" || pstr == "ios" {
                         tx.execute(
                             "INSERT OR IGNORE INTO qa_attempts (
                                 request_id, platform, attempt, cause, state, created_at, updated_at
@@ -1481,9 +1453,130 @@ impl DeskDb {
                     }
                 }
                 Ok(())
-            })
-        })?;
-        self.get_qa_request(request_id)
+            })?;
+            get_qa_request_on_conn(conn, &rid)
+        })
+    }
+
+    pub fn rerun_qa_job(&self, request_id: &str, platform: &str) -> Result<Value, DbError> {
+        validate_qa_platform(platform)?;
+        let now = now_iso();
+        let rid = request_id.to_string();
+        let plat = platform.to_string();
+        self.with_conn(|conn| {
+            let next_attempt = with_write_tx(conn, |tx| {
+                let platforms_json: String = tx
+                    .query_row(
+                        "SELECT required_platforms_json FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                        [&rid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "qa_request_not_found",
+                        message: format!("No QA request {rid}"),
+                    })?;
+
+                let required_platforms: Vec<String> =
+                    serde_json::from_str(&platforms_json).unwrap_or_default();
+                let has_attempt: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 LIMIT 1",
+                        params![rid, plat],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if !required_platforms.iter().any(|p| p == &plat) && has_attempt.is_none() {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: format!("Platform {plat} is not configured for QA request {rid}"),
+                    });
+                }
+
+                let next: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(attempt), 0) + 1 FROM qa_attempts WHERE request_id = ?1 AND platform = ?2",
+                    params![rid, plat],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO qa_attempts (
+                        request_id, platform, attempt, cause, state, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, 'human_rerun', 'queued', ?4, ?4)",
+                    params![rid, plat, next, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "qa.attempt.rerun",
+                    &json!({ "requestId": rid, "platform": plat, "attempt": next }),
+                )?;
+                Ok(next)
+            })?;
+            get_qa_attempt_on_conn(conn, &rid, &plat, next_attempt)
+        })
+    }
+
+    pub fn cancel_qa_attempt(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+    ) -> Result<Value, DbError> {
+        validate_qa_platform(platform)?;
+        validate_qa_attempt_number(attempt)?;
+        let now = now_iso();
+        let rid = request_id.to_string();
+        let plat = platform.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let current_state: String = tx
+                    .query_row(
+                        "SELECT state FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                        params![rid, plat, attempt],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "qa_attempt_not_found",
+                        message: "No matching QA attempt".to_string(),
+                    })?;
+
+                if current_state == "reported" {
+                    return Err(DbError::Conflict {
+                        code: "attempt_already_reported",
+                        message: "Cannot cancel an already reported QA attempt".to_string(),
+                    });
+                }
+
+                if current_state != "cancelled" {
+                    tx.execute(
+                        "UPDATE qa_attempts
+                         SET state = 'cancelled',
+                             stop_requested_at = COALESCE(stop_requested_at, ?1),
+                             lease_id = NULL,
+                             leased_by_node_id = NULL,
+                             lease_granted_at = NULL,
+                             lease_expires_mono_ms = NULL,
+                             updated_at = ?1
+                         WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
+                        params![now, rid, plat, attempt],
+                    )?;
+                }
+                Ok(())
+            })?;
+            get_qa_attempt_on_conn(conn, &rid, &plat, attempt)
+        })
+    }
+
+    pub fn report_qa_attempt(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        verdict: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.update_qa_attempt_state_inner(request_id, platform, attempt, "reported", verdict)?;
+        self.with_conn(|conn| get_qa_attempt_on_conn(conn, request_id, platform, attempt))
     }
 
     pub fn update_qa_attempt_state(
@@ -1494,23 +1587,37 @@ impl DeskDb {
         new_state: &str,
         verdict: Option<&str>,
     ) -> Result<Value, DbError> {
-        if !matches!(platform, "android" | "ios") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_request",
-                message: "Platform must be android or ios".to_string(),
-            });
+        if new_state == "cancelled" {
+            return self.cancel_qa_attempt(request_id, platform, attempt);
         }
+        self.update_qa_attempt_state_inner(request_id, platform, attempt, new_state, verdict)?;
+        self.get_qa_request(request_id)
+    }
+
+    fn update_qa_attempt_state_inner(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        new_state: &str,
+        verdict: Option<&str>,
+    ) -> Result<(), DbError> {
+        validate_qa_platform(platform)?;
+        validate_qa_attempt_number(attempt)?;
+        let normalized_verdict = verdict
+            .map(normalize_qa_verdict)
+            .transpose()?
+            .map(str::to_string);
         let now = now_iso();
         let rid = request_id.to_string();
         let plat = platform.to_string();
         let st = new_state.to_string();
-        let verd = verdict.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE qa_attempts SET state = ?1, verdict = COALESCE(?2, verdict), updated_at = ?3
                      WHERE request_id = ?4 AND platform = ?5 AND attempt = ?6",
-                    params![st, verd, now, rid, plat, attempt],
+                    params![st, normalized_verdict, now, rid, plat, attempt],
                 )?;
                 if changed == 0 {
                     return Err(DbError::NotFound {
@@ -1520,8 +1627,7 @@ impl DeskDb {
                 }
                 Ok(())
             })
-        })?;
-        self.get_qa_request(request_id)
+        })
     }
 
     pub fn record_qa_artifact(&self, input: QaArtifactInput<'_>) -> Result<Value, DbError> {
@@ -1633,6 +1739,241 @@ fn row_to_mcp_install_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_request_id, commit_sha,
+    suite_id, suite_version, required_platforms_json, payload_sha256,
+    state, requested_by, approved_by, approved_at, created_at, updated_at";
+
+const QA_ATTEMPT_COLS: &str =
+    "request_id, platform, attempt, cause, state, verdict, code, lease_id,
+    leased_by_node_id, stop_requested_at, built_commit_sha, artifact_sha256,
+    installed_sha256, app_qa_run_id, device_id, device_name, os_version,
+    required_test_ids_json, tests_json, result_sha256, failed_step, created_at, updated_at";
+
+fn validate_qa_platform(platform: &str) -> Result<(), DbError> {
+    if !matches!(platform, "android" | "ios") {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "Platform must be android or ios".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_qa_attempt_number(attempt: i64) -> Result<(), DbError> {
+    if attempt < 1 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "Attempt must be >= 1".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_qa_verdict(raw: &str) -> Result<&'static str, DbError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pass" => Ok("PASS"),
+        "fail" => Ok("FAIL"),
+        "blocked" => Ok("BLOCKED"),
+        "unknown" => Ok("unknown"),
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_verdict",
+            message: format!("Invalid QA verdict: {raw}"),
+        }),
+    }
+}
+
+fn parse_json_array_or_empty(raw: Option<&str>) -> Value {
+    raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]))
+}
+
+fn load_qa_artifacts_grouped(
+    conn: &Connection,
+    request_id: &str,
+    target: Option<(&str, i64)>,
+) -> Result<HashMap<(String, i64), Vec<Value>>, DbError> {
+    let mut grouped: HashMap<(String, i64), Vec<Value>> = HashMap::new();
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<((String, i64), Value)> {
+        let plat = r.get::<_, String>(0)?;
+        let att = r.get::<_, i64>(1)?;
+        let val = json!({
+            "artifactId": r.get::<_, String>(2)?,
+            "kind": r.get::<_, String>(3)?,
+            "relPath": r.get::<_, String>(4)?,
+            "sha256": r.get::<_, String>(5)?,
+            "bytes": r.get::<_, i64>(6)?,
+        });
+        Ok(((plat, att), val))
+    };
+    match target {
+        Some((plat, att)) => {
+            let mut stmt = conn.prepare(
+                "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
+                 FROM qa_artifacts
+                 WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3
+                 ORDER BY created_at ASC",
+            )?;
+            for row in stmt.query_map(params![request_id, plat, att], map_row)? {
+                let (key, artifact) = row?;
+                grouped.entry(key).or_default().push(artifact);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
+                 FROM qa_artifacts
+                 WHERE request_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            for row in stmt.query_map([request_id], map_row)? {
+                let (key, artifact) = row?;
+                grouped.entry(key).or_default().push(artifact);
+            }
+        }
+    }
+    Ok(grouped)
+}
+
+fn row_to_qa_attempt_json(
+    r: &rusqlite::Row<'_>,
+    request_commit_sha: &str,
+    artifacts: Vec<Value>,
+) -> rusqlite::Result<Value> {
+    let verdict = r.get::<_, Option<String>>(5)?;
+    let code = r.get::<_, Option<String>>(6)?;
+    let built_commit_sha = r.get::<_, Option<String>>(10)?;
+    let artifact_sha256 = r.get::<_, Option<String>>(11)?;
+    let installed_sha256 = r.get::<_, Option<String>>(12)?;
+    let app_qa_run_id = r.get::<_, Option<String>>(13)?;
+    let device_id = r.get::<_, Option<String>>(14)?;
+    let device_name = r.get::<_, Option<String>>(15)?;
+    let os_version = r.get::<_, Option<String>>(16)?;
+    let required_test_ids_json = r.get::<_, Option<String>>(17)?;
+    let tests_json = r.get::<_, Option<String>>(18)?;
+    let result_sha256 = r.get::<_, Option<String>>(19)?;
+    let failed_step = r.get::<_, Option<String>>(20)?;
+
+    let result = verdict.as_ref().map(|status| {
+        json!({
+            "status": status,
+            "code": code,
+            "builtCommitSha": built_commit_sha.as_deref().unwrap_or(request_commit_sha),
+            "artifactSha256": artifact_sha256,
+            "installedSha256": installed_sha256,
+            "appQaRunId": app_qa_run_id,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "osVersion": os_version,
+            "requiredTestIds": parse_json_array_or_empty(required_test_ids_json.as_deref()),
+            "tests": parse_json_array_or_empty(tests_json.as_deref()),
+            "failedStep": failed_step,
+            "resultSha256": result_sha256.as_deref().unwrap_or(""),
+            "isAfRunDone": false,
+        })
+    });
+
+    Ok(json!({
+        "requestId": r.get::<_, String>(0)?,
+        "platform": r.get::<_, String>(1)?,
+        "attempt": r.get::<_, i64>(2)?,
+        "cause": r.get::<_, String>(3)?,
+        "state": r.get::<_, String>(4)?,
+        "cancelRequestedAt": r.get::<_, Option<String>>(9)?,
+        "verdict": verdict,
+        "code": code,
+        "leaseId": r.get::<_, Option<String>>(7)?,
+        "leasedByNodeId": r.get::<_, Option<String>>(8)?,
+        "failedStep": failed_step,
+        "result": result,
+        "artifacts": artifacts,
+        "isAfRunDone": false,
+        "createdAt": r.get::<_, String>(21)?,
+        "updatedAt": r.get::<_, String>(22)?,
+    }))
+}
+
+fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value, DbError> {
+    let request_id = req
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let commit_sha = req
+        .get("commitSha")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut artifacts_by_attempt = load_qa_artifacts_grouped(conn, &request_id, None)?;
+    let sql = format!(
+        "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([&request_id], |r| {
+        let plat = r.get::<_, String>(1)?;
+        let att = r.get::<_, i64>(2)?;
+        let artifacts = artifacts_by_attempt
+            .remove(&(plat, att))
+            .unwrap_or_default();
+        row_to_qa_attempt_json(r, &commit_sha, artifacts)
+    })?;
+    let mut attempts = Vec::new();
+    for row in rows {
+        attempts.push(row?);
+    }
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert("attempts".to_string(), Value::Array(attempts));
+    }
+    Ok(req)
+}
+
+fn get_qa_request_on_conn(conn: &Connection, request_id: &str) -> Result<Value, DbError> {
+    let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests WHERE request_id = ?1 LIMIT 1");
+    let req = conn
+        .query_row(&sql, [request_id], row_to_qa_request_json)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "qa_request_not_found",
+            message: format!("No QA request {request_id}"),
+        })?;
+    hydrate_qa_request_on_conn(conn, req)
+}
+
+fn get_qa_attempt_on_conn(
+    conn: &Connection,
+    request_id: &str,
+    platform: &str,
+    attempt: i64,
+) -> Result<Value, DbError> {
+    let commit_sha: String = conn
+        .query_row(
+            "SELECT commit_sha FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "qa_request_not_found",
+            message: format!("No QA request {request_id}"),
+        })?;
+    let mut artifacts_by_attempt =
+        load_qa_artifacts_grouped(conn, request_id, Some((platform, attempt)))?;
+    let artifacts = artifacts_by_attempt
+        .remove(&(platform.to_string(), attempt))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1"
+    );
+    conn.query_row(&sql, params![request_id, platform, attempt], |r| {
+        row_to_qa_attempt_json(r, &commit_sha, artifacts)
+    })
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "qa_attempt_not_found",
+        message: "No matching QA attempt".to_string(),
+    })
+}
+
 fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let plats: Value = serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!([]));
     Ok(json!({
@@ -1650,6 +1991,7 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "requestedBy": r.get::<_, Option<String>>(11)?,
         "approvedBy": r.get::<_, Option<String>>(12)?,
         "approvedAt": r.get::<_, Option<String>>(13)?,
+        "isAfRunDone": false,
         "createdAt": r.get::<_, String>(14)?,
         "updatedAt": r.get::<_, String>(15)?,
     }))

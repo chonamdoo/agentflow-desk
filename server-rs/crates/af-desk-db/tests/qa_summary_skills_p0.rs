@@ -68,7 +68,8 @@ fn seed_project_and_bot(db: &DeskDb) {
         "requiredPlatforms": ["android", "ios"]
     }))
     .expect("req-a");
-    db.approve_qa_request("req-a", "owner").expect("approve a");
+    db.approve_qa_request("req-a", "owner", None)
+        .expect("approve a");
     db.update_qa_attempt_state("req-a", "android", 1, "reported", Some("PASS"))
         .expect("pass android");
     db.update_qa_attempt_state("req-a", "ios", 1, "reported", Some("PASS"))
@@ -93,7 +94,8 @@ fn seed_project_and_bot(db: &DeskDb) {
         "requiredPlatforms": ["android"]
     }))
     .expect("req-b");
-    db.approve_qa_request("req-b", "owner").expect("approve b");
+    db.approve_qa_request("req-b", "owner", None)
+        .expect("approve b");
 
     db.create_qa_request(&json!({
         "requestId": "req-unreg",
