@@ -106,8 +106,10 @@ fn is_node_online(
     if state != "active" {
         return false;
     }
-    if let Some(mono) = last_seen_mono_ms {
-        return current_mono_ms.saturating_sub(mono) <= QA_NODE_ONLINE_WINDOW_SECS * 1000;
+    if let Some(mono) = last_seen_mono_ms
+        && mono <= current_mono_ms
+    {
+        return (current_mono_ms - mono) <= QA_NODE_ONLINE_WINDOW_SECS * 1000;
     }
     if let Some(ts) = last_seen_at
         && let Ok(parsed) = DateTime::parse_from_rfc3339(ts)
@@ -190,7 +192,17 @@ pub(crate) fn is_any_qa_node_online_for_request(
     Ok(false)
 }
 
-pub(crate) fn rearm_qa_leases_on_conn(conn: &Connection) -> Result<usize, DbError> {
+pub fn rearm_qa_leases_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let nodes_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'qa_nodes' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if nodes_exists.is_some() {
+        conn.execute("UPDATE qa_nodes SET last_seen_mono_ms = NULL", [])?;
+    }
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'qa_attempts' LIMIT 1",
@@ -485,6 +497,12 @@ fn check_lease_match_on_conn(
     allow_completed_lease: bool,
 ) -> Result<(), DbError> {
     let Some(lid) = supplied_lease_id else {
+        if attempt_row.4.is_some() {
+            return Err(DbError::Conflict {
+                code: "stale_lease",
+                message: "Active lease requires matching leaseId".to_string(),
+            });
+        }
         return Ok(());
     };
     if let Some(active_lid) = attempt_row.4.as_deref() {
@@ -598,6 +616,27 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
         .and_then(Value::as_array)
         .map(|arr| arr.to_vec());
 
+    let result_sha256 = match input.get("resultSha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !is_valid_sha256_hex(trimmed) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_result_sha256",
+                    message: "resultSha256 must be a 64-character hex SHA-256 digest".to_string(),
+                });
+            }
+            Some(trimmed.to_ascii_lowercase())
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_result_sha256",
+                message: "resultSha256 must be a string".to_string(),
+            });
+        }
+    };
+
     Ok(ParsedReportInput {
         lease_id: opt_str("leaseId"),
         node_id: opt_str("nodeId"),
@@ -615,7 +654,7 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
         required_test_ids,
         tests,
         failed_step: opt_str("failedStep"),
-        result_sha256: opt_str("resultSha256").filter(|s| is_valid_sha256_hex(s)),
+        result_sha256,
     })
 }
 
@@ -718,8 +757,7 @@ fn evaluate_binding_and_verdict(
     );
     let run_id_ok = match parsed.app_qa_run_id.as_deref() {
         None => true,
-        Some(r) if r.starts_with("dq-") => r == expected_run_id,
-        Some(_) => true,
+        Some(r) => r == expected_run_id,
     };
     let chain_links_matched = commit_ok && checkout_ok && artifact_ok && run_id_ok;
 

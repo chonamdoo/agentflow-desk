@@ -286,11 +286,34 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
 
     let r3 = db.rerun_qa_job("req-bind", "android").expect("rerun 3");
     assert_eq!(r3["attempt"], 3);
-    let empty_req_tests = db
+    let run_id_mismatch = db
         .report_qa_attempt_with_evidence(
             Some("req-bind"),
             Some("android"),
             Some(3),
+            &json!({
+                "verdict": "PASS",
+                "builtCommitSha": "1234abcd",
+                "checkoutSha": "1234abcd",
+                "artifactSha256": sha_a,
+                "installedSha256": sha_a,
+                "appQaRunId": "custom-wrong-run",
+                "requiredTestIds": ["t1"],
+                "tests": [{ "id": "t1", "status": "PASS" }]
+            }),
+        )
+        .expect("runId mismatch");
+    assert_eq!(run_id_mismatch["verdict"], "BLOCKED");
+    assert_eq!(run_id_mismatch["reasonCode"], "binding_mismatch");
+    assert_eq!(run_id_mismatch["bindingChain"]["matched"], false);
+
+    let r4 = db.rerun_qa_job("req-bind", "android").expect("rerun 4");
+    assert_eq!(r4["attempt"], 4);
+    let empty_req_tests = db
+        .report_qa_attempt_with_evidence(
+            Some("req-bind"),
+            Some("android"),
+            Some(4),
             &json!({
                 "verdict": "PASS",
                 "builtCommitSha": "1234abcd",
@@ -304,6 +327,23 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     assert_eq!(empty_req_tests["verdict"], "BLOCKED");
     assert_eq!(empty_req_tests["reasonCode"], "required_missing");
     assert_eq!(empty_req_tests["bindingChain"]["matched"], false);
+
+    let bad_digest = db.report_qa_attempt_with_evidence(
+        Some("req-bind"),
+        Some("ios"),
+        Some(1),
+        &json!({
+            "verdict": "PASS",
+            "resultSha256": "not-valid-hex",
+        }),
+    );
+    assert!(matches!(
+        bad_digest,
+        Err(DbError::InvalidInput {
+            code: "invalid_result_sha256",
+            ..
+        })
+    ));
 
     for reason in CANONICAL_QA_REASON_CODES {
         let rerun = db.rerun_qa_job("req-bind", "ios").expect("rerun ios");
@@ -512,4 +552,160 @@ fn qa_grouping_mismatch_discard_and_bounded_rooms_work_end_to_end() {
         .list_p4_rooms_filtered(None, false)
         .expect("list active");
     assert!(!active_list.iter().any(|r| r["roomId"] == "room-standup"));
+}
+
+#[test]
+fn rearm_clears_stale_last_seen_mono_ms_so_old_nodes_go_offline_after_restart() {
+    let path = temp_db_path("node-rearm-offline");
+    let db1 = DeskDb::open(&path, Some(&migrations_dir())).expect("open 1");
+    let reg = db1
+        .register_qa_node(&json!({
+            "nodeId": "node-restart-1",
+            "sessionId": "sess-restart-1",
+            "label": "Restart Node",
+            "platforms": ["android"]
+        }))
+        .expect("register");
+    assert_eq!(reg["online"], true);
+
+    db1.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_nodes SET last_seen_at = '2020-01-01T00:00:00Z', last_seen_mono_ms = ?1
+             WHERE node_id = 'node-restart-1'",
+            [i64::MAX / 2],
+        )?;
+        Ok(())
+    })
+    .expect("backdate");
+
+    let before_reopen = db1.list_qa_nodes().expect("list before reopen");
+    assert_eq!(before_reopen["nodes"][0]["online"], false);
+    assert_eq!(before_reopen["anyOnline"], false);
+    db1.close().expect("close 1");
+
+    let db2 = DeskDb::open(&path, Some(&migrations_dir())).expect("open 2");
+    let cleared: Option<i64> = db2
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT last_seen_mono_ms FROM qa_nodes WHERE node_id = 'node-restart-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("query mono");
+    assert_eq!(cleared, None);
+
+    let after_reopen = db2.list_qa_nodes().expect("list after reopen");
+    assert_eq!(after_reopen["nodes"][0]["online"], false);
+    assert_eq!(after_reopen["anyOnline"], false);
+    db2.close().expect("close 2");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoints() {
+    let db = open_mem();
+    db.register_qa_node(&json!({
+        "nodeId": "node-fence-1",
+        "sessionId": "sess-fence-1",
+        "platforms": ["android", "ios"]
+    }))
+    .expect("register");
+    db.create_qa_request(&json!({
+        "requestId": "req-fence",
+        "projectId": "proj-fence",
+        "afRun": "run-fence",
+        "commitSha": "abc1234",
+        "requiredPlatforms": ["android", "ios"]
+    }))
+    .expect("create");
+    db.approve_qa_request("req-fence", "owner", None)
+        .expect("approve");
+
+    let claimed = db
+        .claim_qa_job(&json!({ "nodeId": "node-fence-1", "platforms": ["android"] }))
+        .expect("claim");
+    let lease_id = claimed["job"]["leaseId"].as_str().expect("leaseId");
+    assert!(!lease_id.is_empty());
+
+    let start_no_lease = db.start_qa_job_lease(
+        Some("req-fence"),
+        Some("android"),
+        Some(1),
+        &json!({ "nodeId": "node-fence-1" }),
+    );
+    assert!(matches!(
+        start_no_lease,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let hb_no_lease = db.heartbeat_qa_job_lease(
+        Some("req-fence"),
+        Some("android"),
+        Some(1),
+        &json!({ "nodeId": "node-fence-1" }),
+    );
+    assert!(matches!(
+        hb_no_lease,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let rel_no_lease = db.release_qa_job_lease(
+        Some("req-fence"),
+        Some("android"),
+        Some(1),
+        &json!({ "nodeId": "node-fence-1" }),
+    );
+    assert!(matches!(
+        rel_no_lease,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let cancel_no_lease = db.cancel_ack_qa_job_lease(
+        Some("req-fence"),
+        Some("android"),
+        Some(1),
+        &json!({ "nodeId": "node-fence-1" }),
+    );
+    assert!(matches!(
+        cancel_no_lease,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let report_no_lease = db.report_qa_attempt_with_evidence(
+        Some("req-fence"),
+        Some("android"),
+        Some(1),
+        &json!({ "verdict": "PASS" }),
+    );
+    assert!(matches!(
+        report_no_lease,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let unleased_ios_report = db
+        .report_qa_attempt_with_evidence(
+            Some("req-fence"),
+            Some("ios"),
+            Some(1),
+            &json!({ "verdict": "PASS" }),
+        )
+        .expect("unleased legacy report continues to work");
+    assert_eq!(unleased_ios_report["verdict"], "PASS");
 }
