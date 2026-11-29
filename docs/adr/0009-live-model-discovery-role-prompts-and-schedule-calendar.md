@@ -6,7 +6,7 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 # ADR-0009: 무턴 실시간 모델 탐색, 워크플로우·단계별 모델 라우팅, 역할 프롬프트 주입, 스케줄 캘린더 및 빈 워크스페이스 상태
 
-`agentflow-desk`의 Rust 서버(`server-rs/crates/af-desk-server`)와 네이티브 GPUI 데스크톱 앱(`experiments/desk-gpui`)에서 모델 목록 최신성, 멀티-스텝 `af` 워크플로우 모델 제어, 대화 역할 정체성(PM·홈 오케스트레이터), 반복 루틴 캘린더·자동 실행, 비파괴적 제거 및 빈 워크스페이스 전환에 관한 5가지 아키텍처 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments`·UI 레이아웃 실측 검증 원칙(`docs/adr/0001-coding-and-design-principles.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 단일 제품 IA·비가시 코어 경계(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), 디자인 시스템 SSOT(`docs/adr/0008-design-system-ssot-and-shared-components.md`)와 함께 적용한다.
+`agentflow-desk`의 Rust 서버(`server-rs/crates/af-desk-server`)와 네이티브 GPUI 데스크톱 앱(`experiments/desk-gpui`)에서 모델 목록 최신성, 멀티-스텝 `af` 워크플로우 모델 제어, 대화 역할 정체성(PM·홈 오케스트레이터), 반복 루틴 캘린더·자동 실행, 비파괴적 제거 및 빈 워크스페이스 전환에 관한 5가지 아키텍처 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), `docs/adr/0001-coding-and-design-principles.md`의 **기본 점검 기준 10항목(특히 기준 10 "코드를 더 의심하라")·8가지 설계·작성 원칙(SRP, 부수 효과 최소화, DRY, 매개변수 최소화, 빠른 실패, 가드 절, SLAP, 수신 객체 명시)·`no-comments`·UI 레이아웃 실측 검증 원칙**, UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 단일 제품 IA·비가시 코어 경계(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), 디자인 시스템 SSOT(`docs/adr/0008-design-system-ssot-and-shared-components.md`)와 함께 적용한다.
 
 **결정 한 줄:** **AgentFlow는 정적 모델 표 없이 무턴(Zero-Turn) 실시간 CLI 탐색과 SWR 캐시로 신규 모델을 자동 반영하고, 워크플로우·단계별 모델 라우팅을 서버·GPUI 1:1 동일 규칙으로 해석하며, PM·홈 오케스트레이터 역할 프롬프트를 DB 원문 변조 없이 CLI 호출 시점에만 주입하고, 순수 `chrono` 스케줄 캘린더·30초 백그라운드 루틴 스케줄러와 비파괴적 `WorkspaceEmpty` 상태 전이를 단일 계약으로 고정한다.**
 
@@ -41,7 +41,7 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
    - **직전 정상 캐시 보존 (Last-Known-Good):** 백그라운드 재검증 중 일시적 오류가 나더라도 기존 캐시가 `status == "live"`, 동일 지문, 비어 있지 않은 모델 목록을 갖고 있으면 덮어쓰지 않고 유지하며 `failed_revalidation_cooldowns`에 60초 쿨다운만 기록한다.
    - **수동 즉시 갱신:** `POST /api/providers/:id/refresh-models`(`routes_batch2/providers_secrets.rs`, `desk-protocol` `refresh_provider_models`)를 통해 사용자가 모델 피커 팝오버 헤더 인라인 새로고침 버튼(`model_picker.rs` `on_refresh`)이나 워크플로우·시작 모달에서 즉시 재탐색을 트리거할 수 있다.
 4. **`agy` 내장 강도 충돌 방지 및 `codex exec --skip-git-repo-check` (`session_runner.rs`)**
-   - `agy_model_has_embedded_effort`가 모델 ID 접미사(`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-ultra`, `-none`)를 감지하면 `build_cli_invocation`은 `agy` 호출에서 `--effort` 플래그를 생략한다.
+   - `agy_model_has_embedded_effort`가 모델 ID 접미사(`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-ultra`, `-none`)를 감지하면 `build_cli_turn_invocation`(및 호환 래퍼 `build_cli_invocation`)은 `agy` 호출에서 `--effort` 플래그를 생략한다.
    - `codex` 호출은 홈 오케스트레이터(`~/.agentflow-desk/orchestrator`)와 비-Git 프로젝트 폴더에서도 신뢰 디렉터리 검사로 실패하지 않도록 신규 `codex exec`와 재개 `codex exec resume` 모두에 `--skip-git-repo-check`를 포함한다(스웜 결정 `#325`).
 
 ### 계약·불변식 (Contracts & Invariants)
@@ -100,13 +100,14 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 ### 결정 (Decision)
 
-1. **순수 역할 프롬프트 생성기 (`session_runner.rs`, 스웜 결정 `#325`)**
-   - `build_role_system_prompt(role: &str, project_name: Option<&str>, cwd: &str, projects: &[(String, String)]) -> Option<String>` 헬퍼를 두고 AgentFlow 브랜드 기준으로 역할 지침을 생성한다.
-   - `role == "pm"`: 해당 프로젝트(`<project_name>`, `cwd`)의 전담 **프로젝트 매니저(PM)**로서 사용자 목표 파악, 작업 범위 정리, `af` 워크플로우·작업 조율, 진행 상황 추적, 사용자 언어(한국어 질의 시 한국어) 응답 책임을 명시한다.
+1. **순수 역할 프롬프트 생성기 (`session_runner.rs`, 스웜 결정 `#325` · `ADR-0001` 원칙 4·7 적용)**
+   - `ADR-0001` 원칙 4(매개변수 최소화)와 원칙 7(SLAP)에 따라 입력을 `RolePromptContext<'a>`(`role`, `project_name`, `cwd`, `projects`) 구조체로 묶고 `build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String>`가 단일 추상화 수준의 전용 헬퍼(`build_pm_role_prompt`, `build_orchestrator_role_prompt`, `format_registered_projects`)에 위임해 AgentFlow 브랜드 기준 역할 지침을 생성한다.
+   - `role == "pm"`: 해당 프로젝트(`<project_name>`, `cwd`)의 전담 **프로젝트 매니저(PM)**로서 사용자 목표 파악, 작업 범위 정리, `af` 워크플로우·작업 조율, 진행 상황 추적, 사용자 언어(한국어 질의 시 한국어) 응답 책임을 명시한다. 아울러 `ADR-0001` 엔지니어링 규율(요청 **범위 집중**·무관한 리팩터링 배제, **명확한 위임**, 잘못된 가정에 대한 **빠른 실패(Fail-Fast)**, 추정 대신 **테스트 기반 경계값·회귀 검증**)을 간결하게 내재화한다.
    - `role == "orchestrator"`: AgentFlow의 **홈 오케스트레이터**로서 등록된 활성 프로젝트 목록(`(name, path)` 쌍)을 바탕으로 교차 프로젝트 현황 파악, 적합한 프로젝트 PM으로의 작업 라우팅, 사용자 언어 응답 책임을 명시한다.
    - `role == "agent"` 및 기타 워커 역할: `None`을 반환해 워커 세션에 불필요한 PM/오케스트레이터 지침을 주입하지 않는다.
-2. **프로바이더별 비침습 주입 (`spawn_session_turn` → `build_cli_invocation`)**
-   - `spawn_session_turn`은 `run_db`를 통해 비차단으로 대상 프로젝트명(`pm`) 또는 등록 프로젝트 목록(`orchestrator`)을 조회해 `role_prompt`를 생성한다.
+2. **프로바이더별 비침습 주입 및 가드 절 (`spawn_session_turn` → `build_cli_turn_invocation`)**
+   - `CliTurnInvocationInput<'a>`(`provider`, `prompt`, `resume_token`, `model`, `effort`, `agy_env`, `role_prompt`)와 `build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation`을 정본 진입점으로 두고 기존 `build_cli_invocation`은 얇은 호환 래퍼로 유지한다(`ADR-0001` 원칙 4).
+   - `spawn_session_turn`은 `ADR-0001` 원칙 6(가드 절)에 따라 `codex`·`agy`의 재개 턴(`resume_token` 존재)에서는 불필요한 DB 조회를 건너뛰고, 역할 프롬프트가 필요한 경우에만 `run_db`로 비차단 프로젝트명(`pm`) 또는 등록 프로젝트 목록(`orchestrator`)을 조회해 `role_prompt`를 생성한다.
    - `claude`: `--append-system-prompt <role_prompt>` 플래그로 최초 턴과 재개(`--resume`) 턴 모두에 네이티브 주입한다.
    - `codex`·`agy`: `resume_token`이 없는 첫 턴(또는 프로바이더 전환 직후 첫 턴)에만 CLI 프롬프트 인자 앞에 `[Role & Workspace Context]\n{role_prompt}\n\n[User Message]\n{prompt}` 형식으로 결합하고, 재개 턴(`resume_token: Some(...)`)에서는 중복 주입하지 않는다.
 3. **DB 저장 원문 불변성**
@@ -201,5 +202,6 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 ## 6. 적용 및 확인 기준 (Overall Consequences)
 
-- 본 ADR에 명시된 5개 영역의 변경·확장은 `ADR-0001`(기본 점검 기준 10항목·`no-comments`·UI 레이아웃 실측 검증), `ADR-0003`(한국어 평문 UI 문구), `ADR-0005`(단일 제품 IA·비가시 코어 경계), `ADR-0008`(디자인 시스템 SSOT·raw hex 금지·다크/라이트 테마 검증)을 동시에 충족해야 한다.
+- 본 ADR에 명시된 5개 영역의 모든 구현·수정·리뷰는 `docs/adr/0001-coding-and-design-principles.md`의 **기본 점검 기준 10항목(특히 기준 10 "코드를 더 의심하라")** 및 **8가지 설계·작성 원칙(SRP, 부수 효과 최소화, DRY, 매개변수 최소화, 빠른 실패, 가드 절, SLAP, 수신 객체 명시)**, `no-comments`, UI 레이아웃 실측 검증 원칙을 필수 게이트로 적용한다.
+- 아울러 `ADR-0003`(한국어 평문 UI 문구), `ADR-0005`(단일 제품 IA·비가시 코어 경계), `ADR-0008`(디자인 시스템 SSOT·raw hex 금지·다크/라이트 테마 검증)을 동시에 충족해야 한다.
 - 서버와 GPUI 간에 공유되는 계약(실시간 모델 메타 스키마, `workflowDefault.steps[stepId] > workflowDefault > fallbackProvider` 해석 규칙, `GET /api/schedules/calendar` 쿼리/응답 스키마)은 한쪽만 단독 변경하지 않고 양쪽 테스트와 함께 동기화한다.
