@@ -123,6 +123,8 @@ impl ServerState {
         let host_state = HostRuntimeState::new(config.host_mode);
         let effective_resume_handler =
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
+        let (shutdown_tx, _) = watch::channel(false);
+        let (resume_deadline_tx, _) = watch::channel(None);
         let batch2_state = Arc::new(Batch2State::default());
         let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
         if config.legacy_upstream.is_none()
@@ -134,21 +136,43 @@ impl ServerState {
                 let cache = Arc::clone(&model_discovery);
                 let warmup_dir = dir.clone();
                 let warmup_db = db.clone();
+                let mut discovery_shutdown = shutdown_tx.subscribe();
                 tokio::spawn(async move {
-                    let accounts = match warmup_db {
-                        Some(db_arc) => {
-                            crate::routes_batch1::run_db(&db_arc, |d| d.list_provider_accounts())
-                                .await
-                                .unwrap_or_default()
+                    let fetch_accounts = || async {
+                        match &warmup_db {
+                            Some(db_arc) => crate::routes_batch1::run_db(db_arc, |d| {
+                                d.list_provider_accounts()
+                            })
+                            .await
+                            .unwrap_or_default(),
+                            None => Vec::new(),
                         }
-                        None => Vec::new(),
                     };
+                    let accounts = fetch_accounts().await;
                     cache.warmup(&warmup_dir, &accounts).await;
+
+                    let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = ticker.tick() => {
+                                if *discovery_shutdown.borrow() {
+                                    break;
+                                }
+                                let accounts = fetch_accounts().await;
+                                cache.refresh_stale_providers(&warmup_dir, &accounts).await;
+                            }
+                            changed = discovery_shutdown.changed() => {
+                                if changed.is_err() || *discovery_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 });
             }
         }
-        let (shutdown_tx, _) = watch::channel(false);
-        let (resume_deadline_tx, _) = watch::channel(None);
         Ok(Self {
             config,
             auth,

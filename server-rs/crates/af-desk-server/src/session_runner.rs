@@ -223,6 +223,26 @@ pub fn resolve_provider_binary_with_system_dirs(
     resolve_provider_binary_in_dirs(provider, home_dir, env_path, system_dirs)
 }
 
+/// Returns `true` when an Antigravity model ID already encodes an effort tier suffix.
+pub fn agy_model_has_embedded_effort(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-none",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        lower
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| !prefix.is_empty())
+    })
+}
+
+fn is_safe_effort_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Builds the CLI argument vector and environment overrides for a single provider turn.
 pub fn build_cli_invocation(
     provider: &str,
@@ -272,10 +292,7 @@ pub fn build_cli_invocation(
             }
             if let Some(e) = clean_effort {
                 let norm_effort = e.to_ascii_lowercase();
-                if matches!(
-                    norm_effort.as_str(),
-                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-                ) {
+                if is_safe_effort_token(&norm_effort) {
                     args.push("-c".to_string());
                     args.push(format!("model_reasoning_effort={norm_effort}"));
                 }
@@ -295,7 +312,9 @@ pub fn build_cli_invocation(
                 args.push("--model".to_string());
                 args.push(m.to_string());
             }
-            if let Some(e) = clean_effort {
+            if let Some(e) = clean_effort
+                && !clean_model.is_some_and(agy_model_has_embedded_effort)
+            {
                 args.push("--effort".to_string());
                 args.push(e.to_string());
             }
@@ -1438,7 +1457,133 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
 mod tests {
     use serde_json::json;
 
-    use super::{build_cli_invocation, resolve_workflow_step_invocation};
+    use super::{
+        agy_model_has_embedded_effort, build_cli_invocation, resolve_workflow_step_invocation,
+    };
+
+    #[test]
+    fn agy_embedded_effort_detection_and_invocation_omission() {
+        assert!(agy_model_has_embedded_effort("gemini-4-neon-high"));
+        assert!(agy_model_has_embedded_effort("gemini-5-pro-xhigh"));
+        assert!(agy_model_has_embedded_effort("claude-sonnet-5-5-medium"));
+        assert!(agy_model_has_embedded_effort("MODEL-MAX"));
+        assert!(agy_model_has_embedded_effort("model-minimal"));
+        assert!(agy_model_has_embedded_effort("model-low"));
+        assert!(agy_model_has_embedded_effort("model-ultra"));
+        assert!(agy_model_has_embedded_effort("model-none"));
+        assert!(!agy_model_has_embedded_effort("-high"));
+        assert!(!agy_model_has_embedded_effort("gemini-4-neon"));
+        assert!(!agy_model_has_embedded_effort("default"));
+
+        let agy_embedded = build_cli_invocation(
+            "agy",
+            "solve",
+            None,
+            Some("gemini-4-neon-high"),
+            Some("medium"),
+            None,
+        );
+        assert_eq!(
+            agy_embedded.args,
+            vec![
+                "-p",
+                "solve",
+                "--output-format",
+                "json",
+                "--model",
+                "gemini-4-neon-high",
+            ]
+        );
+
+        let agy_future_embedded = build_cli_invocation(
+            "antigravity",
+            "solve",
+            None,
+            Some("gemini-5-pro-xhigh"),
+            Some("low"),
+            None,
+        );
+        assert_eq!(
+            agy_future_embedded.args,
+            vec![
+                "-p",
+                "solve",
+                "--output-format",
+                "json",
+                "--model",
+                "gemini-5-pro-xhigh",
+            ]
+        );
+
+        let agy_plain = build_cli_invocation(
+            "agy",
+            "solve",
+            None,
+            Some("gemini-4-neon"),
+            Some("medium"),
+            None,
+        );
+        assert_eq!(
+            agy_plain.args,
+            vec![
+                "-p",
+                "solve",
+                "--output-format",
+                "json",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "medium",
+            ]
+        );
+
+        let agy_default_with_effort = build_cli_invocation(
+            "agy",
+            "solve",
+            None,
+            Some("default"),
+            Some("high"),
+            None,
+        );
+        assert_eq!(
+            agy_default_with_effort.args,
+            vec!["-p", "solve", "--output-format", "json", "--effort", "high"]
+        );
+
+        let codex_future_effort = build_cli_invocation(
+            "codex",
+            "ship",
+            None,
+            Some("gpt-6.0"),
+            Some("extreme_v2-tier"),
+            None,
+        );
+        assert_eq!(
+            codex_future_effort.args,
+            vec![
+                "exec",
+                "--json",
+                "-m",
+                "gpt-6.0",
+                "-c",
+                "model_reasoning_effort=extreme_v2-tier",
+                "ship",
+            ]
+        );
+
+        let codex_unsafe_effort = build_cli_invocation(
+            "codex",
+            "ship",
+            None,
+            Some("gpt-6.0"),
+            Some("high;evil=1"),
+            None,
+        );
+        assert_eq!(
+            codex_unsafe_effort.args,
+            vec!["exec", "--json", "-m", "gpt-6.0", "ship"]
+        );
+    }
 
     #[test]
     fn cli_invocation_handles_default_model_and_codex_effort() {
@@ -1587,8 +1732,6 @@ mod tests {
                 "json",
                 "--model",
                 "gemini-4-neon-high",
-                "--effort",
-                "medium",
             ]
         );
 
