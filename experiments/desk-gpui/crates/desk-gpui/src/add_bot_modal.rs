@@ -155,6 +155,26 @@ impl PickerCategory {
             Self::Personal => "개인",
         }
     }
+
+    /// Returns category-specific role guidance copy when a category needs explicit framing.
+    pub fn role_hint(self) -> Option<PickerRoleHint> {
+        match self {
+            Self::Coding => Some(PickerRoleHint {
+                primary: "기능 구현·코드 수정은 프로젝트 대화에서 바로 진행합니다. 여기서는 여러 저장소에 재사용할 리뷰·점검 봇을 고릅니다.",
+                secondary: "여러 저장소 조사, 그룹 대화·외부 채널 연계, 고정 모델·스킬 프리셋으로 승인 후 코딩 위임이 필요하면 큐레이션 팩의 코딩 봇을 사용하세요.",
+                curated_cta: "큐레이션 팩에서 코딩 봇 보기",
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Role guidance copy and curated-pack CTA displayed for a picker category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerRoleHint {
+    pub primary: &'static str,
+    pub secondary: &'static str,
+    pub curated_cta: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1098,10 +1118,9 @@ impl AddBotModalState {
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
         self.accounts = accounts;
         if let Some(aid) = &self.selected_account_id
-            && !self
-                .accounts
-                .iter()
-                .any(|a| a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid)
+            && !self.accounts.iter().any(|a| {
+                a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid
+            })
         {
             self.selected_account_id = None;
         }
@@ -1403,7 +1422,13 @@ impl AddBotModal {
         self.state.import_state.error_message = None;
         match self.state.import_state.import_mode {
             ImportInputMode::Link => {
-                let url = self.state.import_state.url_composer.text().trim().to_string();
+                let url = self
+                    .state
+                    .import_state
+                    .url_composer
+                    .text()
+                    .trim()
+                    .to_string();
                 if url.is_empty() {
                     self.state.import_state.preview_loading = false;
                     self.state.import_state.error_message =
@@ -2358,6 +2383,72 @@ impl AddBotModal {
                     .text_color(rgb(palette.fg4))
                     .child(group.label()),
             );
+            if self.state.selected_category == group
+                && let Some(hint) = group.role_hint()
+            {
+                left_items = left_items.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mb_1()
+                        .p_2p5()
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .child(hint.primary),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg3))
+                                .child(hint.secondary),
+                        )
+                        .child(
+                            div()
+                                .id("picker-coding-curated-cta")
+                                .mt_0p5()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_tab(AddBotTab::Gallery, window, cx);
+                                }))
+                                .child(div().flex_1().min_w_0().child(hint.curated_cta))
+                                .child(icon_svg(
+                                    IconName::ChevronRight,
+                                    12.0,
+                                    Hsla::from(rgb(palette.fg3)),
+                                )),
+                        ),
+                );
+            }
             for (tpl_idx, tpl) in group_items.into_iter().enumerate() {
                 let tpl_id = tpl.id;
                 let selected = matches!(
@@ -3850,23 +3941,32 @@ impl AddBotModal {
                                     .px_2p5()
                                     .py_1p5()
                                     .rounded(px(radius::SM))
-                                    .bg(if self.state.browser_enabled && self.state.browser_interact {
-                                        rgb(palette.s2)
-                                    } else {
-                                        crate::theme::transparent()
-                                    })
+                                    .bg(
+                                        if self.state.browser_enabled && self.state.browser_interact
+                                        {
+                                            rgb(palette.s2)
+                                        } else {
+                                            crate::theme::transparent()
+                                        },
+                                    )
                                     .border_1()
-                                    .border_color(if self.state.browser_enabled && self.state.browser_interact {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
+                                    .border_color(
+                                        if self.state.browser_enabled && self.state.browser_interact
+                                        {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line)
+                                        },
+                                    )
                                     .text_xs()
-                                    .font_weight(if self.state.browser_enabled && self.state.browser_interact {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
+                                    .font_weight(
+                                        if self.state.browser_enabled && self.state.browser_interact
+                                        {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        },
+                                    )
                                     .text_color(if !self.state.browser_enabled {
                                         rgb(palette.fg4)
                                     } else if self.state.browser_interact {
@@ -3877,15 +3977,19 @@ impl AddBotModal {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.state.browser_enabled {
-                                            this.state.browser_interact = !this.state.browser_interact;
+                                            this.state.browser_interact =
+                                                !this.state.browser_interact;
                                             cx.notify();
                                         }
                                     }))
-                                    .child(if self.state.browser_enabled && self.state.browser_interact {
-                                        "✓ 페이지 조작 (매번 확인)"
-                                    } else {
-                                        "페이지 조작 (매번 확인)"
-                                    }),
+                                    .child(
+                                        if self.state.browser_enabled && self.state.browser_interact
+                                        {
+                                            "✓ 페이지 조작 (매번 확인)"
+                                        } else {
+                                            "페이지 조작 (매번 확인)"
+                                        },
+                                    ),
                             ),
                     ),
             )
@@ -4265,12 +4369,7 @@ impl AddBotModal {
             )
             .child(tab_bar.flex_shrink_0());
 
-        let mut import_scroll_body = div()
-            .w_full()
-            .py(px(8.0))
-            .flex()
-            .flex_col()
-            .gap_3();
+        let mut import_scroll_body = div().w_full().py(px(8.0)).flex().flex_col().gap_3();
 
         match active_tab {
             AddBotTab::Gallery => {
@@ -4344,7 +4443,11 @@ impl AddBotModal {
                                 this.trigger_import_commit(cx);
                             }))
                         })
-                        .child(if submitting { "설치 중…" } else { "승인" }),
+                        .child(if submitting {
+                            "설치 중…"
+                        } else {
+                            "승인"
+                        }),
                 ),
         )
     }
@@ -4567,7 +4670,9 @@ mod tests {
     #[test]
     fn browser_capability_toggles_emit_read_and_interact_only_when_enabled() {
         let mut state = AddBotModalState::default();
-        state.name_composer.replace_text_in_range(None, "브라우저 봇");
+        state
+            .name_composer
+            .replace_text_in_range(None, "브라우저 봇");
         let disabled_req = state.build_request().expect("valid");
         assert!(disabled_req.capabilities.is_none());
 
@@ -4615,5 +4720,25 @@ mod tests {
         assert!(state.custom_avatar_seed.is_none());
         assert!(state.custom_avatar_preview.is_none());
         assert_eq!(state.effective_avatar_seed(), "preset:1");
+    }
+
+    #[test]
+    fn picker_category_coding_role_hint_guides_to_project_chat_and_curated_pack() {
+        let hint = PickerCategory::Coding
+            .role_hint()
+            .expect("coding category should expose role guidance");
+        assert!(hint.primary.contains("프로젝트 대화"));
+        assert!(hint.secondary.contains("큐레이션 팩"));
+        assert_eq!(hint.curated_cta, "큐레이션 팩에서 코딩 봇 보기");
+
+        for category in PickerCategory::ALL {
+            if category != PickerCategory::Coding {
+                assert_eq!(
+                    category.role_hint(),
+                    None,
+                    "non-coding category {category:?} should not expose coding role hint"
+                );
+            }
+        }
     }
 }
