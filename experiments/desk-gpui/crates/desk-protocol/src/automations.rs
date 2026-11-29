@@ -33,11 +33,25 @@ impl DeskClient {
         &self,
         project_id: Option<&str>,
     ) -> Result<Vec<AutomationItemRecord>, DeskError> {
-        let path = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pid) => format!("api/automations?projectId={}", percent_encode_path_segment(pid)),
-            None => "api/automations".to_string(),
-        };
-        let url = self.config().http_url(&path)?;
+        self.list_automations_filtered(project_id, None).await
+    }
+
+    /// Calls `GET /api/automations` with optional `projectId` and `botId` query filters.
+    pub async fn list_automations_filtered(
+        &self,
+        project_id: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<AutomationItemRecord>, DeskError> {
+        let mut url = self.config().http_url("api/automations")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("projectId", pid);
+            }
+            if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("botId", bid);
+            }
+        }
         let envelope: AutomationsListEnvelope = self
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
@@ -85,5 +99,45 @@ impl DeskClient {
         let url = self.config().http_url("api/automations/upcoming")?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::config::DeskConfig;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn list_automations_filtered_passes_bot_id_query_param() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /api/automations?projectId=proj-1&botId=bot-9 HTTP/1.1"));
+            let body = json!({ "automations": [] }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let items = client
+            .list_automations_filtered(Some("proj-1"), Some("bot-9"))
+            .await
+            .unwrap();
+        assert!(items.is_empty());
+        server.await.unwrap();
     }
 }

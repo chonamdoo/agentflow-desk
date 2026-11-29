@@ -8,30 +8,31 @@ use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
     AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
     AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest,
-    ApprovalDecider, ApprovalDecision,
+    ApprovalDecider, ApprovalDecision, AutomationItemRecord,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
-    BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
-    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
-    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
-    CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
+    BotLinkPreviewRequest, BotPatchRequest, BotProviderBinding, BotProviderPreference,
+    BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
+    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
-    DeskError, DeskState,
-    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
-    FactorySettings, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse,
-    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
+    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
+    ExternalConnectorStatus, FactorySettings, GenUiBlock, HostMode, HostResumeResponse,
+    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
-    OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
-    ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, QaPlatform, QaRequest,
-    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice, RoomDetail, RoomSummary,
-    RuntimeResponse, SendExecuteRequest, SendRoomMessageRequest, SessionSnapshot,
-    StartSessionOutcome, StartSessionRequest,
-    ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse, UpdateProviderAccountRequest,
-    UpdateSessionRequest, UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph,
-    WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_op, parse_af_abort_outcome,
+    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, OAuthCompleteRequest,
+    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
+    PatchBotWorkflowRequest, ProjectAddFailure, ProjectRemoveBlocker, ProviderAccountsListResponse,
+    ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
+    RoomDetail, RoomSummary, RuntimeResponse, SendExecuteRequest, SendRoomMessageRequest,
+    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -103,7 +104,18 @@ pub enum BackendMsg {
     },
     RetryPinnedAbort(String),
     RetryRemoteAttach,
+    QaNodesLoaded(Result<QaNodesResponse, String>),
     QaRequestsLoaded(Result<Vec<QaRequest>, String>),
+    ResumableSessionsLoaded(Vec<ResumableSessionEntry>),
+    SessionResumeRecoveryResult {
+        session_id: String,
+        result: Result<ResumeRecoveryResponse, String>,
+    },
+    McpPreviewLoaded {
+        project_id: Option<String>,
+        bot_id: Option<String>,
+        servers: Vec<McpPreviewServer>,
+    },
     QaActionResult(Result<(), String>),
     QaResultUpdated {
         project_id: Option<String>,
@@ -173,6 +185,11 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
+    ProjectRemoveBlocked {
+        project_id: String,
+        is_af_managed: bool,
+        blocker: ProjectRemoveBlocker,
+    },
     OpenAddBotModal,
     CloseAddBotModal,
     BotCreated(Result<Box<BotSummary>, String>),
@@ -225,6 +242,8 @@ pub enum BackendMsg {
         detail_loaded: bool,
         provider_preference: Option<BotProviderPreference>,
         provider_binding: Option<BotProviderBinding>,
+        integrations: Vec<BotIntegrationRecord>,
+        automations: Vec<AutomationItemRecord>,
     },
     BotModelPatchFailed {
         bot_id: String,
@@ -1137,6 +1156,15 @@ impl BackendController {
     }
 
     pub fn remove_project(&self, project_id: String, is_af_managed: bool) {
+        self.remove_project_with_force(project_id, is_af_managed, false);
+    }
+
+    pub fn remove_project_with_force(
+        &self,
+        project_id: String,
+        is_af_managed: bool,
+        force_cleanup: bool,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectRemoved {
                 project_id,
@@ -1147,15 +1175,100 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let result = match execute_remove_project(&client, &project_id, is_af_managed).await {
+            match execute_remove_project_with_options(
+                &client,
+                &project_id,
+                is_af_managed,
+                force_cleanup,
+            )
+            .await
+            {
                 Ok(()) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(())
+                    let _ = tx
+                        .send(BackendMsg::ProjectRemoved {
+                            project_id,
+                            result: Ok(()),
+                        })
+                        .await;
                 }
-                Err(msg) => Err(msg),
-            };
+                Err(ProjectRemoveFailure::Blocked(blocker)) => {
+                    let _ = tx
+                        .send(BackendMsg::ProjectRemoveBlocked {
+                            project_id,
+                            is_af_managed,
+                            blocker,
+                        })
+                        .await;
+                }
+                Err(ProjectRemoveFailure::Message(msg)) => {
+                    let _ = tx
+                        .send(BackendMsg::ProjectRemoved {
+                            project_id,
+                            result: Err(msg),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn refresh_resumable_sessions(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(sessions) = client.list_resumable_sessions().await {
+                let _ = tx.send(BackendMsg::ResumableSessionsLoaded(sessions)).await;
+            }
+        });
+    }
+
+    pub fn resume_session_recovery(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionResumeRecoveryResult {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .resume_session_recovery(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            if result.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                if let Ok(sessions) = client.list_resumable_sessions().await {
+                    let _ = tx.send(BackendMsg::ResumableSessionsLoaded(sessions)).await;
+                }
+            }
             let _ = tx
-                .send(BackendMsg::ProjectRemoved { project_id, result })
+                .send(BackendMsg::SessionResumeRecoveryResult { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn refresh_mcp_preview(&self, project_id: Option<String>, bot_id: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let servers = client
+                .preview_mcp_servers(project_id.as_deref(), bot_id.as_deref())
+                .await
+                .map(|r| r.servers)
+                .unwrap_or_default();
+            let _ = tx
+                .send(BackendMsg::McpPreviewLoaded {
+                    project_id,
+                    bot_id,
+                    servers,
+                })
                 .await;
         });
     }
@@ -2253,7 +2366,7 @@ impl BackendController {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     Ok(saved.routine_id)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::RoutineSaved(res)).await;
         });
@@ -2282,7 +2395,7 @@ impl BackendController {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     Ok(saved.routine_id)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             if from_modal {
                 let _ = tx.send(BackendMsg::RoutineSaved(res)).await;
@@ -2305,7 +2418,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             let res = match client.delete_bot_routine(&bot_id, &routine_id).await {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
         });
@@ -2329,7 +2442,7 @@ impl BackendController {
                         .unwrap_or("사전 점검 완료");
                     Ok(format!("{routine_id}: {result_label}"))
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::RoutineDryRunResult(res)).await;
         });
@@ -2349,7 +2462,7 @@ impl BackendController {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     Ok(saved.workflow_id)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::WorkflowSaved(res)).await;
         });
@@ -2374,7 +2487,7 @@ impl BackendController {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     Ok(saved.workflow_id)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::WorkflowSaved(res)).await;
         });
@@ -2391,7 +2504,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             let res = match client.delete_bot_workflow(&bot_id, &workflow_id).await {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_automation_api_error_ko(&err)),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
         });
@@ -2409,7 +2522,7 @@ impl BackendController {
             let res = client
                 .dry_run_bot_workflow(&bot_id, &workflow_id)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_automation_api_error_ko(&e));
             let _ = tx.send(BackendMsg::WorkflowDryRunResult(res)).await;
         });
     }
@@ -2687,11 +2800,18 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .list_qa_requests(project_id.as_deref(), af_run.as_deref())
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::QaRequestsLoaded(res)).await;
+            let (req_res, nodes_res) = tokio::join!(
+                client.list_qa_requests(project_id.as_deref(), af_run.as_deref()),
+                client.list_qa_nodes()
+            );
+            if let Ok(nodes) = nodes_res {
+                let _ = tx.send(BackendMsg::QaNodesLoaded(Ok(nodes))).await;
+            }
+            let _ = tx
+                .send(BackendMsg::QaRequestsLoaded(
+                    req_res.map_err(|e| e.to_string()),
+                ))
+                .await;
         });
     }
 
@@ -3207,6 +3327,9 @@ async fn fetch_and_emit_bot_scope(
         wf_runs_res,
         bindings_res,
         approvals_res,
+        integrations_res,
+        automations_res,
+        mcp_preview_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
         client.list_bot_messages(bot_id),
@@ -3217,6 +3340,9 @@ async fn fetch_and_emit_bot_scope(
         client.list_workflow_runs(),
         client.list_bot_channel_bindings(bot_id),
         client.list_bot_approvals(),
+        client.get_bot_integrations(bot_id),
+        client.list_automations_filtered(None, Some(bot_id)),
+        client.preview_mcp_servers(None, Some(bot_id)),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let messages = messages_res.unwrap_or_default();
@@ -3241,6 +3367,10 @@ async fn fetch_and_emit_bot_scope(
         .filter(|r| r.bot_id == bot_id)
         .collect();
     let bindings = bindings_res.unwrap_or_default();
+    let integrations = integrations_res
+        .map(|resp| resp.merged_entries())
+        .unwrap_or_default();
+    let automations = automations_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -3254,6 +3384,15 @@ async fn fetch_and_emit_bot_scope(
             detail_loaded,
             provider_preference,
             provider_binding,
+            integrations,
+            automations,
+        })
+        .await;
+    let _ = tx
+        .send(BackendMsg::McpPreviewLoaded {
+            project_id: None,
+            bot_id: Some(bot_id.to_string()),
+            servers: mcp_preview_res.map(|r| r.servers).unwrap_or_default(),
         })
         .await;
     let _ = tx
@@ -3414,6 +3553,36 @@ fn format_archive_session_error(err: &DeskError) -> String {
     }
 }
 
+/// Maps automation/schedule API errors (including `invalid_datetime`) to plain Korean validation copy.
+pub fn format_automation_api_error_ko(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("invalid_datetime") {
+                return "올바른 날짜 또는 시간 형식이 아닙니다. 실존하는 날짜와 00:00~23:59 범위의 시각을 입력해 주세요."
+                    .to_string();
+            }
+            if lower.contains("host_boot_hold") {
+                return "호스트 재개 대기 중에는 스케줄을 변경하거나 실행할 수 없습니다."
+                    .to_string();
+            }
+            format!("예약 설정 요청을 처리하지 못했습니다 (HTTP {status}).")
+        }
+        DeskError::InvalidConfig(_) => "입력한 예약 설정 값을 확인해 주세요.".to_string(),
+        _ => "예약 설정 요청을 처리하지 못했습니다.".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectRemoveFailure {
+    Blocked(ProjectRemoveBlocker),
+    Message(String),
+}
+
 fn format_project_delete_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -3421,6 +3590,9 @@ fn format_project_delete_error(err: &DeskError) -> String {
             "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
         }
         DeskError::HttpStatus { status, message } => {
+            if let Some(blocker) = parse_project_remove_http_blocker(message) {
+                return blocker.message;
+            }
             if let Some(msg) = desk_protocol::project_busy_error_message_ko(message) {
                 return msg.to_string();
             }
@@ -3431,30 +3603,70 @@ fn format_project_delete_error(err: &DeskError) -> String {
     }
 }
 
+#[cfg(test)]
 async fn execute_remove_project(
     client: &DeskClient,
     project_id: &str,
     is_af_managed: bool,
 ) -> Result<(), String> {
+    execute_remove_project_with_options(client, project_id, is_af_managed, false)
+        .await
+        .map_err(|failure| match failure {
+            ProjectRemoveFailure::Blocked(blocker) => blocker.message,
+            ProjectRemoveFailure::Message(msg) => msg,
+        })
+}
+
+async fn execute_remove_project_with_options(
+    client: &DeskClient,
+    project_id: &str,
+    is_af_managed: bool,
+    force_cleanup: bool,
+) -> Result<(), ProjectRemoveFailure> {
     if is_af_managed {
-        match client.remove_af_project(project_id).await {
-            Ok(op) => match classify_project_remove_op(&op) {
-                AfProjectRemoveOutcome::Removed => Ok(()),
-                AfProjectRemoveOutcome::Busy(msg) => Err(msg),
-                AfProjectRemoveOutcome::NotRegistered => client
-                    .delete_project(project_id)
-                    .await
-                    .map_err(|err| format_project_delete_error(&err)),
-                AfProjectRemoveOutcome::Failed(msg) => Err(msg),
-            },
+        match client
+            .remove_af_project_with_options(project_id, force_cleanup)
+            .await
+        {
+            Ok(op) => {
+                if let Some(blocker) = classify_project_remove_blocker(&op) {
+                    return Err(ProjectRemoveFailure::Blocked(blocker));
+                }
+                match classify_project_remove_op(&op) {
+                    AfProjectRemoveOutcome::Removed => Ok(()),
+                    AfProjectRemoveOutcome::Busy(msg) => Err(ProjectRemoveFailure::Message(msg)),
+                    AfProjectRemoveOutcome::NotRegistered => client
+                        .delete_project(project_id)
+                        .await
+                        .map_err(|err| {
+                            ProjectRemoveFailure::Message(format_project_delete_error(&err))
+                        }),
+                    AfProjectRemoveOutcome::Failed(msg) => {
+                        Err(ProjectRemoveFailure::Message(msg))
+                    }
+                }
+            }
             Err(DeskError::HttpStatus {
                 status: 404 | 405 | 501 | 503,
                 ..
             }) => client
                 .delete_project(project_id)
                 .await
-                .map_err(|err| format_project_delete_error(&err)),
-            Err(err) => Err(format_project_delete_error(&err)),
+                .map_err(|err| ProjectRemoveFailure::Message(format_project_delete_error(&err))),
+            Err(DeskError::HttpStatus { status: _, ref message }) => {
+                if let Some(blocker) = parse_project_remove_http_blocker(message) {
+                    return Err(ProjectRemoveFailure::Blocked(blocker));
+                }
+                Err(ProjectRemoveFailure::Message(format_project_delete_error(
+                    &DeskError::HttpStatus {
+                        status: 409,
+                        message: message.clone(),
+                    },
+                )))
+            }
+            Err(err) => Err(ProjectRemoveFailure::Message(format_project_delete_error(
+                &err,
+            ))),
         }
     } else {
         match client.delete_project(project_id).await {
@@ -3463,19 +3675,46 @@ async fn execute_remove_project(
                 status: 409,
                 ref message,
             }) if message.to_ascii_lowercase().contains("af_project_managed") => {
-                match client.remove_af_project(project_id).await {
-                    Ok(op) => match classify_project_remove_op(&op) {
-                        AfProjectRemoveOutcome::Removed => Ok(()),
-                        AfProjectRemoveOutcome::Busy(msg)
-                        | AfProjectRemoveOutcome::Failed(msg) => Err(msg),
-                        AfProjectRemoveOutcome::NotRegistered => {
-                            Err("프로젝트를 찾을 수 없습니다.".to_string())
+                match client
+                    .remove_af_project_with_options(project_id, force_cleanup)
+                    .await
+                {
+                    Ok(op) => {
+                        if let Some(blocker) = classify_project_remove_blocker(&op) {
+                            return Err(ProjectRemoveFailure::Blocked(blocker));
                         }
-                    },
-                    Err(err) => Err(format_project_delete_error(&err)),
+                        match classify_project_remove_op(&op) {
+                            AfProjectRemoveOutcome::Removed => Ok(()),
+                            AfProjectRemoveOutcome::Busy(msg)
+                            | AfProjectRemoveOutcome::Failed(msg) => {
+                                Err(ProjectRemoveFailure::Message(msg))
+                            }
+                            AfProjectRemoveOutcome::NotRegistered => {
+                                Err(ProjectRemoveFailure::Message(
+                                    "프로젝트를 찾을 수 없습니다.".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    Err(DeskError::HttpStatus { status, ref message }) => {
+                        if let Some(blocker) = parse_project_remove_http_blocker(message) {
+                            return Err(ProjectRemoveFailure::Blocked(blocker));
+                        }
+                        Err(ProjectRemoveFailure::Message(format_project_delete_error(
+                            &DeskError::HttpStatus {
+                                status,
+                                message: message.clone(),
+                            },
+                        )))
+                    }
+                    Err(err) => Err(ProjectRemoveFailure::Message(format_project_delete_error(
+                        &err,
+                    ))),
                 }
             }
-            Err(err) => Err(format_project_delete_error(&err)),
+            Err(err) => Err(ProjectRemoveFailure::Message(format_project_delete_error(
+                &err,
+            ))),
         }
     }
 }

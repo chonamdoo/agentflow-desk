@@ -12,6 +12,7 @@ use crate::config::{
 };
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
+use crate::mcp::McpPreviewResponse;
 use crate::mcp_marketplace::{
     McpMarketplaceCatalogResponse, McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest,
     McpMarketplaceInstallsResponse, McpMarketplacePreviewRequest, McpMarketplacePreviewResponse,
@@ -21,8 +22,9 @@ use crate::mcp_marketplace::{
 use crate::provider_accounts::ProviderAccountsListResponse;
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
-    ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, StartSessionOutcome,
-    StartSessionRequest, UpdateSessionRequest,
+    ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, ResumableSessionEntry,
+    ResumableSessionsResponse, ResumeRecoveryResponse, StartSessionOutcome, StartSessionRequest,
+    UpdateSessionRequest,
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
@@ -74,7 +76,7 @@ struct StartFreshRoleBody<'a> {
     session_id: &'a str,
 }
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini"];
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini", "agy"];
 
 fn validate_known_provider_id(provider_id: &str) -> Result<&str, DeskError> {
     let clean_id = provider_id.trim();
@@ -622,6 +624,51 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Calls `GET /api/sessions/resumable` to list interrupted sessions eligible for restart recovery.
+    pub async fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionEntry>, DeskError> {
+        let env: ResumableSessionsResponse = self.get_json("api/sessions/resumable").await?;
+        Ok(env.sessions)
+    }
+
+    /// Calls `POST /api/sessions/:id/resume-recovery` to idempotently queue a single recovery turn.
+    pub async fn resume_session_recovery(
+        &self,
+        session_id: &str,
+    ) -> Result<ResumeRecoveryResponse, DeskError> {
+        let url = self.session_url(session_id, "resume-recovery")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/mcp/preview?projectId=...&botId=...` for pre-send MCP server status pills.
+    pub async fn preview_mcp_servers(
+        &self,
+        project_id: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<McpPreviewResponse, DeskError> {
+        let mut url = self.config.http_url("api/mcp/preview")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("projectId", pid);
+            }
+            if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("botId", bid);
+            }
+        }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Calls `DELETE /api/projects/:id` to remove a non-`af` project from the project list.
     pub async fn delete_project(&self, project_id: &str) -> Result<(), DeskError> {
         let clean_id = project_id.trim();
@@ -917,7 +964,7 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, DeskError> {
+    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, DeskError> {
         let url = self.config.http_url(path)?;
         self.get_url_json(url).await
     }
@@ -1676,6 +1723,96 @@ mod tests {
         assert_eq!(enabled_resp["id"], "codex");
         assert_eq!(enabled_resp["enabled"], true);
         assert_eq!(enabled_resp["disabled"], json!([]));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumable_sessions_and_mcp_preview_roundtrip_contracts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp_body = match idx {
+                    0 => {
+                        assert!(req.starts_with("GET /api/sessions/resumable HTTP/1.1"));
+                        json!({
+                            "sessions": [{
+                                "id": "sess-int-1",
+                                "projectId": "proj-1",
+                                "title": "중단된 작업",
+                                "role": "worker",
+                                "status": "interrupted",
+                                "provider": "agy",
+                                "accountId": "acct-agy-1",
+                                "updatedAt": "2026-11-29T00:00:00Z",
+                                "reason": "server_restart"
+                            }]
+                        })
+                        .to_string()
+                    }
+                    1 => {
+                        assert!(req.starts_with("POST /api/sessions/sess-int-1/resume-recovery HTTP/1.1"));
+                        json!({
+                            "ok": true,
+                            "sessionId": "sess-int-1",
+                            "alreadyQueued": false,
+                            "turnId": "turn-rec-1"
+                        })
+                        .to_string()
+                    }
+                    _ => {
+                        assert!(req.starts_with("GET /api/mcp/preview?projectId=proj-1&botId=bot-1 HTTP/1.1"));
+                        json!({
+                            "servers": [{
+                                "id": "mcp-gh",
+                                "name": "GitHub",
+                                "transport": "http",
+                                "status": "connect_on_send",
+                                "scope": "project"
+                            }]
+                        })
+                        .to_string()
+                    }
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut stream, http_resp.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let resumable = client.list_resumable_sessions().await.unwrap();
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].id, "sess-int-1");
+        assert_eq!(resumable[0].account_id.as_deref(), Some("acct-agy-1"));
+
+        let recovery = client.resume_session_recovery("sess-int-1").await.unwrap();
+        assert!(recovery.ok);
+        assert!(!recovery.already_queued);
+        assert_eq!(recovery.turn_id.as_deref(), Some("turn-rec-1"));
+
+        let preview = client
+            .preview_mcp_servers(Some("proj-1"), Some("bot-1"))
+            .await
+            .unwrap();
+        assert_eq!(preview.servers.len(), 1);
+        assert_eq!(
+            preview.servers[0].status,
+            crate::mcp::McpPreviewStatus::ConnectOnSend
+        );
+        assert_eq!(preview.servers[0].status.label_ko(), "전송 시 연결");
 
         server.await.unwrap();
     }

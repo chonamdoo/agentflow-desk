@@ -245,6 +245,69 @@ struct QaRequestsEnvelope {
     requests: Vec<QaRequest>,
 }
 
+/// Discovered simulator or AVD descriptor reported by `GET /api/qa/nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaNodeSimulator {
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub platform: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub udid_or_avd: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub state: String,
+}
+
+impl QaNodeSimulator {
+    /// Display-friendly platform label.
+    pub fn platform_label(&self) -> &str {
+        match self.platform.trim().to_ascii_lowercase().as_str() {
+            "ios" => "iOS",
+            "android" => "Android",
+            other if !other.is_empty() => self.platform.trim(),
+            _ => "기기",
+        }
+    }
+}
+
+/// Registered mobile QA node descriptor returned by `GET /api/qa/nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaNodeRecord {
+    pub node_id: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub platforms: Vec<QaPlatform>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub project_ids: Vec<String>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub updated_at: String,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub simulators: Vec<QaNodeSimulator>,
+}
+
+/// Response returned by `GET /api/qa/nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaNodesResponse {
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub nodes: Vec<QaNodeRecord>,
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub any_online: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum QaRequestOrEnvelope {
@@ -262,6 +325,11 @@ impl QaRequestOrEnvelope {
 }
 
 impl DeskClient {
+    /// Calls `GET /api/qa/nodes` to inspect online QA nodes and their discovered simulators.
+    pub async fn list_qa_nodes(&self) -> Result<QaNodesResponse, DeskError> {
+        self.get_json("api/qa/nodes").await
+    }
+
     /// Calls `GET /api/qa/requests` with optional `projectId` and `afRun` filters.
     pub async fn list_qa_requests(
         &self,
@@ -520,5 +588,48 @@ mod tests {
         let wrapped = format!(r#"{{"request": {raw}, "grouped": true}}"#);
         let unwrapped: QaRequestOrEnvelope = serde_json::from_str(&wrapped).expect("wrapped");
         assert_eq!(unwrapped.into_request().request_id, "qa-req-2");
+    }
+
+    #[test]
+    fn qa_nodes_response_decodes_additive_simulators_and_defaults() {
+        let raw = r#"{
+            "nodes": [
+                {
+                    "nodeId": "node-mac-1",
+                    "sessionId": "sess-node-1",
+                    "label": "MacBook QA",
+                    "platforms": ["ios", "android"],
+                    "projectIds": ["proj-1"],
+                    "state": "active",
+                    "online": true,
+                    "simulators": [
+                        {
+                            "name": "iPhone 18 Pro",
+                            "platform": "ios",
+                            "udidOrAvd": "19AF7BC2-8C14-4D0D-B748-EE4A40D85366",
+                            "state": "Booted"
+                        },
+                        {
+                            "name": "Medium_Phone_API_35",
+                            "platform": "android",
+                            "udidOrAvd": "Medium_Phone",
+                            "state": "online"
+                        }
+                    ]
+                },
+                {
+                    "nodeId": "node-legacy",
+                    "online": false
+                }
+            ],
+            "anyOnline": true
+        }"#;
+        let parsed: QaNodesResponse = serde_json::from_str(raw).expect("parse qa nodes");
+        assert!(parsed.any_online);
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[0].simulators.len(), 2);
+        assert_eq!(parsed.nodes[0].simulators[0].platform_label(), "iOS");
+        assert_eq!(parsed.nodes[0].simulators[1].platform_label(), "Android");
+        assert!(parsed.nodes[1].simulators.is_empty());
     }
 }

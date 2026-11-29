@@ -51,9 +51,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    AbortTarget, BotChatMessage, BotRunSummary, BotSummary, ConnectionState, ConnectorGateState,
-    DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus, HostMode,
-    InboxItemStatus, StartSessionOutcome, WalkthroughGraph,
+    AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, BotSummary, ConnectionState,
+    ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
+    HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
+    ResumableSessionEntry, StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, Context, Entity, FocusHandle, FontWeight,
@@ -126,7 +127,8 @@ use crate::thread_pane::{
     ThreadSelectAll, can_interrupt_session,
 };
 use crate::ui_components::{
-    BotChatToolEventPayload, BotMentionCandidate, render_block_scroll_viewport, render_modal_scrim,
+    BotChatToolEventPayload, BotMentionCandidate, HoverPausableTimer,
+    render_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
 };
 use crate::workflow_modal::{WorkflowModal, WorkflowModalPaste, WorkflowSavePayload};
 
@@ -310,6 +312,65 @@ fn prune_pending_delete_confirm(
 }
 
 #[derive(Debug, Clone)]
+struct ProjectDeleteBlockerBannerState {
+    project_id: String,
+    project_name: String,
+    is_af_managed: bool,
+    blocker: ProjectRemoveBlocker,
+    retrying: bool,
+    timer: HoverPausableTimer,
+}
+
+/// Resolves the account ID to send when starting a draft session for `provider`, preferring an
+/// explicit `preferred_account_id` and otherwise selecting the highest-priority ready enabled account.
+fn resolve_account_id_for_provider(
+    accounts: &[ProviderAccountWithStatus],
+    provider: Option<&str>,
+    preferred_account_id: Option<&str>,
+) -> Option<String> {
+    let target_provider = provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(crate::provider_accounts_view::normalize_provider_id);
+
+    if let Some(pref_id) = preferred_account_id.map(str::trim).filter(|id| !id.is_empty())
+        && let Some(matched) = accounts.iter().find(|item| {
+            item.account.id == pref_id
+                && item.account.enabled
+                && item.account.archived_at.is_none()
+                && target_provider.is_none_or(|p| {
+                    crate::provider_accounts_view::normalize_provider_id(&item.account.provider_kind)
+                        == p
+                })
+        })
+    {
+        return Some(matched.account.id.clone());
+    }
+
+    let target_provider = target_provider?;
+    accounts
+        .iter()
+        .filter(|item| {
+            item.account.enabled
+                && item.account.archived_at.is_none()
+                && crate::provider_accounts_view::normalize_provider_id(
+                    &item.account.provider_kind,
+                ) == target_provider
+        })
+        .min_by_key(|item| {
+            (
+                item.status.cooldown_until.is_some(),
+                !matches!(
+                    item.status.auth_state,
+                    AccountAuthState::Ready | AccountAuthState::Expiring
+                ),
+                item.account.priority,
+            )
+        })
+        .map(|item| item.account.id.clone())
+}
+
+#[derive(Debug, Clone)]
 struct SessionModelMeta {
     role: String,
     provider: String,
@@ -375,8 +436,11 @@ struct DeskApp {
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
     provider_accounts_state: ProviderAccountsViewState,
+    provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     refreshing_usage: bool,
     failover_toast: Option<FailoverToastState>,
+    resumable_sessions: Vec<ResumableSessionEntry>,
+    project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
     pending_bot_focus: bool,
     pending_thread_focus: bool,
     new_task_draft_mode: bool,
@@ -602,12 +666,15 @@ impl DeskApp {
 
         let session_slot: Arc<Mutex<Option<String>>> =
             Arc::new(Mutex::new(args.session_id.clone()));
+        let provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         let backend_for_send = backend.clone();
         let sid_for_send = session_slot.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_text_for_send = draft_text_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
+        let provider_accounts_for_send = provider_accounts_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
@@ -621,6 +688,7 @@ impl DeskApp {
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
+        let backend_for_recovery = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -633,13 +701,18 @@ impl DeskApp {
                             .expect("draft_project")
                             .clone();
                         let picked = draft_model_for_send.lock().expect("draft_model").clone();
+                        let account_id = resolve_account_id_for_provider(
+                            &provider_accounts_for_send.lock().expect("provider_accounts"),
+                            picked.as_ref().map(|m| m.provider.as_str()),
+                            None,
+                        );
                         *draft_text_for_send.lock().expect("draft_text") = Some(text.clone());
                         backend_for_send.start_session(NewSessionSubmit {
                             project_id,
                             provider: picked.as_ref().map(|m| m.provider.clone()),
                             model: picked.as_ref().and_then(|m| m.model.clone()),
                             effort: picked.as_ref().and_then(|m| m.effort.clone()),
-                            account_id: None,
+                            account_id,
                             create_worktree: false,
                             text,
                         });
@@ -661,6 +734,7 @@ impl DeskApp {
             let draft_project_for_send_att = draft_project_slot.clone();
             let draft_text_for_send_att = draft_text_slot.clone();
             let draft_model_for_send_att = draft_model_slot.clone();
+            let provider_accounts_for_send_att = provider_accounts_slot.clone();
             pane.set_on_send_with_attachments(Arc::new(move |text, attachments| {
                 if let Some(sid) = sid_for_send_att.lock().expect("sid").clone() {
                     backend_for_send_att.send_message_with_attachments(sid, text, attachments);
@@ -673,6 +747,13 @@ impl DeskApp {
                         .lock()
                         .expect("draft_model")
                         .clone();
+                    let account_id = resolve_account_id_for_provider(
+                        &provider_accounts_for_send_att
+                            .lock()
+                            .expect("provider_accounts"),
+                        picked.as_ref().map(|m| m.provider.as_str()),
+                        None,
+                    );
                     *draft_text_for_send_att.lock().expect("draft_text") = Some(text.clone());
                     backend_for_send_att.start_session_with_attachments(
                         NewSessionSubmit {
@@ -680,7 +761,7 @@ impl DeskApp {
                             provider: picked.as_ref().map(|m| m.provider.clone()),
                             model: picked.as_ref().and_then(|m| m.model.clone()),
                             effort: picked.as_ref().and_then(|m| m.effort.clone()),
-                            account_id: None,
+                            account_id,
                             create_worktree: false,
                             text,
                         },
@@ -688,6 +769,12 @@ impl DeskApp {
                     );
                 }
             }));
+            pane.set_recovery_handlers(
+                Arc::new(move |sid| {
+                    backend_for_recovery.resume_session_recovery(sid);
+                }),
+                Arc::new(|_| {}),
+            );
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
                     backend_for_model.update_session_model(
@@ -1477,8 +1564,11 @@ impl DeskApp {
             show_add_account_modal: false,
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
+            provider_accounts_slot,
             refreshing_usage: false,
             failover_toast: None,
+            resumable_sessions: Vec::new(),
+            project_delete_blocker: None,
             pending_bot_focus: false,
             pending_thread_focus: false,
             new_task_draft_mode: false,
@@ -1592,9 +1682,28 @@ impl DeskApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |app, cx| {
+                    let now_ms = now_epoch_ms();
                     let before = app.surface_state.abort_entries.clone();
-                    app.surface_state.on_tick(now_epoch_ms());
-                    if app.surface_state.abort_entries != before {
+                    app.surface_state.on_tick(now_ms);
+                    let mut changed = app.surface_state.abort_entries != before;
+                    if let Some(toast) = app.failover_toast.as_mut() {
+                        toast.advance(now_ms);
+                        if toast.is_expired(now_ms) {
+                            app.failover_toast = None;
+                            changed = true;
+                        }
+                    }
+                    if let Some(blocker) = app.project_delete_blocker.as_mut() {
+                        blocker.timer.advance(now_ms);
+                        if blocker.timer.is_expired(now_ms) {
+                            app.project_delete_blocker = None;
+                            changed = true;
+                        }
+                    }
+                    let recovery_changed = app
+                        .thread_pane
+                        .update(cx, |pane, _| pane.tick_recovery_timer(now_ms));
+                    if changed || recovery_changed {
                         cx.notify();
                     }
                 });
@@ -1635,6 +1744,49 @@ impl DeskApp {
         }
 
         app
+    }
+
+    fn schedule_workspace_focus(&mut self) {
+        match self.center_mode {
+            CenterMode::Home | CenterMode::Project => {
+                self.pending_thread_focus = true;
+            }
+            CenterMode::Bots => {
+                self.pending_bot_focus = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_thread_resumable_session(&mut self, cx: &mut Context<Self>) {
+        let active_sid = self.active_session_id.as_deref();
+        let draft_pid = self.active_draft_project_id();
+        let active_pid = self
+            .active_project_id
+            .as_deref()
+            .or(draft_pid.as_deref())
+            .filter(|s| !s.is_empty());
+        let candidate = active_sid
+            .and_then(|sid| self.resumable_sessions.iter().find(|r| r.id == sid))
+            .or_else(|| {
+                active_pid.and_then(|pid| {
+                    self.resumable_sessions
+                        .iter()
+                        .find(|r| r.project_id.as_deref() == Some(pid))
+                })
+            })
+            .or_else(|| {
+                if self.center_mode == CenterMode::Home {
+                    self.resumable_sessions.first()
+                } else {
+                    None
+                }
+            })
+            .cloned();
+        let now_ms = now_epoch_ms();
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_resumable_session(candidate, now_ms, cx);
+        });
     }
 
     fn begin_new_project_task(
@@ -1704,6 +1856,8 @@ impl DeskApp {
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         self.sync_thread_model_picker(cx);
+        self.backend.refresh_mcp_preview(target_pid, None);
+        self.sync_thread_resumable_session(cx);
         cx.notify();
     }
 
@@ -1808,6 +1962,7 @@ impl DeskApp {
                 }
             }
         }
+        self.schedule_workspace_focus();
         cx.notify();
     }
 
@@ -1833,6 +1988,7 @@ impl DeskApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" && this.pending_delete_confirm.is_some() {
                         this.pending_delete_confirm = None;
+                        this.schedule_workspace_focus();
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1895,6 +2051,7 @@ impl DeskApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pending_delete_confirm = None;
+                                    this.schedule_workspace_focus();
                                     cx.notify();
                                 }))
                                 .child("취소"),
@@ -1924,6 +2081,7 @@ impl DeskApp {
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 this.pending_delete_confirm = None;
+                this.schedule_workspace_focus();
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -2211,6 +2369,13 @@ impl DeskApp {
         self.backend.load_session_files(sid.to_string(), f_gen);
         self.backend.load_session_git_status(sid.to_string(), g_gen);
         self.backend.request_thread(sid.to_string(), t_gen);
+        let pid = self
+            .sessions_meta
+            .get(sid)
+            .and_then(|m| m.project_id.clone())
+            .or_else(|| self.active_project_id.clone());
+        self.backend.refresh_mcp_preview(pid, None);
+        self.sync_thread_resumable_session(cx);
     }
 
     fn activate_home_session(
@@ -2362,6 +2527,9 @@ impl DeskApp {
                 self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
                 self.backend.refresh_qa_requests(None, None);
+                self.backend.refresh_resumable_sessions();
+                self.backend
+                    .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
                 cx.notify();
@@ -2549,6 +2717,76 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::QaNodesLoaded(res) => {
+                if let Ok(resp) = res {
+                    self.qa_pane.update(cx, |pane, cx| {
+                        pane.set_nodes(resp, cx);
+                    });
+                }
+            }
+            BackendMsg::ResumableSessionsLoaded(sessions) => {
+                self.resumable_sessions = sessions;
+                self.sync_thread_resumable_session(cx);
+            }
+            BackendMsg::SessionResumeRecoveryResult { session_id, result } => match result {
+                Ok(resp) => {
+                    let target_sid = if resp.session_id.trim().is_empty() {
+                        session_id
+                    } else {
+                        resp.session_id
+                    };
+                    if resp.ok {
+                        self.resumable_sessions.retain(|r| r.id != target_sid);
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.set_resumable_session(None, now_epoch_ms(), cx);
+                        });
+                        let msg = if resp.already_queued {
+                            "이미 재개 대기열에 등록된 대화를 이어받았습니다."
+                        } else {
+                            "중단된 대화를 이어서 재개했습니다."
+                        };
+                        self.action_notice = Some((msg.to_string(), false));
+                        if !target_sid.is_empty() {
+                            let _ = self
+                                .backend
+                                .ui_tx
+                                .try_send(BackendMsg::SelectSession(target_sid));
+                        }
+                    } else {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.set_resuming_recovery(false, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_resuming_recovery(false, cx);
+                    });
+                    self.action_notice = Some((err, true));
+                    cx.notify();
+                }
+            },
+            BackendMsg::McpPreviewLoaded {
+                project_id,
+                bot_id,
+                servers,
+            } => {
+                if let Some(bid) = bot_id {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_mcp_preview_for_bot(&bid, servers.clone(), cx);
+                    });
+                } else {
+                    let draft_pid = self.active_draft_project_id();
+                    let current_pid = self.active_project_id.as_deref().or(draft_pid.as_deref());
+                    let matches_thread = project_id.as_deref() == current_pid;
+                    if matches_thread {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.set_mcp_preview(servers, cx);
+                        });
+                    }
+                }
+            }
             BackendMsg::OpenTaskQa(af_run) => {
                 self.active_qa_run = Some(af_run.clone());
                 self.center_mode = CenterMode::Project;
@@ -2627,6 +2865,9 @@ impl DeskApp {
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 self.sync_thread_model_picker(cx);
+                self.backend
+                    .refresh_mcp_preview(self.active_project_id.clone(), None);
+                self.sync_thread_resumable_session(cx);
                 cx.notify();
             }
             BackendMsg::SelectProject(project_id) => {
@@ -2744,6 +2985,8 @@ impl DeskApp {
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 self.sync_thread_model_picker(cx);
+                self.backend.refresh_mcp_preview(Some(project_id), None);
+                self.sync_thread_resumable_session(cx);
                 cx.notify();
             }
             BackendMsg::NavigateHome => {
@@ -2793,6 +3036,7 @@ impl DeskApp {
                     modal.state.busy = false;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::ConnectorsLoaded(res) => match res {
@@ -3121,6 +3365,7 @@ impl DeskApp {
                     modal.state.import_state.error_message = None;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::BotTemplatesLoaded(result) => {
@@ -3614,6 +3859,8 @@ impl DeskApp {
                 walkthrough,
                 genui_blocks,
                 routines,
+                integrations,
+                automations,
                 workflows,
                 workflow_runs,
                 detail_loaded,
@@ -3631,6 +3878,12 @@ impl DeskApp {
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
                     pane.set_routines(&bot_id, routines, cx);
+                    pane.set_bot_integrations_and_automations(
+                        &bot_id,
+                        integrations,
+                        automations,
+                        cx,
+                    );
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     pane.set_bot_model_preference(
                         &bot_id,
@@ -3685,6 +3938,7 @@ impl DeskApp {
                     modal.state.error_message = None;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::RoutineSaved(res) => match res {
@@ -3695,6 +3949,7 @@ impl DeskApp {
                         modal.state.error_message = None;
                         cx.notify();
                     });
+                    self.schedule_workspace_focus();
                     cx.notify();
                 }
                 Err(err) => {
@@ -3738,6 +3993,7 @@ impl DeskApp {
                     modal.state.error_message = None;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::OpenAfWorkflowModal {
@@ -3785,6 +4041,7 @@ impl DeskApp {
                     modal.state.busy = false;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::AfCompositionsLoaded { project_id, result } => {
@@ -3909,6 +4166,7 @@ impl DeskApp {
                     modal.state.submitting = false;
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::AfRunStarted(res) => {
@@ -3921,6 +4179,7 @@ impl DeskApp {
                     self.show_af_start_modal = false;
                     self.project_tab = ProjectTab::TasksPr;
                     self.action_notice = Some(("새 작업을 시작했습니다.".to_string(), false));
+                    self.schedule_workspace_focus();
                 }
                 cx.notify();
             }
@@ -3969,6 +4228,7 @@ impl DeskApp {
                         modal.state.error_message = None;
                         cx.notify();
                     });
+                    self.schedule_workspace_focus();
                     cx.notify();
                 }
                 Err(err) => {
@@ -4118,6 +4378,7 @@ impl DeskApp {
                     modal.state.reset();
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::McpMarketplaceLoaded(result) => match result {
@@ -4214,6 +4475,10 @@ impl DeskApp {
             }
             BackendMsg::ProviderAccountsLoaded(res) => match res {
                 Ok(list) => {
+                    *self
+                        .provider_accounts_slot
+                        .lock()
+                        .expect("provider_accounts") = list.accounts.clone();
                     self.provider_accounts_state.host_kind = list.host_kind;
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.provider_accounts_state.accounts = list.accounts.clone();
@@ -4314,6 +4579,7 @@ impl DeskApp {
                     m.state.reset(host_kind);
                     cx.notify();
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::OpenAddProjectModal => {
@@ -4332,6 +4598,7 @@ impl DeskApp {
                     m.set_busy(false, cx);
                     m.set_error(None, cx);
                 });
+                self.schedule_workspace_focus();
                 cx.notify();
             }
             BackendMsg::AddProjectResult(res) => match res {
@@ -4489,6 +4756,13 @@ impl DeskApp {
                 }
                 match result {
                     Ok(()) => {
+                        if self
+                            .project_delete_blocker
+                            .as_ref()
+                            .is_some_and(|b| b.project_id == project_id)
+                        {
+                            self.project_delete_blocker = None;
+                        }
                         let was_active_project = self.active_project_id.as_deref()
                             == Some(project_id.as_str())
                             || self.active_draft_project_id().as_deref()
@@ -4536,10 +4810,39 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
+                        if let Some(blocker) = self.project_delete_blocker.as_mut()
+                            && blocker.project_id == project_id
+                        {
+                            blocker.retrying = false;
+                        }
                         self.action_notice = Some((err, true));
                         cx.notify();
                     }
                 }
+            }
+            BackendMsg::ProjectRemoveBlocked {
+                project_id,
+                is_af_managed,
+                blocker,
+            } => {
+                if self.pending_removing_project_id.as_deref() == Some(project_id.as_str()) {
+                    self.pending_removing_project_id = None;
+                }
+                let project_name = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| project_id.clone());
+                self.project_delete_blocker = Some(ProjectDeleteBlockerBannerState {
+                    project_id,
+                    project_name,
+                    is_af_managed,
+                    blocker,
+                    retrying: false,
+                    timer: HoverPausableTimer::new(now_epoch_ms(), 12_000),
+                });
+                cx.notify();
             }
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
@@ -8365,6 +8668,60 @@ impl Render for DeskApp {
             );
         }
 
+        if let Some(blocker_state) = &self.project_delete_blocker
+            && !blocker_state.timer.is_expired(now_epoch_ms())
+        {
+            let view_pid = blocker_state.project_id.clone();
+            let force_pid = blocker_state.project_id.clone();
+            let force_is_af = blocker_state.is_af_managed;
+            let app_view = cx.entity().clone();
+            let app_force = cx.entity().clone();
+            let app_dismiss = cx.entity().clone();
+            let app_hover = cx.entity().clone();
+            workspace_col = workspace_col.child(render_delete_blocker_banner(
+                &blocker_state.project_name,
+                &blocker_state.blocker,
+                blocker_state.retrying,
+                palette,
+                move |cx| {
+                    let pid = view_pid.clone();
+                    app_view.update(cx, |this, cx| {
+                        this.active_project_id = Some(pid);
+                        this.center_mode = CenterMode::Project;
+                        this.last_workspace_mode = CenterMode::Project;
+                        this.project_tab = ProjectTab::TasksPr;
+                        this.sync_sidebar_selection(cx);
+                        cx.notify();
+                    });
+                },
+                move |cx| {
+                    let pid = force_pid.clone();
+                    app_force.update(cx, |this, cx| {
+                        if let Some(b) = this.project_delete_blocker.as_mut() {
+                            b.retrying = true;
+                        }
+                        this.pending_removing_project_id = Some(pid.clone());
+                        this.backend.remove_project_with_force(pid, force_is_af, true);
+                        cx.notify();
+                    });
+                },
+                move |cx| {
+                    app_dismiss.update(cx, |this, cx| {
+                        this.project_delete_blocker = None;
+                        cx.notify();
+                    });
+                },
+                move |hovered, cx| {
+                    app_hover.update(cx, |this, cx| {
+                        if let Some(b) = this.project_delete_blocker.as_mut() {
+                            b.timer.set_hovered(hovered, now_epoch_ms());
+                            cx.notify();
+                        }
+                    });
+                },
+            ));
+        }
+
         workspace_col = workspace_col.child(self.render_mode_body(palette, confirm_count, cx));
 
         let mut root = div()
@@ -8372,6 +8729,7 @@ impl Render for DeskApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.pending_delete_confirm.is_some() && event.keystroke.key == "escape" {
                     this.pending_delete_confirm = None;
+                    this.schedule_workspace_focus();
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -8504,6 +8862,7 @@ impl Render for DeskApp {
         {
             let open_tx = self.backend.ui_tx.clone();
             let dismiss_tx = self.backend.ui_tx.clone();
+            let app_hover = cx.entity().clone();
             root = root.child(
                 div()
                     .absolute()
@@ -8517,6 +8876,14 @@ impl Render for DeskApp {
                         },
                         move || {
                             let _ = dismiss_tx.try_send(BackendMsg::DismissFailoverToast);
+                        },
+                        move |hovered, cx| {
+                            app_hover.update(cx, |this, cx| {
+                                if let Some(toast) = this.failover_toast.as_mut() {
+                                    toast.set_hovered(hovered, now_epoch_ms());
+                                    cx.notify();
+                                }
+                            });
                         },
                     )),
             );
@@ -9605,5 +9972,135 @@ mod tests {
         });
         assert!(prune_pending_delete_confirm(&mut pending, &projects));
         assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn resolves_selected_and_highest_priority_enabled_account_including_agy() {
+        use desk_protocol::{
+            AccountQuotaSnapshot, HostCompatibility, ProfileIsolation, ProviderAccount,
+            ProviderAccountAuthMode, ProviderAccountStatus,
+        };
+
+        let make_item = |id: &str,
+                         provider_kind: &str,
+                         enabled: bool,
+                         priority: u32,
+                         auth_state: AccountAuthState,
+                         cooldown_until: Option<&str>,
+                         archived_at: Option<&str>| ProviderAccountWithStatus {
+            account: ProviderAccount {
+                id: id.to_string(),
+                provider_kind: provider_kind.to_string(),
+                label: id.to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: ProfileIsolation::HostDefault,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled,
+                priority,
+                default_model: None,
+                default_effort: None,
+                created_at: "2026-11-29T00:00:00Z".to_string(),
+                updated_at: "2026-11-29T00:00:00Z".to_string(),
+                archived_at: archived_at.map(str::to_string),
+            },
+            status: ProviderAccountStatus {
+                account_id: id.to_string(),
+                auth_state,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: AccountQuotaSnapshot {
+                    windows: Vec::new(),
+                    worst_remaining_percent: None,
+                    status: "ok".to_string(),
+                    resets_at: None,
+                },
+                cooldown_until: cooldown_until.map(str::to_string),
+                last_checked_at: None,
+                host_compatibility: HostCompatibility::LocalAndCloud,
+                error_message: None,
+            },
+        };
+
+        let accounts = vec![
+            make_item(
+                "agy-disabled",
+                "agy",
+                false,
+                0,
+                AccountAuthState::Ready,
+                None,
+                None,
+            ),
+            make_item(
+                "agy-cooldown",
+                "agy",
+                true,
+                0,
+                AccountAuthState::Ready,
+                Some("2026-11-29T03:00:00Z"),
+                None,
+            ),
+            make_item(
+                "agy-backup",
+                "agy",
+                true,
+                2,
+                AccountAuthState::Ready,
+                None,
+                None,
+            ),
+            make_item(
+                "agy-primary",
+                "agy",
+                true,
+                1,
+                AccountAuthState::Ready,
+                None,
+                None,
+            ),
+            make_item(
+                "agy-archived",
+                "agy",
+                true,
+                0,
+                AccountAuthState::Ready,
+                None,
+                Some("2026-11-29T00:00:00Z"),
+            ),
+            make_item(
+                "claude-1",
+                "claude",
+                true,
+                0,
+                AccountAuthState::Ready,
+                None,
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_account_id_for_provider(&accounts, Some("agy"), None).as_deref(),
+            Some("agy-primary")
+        );
+        assert_eq!(
+            resolve_account_id_for_provider(&accounts, Some("agy"), Some("agy-backup")).as_deref(),
+            Some("agy-backup")
+        );
+        assert_eq!(
+            resolve_account_id_for_provider(&accounts, Some("agy"), Some("agy-disabled"))
+                .as_deref(),
+            Some("agy-primary")
+        );
+        assert_eq!(
+            resolve_account_id_for_provider(&accounts, Some("claude-code"), None).as_deref(),
+            Some("claude-1")
+        );
+        assert_eq!(resolve_account_id_for_provider(&accounts, None, None), None);
+        assert_eq!(
+            resolve_account_id_for_provider(&accounts, Some("codex"), None),
+            None
+        );
     }
 }

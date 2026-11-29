@@ -443,48 +443,104 @@ impl WorkflowModal {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
         if self.state.active_composer().is_composing() {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "escape" => (self.on_close)(),
+        match ks.key.as_str() {
+            "escape" => {
+                self.state.active_composer_mut().unmark_text();
+                (self.on_close)();
+                cx.stop_propagation();
+            }
             "tab" => {
+                self.state.active_composer_mut().unmark_text();
                 if self.state.active_field == WorkflowField::StepNote {
                     self.state.apply_step_note_to_selected();
                 }
-                self.state.active_field = match self.state.active_field {
-                    WorkflowField::Name => WorkflowField::Description,
-                    WorkflowField::Description => {
-                        if self.state.trigger_choice == WorkflowTriggerChoice::Schedule {
-                            WorkflowField::Cron
-                        } else {
-                            WorkflowField::StepNote
+                let has_cron = self.state.trigger_choice == WorkflowTriggerChoice::Schedule;
+                self.state.active_field = if ks.modifiers.shift {
+                    match self.state.active_field {
+                        WorkflowField::Name => WorkflowField::StepNote,
+                        WorkflowField::Description => WorkflowField::Name,
+                        WorkflowField::Cron => WorkflowField::Description,
+                        WorkflowField::StepNote => {
+                            if has_cron {
+                                WorkflowField::Cron
+                            } else {
+                                WorkflowField::Description
+                            }
                         }
                     }
-                    WorkflowField::Cron => WorkflowField::StepNote,
-                    WorkflowField::StepNote => WorkflowField::Name,
+                } else {
+                    match self.state.active_field {
+                        WorkflowField::Name => WorkflowField::Description,
+                        WorkflowField::Description => {
+                            if has_cron {
+                                WorkflowField::Cron
+                            } else {
+                                WorkflowField::StepNote
+                            }
+                        }
+                        WorkflowField::Cron => WorkflowField::StepNote,
+                        WorkflowField::StepNote => WorkflowField::Name,
+                    }
                 };
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
-            "enter" => self.submit(cx),
+            "enter" => {
+                self.submit(cx);
+                cx.stop_propagation();
+            }
             "backspace" => {
-                self.state.active_composer_mut().backspace();
-                if self.state.active_field == WorkflowField::StepNote {
-                    self.state.apply_step_note_to_selected();
+                if self.state.active_composer_mut().backspace() {
+                    if self.state.active_field == WorkflowField::StepNote {
+                        self.state.apply_step_note_to_selected();
+                    }
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                self.state.error_message = None;
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                cx.notify();
+            }
+            "delete" => {
+                if self.state.active_composer_mut().delete() {
+                    if self.state.active_field == WorkflowField::StepNote {
+                        self.state.apply_step_note_to_selected();
+                    }
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
             "left" => {
                 self.state.active_composer_mut().move_left();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
             "right" => {
                 self.state.active_composer_mut().move_right();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.state.active_composer_mut().move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
             _ => {}

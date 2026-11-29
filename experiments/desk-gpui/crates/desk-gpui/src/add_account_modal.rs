@@ -281,26 +281,49 @@ impl AddAccountModal {
                     return;
                 }
                 self.state.active_composer_mut().unmark_text();
-                self.state.active_field = match self.state.active_field {
-                    AddAccountField::Label => {
-                        if self.state.auth_mode == ProviderAccountAuthMode::ApiKey
-                            && !self.state.is_local_http()
-                        {
-                            AddAccountField::ApiKey
-                        } else if self.state.needs_endpoint() {
-                            AddAccountField::Endpoint
-                        } else {
-                            AddAccountField::Label
+                let needs_api_key = self.state.auth_mode == ProviderAccountAuthMode::ApiKey
+                    && !self.state.is_local_http();
+                let needs_endpoint = self.state.needs_endpoint();
+                self.state.active_field = if ks.modifiers.shift {
+                    match self.state.active_field {
+                        AddAccountField::Label => {
+                            if needs_endpoint {
+                                AddAccountField::Endpoint
+                            } else if needs_api_key {
+                                AddAccountField::ApiKey
+                            } else {
+                                AddAccountField::Label
+                            }
+                        }
+                        AddAccountField::ApiKey => AddAccountField::Label,
+                        AddAccountField::Endpoint => {
+                            if needs_api_key {
+                                AddAccountField::ApiKey
+                            } else {
+                                AddAccountField::Label
+                            }
                         }
                     }
-                    AddAccountField::ApiKey => {
-                        if self.state.needs_endpoint() {
-                            AddAccountField::Endpoint
-                        } else {
-                            AddAccountField::Label
+                } else {
+                    match self.state.active_field {
+                        AddAccountField::Label => {
+                            if needs_api_key {
+                                AddAccountField::ApiKey
+                            } else if needs_endpoint {
+                                AddAccountField::Endpoint
+                            } else {
+                                AddAccountField::Label
+                            }
                         }
+                        AddAccountField::ApiKey => {
+                            if needs_endpoint {
+                                AddAccountField::Endpoint
+                            } else {
+                                AddAccountField::Label
+                            }
+                        }
+                        AddAccountField::Endpoint => AddAccountField::Label,
                     }
-                    AddAccountField::Endpoint => AddAccountField::Label,
                 };
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -324,6 +347,16 @@ impl AddAccountModal {
                     cx.notify();
                 }
             }
+            "delete" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if self.state.active_composer_mut().delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
             "left" => {
                 if !self.state.active_composer().is_composing() {
                     self.state.active_composer_mut().move_left();
@@ -335,6 +368,22 @@ impl AddAccountModal {
             "right" => {
                 if !self.state.active_composer().is_composing() {
                     self.state.active_composer_mut().move_right();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "home" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_home();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "end" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_end();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();

@@ -270,3 +270,48 @@ pub struct ArchiveSessionResponse {
     pub session: Session,
     pub worktree: WorktreeCleanupOutcome,
 }
+
+/// Resumable session summary returned by `GET /api/sessions/resumable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumableSessionEntry {
+    pub id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Envelope returned by `GET /api/sessions/resumable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumableSessionsResponse {
+    #[serde(default, deserialize_with = "crate::bots::null_as_default")]
+    pub sessions: Vec<ResumableSessionEntry>,
+}
+
+/// Response returned by `POST /api/sessions/:id/resume-recovery`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeRecoveryResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub already_queued: bool,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+}

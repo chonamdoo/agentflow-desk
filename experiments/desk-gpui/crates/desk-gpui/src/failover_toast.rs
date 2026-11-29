@@ -6,6 +6,7 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{StatusTone, ThemePalette, radius};
+use crate::ui_components::HoverPausableTimer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailoverToastState {
@@ -13,7 +14,7 @@ pub struct FailoverToastState {
     pub title: String,
     pub detail: String,
     pub tone: StatusTone,
-    pub shown_at_epoch_ms: u64,
+    pub timer: HoverPausableTimer,
 }
 
 impl FailoverToastState {
@@ -65,12 +66,20 @@ impl FailoverToastState {
             title,
             detail,
             tone,
-            shown_at_epoch_ms: now_ms,
+            timer: HoverPausableTimer::new(now_ms, 9_000),
         }
     }
 
+    pub fn set_hovered(&mut self, hovered: bool, now_ms: u64) {
+        self.timer.set_hovered(hovered, now_ms);
+    }
+
+    pub fn advance(&mut self, now_ms: u64) {
+        self.timer.advance(now_ms);
+    }
+
     pub fn is_expired(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.shown_at_epoch_ms) >= 9_000
+        self.timer.is_expired(now_ms)
     }
 }
 
@@ -79,6 +88,7 @@ pub fn render_failover_toast(
     palette: &'static ThemePalette,
     on_open_settings: impl Fn() + 'static,
     on_dismiss: impl Fn() + 'static,
+    on_hover: impl Fn(bool, &mut gpui::App) + 'static,
 ) -> Stateful<gpui::Div> {
     let tone_hex = palette.tone_hex(toast.tone);
     div()
@@ -91,6 +101,7 @@ pub fn render_failover_toast(
         .border_color(rgba(palette.line2))
         .shadow(palette.lift_3())
         .p(px(14.0))
+        .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -217,5 +228,13 @@ mod tests {
         );
         assert_eq!(exhausted.title, "사용량 한도 도달 · 대체 계정 모두 소진됨");
         assert_eq!(exhausted.tone, StatusTone::Needs);
+
+        let mut hovered = switched;
+        hovered.set_hovered(true, 4_000);
+        hovered.advance(25_000);
+        assert!(!hovered.is_expired(25_000));
+        hovered.set_hovered(false, 25_000);
+        assert!(!hovered.is_expired(29_000));
+        assert!(hovered.is_expired(32_000));
     }
 }

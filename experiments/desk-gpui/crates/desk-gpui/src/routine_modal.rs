@@ -576,35 +576,80 @@ impl RoutineModal {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
         if self.state.active_composer().is_composing() {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "escape" => (self.on_close)(),
+        match ks.key.as_str() {
+            "escape" => {
+                self.state.active_composer_mut().unmark_text();
+                (self.on_close)();
+                cx.stop_propagation();
+            }
             "tab" => {
-                self.state.active_field = match self.state.active_field {
-                    RoutineField::Title => RoutineField::Prompt,
-                    RoutineField::Prompt => RoutineField::ScheduleArg,
-                    RoutineField::ScheduleArg => RoutineField::Title,
+                self.state.active_composer_mut().unmark_text();
+                self.state.active_field = if ks.modifiers.shift {
+                    match self.state.active_field {
+                        RoutineField::Title => RoutineField::ScheduleArg,
+                        RoutineField::Prompt => RoutineField::Title,
+                        RoutineField::ScheduleArg => RoutineField::Prompt,
+                    }
+                } else {
+                    match self.state.active_field {
+                        RoutineField::Title => RoutineField::Prompt,
+                        RoutineField::Prompt => RoutineField::ScheduleArg,
+                        RoutineField::ScheduleArg => RoutineField::Title,
+                    }
                 };
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
-            "enter" => self.submit(cx),
+            "enter" => {
+                self.submit(cx);
+                cx.stop_propagation();
+            }
             "backspace" => {
-                self.state.active_composer_mut().backspace();
-                self.state.error_message = None;
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                cx.notify();
+                if self.state.active_composer_mut().backspace() {
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.state.active_composer_mut().delete() {
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
             "left" => {
                 self.state.active_composer_mut().move_left();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
             "right" => {
                 self.state.active_composer_mut().move_right();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.state.active_composer_mut().move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
             _ => {}
@@ -1553,5 +1598,17 @@ mod tests {
             RoutineSavePayload::Create { request, .. } => assert_eq!(request.paused, Some(true)),
             RoutineSavePayload::Patch { .. } => panic!("expected create"),
         }
+    }
+
+    #[test]
+    fn maps_invalid_datetime_api_error_to_korean_validation_copy() {
+        let err = desk_protocol::DeskError::HttpStatus {
+            status: 400,
+            message: r#"{"error":{"code":"invalid_datetime","message":"Feb 30 does not exist"}}"#
+                .to_string(),
+        };
+        let mapped = crate::backend::format_automation_api_error_ko(&err);
+        assert!(mapped.contains("날짜 또는 시간"));
+        assert!(!mapped.contains("invalid_datetime"));
     }
 }

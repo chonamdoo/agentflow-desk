@@ -149,10 +149,8 @@ fn short_chain_val(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         "—".to_string()
-    } else if trimmed.len() <= 8 {
-        trimmed.to_string()
     } else {
-        trimmed.chars().take(8).collect()
+        crate::ui_components::truncate_utf8_chars(trimmed, 8).to_string()
     }
 }
 
