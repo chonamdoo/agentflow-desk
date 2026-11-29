@@ -33,6 +33,7 @@ pub mod mcp_marketplace;
 pub mod provider_accounts;
 pub mod pty;
 pub mod qa;
+pub mod qa_browser;
 pub mod realtime;
 pub mod resilience;
 pub mod rooms;

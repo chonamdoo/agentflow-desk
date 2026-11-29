@@ -19,6 +19,8 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
+use crate::qa_browser_backend::BrowserUpdate;
+use crate::qa_browser_panel::{BrowserRequestHandler, QaBrowserPanel};
 use crate::theme::{
     MONO_FONT_FAMILY, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, type_scale,
@@ -31,6 +33,24 @@ actions!(desk_diff, [DiffFilterPaste]);
 pub enum InspectorTab {
     Files,
     Changes,
+    Browser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorBody {
+    Workspace,
+    Empty,
+    Browser,
+}
+
+impl InspectorTab {
+    fn body(self, no_workspace: bool) -> InspectorBody {
+        match self {
+            Self::Browser => InspectorBody::Browser,
+            _ if no_workspace => InspectorBody::Empty,
+            _ => InspectorBody::Workspace,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +99,7 @@ pub struct DiffPaneCallbacks {
     pub on_reload: DiffReloadHandler,
     pub on_refresh_all: DiffRefreshAllHandler,
     pub on_read_file: DiffReadFileHandler,
+    pub on_browser_request: BrowserRequestHandler,
 }
 
 pub struct DiffPane {
@@ -127,6 +148,9 @@ pub struct DiffPane {
     viewer_lines_scroll: UniformListScrollHandle,
     viewer_md_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
+    browser: Entity<QaBrowserPanel>,
+    inspector_visible: bool,
+    browser_project: Option<String>,
 }
 
 impl DiffPane {
@@ -135,6 +159,7 @@ impl DiffPane {
         initial_scope: DiffScopeChoice,
         callbacks: DiffPaneCallbacks,
     ) -> Self {
+        let browser = cx.new(|cx| QaBrowserPanel::new(callbacks.on_browser_request.clone(), cx));
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -181,6 +206,9 @@ impl DiffPane {
             viewer_lines_scroll: UniformListScrollHandle::new(),
             viewer_md_scroll: ScrollHandle::new(),
             callbacks,
+            browser,
+            inspector_visible: false,
+            browser_project: None,
         }
     }
 
@@ -387,7 +415,7 @@ impl DiffPane {
         if norm.is_empty() {
             return;
         }
-        self.active_tab = InspectorTab::Files;
+        self.set_tab(InspectorTab::Files, cx);
         self.selected_file_path = Some(norm.clone());
         self.loaded_file = None;
         self.file_loading = true;
@@ -422,7 +450,31 @@ impl DiffPane {
 
     pub fn set_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.sync_browser(cx);
         cx.notify();
+    }
+
+    pub fn set_inspector_context(&mut self, visible: bool, project: Option<&str>, cx: &mut Context<Self>) {
+        self.inspector_visible = visible;
+        if self.browser_project.as_deref() != project {
+            self.browser_project = project.map(str::to_owned);
+        }
+        self.sync_browser(cx);
+    }
+
+    pub fn apply_browser_update(&mut self, id: u64, result: Result<BrowserUpdate, String>, cx: &mut Context<Self>) {
+        self.browser.update(cx, |browser, cx| browser.apply_update(id, result, cx));
+    }
+
+    fn sync_browser(&self, cx: &mut Context<Self>) {
+        self.browser.update(cx, |browser, cx| {
+            browser.set_context(
+                self.inspector_visible && self.active_tab == InspectorTab::Browser,
+                self.theme_mode,
+                self.browser_project.as_deref(),
+                cx,
+            );
+        });
     }
 
     pub fn total_stats(&self) -> (u64, u64) {
@@ -1343,35 +1395,32 @@ impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
-        if self.is_no_workspace_state() {
+        let body = self.active_tab.body(self.is_no_workspace_state());
+        if body != InspectorBody::Workspace {
+            let content = match body {
+                InspectorBody::Browser => div().flex_1().min_h_0().child(self.browser.clone()),
+                _ => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg3))
+                    .text_center()
+                    .child("파일을 찾아보려면 프로젝트를 선택하세요."),
+            };
             return div()
                 .id("diff-pane")
-                .key_context("DiffPane")
                 .track_focus(&self.focus_handle)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.filter_focused = false;
-                        this.focus_handle.focus(window);
-                        cx.notify();
-                    }),
-                )
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
                 .size_full()
-                .px_6()
                 .bg(rgb(palette.sunk))
                 .border_l_1()
                 .border_color(panel_border(palette, is_focused))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(rgb(palette.fg3))
-                        .text_center()
-                        .child("파일을 찾아보려면 프로젝트를 선택하세요."),
-                );
+                .child(div().px_2().py_1p5().bg(rgb(palette.s1)).child(self.render_primary_tabs(0, palette, cx)))
+                .child(content);
         }
         let changed_files = self.changed_files();
         let changed_count = changed_files.len();
@@ -1491,109 +1540,7 @@ impl Render for DiffPane {
                     )),
             );
 
-        let primary_tabs = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .p(px(2.0))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .id("inspector-tab-files")
-                    .flex_1()
-                    .h(px(26.0))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(if self.active_tab == InspectorTab::Files {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if self.active_tab == InspectorTab::Files {
-                        rgb(palette.s2)
-                    } else {
-                        crate::theme::transparent()
-                    })
-                    .text_color(if self.active_tab == InspectorTab::Files {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .hover(|s| {
-                        if self.active_tab == InspectorTab::Files {
-                            s
-                        } else {
-                            s.bg(rgb(palette.s1)).text_color(rgb(palette.fg2))
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_tab(InspectorTab::Files, cx);
-                    }))
-                    .child("폴더"),
-            )
-            .child(
-                div()
-                    .id("inspector-tab-changes")
-                    .flex_1()
-                    .h(px(26.0))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(if self.active_tab == InspectorTab::Changes {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if self.active_tab == InspectorTab::Changes {
-                        rgb(palette.s2)
-                    } else {
-                        crate::theme::transparent()
-                    })
-                    .text_color(if self.active_tab == InspectorTab::Changes {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .hover(|s| {
-                        if self.active_tab == InspectorTab::Changes {
-                            s
-                        } else {
-                            s.bg(rgb(palette.s1)).text_color(rgb(palette.fg2))
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_tab(InspectorTab::Changes, cx);
-                    }))
-                    .child("변경")
-                    .when(changed_count > 0, |d| {
-                        d.child(
-                            div()
-                                .px_1p5()
-                                .py(px(0.5))
-                                .rounded_full()
-                                .bg(palette.tint_bg(palette.needs))
-                                .border_1()
-                                .border_color(palette.tint_border(palette.needs))
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS3))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.needs))
-                                .child(format_badge_count(changed_count)),
-                        )
-                    }),
-            );
+        let primary_tabs = self.render_primary_tabs(changed_count, palette, cx);
 
         let header = div()
             .flex()
@@ -1658,6 +1605,7 @@ impl Render for DiffPane {
                     root.child(self.render_files_explorer(window, palette, &changed_files, cx))
                 }
             }
+            InspectorTab::Browser => root.child(self.browser.clone()),
             InspectorTab::Changes => {
                 root.child(self.render_changes_tab(
                     palette,
@@ -1675,6 +1623,59 @@ impl Render for DiffPane {
 }
 
 impl DiffPane {
+    fn render_primary_tabs(
+        &self,
+        changed_count: usize,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let tabs = [
+            (InspectorTab::Files, "inspector-tab-files", "폴더"),
+            (InspectorTab::Changes, "inspector-tab-changes", "변경"),
+            (InspectorTab::Browser, "inspector-tab-browser", "브라우저"),
+        ].map(|(tab, id, label)| {
+            let selected = self.active_tab == tab;
+            div().id(id)
+                .flex_1()
+                .h(px(26.0))
+                .rounded(px(radius::SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .text_size(px(type_scale::UI))
+                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .bg(if selected { rgb(palette.s2) } else { crate::theme::transparent() })
+                .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
+                .when(!selected, |button| button.hover(|style| style.bg(rgb(palette.s1)).text_color(rgb(palette.fg2))))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+                .child(label)
+                .when(tab == InspectorTab::Changes && changed_count > 0, |button| {
+                    button.child(
+                        div()
+                            .px_1p5()
+                            .py(px(0.5))
+                            .rounded_full()
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.needs))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.needs))
+                            .child(format_badge_count(changed_count)),
+                    )
+                })
+        });
+        div().flex().items_center().gap_1().p(px(2.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .children(tabs)
+    }
+
     fn render_files_explorer(
         &mut self,
         window: &mut Window,
@@ -3447,6 +3448,17 @@ mod tests {
         assert!(md_preview);
 
         assert!(!is_markdown_path("src/lib.rs"));
+    }
+
+    #[test]
+    fn browser_tab_bypasses_the_workspace_requirement() {
+        let empty = has_no_workspace_state(false, false, false, false, false);
+        assert_eq!(InspectorTab::Browser.body(empty), InspectorBody::Browser);
+        assert_eq!(InspectorTab::Browser.body(!empty), InspectorBody::Browser);
+        for tab in [InspectorTab::Files, InspectorTab::Changes] {
+            assert_eq!(tab.body(empty), InspectorBody::Empty);
+            assert_eq!(tab.body(!empty), InspectorBody::Workspace);
+        }
     }
 
     #[test]

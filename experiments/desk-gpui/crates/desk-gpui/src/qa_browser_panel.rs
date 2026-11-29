@@ -1,0 +1,1319 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use desk_protocol::qa_browser::{
+    QaBrowserAssertRequest, QaBrowserAssertResponse, QaBrowserCreateRequest, QaBrowserDiagnostics,
+    QaBrowserInput, QaBrowserInputKind, QaBrowserPreset, QaBrowserSessionSummary, QaMobileDevice,
+    QaMobileInput, QaMobileInputKind,
+};
+use gpui::{
+    App, Bounds, Context, Div, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Task, Window, div,
+    prelude::*, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::qa_browser_backend::{BrowserAction, BrowserCommand, BrowserTarget, BrowserUpdate};
+use crate::qa_browser_field::{BrowserField, FieldSubmitted};
+use crate::qa_browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, primary_action_style, radius,
+    status_pill, type_scale,
+};
+use crate::ui_components::render_block_scroll_viewport;
+
+const FRAME_INTERVAL: Duration = Duration::from_millis(700);
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(6);
+const PRESETS: [(QaBrowserPreset, &str); 4] = [
+    (QaBrowserPreset::Desktop, "데스크톱 1280×800"),
+    (QaBrowserPreset::Iphone, "iPhone 393×852"),
+    (QaBrowserPreset::Android, "Android 360×800"),
+    (QaBrowserPreset::Tablet, "태블릿 768×1024"),
+];
+
+pub type BrowserRequestHandler = Arc<dyn Fn(u64, BrowserCommand) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagnosticsTab {
+    Console,
+    Network,
+    Assert,
+}
+
+#[derive(Default)]
+enum PendingEdit {
+    #[default]
+    None,
+    Address(String),
+    Text(String),
+}
+
+pub struct QaBrowserPanel {
+    request: BrowserRequestHandler,
+    theme: ThemeMode,
+    project_id: Option<String>,
+    polling: Option<Task<()>>,
+    serial: u64,
+    pending_discovery: Option<(u64, Option<String>)>,
+    last_discovery: Option<Instant>,
+    pending_action: Option<(u64, PendingEdit)>,
+    pending_frame: Option<(u64, u64)>,
+    preview_generation: u64,
+    available: Option<bool>,
+    sessions: Vec<QaBrowserSessionSummary>,
+    devices: Vec<QaMobileDevice>,
+    device: Option<QaMobileDevice>,
+    preset: QaBrowserPreset,
+    session: Option<QaBrowserSessionSummary>,
+    frame: Option<BrowserFrame>,
+    canvas_focus: FocusHandle,
+    address: Entity<BrowserField>,
+    text: Entity<BrowserField>,
+    expected_text: Entity<BrowserField>,
+    diagnostics_tab: Option<DiagnosticsTab>,
+    diagnostics: Option<QaBrowserDiagnostics>,
+    assertion: Option<QaBrowserAssertResponse>,
+    drawer_scroll: ScrollHandle,
+    error_details_open: bool,
+    error_scroll: ScrollHandle,
+    action_error: Option<String>,
+    discovery_error: Option<String>,
+    devices_error: Option<String>,
+    frame_error: Option<String>,
+    diagnostics_error: Option<String>,
+}
+
+impl QaBrowserPanel {
+    pub fn new(request: BrowserRequestHandler, cx: &mut Context<Self>) -> Self {
+        let address = cx.new(|cx| BrowserField::new("페이지 주소", cx));
+        let text = cx.new(|cx| BrowserField::new("페이지나 기기에 입력할 텍스트", cx));
+        let expected_text = cx.new(|cx| BrowserField::new("페이지에 있어야 할 텍스트 (선택)", cx));
+        cx.subscribe(&address, |this, _, _: &FieldSubmitted, cx| {
+            this.submit_address(cx)
+        })
+        .detach();
+        cx.subscribe(&text, |this, _, _: &FieldSubmitted, cx| {
+            this.submit_text(cx)
+        })
+        .detach();
+        cx.subscribe(&expected_text, |this, _, _: &FieldSubmitted, cx| {
+            this.run_assertion(cx)
+        })
+        .detach();
+        cx.on_release(|this, cx| this.clear_frame(cx)).detach();
+
+        Self {
+            request,
+            theme: ThemeMode::Dark,
+            project_id: None,
+            polling: None,
+            serial: 0,
+            pending_discovery: None,
+            last_discovery: None,
+            pending_action: None,
+            pending_frame: None,
+            preview_generation: 0,
+            available: None,
+            sessions: Vec::new(),
+            devices: Vec::new(),
+            device: None,
+            preset: QaBrowserPreset::default(),
+            session: None,
+            frame: None,
+            canvas_focus: cx.focus_handle(),
+            address,
+            text,
+            expected_text,
+            diagnostics_tab: None,
+            diagnostics: None,
+            assertion: None,
+            drawer_scroll: ScrollHandle::new(),
+            error_details_open: false,
+            error_scroll: ScrollHandle::new(),
+            action_error: None,
+            discovery_error: None,
+            devices_error: None,
+            frame_error: None,
+            diagnostics_error: None,
+        }
+    }
+
+    pub fn set_context(
+        &mut self,
+        visible: bool,
+        mode: ThemeMode,
+        project_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_id.as_deref() != project_id {
+            self.project_id = project_id.map(str::to_owned);
+        }
+        if self.theme != mode {
+            self.theme = mode;
+            for field in [&self.address, &self.text, &self.expected_text] {
+                field.update(cx, |field, cx| field.set_theme(mode, cx));
+            }
+            cx.notify();
+        }
+        if visible == self.polling.is_some() {
+            return;
+        }
+        if !visible {
+            self.polling = None;
+            self.reset_preview(cx);
+            return;
+        }
+
+        self.discover();
+        self.poll_frame();
+        self.polling = Some(cx.spawn(async |panel, cx| {
+            loop {
+                cx.background_executor().timer(FRAME_INTERVAL).await;
+                if panel
+                    .update(cx, |this, _| {
+                        if this
+                            .last_discovery
+                            .is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL)
+                        {
+                            this.discover();
+                        }
+                        this.poll_frame();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub fn apply_update(
+        &mut self,
+        id: u64,
+        result: Result<BrowserUpdate, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((pending, generation)) = self.pending_frame
+            && pending == id
+        {
+            self.pending_frame = None;
+            if self.polling.is_some() {
+                if generation == self.preview_generation {
+                    self.apply_preview(result, cx);
+                } else {
+                    self.poll_frame();
+                }
+            }
+        } else if self
+            .pending_discovery
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            let active_at_request = self
+                .pending_discovery
+                .take()
+                .and_then(|(_, session)| session);
+            self.apply_inventory(result, active_at_request.as_deref(), cx);
+        } else if self
+            .pending_action
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            let edit = self
+                .pending_action
+                .take()
+                .map(|(_, edit)| edit)
+                .unwrap_or_default();
+            self.apply_action(result, edit, cx);
+            if self.polling.is_some() {
+                self.poll_frame();
+            }
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn apply_inventory(
+        &mut self,
+        result: Result<BrowserUpdate, String>,
+        active_at_request: Option<&str>,
+        cx: &mut App,
+    ) {
+        let (browsers, devices) = match result {
+            Ok(BrowserUpdate::Inventory { browsers, devices }) => (browsers, devices),
+            Err(error) => {
+                self.discovery_error = Some(error.clone());
+                self.mark_devices_unavailable(error);
+                return;
+            }
+            _ => return,
+        };
+        match browsers {
+            Ok(inventory) => {
+                self.available = Some(inventory.browser_available);
+                self.sessions = inventory
+                    .sessions
+                    .into_iter()
+                    .filter(|item| !item.session_id.is_empty())
+                    .collect();
+                self.discovery_error = None;
+                if let Some(active) = &self.session
+                    && active_at_request == Some(active.session_id.as_str())
+                    && self.pending_action.is_none()
+                    && !self
+                        .sessions
+                        .iter()
+                        .any(|item| item.session_id == active.session_id)
+                {
+                    self.clear_session(cx);
+                }
+            }
+            Err(error) => self.discovery_error = Some(error),
+        }
+        match devices {
+            Ok(inventory) => {
+                self.devices = inventory
+                    .devices
+                    .into_iter()
+                    .filter(|item| !item.device_id.is_empty())
+                    .collect();
+                if let Some(device) = &mut self.device {
+                    if let Some(current) = self.devices.iter().find(|item| {
+                        item.platform == device.platform && item.device_id == device.device_id
+                    }) {
+                        *device = current.clone();
+                    } else {
+                        self.select_device(None, cx);
+                    }
+                }
+                self.devices_error = None;
+            }
+            Err(error) => self.mark_devices_unavailable(error),
+        }
+    }
+
+    fn mark_devices_unavailable(&mut self, error: String) {
+        if let Some(device) = &mut self.device {
+            device.can_touch = false;
+        }
+        self.devices_error = Some(error);
+    }
+
+    fn apply_action(
+        &mut self,
+        result: Result<BrowserUpdate, String>,
+        edit: PendingEdit,
+        cx: &mut App,
+    ) {
+        match result {
+            Ok(BrowserUpdate::Session(session)) if !session.session_id.is_empty() => {
+                self.apply_session(session, &edit, cx);
+            }
+            Ok(BrowserUpdate::Session(_)) => {
+                self.action_error = Some("브라우저 세션 ID가 비어 있어요.".to_string());
+                return;
+            }
+            Ok(BrowserUpdate::Closed(id)) => {
+                self.sessions.retain(|session| session.session_id != id);
+                self.clear_session(cx);
+                self.last_discovery = None;
+                self.pending_discovery = None;
+            }
+            Ok(BrowserUpdate::Assertion(assertion)) => self.assertion = Some(assertion),
+            Ok(BrowserUpdate::DeviceInputAccepted) => {}
+            Ok(_) => return,
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
+            }
+        }
+        if let PendingEdit::Text(sent) = edit {
+            self.text.update(cx, |field, cx| {
+                if field.text() == sent {
+                    field.set_text("", cx);
+                }
+            });
+        }
+        self.action_error = None;
+    }
+
+    fn apply_session(
+        &mut self,
+        session: QaBrowserSessionSummary,
+        edit: &PendingEdit,
+        cx: &mut App,
+    ) {
+        let previous = self.session.as_ref();
+        let address_is_current = match previous {
+            Some(old) => self.address.read(cx).text() == old.url,
+            None => matches!(edit, PendingEdit::None),
+        };
+        let address_was_submitted =
+            matches!(edit, PendingEdit::Address(sent) if sent == self.address.read(cx).text());
+        let previous_preview = previous.map(|old| (old.url.as_str(), old.width, old.height));
+        if previous_preview != Some((session.url.as_str(), session.width, session.height)) {
+            self.assertion = None;
+            self.reset_preview(cx);
+        }
+        if address_is_current || address_was_submitted {
+            self.address
+                .update(cx, |field, cx| field.set_text(&session.url, cx));
+        }
+        if let Some((preset, _)) = PRESETS
+            .iter()
+            .find(|(preset, _)| preset.as_str() == session.preset)
+        {
+            self.preset = *preset;
+        }
+        self.session = Some(session);
+    }
+
+    fn apply_preview(&mut self, result: Result<BrowserUpdate, String>, cx: &mut App) {
+        let (frame, diagnostics) = match result {
+            Ok(BrowserUpdate::Preview { frame, diagnostics }) => (frame, diagnostics),
+            Err(error) => {
+                self.frame_error = Some(error);
+                return;
+            }
+            _ => return,
+        };
+        if let Some(diagnostics) = diagnostics {
+            match diagnostics {
+                Ok(diagnostics)
+                    if self.session.as_ref().is_some_and(|current| {
+                        diagnostics.session.session_id == current.session_id
+                    }) =>
+                {
+                    self.apply_session(diagnostics.session.clone(), &PendingEdit::None, cx);
+                    self.diagnostics = Some(diagnostics);
+                    self.diagnostics_error = None;
+                }
+                Ok(_) => self.diagnostics_error = Some("세션 진단을 확인할 수 없어요.".to_string()),
+                Err(error) => self.diagnostics_error = Some(error),
+            }
+        }
+        match frame {
+            Ok(frame) => {
+                if let Some(frame) = frame {
+                    self.clear_frame(cx);
+                    self.frame = Some(frame);
+                }
+                self.frame_error = None;
+            }
+            Err(error) => self.frame_error = Some(error),
+        }
+    }
+
+    fn send(&mut self, command: BrowserCommand) -> u64 {
+        self.serial += 1;
+        (self.request)(self.serial, command);
+        self.serial
+    }
+
+    fn discover(&mut self) {
+        if self.pending_discovery.is_none() {
+            self.last_discovery = Some(Instant::now());
+            let active = self
+                .session
+                .as_ref()
+                .map(|session| session.session_id.clone());
+            self.pending_discovery = Some((self.send(BrowserCommand::Discover), active));
+        }
+    }
+
+    fn poll_frame(&mut self) {
+        if self.pending_frame.is_some() || self.pending_action.is_some() {
+            return;
+        }
+        let target = if let Some(device) = &self.device {
+            BrowserTarget::Device(device.platform, device.device_id.clone())
+        } else if let Some(session) = &self.session {
+            BrowserTarget::Web(session.session_id.clone())
+        } else {
+            return;
+        };
+        let previous = self.frame.as_ref().map(|frame| frame.png.clone());
+        let id = self.send(BrowserCommand::Poll(target, previous));
+        self.pending_frame = Some((id, self.preview_generation));
+    }
+
+    fn start_action(&mut self, command: BrowserCommand, edit: PendingEdit, cx: &mut Context<Self>) {
+        if self.pending_action.is_some() {
+            return;
+        }
+        self.preview_generation += 1;
+        self.action_error = None;
+        self.pending_action = Some((self.send(command), edit));
+        cx.notify();
+    }
+
+    fn clear_session(&mut self, cx: &mut App) {
+        self.session = None;
+        self.diagnostics = None;
+        self.diagnostics_error = None;
+        self.assertion = None;
+        if self.device.is_none() {
+            self.reset_preview(cx);
+        }
+    }
+
+    fn clear_frame(&mut self, cx: &mut App) {
+        if let Some(frame) = self.frame.take() {
+            cx.defer(move |cx| cx.drop_image(frame.image, None));
+        }
+    }
+
+    fn reset_preview(&mut self, cx: &mut App) {
+        self.preview_generation += 1;
+        self.frame_error = None;
+        self.clear_frame(cx);
+    }
+
+    fn send_web(&mut self, action: BrowserAction, edit: PendingEdit, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session
+            && self.device.is_none()
+        {
+            self.start_action(
+                BrowserCommand::Web(session.session_id.clone(), action),
+                edit,
+                cx,
+            );
+        }
+    }
+
+    fn start_browser(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_some() || self.device.is_some() || self.available == Some(false) {
+            return;
+        }
+        let draft = self.address.read(cx).text().to_string();
+        let url = (!draft.trim().is_empty()).then(|| draft.trim().to_string());
+        let request = QaBrowserCreateRequest {
+            url,
+            preset: Some(self.preset.as_str().to_string()),
+            project_id: self.project_id.clone(),
+        };
+        self.start_action(
+            BrowserCommand::Start(request),
+            PendingEdit::Address(draft),
+            cx,
+        );
+    }
+
+    fn submit_address(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            self.start_browser(cx);
+            return;
+        }
+        let draft = self.address.read(cx).text().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+        self.send_web(
+            BrowserAction::Navigate(draft.trim().to_string()),
+            PendingEdit::Address(draft),
+            cx,
+        );
+    }
+
+    fn resume_session(&mut self, session: QaBrowserSessionSummary, cx: &mut Context<Self>) {
+        if self.pending_action.is_some() || self.session.is_some() {
+            return;
+        }
+        self.apply_session(session, &PendingEdit::None, cx);
+        self.poll_frame();
+        cx.notify();
+    }
+
+    fn select_preset(&mut self, preset: QaBrowserPreset, cx: &mut Context<Self>) {
+        if self.pending_action.is_some() {
+            return;
+        }
+        self.select_device(None, cx);
+        if let Some(action) = change_preset(&mut self.preset, self.session.is_some(), preset) {
+            self.send_web(action, PendingEdit::None, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_device(&mut self, device: Option<QaMobileDevice>, cx: &mut App) {
+        if self.device == device {
+            return;
+        }
+        self.device = device;
+        self.action_error = None;
+        self.reset_preview(cx);
+    }
+
+    fn can_input(&self) -> bool {
+        self.pending_action.is_none()
+            && self
+                .device
+                .as_ref()
+                .map_or(self.session.is_some(), |device| device.can_touch)
+    }
+
+    fn send_input(&mut self, input: QaBrowserInput, edit: PendingEdit, cx: &mut Context<Self>) {
+        if !self.can_input() {
+            return;
+        }
+        if let Some(device) = &self.device {
+            let kind = match input.kind {
+                QaBrowserInputKind::Click => QaMobileInputKind::Tap,
+                QaBrowserInputKind::Text => QaMobileInputKind::Text,
+                _ => return,
+            };
+            let request = QaMobileInput {
+                kind,
+                x: input.x,
+                y: input.y,
+                text: input.text,
+            };
+            self.start_action(
+                BrowserCommand::DeviceInput(device.platform, device.device_id.clone(), request),
+                edit,
+                cx,
+            );
+        } else {
+            self.send_web(BrowserAction::Input(input), edit, cx);
+        }
+    }
+
+    fn submit_text(&mut self, cx: &mut Context<Self>) {
+        let text = self.text.read(cx).text().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut input = QaBrowserInput::new(QaBrowserInputKind::Text);
+        input.text = Some(text.clone());
+        self.send_input(input, PendingEdit::Text(text), cx);
+    }
+
+    fn run_assertion(&mut self, cx: &mut Context<Self>) {
+        let text = self.expected_text.read(cx).text().trim();
+        let request = QaBrowserAssertRequest {
+            text_contains: (!text.is_empty()).then(|| text.to_string()),
+            selector_visible: None,
+            no_console_errors: Some(true),
+        };
+        self.send_web(BrowserAction::Assert(request), PendingEdit::None, cx);
+    }
+
+    fn frame_point(&self, position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<(f64, f64)> {
+        let frame = self.frame.as_ref()?;
+        let width = f64::from(frame.width);
+        let height = f64::from(frame.height);
+        let (x, y) = map_canvas_point_to_viewport(
+            (position.x - bounds.left()).to_f64(),
+            (position.y - bounds.top()).to_f64(),
+            bounds.size.width.to_f64(),
+            bounds.size.height.to_f64(),
+            width,
+            height,
+        )?;
+        if self.device.is_none()
+            && let Some(session) = &self.session
+            && session.width > 0
+            && session.height > 0
+        {
+            return Some((
+                x * f64::from(session.width) / width,
+                y * f64::from(session.height) / height,
+            ));
+        }
+        Some((x, y))
+    }
+
+    fn send_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.device.is_some()
+            || self.pending_action.is_some()
+            || event.keystroke.modifiers.secondary()
+        {
+            return;
+        }
+        let key = match event.keystroke.key.as_str() {
+            "enter" => "Enter",
+            "tab" => "Tab",
+            "space" => " ",
+            "escape" => "Escape",
+            "backspace" => "Backspace",
+            "delete" => "Delete",
+            "left" => "ArrowLeft",
+            "right" => "ArrowRight",
+            "up" => "ArrowUp",
+            "down" => "ArrowDown",
+            "home" => "Home",
+            "end" => "End",
+            "pageup" => "PageUp",
+            "pagedown" => "PageDown",
+            _ => return,
+        };
+        let mut input = QaBrowserInput::new(QaBrowserInputKind::Key);
+        input.key = Some(key.to_string());
+        self.send_input(input, PendingEdit::None, cx);
+        cx.stop_propagation();
+    }
+}
+
+impl QaBrowserPanel {
+    fn render_toolbar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let ready = self.pending_action.is_none();
+        if let Some(device) = &self.device {
+            return div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(device.name.clone()))
+                .child(
+                    control(
+                        "qa-browser-web-mode",
+                        "브라우저 화면",
+                        ready,
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.pending_action.is_none() {
+                            this.select_device(None, cx);
+                            cx.notify();
+                        }
+                    })),
+                );
+        }
+        let mut toolbar = div().flex().flex_col().gap_1p5();
+        if self.session.is_none() {
+            return toolbar.child(self.address.clone()).child(
+                control(
+                    "qa-browser-start",
+                    "브라우저 시작",
+                    ready && self.available != Some(false),
+                    true,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.start_browser(cx))),
+            );
+        }
+
+        toolbar = toolbar.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(self.address.clone())
+                .child(
+                    control("qa-browser-go", "이동", ready, true, palette)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_address(cx))),
+                ),
+        );
+        let back = control("qa-browser-back", "←", ready, false, palette).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.send_input(
+                    QaBrowserInput::new(QaBrowserInputKind::Back),
+                    PendingEdit::None,
+                    cx,
+                );
+            },
+        ));
+        let reload = control("qa-browser-reload", "새로고침", ready, false, palette)
+            .child(icon_svg(
+                IconName::Refresh,
+                type_scale::UI,
+                rgb(palette.fg2).into(),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_input(
+                    QaBrowserInput::new(QaBrowserInputKind::Reload),
+                    PendingEdit::None,
+                    cx,
+                );
+            }));
+        let close = control("qa-browser-close", "종료", ready, false, palette).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.send_web(BrowserAction::Close, PendingEdit::None, cx);
+            }),
+        );
+        toolbar.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(back)
+                .child(reload)
+                .child(close),
+        )
+    }
+
+    fn render_presets(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let ready = self.pending_action.is_none();
+        let presets = PRESETS.map(|(preset, label)| {
+            let selected = self.device.is_none() && self.preset == preset;
+            control(preset.as_str(), label, ready, selected, palette)
+                .on_click(cx.listener(move |this, _, _, cx| this.select_preset(preset, cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_label("모바일 웹 에뮬레이션", palette))
+            .child(div().flex().flex_wrap().gap_1().children(presets))
+    }
+
+    fn render_devices(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let ready = self.pending_action.is_none();
+        let devices = self.devices.iter().enumerate().map(|(index, device)| {
+            let selected = self.device.as_ref().is_some_and(|current| {
+                current.platform == device.platform && current.device_id == device.device_id
+            });
+            let can_touch = device.can_touch && self.devices_error.is_none();
+            let capability = if can_touch {
+                "터치 가능"
+            } else {
+                "터치 불가"
+            };
+            let label = format!(
+                "{} · {capability} · {}",
+                device.platform.display_label(),
+                device.name
+            );
+            let device = device.clone();
+            control(
+                ("qa-browser-device", index),
+                label,
+                ready && self.devices_error.is_none(),
+                selected,
+                palette,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pending_action.is_none() && this.devices_error.is_none() {
+                    this.select_device(Some(device.clone()), cx);
+                    this.poll_frame();
+                    cx.notify();
+                }
+            }))
+        });
+        let empty = self.devices.is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_label("헤드리스 기기", palette))
+            .child(
+                div()
+                    .id("qa-browser-device-list")
+                    .max_h(px(60.0))
+                    .overflow_y_scroll()
+                    .child(div().flex().flex_wrap().gap_1().children(devices)),
+            )
+            .when(empty && self.devices_error.is_none(), |element| {
+                element.child(section_label("감지된 기기가 없어요.", palette))
+            })
+    }
+
+    fn render_sessions(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.session.is_some() || self.device.is_some() || self.sessions.is_empty() {
+            return None;
+        }
+        let ready = self.pending_action.is_none();
+        let sessions = self.sessions.iter().enumerate().map(|(index, session)| {
+            let label = if session.title.is_empty() {
+                &session.url
+            } else {
+                &session.title
+            };
+            let session = session.clone();
+            control(
+                ("qa-browser-session", index),
+                label.clone(),
+                ready,
+                false,
+                palette,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.resume_session(session.clone(), cx)))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_label("열려 있는 브라우저", palette))
+                .child(
+                    div()
+                        .id("qa-browser-session-list")
+                        .max_h(px(56.0))
+                        .overflow_y_scroll()
+                        .child(div().flex().flex_wrap().gap_1().children(sessions)),
+                ),
+        )
+    }
+
+    fn render_canvas(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut canvas = div()
+            .id("qa-browser-canvas")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .rounded(px(radius::MD));
+        let Some(frame) = &self.frame else {
+            let label = if self.device.is_some() || self.session.is_some() {
+                if self.frame_error.is_some() {
+                    "화면을 불러오지 못했어요."
+                } else {
+                    "화면을 불러오는 중이에요."
+                }
+            } else if self.available == Some(false) {
+                "서버에서 실행할 수 있는 브라우저를 찾지 못했어요."
+            } else {
+                "브라우저를 시작하거나 기기를 선택하세요."
+            };
+            return canvas.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .text_center()
+                    .child(section_label(label, palette)),
+            );
+        };
+
+        if self.can_input() {
+            canvas = canvas.cursor_pointer();
+        }
+        let measured = Rc::new(Cell::new(None));
+        let click_bounds = measured.clone();
+        let wheel_bounds = measured.clone();
+        canvas
+            .track_focus(&self.canvas_focus)
+            .on_key_down(cx.listener(|this, event, _, cx| this.send_key(event, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    let Some(point) = click_bounds
+                        .get()
+                        .and_then(|bounds| this.frame_point(event.position, bounds))
+                    else {
+                        return;
+                    };
+                    if !this.can_input() {
+                        return;
+                    }
+                    this.canvas_focus.focus(window);
+                    let mut input = QaBrowserInput::new(QaBrowserInputKind::Click);
+                    (input.x, input.y) = (Some(point.0), Some(point.1));
+                    this.send_input(input, PendingEdit::None, cx);
+                }),
+            )
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    if this.device.is_some() {
+                        return;
+                    }
+                    let Some((x, y)) = wheel_bounds
+                        .get()
+                        .and_then(|bounds| this.frame_point(event.position, bounds))
+                    else {
+                        return;
+                    };
+                    let delta = event.delta.pixel_delta(px(type_scale::LH_BODY)).y.to_f64();
+                    if delta == 0.0 {
+                        return;
+                    }
+                    let mut input = QaBrowserInput::new(QaBrowserInputKind::Wheel);
+                    (input.x, input.y, input.delta_y) = (Some(x), Some(y), Some(-delta));
+                    this.send_input(input, PendingEdit::None, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(frame.render(move |bounds| measured.set(Some(bounds))))
+    }
+
+    fn render_request_status(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (label, error) = if let Some(error) = &self.action_error {
+            ("요청을 처리하지 못했어요.", error)
+        } else if let Some(error) = &self.frame_error {
+            ("화면을 갱신하지 못했어요.", error)
+        } else if let Some(error) = &self.discovery_error {
+            ("브라우저 목록을 불러오지 못했어요.", error)
+        } else if let Some(error) = &self.devices_error {
+            ("기기 목록을 불러오지 못했어요.", error)
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.failed))
+                                .child(label),
+                        )
+                        .child(
+                            control(
+                                "qa-browser-error-details",
+                                "문제 해결 정보",
+                                true,
+                                self.error_details_open,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_details_open = !this.error_details_open;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when(self.error_details_open, |element| {
+                    element.child(div().max_h(px(52.0)).flex().flex_col().child(
+                        render_block_scroll_viewport(
+                            "qa-browser-error-scroll",
+                            &self.error_scroll,
+                            diagnostic_line(error.clone(), palette, true),
+                        ),
+                    ))
+                }),
+        )
+    }
+
+    fn render_diagnostics(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let console_errors = self
+            .session
+            .as_ref()
+            .map_or(0, |session| session.console_error_count);
+        let tabs = [
+            (DiagnosticsTab::Console, "qa-browser-console", "콘솔"),
+            (DiagnosticsTab::Network, "qa-browser-network", "네트워크"),
+            (DiagnosticsTab::Assert, "qa-browser-assert", "QA 검사"),
+        ]
+        .map(|(tab, id, label)| {
+            control(id, label, true, self.diagnostics_tab == Some(tab), palette)
+                .when(
+                    tab == DiagnosticsTab::Console && console_errors > 0,
+                    |button| {
+                        button.child(status_pill(
+                            palette,
+                            "!",
+                            console_errors.to_string(),
+                            StatusTone::Failed,
+                        ))
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.diagnostics_tab = (this.diagnostics_tab != Some(tab)).then_some(tab);
+                    this.drawer_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }))
+        });
+        let mut drawer = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .pt_1p5()
+            .child(div().flex().flex_wrap().gap_1().children(tabs));
+        if let Some(tab) = self.diagnostics_tab {
+            drawer = drawer.h(gpui::relative(0.35)).max_h(px(205.0)).child(
+                render_block_scroll_viewport(
+                    "qa-browser-diagnostics-scroll",
+                    &self.drawer_scroll,
+                    self.render_diagnostic_body(tab, palette, cx),
+                ),
+            );
+        }
+        drawer
+    }
+
+    fn render_diagnostic_body(
+        &self,
+        tab: DiagnosticsTab,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let body = div().w_full().min_w_0().text_size(px(type_scale::XS2));
+        if tab == DiagnosticsTab::Assert {
+            return body.child(self.render_assertion(palette, cx));
+        }
+        if let Some(error) = &self.diagnostics_error {
+            return body.child(diagnostic_line(error.clone(), palette, true));
+        }
+        let Some(diagnostics) = &self.diagnostics else {
+            return body.child(section_label("진단을 불러오는 중이에요.", palette));
+        };
+        match tab {
+            DiagnosticsTab::Console if !diagnostics.console.is_empty() => {
+                body.children(diagnostics.console.iter().map(|entry| {
+                    diagnostic_line(
+                        format!("[{}] {}", entry.level, entry.text),
+                        palette,
+                        entry.level == "error",
+                    )
+                }))
+            }
+            DiagnosticsTab::Network if !diagnostics.network_errors.is_empty() => {
+                body.children(diagnostics.network_errors.iter().map(|entry| {
+                    let status = entry
+                        .status
+                        .map_or_else(|| "요청 실패".to_string(), |status| status.to_string());
+                    diagnostic_line(
+                        format!("{status} {} {}", entry.url, entry.error_text),
+                        palette,
+                        true,
+                    )
+                }))
+            }
+            _ => body.child(section_label("표시할 항목이 없어요.", palette)),
+        }
+    }
+
+    fn render_assertion(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let ready = self.session.is_some() && self.pending_action.is_none();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(self.expected_text.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        control(
+                            "qa-browser-run-assertion",
+                            "콘솔 오류와 텍스트 확인",
+                            ready,
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.run_assertion(cx))),
+                    )
+                    .when_some(self.assertion.as_ref(), |row, result| {
+                        let (label, glyph, tone) = if result.passed {
+                            ("PASS", "✓", StatusTone::Done)
+                        } else {
+                            ("FAIL", "!", StatusTone::Failed)
+                        };
+                        row.child(status_pill(palette, glyph, label, tone))
+                    }),
+            )
+            .when_some(self.assertion.as_ref(), |body, result| {
+                body.children(result.checks.iter().map(|check| {
+                    diagnostic_line(
+                        format!("{} · {}", check.name, check.detail),
+                        palette,
+                        !check.passed,
+                    )
+                }))
+            })
+    }
+}
+
+impl Render for QaBrowserPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let top = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_shrink_0()
+            .child(self.render_toolbar(palette, cx))
+            .child(self.render_presets(palette, cx))
+            .child(self.render_devices(palette, cx))
+            .children(self.render_sessions(palette, cx))
+            .children(self.render_request_status(palette, cx));
+        div()
+            .id("qa-browser-panel")
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .gap_2()
+            .p_2()
+            .text_size(px(type_scale::UI))
+            .text_color(rgb(palette.fg))
+            .bg(rgb(palette.s1))
+            .child(top)
+            .child(self.render_canvas(palette, cx))
+            .when(
+                self.session.is_some()
+                    || self.device.as_ref().is_some_and(|device| device.can_touch),
+                |panel| {
+                    let enabled = self.can_input();
+                    panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(self.text.clone())
+                            .child(
+                                control("qa-browser-send-text", "입력", enabled, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit_text(cx))),
+                            ),
+                    )
+                },
+            )
+            .when(self.device.is_none() && self.session.is_some(), |panel| {
+                panel.child(self.render_diagnostics(palette, cx))
+            })
+    }
+}
+
+fn change_preset(
+    current: &mut QaBrowserPreset,
+    session_active: bool,
+    requested: QaBrowserPreset,
+) -> Option<BrowserAction> {
+    if !session_active {
+        *current = requested;
+        return None;
+    }
+    (*current != requested).then_some(BrowserAction::Viewport(requested))
+}
+
+fn section_label(text: impl Into<SharedString>, palette: &ThemePalette) -> Div {
+    div()
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg3))
+        .child(text.into())
+}
+
+fn diagnostic_line(text: String, palette: &ThemePalette, failed: bool) -> Div {
+    div()
+        .py_0p5()
+        .max_w_full()
+        .overflow_hidden()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(if failed { palette.failed } else { palette.fg2 }))
+        .child(text)
+}
+
+fn control(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    enabled: bool,
+    primary: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let (bg, fg) = if primary || !enabled {
+        primary_action_style(palette, enabled)
+    } else {
+        (rgb(palette.s2), rgb(palette.fg))
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .min_w_0()
+        .max_w_full()
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .when(enabled, |button| button.cursor_pointer())
+        .when(enabled && !primary, |button| {
+            button.hover(|style| style.bg(rgb(palette.s3)))
+        })
+        .child(div().min_w_0().truncate().child(text.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_switch_is_local_when_idle_and_server_confirmed_when_running() {
+        let mut selected = QaBrowserPreset::Desktop;
+        assert!(change_preset(&mut selected, false, QaBrowserPreset::Iphone).is_none());
+        assert_eq!(selected, QaBrowserPreset::Iphone);
+        assert!(change_preset(&mut selected, true, QaBrowserPreset::Iphone).is_none());
+        assert!(matches!(
+            change_preset(&mut selected, true, QaBrowserPreset::Tablet),
+            Some(BrowserAction::Viewport(QaBrowserPreset::Tablet))
+        ));
+        assert_eq!(selected, QaBrowserPreset::Iphone);
+    }
+
+    #[test]
+    fn controls_use_active_palette_in_dark_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let mut primary = control("primary", "브라우저 시작", true, true, palette);
+            let mut inactive = control("inactive", "네트워크", true, false, palette);
+            let mut disabled = control("disabled", "이동", false, true, palette);
+            assert_eq!(
+                primary.style().background,
+                Some(rgb(palette.action_bg).into())
+            );
+            assert_eq!(inactive.style().background, Some(rgb(palette.s2).into()));
+            assert_eq!(
+                disabled.style().text.as_ref().and_then(|text| text.color),
+                Some(rgb(palette.fg4).into())
+            );
+        }
+    }
+
+    #[test]
+    fn browser_sources_have_no_external_reference_names() {
+        let forbidden = [
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+            concat!("code", "den"),
+            concat!("e", "go"),
+            concat!("open", "design"),
+        ];
+        for source in [
+            include_str!("qa_browser_panel.rs"),
+            include_str!("qa_browser_backend.rs"),
+            include_str!("qa_browser_frame.rs"),
+            include_str!("qa_browser_field.rs"),
+            include_str!("../../desk-protocol/src/qa_browser.rs"),
+        ] {
+            assert!(
+                !source
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|word| forbidden.iter().any(|name| word.eq_ignore_ascii_case(name)))
+            );
+        }
+    }
+}

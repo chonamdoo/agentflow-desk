@@ -1395,6 +1395,7 @@ dependencies = [
  "clap",
  "desk-protocol",
  "gpui",
+ "image",
  "serde",
  "serde_json",
  "signal-hook",

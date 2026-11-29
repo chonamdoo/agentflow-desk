@@ -25,6 +25,7 @@ use crate::theme::{
 
 #[derive(Clone)]
 pub struct QaPaneCallbacks {
+    pub on_open_browser: Arc<dyn Fn() + Send + Sync>,
     pub on_refresh: Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
     pub on_create_request: Arc<dyn Fn(String, String, Vec<QaPlatform>) + Send + Sync>,
     pub on_approve_request: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -1093,9 +1094,25 @@ impl Render for QaPane {
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg4))
-                        .child("코딩 완료 판정은 af 검증 절차에서만 결정됩니다"),
+                        .child("코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다"),
                 ),
         );
+
+        let on_open_browser = self.callbacks.on_open_browser.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let open_browser = div()
+            .id("qa-open-browser")
+            .px_2()
+            .py_1()
+            .mx_3()
+            .my_2()
+            .rounded(px(radius::SM))
+            .bg(action_bg)
+            .text_color(action_fg)
+            .text_size(px(crate::theme::type_scale::UI))
+            .cursor_pointer()
+            .on_click(move |_, _, _| on_open_browser())
+            .child("우측 패널에서 브라우저 QA 열기");
 
         let scroll = crate::ui_components::render_block_scroll_viewport(
             "qa-pane-scroll",
@@ -1111,6 +1128,7 @@ impl Render for QaPane {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(palette.bg))
+            .child(open_browser)
             .child(scroll)
     }
 }
