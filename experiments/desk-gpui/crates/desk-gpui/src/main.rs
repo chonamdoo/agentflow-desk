@@ -24,6 +24,7 @@ mod icons;
 #[allow(dead_code)]
 mod ime;
 mod inbox_pane;
+mod limit_switch_modal;
 mod mcp_install_modal;
 mod mcp_marketplace_pane;
 mod model_picker;
@@ -475,6 +476,7 @@ fn resolve_session_model_patch(
     }
 }
 
+#[derive(Clone)]
 struct ConfirmedSessionModelPatch<'a> {
     session_id: &'a str,
     patch_gen: u64,
@@ -663,6 +665,8 @@ struct DeskApp {
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    session_model_patch_gen: Arc<AtomicU64>,
+    limit_switch_modal: limit_switch_modal::LimitSwitchModal,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
     session_providers_slot: Arc<Mutex<HashMap<String, String>>>,
     picker_providers: Vec<PickerProvider>,
@@ -1025,10 +1029,13 @@ impl DeskApp {
                     backend_for_model.update_session_model(
                         sid,
                         patch_gen,
-                        next_provider,
-                        selection.model,
-                        selection.effort,
-                        next_account_id,
+                        desk_protocol::UpdateSessionRequest {
+                            provider: next_provider,
+                            model: Some(selection.model),
+                            effort: Some(selection.effort),
+                            account_id: next_account_id,
+                        },
+                        None,
                     );
                 } else {
                     *draft_model_for_change.lock().expect("draft_model") = Some(selection.clone());
@@ -1897,6 +1904,8 @@ impl DeskApp {
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
+            session_model_patch_gen,
+            limit_switch_modal: limit_switch_modal::LimitSwitchModal::new(cx),
             session_roles_slot,
             session_providers_slot,
             picker_providers: Vec::new(),
@@ -4397,7 +4406,15 @@ impl DeskApp {
                 provider,
                 model,
                 effort,
+                idle,
             } => {
+                let patch = ConfirmedSessionModelPatch {
+                    session_id: &session_id,
+                    patch_gen,
+                    provider: &provider,
+                    model,
+                    effort,
+                };
                 let matched = {
                     let mut pending_guard = self
                         .pending_session_model_patches
@@ -4411,16 +4428,11 @@ impl DeskApp {
                         &mut pending_guard,
                         &mut self.sessions_meta,
                         &mut providers_guard,
-                        ConfirmedSessionModelPatch {
-                            session_id: &session_id,
-                            patch_gen,
-                            provider: &provider,
-                            model: model.clone(),
-                            effort: effort.clone(),
-                        },
+                        patch.clone(),
                     )
                 };
-                if matched {
+                let switched = self.resolve_limit_switch_patch(&patch, matched, idle, cx);
+                if matched && !switched {
                     let is_orchestrator = self
                         .session_roles_slot
                         .lock()
@@ -4433,8 +4445,8 @@ impl DeskApp {
                             self.backend.update_role_provider_defaults(
                                 "orchestrator",
                                 norm_provider,
-                                model,
-                                effort,
+                                patch.model,
+                                patch.effort,
                             );
                         }
                     }
@@ -4465,12 +4477,16 @@ impl DeskApp {
                         patch_gen,
                     )
                 };
+                let is_limit_switch =
+                    self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.error_message = Some(message);
-                        cx.notify();
-                    });
+                    if !is_limit_switch {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.error_message = Some(message);
+                            cx.notify();
+                        });
+                    }
                 }
             }
             BackendMsg::OpenRoutineModal { bot_id, routine } => {
@@ -5112,6 +5128,7 @@ impl DeskApp {
                 self.backend.refresh_usage_limits();
                 cx.notify();
             }
+            BackendMsg::ProviderLimitReached(notice) => self.open_limit_switch(notice, cx),
             BackendMsg::ProviderAccountCreated(res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;
@@ -9828,6 +9845,10 @@ impl Render for DeskApp {
                     let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
                 }),
             ));
+        }
+
+        if let Some(modal) = self.render_limit_switch_modal(palette, window, cx) {
+            root = root.child(modal);
         }
 
         root

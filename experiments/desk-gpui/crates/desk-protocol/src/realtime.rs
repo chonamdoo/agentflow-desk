@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bots::{BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent};
@@ -47,6 +48,19 @@ impl RealtimeOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLimitReachedNotice {
+    pub session_id: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    pub role: String,
+    pub message: String,
+    pub resets_at: Option<String>,
+    pub last_prompt: String,
+}
+
 /// Discrete notification emitted when `/ws` state changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealtimeNotice {
@@ -68,6 +82,7 @@ pub enum RealtimeNotice {
         seq: u64,
     },
     RunnerUpdated,
+    ProviderLimitReached(ProviderLimitReachedNotice),
     BotGenUiBlock {
         bot_id: String,
         block_id: String,
@@ -919,6 +934,14 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
 
     let payload = &raw.payload;
     match raw.event_type.as_str() {
+        "provider.limit_reached" => ProviderLimitReachedNotice::deserialize(payload)
+            .ok()
+            .filter(|notice| {
+                !notice.session_id.trim().is_empty() && !notice.provider.trim().is_empty()
+            })
+            .map(RealtimeNotice::ProviderLimitReached)
+            .into_iter()
+            .collect(),
         "providers.updated" => vec![RealtimeNotice::ProvidersUpdated {
             provider: extract_non_empty_str(payload, &["provider", "providerId"]),
             reason: extract_non_empty_str(payload, &["reason"]),
@@ -1015,6 +1038,41 @@ fn initial_jitter_seed(base_url: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_provider_limit_with_exact_retry_text_and_optional_metadata() {
+        let mut raw = RawEventEnvelope {
+            seq: 42,
+            session_id: Some("session-1".into()),
+            event_type: "provider.limit_reached".into(),
+            payload: serde_json::json!({
+                "sessionId": "session-1",
+                "projectId": null,
+                "provider": "provider-a",
+                "model": "large",
+                "role": "orchestrator",
+                "message": "사용 한도에 도달했습니다.",
+                "resetsAt": "2026-11-30T00:00:00Z",
+                "lastPrompt": "이어 주세요.\n두 번째 줄"
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&raw),
+            vec![RealtimeNotice::ProviderLimitReached(ProviderLimitReachedNotice {
+                session_id: "session-1".into(),
+                project_id: None,
+                provider: "provider-a".into(),
+                model: Some("large".into()),
+                role: "orchestrator".into(),
+                message: "사용 한도에 도달했습니다.".into(),
+                resets_at: Some("2026-11-30T00:00:00Z".into()),
+                last_prompt: "이어 주세요.\n두 번째 줄".into(),
+            })]
+        );
+        raw.payload["lastPrompt"] = Value::Null;
+        assert!(classify_realtime_event_notices(&raw).is_empty());
+    }
 
     #[test]
     fn reconnect_backoff_uses_splitmix_jitter_within_bounds() {
