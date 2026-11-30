@@ -364,7 +364,7 @@ async fn qa_grouping_discard_and_bounded_rooms_http_e2e() {
         port,
         "POST",
         "/api/network/mobile-pair",
-        Some(&json!({ "scope": "mobile:readonly" })),
+        Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

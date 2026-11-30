@@ -59,6 +59,7 @@ struct MobileSessionRecord {
 pub struct IssuedPairCode {
     pub code: String,
     pub expires_at: String,
+    pub expires_at_ms: i64,
     pub scope: String,
     pub bound_host: String,
     pub environment_id: String,
@@ -162,8 +163,9 @@ impl Batch2State {
         let code_key = encode_hex(&code_digest);
         let now = Instant::now();
         let expires_instant = now + PAIR_CODE_TTL;
-        let expires_at = (Utc::now() + chrono::Duration::seconds(PAIR_CODE_TTL.as_secs() as i64))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_utc = Utc::now() + chrono::Duration::seconds(PAIR_CODE_TTL.as_secs() as i64);
+        let expires_at = expires_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_at_ms = expires_utc.timestamp_millis();
 
         if let Ok(mut map) = self.pair_codes.lock() {
             map.retain(|_, grant| grant.expires_at > now);
@@ -192,6 +194,7 @@ impl Batch2State {
         IssuedPairCode {
             code,
             expires_at,
+            expires_at_ms,
             scope,
             bound_host,
             environment_id,
@@ -524,6 +527,57 @@ pub fn is_valid_mobile_scope(scope: &str) -> bool {
     matches!(scope, SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY)
 }
 
+/// Version of the pairing verification code scheme returned as `verificationVersion`.
+pub const PAIR_VERIFICATION_VERSION: u8 = 1;
+
+/// Derives the 6-character pairing verification code (`ABC — DEF`) shown on both the desktop and the phone.
+///
+/// The preimage is `af-pair-sas-v1|{code}|{host}|{env}|{scope}` with the code and env trimmed,
+/// the host normalized by [`normalize_pair_host`] and the scope normalized by [`normalize_pair_scope`].
+pub fn pair_verification_code(code: &str, host: &str, env: &str, scope: &str) -> String {
+    let preimage = format!(
+        "af-pair-sas-v1|{}|{}|{}|{}",
+        code.trim(),
+        normalize_pair_host(host),
+        env.trim(),
+        normalize_pair_scope(scope)
+    );
+    let digest = sha256_digest(preimage.as_bytes());
+    let hex = encode_hex(&digest[..3]).to_ascii_uppercase();
+    format!("{} \u{2014} {}", &hex[..3], &hex[3..])
+}
+
+/// Normalizes a pairing host to lowercase `scheme://host[:port]` without a trailing slash or a default port.
+pub fn normalize_pair_host(host: &str) -> String {
+    let trimmed = host.trim().trim_end_matches('/');
+    if trimmed.contains("://")
+        && let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(hostname) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let hostname = hostname.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
+        return match parsed.port().filter(|port| Some(*port) != default_port) {
+            Some(port) => format!("{scheme}://{hostname}:{port}"),
+            None => format!("{scheme}://{hostname}"),
+        };
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Maps any scope other than an exact `mobile:readonly` to `mobile:standard`.
+pub fn normalize_pair_scope(scope: &str) -> &'static str {
+    if scope == SCOPE_MOBILE_READONLY {
+        SCOPE_MOBILE_READONLY
+    } else {
+        SCOPE_MOBILE_STANDARD
+    }
+}
+
 pub fn is_loopback_bound_host(host: &str) -> bool {
     let (hostname, _) = split_authority(host);
     matches!(hostname.as_str(), "127.0.0.1" | "[::1]" | "::1" | "localhost")
@@ -712,4 +766,76 @@ pub async fn try_handle_batch2(
         return network_mobile_config::handle(method, trimmed, ctx).await;
     }
     automations_github_qa::handle(method, trimmed, ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_pair_host, normalize_pair_scope, pair_verification_code};
+
+    #[test]
+    fn pair_verification_code_matches_golden_vector() {
+        assert_eq!(
+            pair_verification_code(
+                "afp_test_0123456789abcdef",
+                "https://macbookpro.tail64535c.ts.net",
+                "env-test-1",
+                "mobile:standard",
+            ),
+            "9ED \u{2014} CA4"
+        );
+    }
+
+    #[test]
+    fn pair_verification_code_is_stable_across_equivalent_inputs() {
+        let golden = pair_verification_code(
+            "afp_test_0123456789abcdef",
+            "https://macbookpro.tail64535c.ts.net",
+            "env-test-1",
+            "mobile:standard",
+        );
+        assert_eq!(
+            pair_verification_code(
+                "  afp_test_0123456789abcdef ",
+                "HTTPS://MacBookPro.tail64535c.ts.net:443/",
+                " env-test-1 ",
+                "anything-else",
+            ),
+            golden
+        );
+        assert_ne!(
+            pair_verification_code(
+                "afp_test_0123456789abcdef",
+                "https://macbookpro.tail64535c.ts.net",
+                "env-test-1",
+                "mobile:readonly",
+            ),
+            golden
+        );
+        assert_ne!(
+            pair_verification_code(
+                "afp_test_0123456789abcdef",
+                "https://macbookpro.tail64535c.ts.net:8443",
+                "env-test-1",
+                "mobile:standard",
+            ),
+            golden
+        );
+    }
+
+    #[test]
+    fn normalize_pair_host_drops_default_ports_only() {
+        assert_eq!(normalize_pair_host("http://127.0.0.1:80/"), "http://127.0.0.1");
+        assert_eq!(normalize_pair_host("http://127.0.0.1:4327"), "http://127.0.0.1:4327");
+        assert_eq!(normalize_pair_host("https://Desk.example:443"), "https://desk.example");
+        assert_eq!(normalize_pair_host("https://desk.example:80"), "https://desk.example:80");
+        assert_eq!(normalize_pair_host("http://[::1]:4327/"), "http://[::1]:4327");
+    }
+
+    #[test]
+    fn normalize_pair_scope_defaults_to_standard() {
+        assert_eq!(normalize_pair_scope("mobile:readonly"), "mobile:readonly");
+        assert_eq!(normalize_pair_scope("mobile:standard"), "mobile:standard");
+        assert_eq!(normalize_pair_scope(" mobile:readonly"), "mobile:standard");
+        assert_eq!(normalize_pair_scope(""), "mobile:standard");
+    }
 }

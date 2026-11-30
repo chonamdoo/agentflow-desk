@@ -13,9 +13,9 @@ use url::Url;
 
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, PairExchangeError, PairExchangeInput, PairExchangeTxError,
-    SCOPE_MOBILE_STANDARD, hosts_match, is_loopback_bound_host, is_valid_mobile_scope,
-    parse_json_body, parse_json_body_or_empty_obj,
+    Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
+    PairExchangeTxError, SCOPE_MOBILE_STANDARD, hosts_match, is_loopback_bound_host,
+    is_valid_mobile_scope, pair_verification_code, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::static_web::resolve_environment_id;
@@ -733,26 +733,66 @@ async fn handle_mcp_marketplace(
     None
 }
 
-fn build_pair_uri(
-    base_url: &str,
-    code: &str,
-    env_id: &str,
-    server_version: &str,
-    scope: &str,
-) -> Result<String, ()> {
+const PAIR_URI_VERSION: &str = "0.1.0";
+
+struct PairLink {
+    pair_uri: String,
+    verification_code: String,
+}
+
+fn build_pair_link(base_url: &str, issued: &IssuedPairCode) -> Result<PairLink, ()> {
     let mut uri = Url::parse("agentflow://pair").map_err(|_| ())?;
-    {
-        let mut pairs = uri.query_pairs_mut();
-        pairs
-            .append_pair("host", base_url)
-            .append_pair("code", code)
-            .append_pair("env", env_id)
-            .append_pair("version", server_version);
-        if scope != SCOPE_MOBILE_STANDARD {
-            pairs.append_pair("scope", scope);
-        }
+    uri.query_pairs_mut()
+        .append_pair("host", base_url)
+        .append_pair("code", &issued.code)
+        .append_pair("env", &issued.environment_id)
+        .append_pair("version", PAIR_URI_VERSION)
+        .append_pair("scope", &issued.scope)
+        .append_pair("expiresAt", &issued.expires_at_ms.to_string());
+    Ok(PairLink {
+        pair_uri: uri.to_string(),
+        verification_code: pair_verification_code(
+            &issued.code,
+            base_url,
+            &issued.environment_id,
+            &issued.scope,
+        ),
+    })
+}
+
+fn pair_issuance_body(base_url: &str, issued: &IssuedPairCode, extra: Value) -> Result<Value, ()> {
+    let link = build_pair_link(base_url, issued)?;
+    let mut body = serde_json::Map::new();
+    body.insert("pairUri".to_string(), json!(link.pair_uri));
+    body.insert("verificationCode".to_string(), json!(link.verification_code));
+    body.insert("verificationVersion".to_string(), json!(PAIR_VERIFICATION_VERSION));
+    body.insert("code".to_string(), json!(issued.code));
+    body.insert("host".to_string(), json!(issued.bound_host));
+    body.insert("scope".to_string(), json!(issued.scope));
+    body.insert("expiresAt".to_string(), json!(issued.expires_at));
+    body.insert("environmentId".to_string(), json!(issued.environment_id));
+    if let Value::Object(fields) = extra {
+        body.extend(fields);
     }
-    Ok(uri.to_string())
+    Ok(Value::Object(body))
+}
+
+fn pair_issuance_response(
+    base_url: &str,
+    issued: &IssuedPairCode,
+    extra: Value,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    match pair_issuance_body(base_url, issued, extra) {
+        Ok(body) => json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp),
+        Err(()) => json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Failed to construct pairing URI",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
 }
 
 fn build_afdesk_qr_uri(base_url: &str, code: &str, env_id: &str, scope: &str) -> Result<String, ()> {
@@ -951,7 +991,6 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
     };
 
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
-    let server_version = env!("CARGO_PKG_VERSION");
     let issued = ctx
         .state
         .issue_pair_code(snap.host.clone(), env_id.clone(), scope.clone());
@@ -966,30 +1005,68 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
             ctx.skip_csp,
         );
     };
-    let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope) else {
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Failed to construct pairing URI",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
+    pair_issuance_response(
+        &snap.base_url,
+        &issued,
+        json!({
             "pairId": pair_id,
-            "code": issued.code,
-            "host": snap.host,
             "baseUrl": snap.base_url,
-            "scope": scope,
-            "expiresAt": issued.expires_at,
             "qrUri": qr_uri,
-            "pairUri": pair_uri,
             "ok": true,
             "enabled": true,
         }),
+        ctx,
+    )
+}
+
+struct MobilePairRequest {
+    scope: Option<String>,
+    allow_loopback: bool,
+}
+
+fn parse_mobile_pair_request(
+    method: &Method,
+    ctx: &Batch2Context<'_>,
+) -> Result<MobilePairRequest, Box<Response<Full<Bytes>>>> {
+    if *method == Method::POST {
+        let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
+        return Ok(MobilePairRequest {
+            scope: body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            allow_loopback: body.get("allowLoopback").and_then(Value::as_bool) == Some(true),
+        });
+    }
+    let query = parse_query_map(ctx.raw_query);
+    Ok(MobilePairRequest {
+        scope: query
+            .get("scope")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        allow_loopback: query
+            .get("allowLoopback")
+            .is_some_and(|v| v.trim() == "true"),
+    })
+}
+
+fn mobile_pair_remote_unverified_error(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if ctx.tailscale_serve.is_none() {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable. Pass allowLoopback to issue a local-only pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    json_error_opts(
+        StatusCode::CONFLICT,
+        "tailscale_not_enabled",
+        "Tailscale Serve is not verified. Enable Tailscale Serve before pairing a phone, or pass allowLoopback to issue a local-only pairing code.",
         ctx.csp_host,
         ctx.skip_csp,
     )
@@ -999,55 +1076,26 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     if !matches!(*method, Method::GET | Method::POST) {
         return None;
     }
-    let scope_opt = if *method == Method::POST {
-        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        body.get("scope")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-    } else {
-        parse_query_map(ctx.raw_query)
-            .get("scope")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+    let request = match parse_mobile_pair_request(method, ctx) {
+        Ok(r) => r,
+        Err(resp) => return Some(*resp),
     };
-    let scope = match parse_scope_str(scope_opt, ctx) {
+    let scope = match parse_scope_str(request.scope, ctx) {
         Ok(s) => s,
         Err(resp) => return Some(*resp),
     };
 
     let env_id = resolve_environment_id(Some(ctx.data_dir), "");
-    let server_version = env!("CARGO_PKG_VERSION");
     let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
 
     if let Some(manager) = ctx.tailscale_serve {
         if let Some(snap) = manager.verified_active_snapshot().await {
-            let issued = ctx
-                .state
-                .issue_pair_code(snap.host, env_id.clone(), scope.clone());
-            let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope)
-            else {
-                return Some(json_error_opts(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "Failed to construct pairing URI",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            };
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({
+            let issued = ctx.state.issue_pair_code(snap.host, env_id, scope);
+            return Some(pair_issuance_response(
+                &snap.base_url,
+                &issued,
+                json!({
                     "recommendedBaseUrl": snap.base_url,
-                    "pairUri": pair_uri,
-                    "code": issued.code,
-                    "scope": issued.scope,
-                    "expiresAt": issued.expires_at,
-                    "environmentId": env_id,
                     "loopbackOnly": false,
                     "tailscaleHttpsEnabled": true,
                     "tailscaleDnsName": snap.magic_dns_host,
@@ -1056,8 +1104,7 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
                         { "kind": "local", "baseUrl": local_base_url },
                     ],
                 }),
-                ctx.csp_host,
-                ctx.skip_csp,
+                ctx,
             ));
         }
         if manager.last_error_code().as_deref() == Some("tailscale_funnel_enabled") {
@@ -1065,42 +1112,28 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         }
     }
 
+    if !request.allow_loopback {
+        return Some(mobile_pair_remote_unverified_error(ctx));
+    }
+
     let probe = match ctx.tailscale_serve {
         Some(manager) => Some(manager.probe().await),
         None => None,
     };
     let bound_host = format!("127.0.0.1:{}", ctx.port);
-    let issued = ctx
-        .state
-        .issue_pair_code(bound_host, env_id.clone(), scope.clone());
+    let issued = ctx.state.issue_pair_code(bound_host, env_id, scope);
 
-    let Ok(pair_uri) = build_pair_uri(&local_base_url, &issued.code, &env_id, server_version, &scope)
-    else {
-        return Some(json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Failed to construct pairing URI",
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    };
-
-    Some(json_response_opts(
-        StatusCode::OK,
-        &json!({
+    Some(pair_issuance_response(
+        &local_base_url,
+        &issued,
+        json!({
             "recommendedBaseUrl": local_base_url,
-            "pairUri": pair_uri,
-            "code": issued.code,
-            "scope": issued.scope,
-            "expiresAt": issued.expires_at,
-            "environmentId": env_id,
             "loopbackOnly": true,
             "tailscaleHttpsEnabled": probe.as_ref().map(|p| p.https_serve_enabled),
             "tailscaleDnsName": probe.as_ref().and_then(|p| p.dns_name.clone()),
             "candidates": [{ "kind": "local", "baseUrl": local_base_url }],
         }),
-        ctx.csp_host,
-        ctx.skip_csp,
+        ctx,
     ))
 }
 

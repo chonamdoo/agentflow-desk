@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch2::pair_verification_code;
 use af_desk_server::server::{RunningServer, spawn_server};
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
@@ -131,6 +132,20 @@ async fn connect_ws(
     }
 }
 
+fn assert_fail_closed_without_serve(status: StatusCode, body: &Value) {
+    let code = body["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        matches!(
+            (status, code),
+            (StatusCode::CONFLICT, "tailscale_not_enabled")
+                | (StatusCode::SERVICE_UNAVAILABLE, "tailscale_unavailable")
+        ),
+        "expected fail-closed pairing without Tailscale Serve, got {status} {body}"
+    );
+    assert!(body.get("pairUri").is_none());
+    assert!(body.get("code").is_none());
+}
+
 async fn shutdown_server(srv: RunningServer) {
     srv.shutdown().await;
 }
@@ -199,7 +214,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(unauth_pair["error"]["code"], "unauthorized");
 
-    let (st, pair_get) = send_http(
+    let (st, closed_get) = send_http(
         port,
         "GET",
         "/api/network/mobile-pair",
@@ -208,9 +223,43 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         None,
     )
     .await;
+    assert_fail_closed_without_serve(st, &closed_get);
+
+    let (st, closed_post) = send_http(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "allowLoopback": false })),
+    )
+    .await;
+    assert_fail_closed_without_serve(st, &closed_post);
+
+    let (st, closed_ts_pair) = send_http(
+        port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "allowLoopback": true })),
+    )
+    .await;
+    assert_fail_closed_without_serve(st, &closed_ts_pair);
+
+    let (st, pair_get) = send_http(
+        port,
+        "GET",
+        "/api/network/mobile-pair?allowLoopback=true",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let get_code = pair_get["code"].as_str().expect("get pair code");
     assert!(get_code.starts_with("afp_"));
+    assert_eq!(pair_get["loopbackOnly"], true);
 
     let (st, pair_post) = send_http(
         port,
@@ -218,10 +267,13 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         "/api/network/mobile-pair",
         None,
         Some(TEST_TOKEN),
-        Some(&json!({})),
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(pair_post["loopbackOnly"], true);
+    assert_eq!(pair_post["scope"], "mobile:standard");
+    assert_eq!(pair_post["host"], format!("127.0.0.1:{port}"));
     let expected_base = format!("http://127.0.0.1:{port}");
     assert_eq!(pair_post["recommendedBaseUrl"], expected_base);
     assert_eq!(pair_post["environmentId"], env_id);
@@ -250,10 +302,66 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         query_map.get("env").map(String::as_str),
         Some(env_id.as_str())
     );
+    assert_eq!(query_map.get("version").map(String::as_str), Some("0.1.0"));
     assert_eq!(
-        query_map.get("version").map(String::as_str),
-        Some(env!("CARGO_PKG_VERSION"))
+        query_map.get("scope").map(String::as_str),
+        Some("mobile:standard")
     );
+    let uri_expires_ms: i64 = query_map
+        .get("expiresAt")
+        .expect("pairUri expiresAt")
+        .parse()
+        .expect("expiresAt epoch ms");
+    let body_expires_ms = chrono::DateTime::parse_from_rfc3339(
+        pair_post["expiresAt"].as_str().expect("expiresAt"),
+    )
+    .expect("rfc3339 expiresAt")
+    .timestamp_millis();
+    assert_eq!(uri_expires_ms, body_expires_ms);
+    let query_keys: Vec<String> = parsed_uri.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    assert_eq!(
+        query_keys,
+        ["host", "code", "env", "version", "scope", "expiresAt"]
+    );
+    let verification_code = pair_post["verificationCode"]
+        .as_str()
+        .expect("verificationCode")
+        .to_string();
+    assert_eq!(pair_post["verificationVersion"], 1);
+    assert_eq!(
+        verification_code,
+        pair_verification_code(&code, &expected_base, &env_id, "mobile:standard")
+    );
+    assert_eq!(verification_code.chars().count(), 9);
+
+    let (st, sas_only_exchange) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({
+            "code": verification_code,
+            "deviceName": "Short Code Phone",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(sas_only_exchange["error"]["code"], "invalid_pair_code");
+
+    let compact_sas: String = verification_code.chars().filter(char::is_ascii_hexdigit).collect();
+    let (st, compact_sas_exchange) = send_http(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        Some(&json!({ "code": compact_sas, "deviceName": "Short Code Phone" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(compact_sas_exchange["error"]["code"], "invalid_pair_code");
 
     let (st, bad_env_exchange) = send_http(
         port,
@@ -502,7 +610,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         "/api/network/mobile-pair",
         None,
         Some(TEST_TOKEN),
-        Some(&json!({ "scope": "mobile:readonly" })),
+        Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -514,7 +622,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         "/api/network/mobile-pair",
         None,
         Some(TEST_TOKEN),
-        Some(&json!({ "scope": "mobile:readonly" })),
+        Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -662,7 +770,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         "/api/network/mobile-pair",
         None,
         Some(TEST_TOKEN),
-        Some(&json!({ "scope": "mobile:standard" })),
+        Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

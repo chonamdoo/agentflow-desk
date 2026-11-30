@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::routes_batch2::pair_verification_code;
 use af_desk_server::server::{RunningServer, spawn_server};
 use futures_util::StreamExt;
 use http::StatusCode;
@@ -162,6 +163,41 @@ JSON\n\
     script_path
 }
 
+fn assert_canonical_pair_issuance(body: &Value, expected_base: &str, expected_scope: &str) {
+    let code = body["code"].as_str().expect("code");
+    let env_id = body["environmentId"].as_str().expect("environmentId");
+    assert_eq!(body["scope"], expected_scope);
+    assert!(body["host"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(body["verificationVersion"], 1);
+    assert_eq!(
+        body["verificationCode"].as_str(),
+        Some(pair_verification_code(code, expected_base, env_id, expected_scope).as_str())
+    );
+    let pair_uri = Url::parse(body["pairUri"].as_str().expect("pairUri")).expect("parse pairUri");
+    assert_eq!(pair_uri.scheme(), "agentflow");
+    assert_eq!(pair_uri.host_str(), Some("pair"));
+    let params: Vec<(String, String)> = pair_uri.query_pairs().into_owned().collect();
+    let keys: Vec<&str> = params.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["host", "code", "env", "version", "scope", "expiresAt"]);
+    let value_of = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value_of("host"), expected_base);
+    assert_eq!(value_of("code"), code);
+    assert_eq!(value_of("env"), env_id);
+    assert_eq!(value_of("version"), "0.1.0");
+    assert_eq!(value_of("scope"), expected_scope);
+    let expires_ms: i64 = value_of("expiresAt").parse().expect("expiresAt epoch ms");
+    let body_expires_ms = chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().expect("expiresAt"))
+        .expect("rfc3339 expiresAt")
+        .timestamp_millis();
+    assert_eq!(expires_ms, body_expires_ms);
+}
+
 async fn send_http_with_headers(
     port: u16,
     method: &str,
@@ -310,7 +346,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_eq!(probe_no_https["host"], "desk-mac.tailnet.ts.net");
     assert_eq!(probe_no_https["httpsServeEnabled"], false);
 
-    let (st, pair_before_https) = send_http_with_headers(
+    let (st, closed_before_https) = send_http_with_headers(
         main_port,
         "POST",
         "/api/network/mobile-pair",
@@ -318,6 +354,20 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
         Some(TEST_TOKEN),
         &[],
         Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(closed_before_https["error"]["code"], "tailscale_not_enabled");
+    assert!(closed_before_https.get("pairUri").is_none());
+
+    let (st, pair_before_https) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -454,6 +504,34 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
         ts_pair_host_param.as_deref(),
         Some("https://desk-mac.tailnet.ts.net")
     );
+    assert_canonical_pair_issuance(&ts_pair, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+    assert_eq!(ts_pair["host"], "desk-mac.tailnet.ts.net");
+
+    let (st, ts_pair_default) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_canonical_pair_issuance(&ts_pair_default, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+
+    let (st, ts_pair_readonly) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_canonical_pair_issuance(&ts_pair_readonly, "https://desk-mac.tailnet.ts.net", "mobile:readonly");
 
     let (st, mobile_pair) = send_http_with_headers(
         main_port,
@@ -472,6 +550,8 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     );
     assert_eq!(mobile_pair["loopbackOnly"], false);
     assert_eq!(mobile_pair["tailscaleHttpsEnabled"], true);
+    assert_canonical_pair_issuance(&mobile_pair, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+    assert_eq!(mobile_pair["host"], "desk-mac.tailnet.ts.net");
     let mobile_code = mobile_pair["code"]
         .as_str()
         .expect("mobile pair code")
@@ -1853,7 +1933,7 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
             None,
             Some(TEST_TOKEN),
             &[],
-            Some(&json!({ "scope": "mobile:standard" })),
+            Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -1918,7 +1998,7 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
         None,
         Some(TEST_TOKEN),
         &[],
-        Some(&json!({})),
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2154,7 +2234,7 @@ async fn tailscale_allow_funnel_blocks_enable_and_pairing_and_stops_active_serve
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(pair_err["error"]["code"], "tailscale_not_enabled");
 
-    let (st, mobile_pair) = send_http_with_headers(
+    let (st, closed_mobile_pair) = send_http_with_headers(
         main_port,
         "POST",
         "/api/network/mobile-pair",
@@ -2162,6 +2242,20 @@ async fn tailscale_allow_funnel_blocks_enable_and_pairing_and_stops_active_serve
         Some(TEST_TOKEN),
         &[],
         Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(closed_mobile_pair["error"]["code"], "tailscale_not_enabled");
+    assert!(closed_mobile_pair.get("pairUri").is_none());
+
+    let (st, mobile_pair) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3119,7 +3213,7 @@ async fn local_loopback_pairing_succeeds_when_serve_status_is_unreadable_or_malf
 
     fs::write(&mode_file, "error").expect("set unreadable mode");
 
-    let (st, local_pair_1) = send_http_with_headers(
+    let (st, closed_unreadable) = send_http_with_headers(
         main_port,
         "POST",
         "/api/network/mobile-pair",
@@ -3127,6 +3221,20 @@ async fn local_loopback_pairing_succeeds_when_serve_status_is_unreadable_or_malf
         Some(TEST_TOKEN),
         &[],
         Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(closed_unreadable["error"]["code"], "tailscale_not_enabled");
+    assert!(closed_unreadable.get("pairUri").is_none());
+
+    let (st, local_pair_1) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3166,7 +3274,7 @@ async fn local_loopback_pairing_succeeds_when_serve_status_is_unreadable_or_malf
         None,
         Some(TEST_TOKEN),
         &[],
-        Some(&json!({})),
+        Some(&json!({ "allowLoopback": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
