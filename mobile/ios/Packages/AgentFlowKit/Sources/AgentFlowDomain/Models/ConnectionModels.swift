@@ -36,6 +36,14 @@ public enum MobileScope: String, CaseIterable, Codable, Sendable, Equatable, Has
         case .readonly: return "보기만"
         }
     }
+
+    /// One-line summary of what the granted scope lets this phone do.
+    public var permissionSummaryKo: String {
+        switch self {
+        case .standard: return "표준 접근 · 조회·승인"
+        case .readonly: return "읽기 전용"
+        }
+    }
 }
 
 public struct RemoteHostProfile: Identifiable, Codable, Sendable, Equatable, Hashable {
@@ -179,6 +187,7 @@ public struct PairingPayload: Sendable, Equatable, Hashable {
     public let scope: MobileScope
     public let version: String?
     public let agUiStreamTemplate: String
+    public let expiresAt: Date?
 
     public init(
         primaryURL: URL,
@@ -189,7 +198,8 @@ public struct PairingPayload: Sendable, Equatable, Hashable {
         environmentId: String?,
         scope: MobileScope,
         version: String?,
-        agUiStreamTemplate: String
+        agUiStreamTemplate: String,
+        expiresAt: Date? = nil
     ) {
         self.primaryURL = primaryURL
         self.tailscaleHost = tailscaleHost
@@ -200,6 +210,23 @@ public struct PairingPayload: Sendable, Equatable, Hashable {
         self.scope = scope
         self.version = version
         self.agUiStreamTemplate = agUiStreamTemplate
+        self.expiresAt = expiresAt
+    }
+
+    public func isExpired(at now: Date) -> Bool {
+        guard let expiresAt else { return false }
+        return now >= expiresAt
+    }
+
+    /// Countdown copy for the QR ticket; a QR without `expiresAt` gets no numeric seconds.
+    public func expiryLabelKo(now: Date) -> String {
+        guard let expiresAt else { return "1회용 QR" }
+        let remaining = Int(expiresAt.timeIntervalSince(now).rounded(.up))
+        guard remaining > 0 else { return "QR 유효 시간이 지났어요" }
+        guard remaining >= 60 else { return "QR 유효 시간 \(remaining)초 남음" }
+        let seconds = remaining % 60
+        let minutes = remaining / 60
+        return seconds == 0 ? "QR 유효 시간 \(minutes)분 남음" : "QR 유효 시간 \(minutes)분 \(seconds)초 남음"
     }
 
     public var preferredTransport: TransportKind {
@@ -313,7 +340,7 @@ public enum PairingUriParser {
 
         let tailscaleHost = queryMap["tailscaleHost"]
         let lanHost = queryMap["lanHost"]
-        let explicitURLString = queryMap["url"] ?? queryMap["host"] ?? tailscaleHost ?? lanHost
+        let explicitURLString = tailscaleHost ?? queryMap["url"] ?? queryMap["host"] ?? lanHost
 
         guard let rawHost = explicitURLString, !rawHost.isEmpty else {
             throw PairingParseError.missingHost
@@ -343,8 +370,24 @@ public enum PairingUriParser {
             environmentId: queryMap["env"],
             scope: scope,
             version: queryMap["version"],
-            agUiStreamTemplate: agUiTemplate
+            agUiStreamTemplate: agUiTemplate,
+            expiresAt: queryMap["expiresAt"].flatMap(parseExpiresAt)
         )
+    }
+
+    static func parseExpiresAt(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            guard let millis = Int64(trimmed) else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(millis) / 1000)
+        }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) {
+            return date
+        }
+        return ISO8601DateFormatter().date(from: trimmed)
     }
 
     private static func normalizeEndpointURL(_ raw: String, carriesBearerToken: Bool) throws -> URL {
@@ -408,11 +451,12 @@ public enum PairingUriParser {
     }
 
     /// Builds and validates an `agentflow://pair` URI from manual host and credential fields.
+    /// An `afp_…` exchange code goes through the pairing exchange; a `cds_…` session token is stored as is.
+    /// The granted scope always comes from the server, so the URI carries none.
     public static func buildManualPairingURI(
         host: String,
         credential: String,
-        isBearerToken: Bool? = nil,
-        scope: MobileScope = .standard
+        isBearerToken: Bool? = nil
     ) throws -> String {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
@@ -428,8 +472,7 @@ public enum PairingUriParser {
         components.host = "pair"
         components.queryItems = [
             URLQueryItem(name: "host", value: trimmedHost),
-            URLQueryItem(name: treatAsToken ? "token" : "code", value: trimmedCredential),
-            URLQueryItem(name: "scope", value: scope.rawValue)
+            URLQueryItem(name: treatAsToken ? "token" : "code", value: trimmedCredential)
         ]
         guard let uri = components.string else {
             throw PairingParseError.invalidURI

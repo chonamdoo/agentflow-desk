@@ -164,19 +164,18 @@ final class TailscalePairingTests: XCTestCase {
     func testManualPairingUriBuilderValidatesAndDetectsTokenVsCode() throws {
         let codeURI = try PairingUriParser.buildManualPairingURI(
             host: "https://desk.tail91a.ts.net",
-            credential: "afp_123456",
-            scope: .readonly
+            credential: "afp_123456"
         )
         let parsedCode = try PairingUriParser.parse(codeURI)
         XCTAssertEqual(parsedCode.primaryURL.absoluteString, "https://desk.tail91a.ts.net")
         XCTAssertEqual(parsedCode.pairingCode, "afp_123456")
         XCTAssertNil(parsedCode.bearerToken)
-        XCTAssertEqual(parsedCode.scope, .readonly)
+        XCTAssertNil(parsedCode.environmentId, "the environment id is read from the host, never invented")
+        XCTAssertFalse(codeURI.contains("scope="), "the granted scope comes from the server response")
 
         let tokenURI = try PairingUriParser.buildManualPairingURI(
             host: "http://127.0.0.1:4317",
-            credential: "cds_local_session_1",
-            scope: .standard
+            credential: "cds_local_session_1"
         )
         let parsedToken = try PairingUriParser.parse(tokenURI)
         XCTAssertEqual(parsedToken.primaryURL.absoluteString, "http://127.0.0.1:4317")
@@ -226,8 +225,7 @@ final class TailscalePairingTests: XCTestCase {
 
         let manualURI = try PairingUriParser.buildManualPairingURI(
             host: "[::1]:4317",
-            credential: "cds_ipv6_tok",
-            scope: .standard
+            credential: "cds_ipv6_tok"
         )
         let parsedManual = try PairingUriParser.parse(manualURI)
         XCTAssertEqual(parsedManual.primaryURL.absoluteString, "http://[::1]:4317")

@@ -90,16 +90,21 @@ public actor RemoteProfileStore: ConnectionRepository {
 
     public func exchangePairing(
         payload: PairingPayload,
+        environmentId: String,
         deviceLabel: String,
         biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
         guard let code = payload.pairingCode else {
             throw DomainError.invalidInput("Pairing code is missing.")
         }
+        let env = environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !env.isEmpty else {
+            throw DomainError.invalidInput("Host environment id is missing.")
+        }
         let body = PairExchangeRequestDTO(
             code: code,
             deviceLabel: deviceLabel,
-            env: payload.environmentId ?? "default",
+            env: env,
             biometricPublicKey: biometricPublicKey
         )
         let response: PairExchangeResponseDTO = try await apiClient.post(

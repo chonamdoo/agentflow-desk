@@ -665,10 +665,17 @@ final class LiveRepositoryContractTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             XCTAssertEqual(url.path, "/api/auth/pair/exchange")
             XCTAssertEqual(try self.jsonBody(request)["biometricPublicKey"] as? String, "a2V5")
+            XCTAssertEqual(try self.jsonBody(request)["env"] as? String, "env-probed")
             return (try self.response(url), Data(#"{"sessionId":"s","sessionToken":"cds_t","scope":"mobile:standard","boundHost":"desk.tail.ts.net","expiresAt":"x","hostId":"env-1","serverVersion":"0.7.10"}"#.utf8))
         }
         let payload = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_123&env=env-1")
-        _ = try await store.exchangePairing(payload: payload, deviceLabel: "iPhone", biometricPublicKey: "a2V5")
+        let exchanged = try await store.exchangePairing(
+            payload: payload,
+            environmentId: "env-probed",
+            deviceLabel: "iPhone",
+            biometricPublicKey: "a2V5"
+        )
+        XCTAssertEqual(exchanged.profile.scope, .standard)
     }
 
     func testFetchEvidenceQueriesCanonicalQaEvidenceRoute() async throws {
@@ -1067,5 +1074,200 @@ final class LiveRepositoryContractTests: XCTestCase {
         let fallbackDetail = try await repo.fetchSessionDetail(sessionId: "sess-af")
         XCTAssertFalse(fallbackDetail.hasResolvedCardState)
         XCTAssertNil(fallbackDetail.session.linkedCardState)
+    }
+}
+
+extension LiveRepositoryContractTests {
+    private static let environmentPath = "/.well-known/afdesk/environment"
+    private static let exchangePath = "/api/auth/pair/exchange"
+    private static let exchangeOkJson = #"{"sessionId":"s","sessionToken":"cds_granted","scope":"mobile:readonly","boundHost":"desk.tail.ts.net","expiresAt":"x","hostId":"env-real","serverVersion":"0.7.10"}"#
+
+    private func makePairingUseCase(now: Date = Date()) -> (PairRemoteHostUseCase, RemoteProfileStore) {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let store = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: AgentFlowAPIClient(session: URLSession(configuration: config)))
+        return (PairRemoteHostUseCase(repository: store, now: { now }), store)
+    }
+
+    private func recordedPaths() -> [String] {
+        MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }
+    }
+
+    private func pairingError(
+        _ useCase: PairRemoteHostUseCase,
+        uri: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> PairingError? {
+        do {
+            _ = try await useCase.execute(rawURI: uri, deviceLabel: "iPhone")
+            XCTFail("pairing should have failed", file: file, line: line)
+            return nil
+        } catch let error as PairingError {
+            return error
+        } catch {
+            XCTFail("expected PairingError, got \(error)", file: file, line: line)
+            return nil
+        }
+    }
+
+    func testManualExchangeCodeReadsHostEnvironmentAndStoresServerGrantedScope() async throws {
+        let (useCase, store) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case Self.environmentPath:
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                return (try self.response(url), Data(#"{"environmentId":"env-real","serverVersion":"0.7.10"}"#.utf8))
+            case Self.exchangePath:
+                let body = try self.jsonBody(request)
+                XCTAssertEqual(body["env"] as? String, "env-real")
+                XCTAssertEqual(body["code"] as? String, "afp_manual_1")
+                XCTAssertNil(body["scope"])
+                return (try self.response(url), Data(Self.exchangeOkJson.utf8))
+            default:
+                XCTFail("unexpected path \(url.path)")
+                throw URLError(.badURL)
+            }
+        }
+        let uri = try PairingUriParser.buildManualPairingURI(host: "https://desk.tail.ts.net", credential: "afp_manual_1")
+        let profile = try await useCase.execute(rawURI: uri, deviceLabel: "iPhone")
+
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath, Self.exchangePath])
+        XCTAssertEqual(profile.scope, .readonly)
+        XCTAssertEqual(profile.environmentId, "env-real")
+        let token = await store.bearerToken(for: profile.id)
+        XCTAssertEqual(token, "cds_granted")
+        XCTAssertNotEqual(token, "afp_manual_1", "the exchange code is never stored as a session token")
+    }
+
+    func testHostEnvironmentWinsOverQrEnvironmentAndDefaultIsNeverSent() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-real"}"#.utf8))
+            }
+            let env = try self.jsonBody(request)["env"] as? String
+            XCTAssertEqual(env, "env-real")
+            XCTAssertNotEqual(env, "default")
+            return (try self.response(url), Data(Self.exchangeOkJson.utf8))
+        }
+        _ = try await useCase.execute(
+            rawURI: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_1&env=env-from-qr",
+            deviceLabel: "iPhone"
+        )
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath, Self.exchangePath])
+    }
+
+    func testDnsFailureIsHostNotFoundBeforeAnyExchangeAndSafeToRetry() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { _ in throw URLError(.cannotFindHost) }
+        let failure = await pairingError(useCase, uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_dns_1&env=env-1")
+
+        XCTAssertEqual(failure, PairingError(reason: .hostNotFound, exchangeSent: false))
+        XCTAssertEqual(failure?.canRetrySameQr, true)
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath], "the exchange code never left the phone")
+    }
+
+    func testInvalidPairCode401KeepsServerCodeAndIsCodeRejected() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-1"}"#.utf8))
+            }
+            return (try self.response(url, 401), Data(#"{"error":{"code":"invalid_pair_code","message":"Invalid or expired pairing code."}}"#.utf8))
+        }
+        let failure = await pairingError(useCase, uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_used_1&env=env-1")
+
+        XCTAssertEqual(failure, PairingError(reason: .codeRejected, exchangeSent: true))
+        XCTAssertEqual(failure?.canRetrySameQr, false)
+    }
+
+    func testDroppedExchangeResponseIsResponseLostAndNotRetryable() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-1"}"#.utf8))
+            }
+            throw URLError(.timedOut)
+        }
+        let failure = await pairingError(useCase, uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_drop_1&env=env-1")
+
+        XCTAssertEqual(failure, PairingError(reason: .responseLost, exchangeSent: true))
+        XCTAssertEqual(failure?.canRetrySameQr, false)
+    }
+
+    func testExchangeThatNeverConnectedStaysRetryable() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-1"}"#.utf8))
+            }
+            throw URLError(.cannotConnectToHost)
+        }
+        let failure = await pairingError(useCase, uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_refused_1&env=env-1")
+
+        XCTAssertEqual(failure, PairingError(reason: .hostUnreachable, exchangeSent: false))
+        XCTAssertEqual(failure?.canRetrySameQr, true)
+    }
+
+    func testExpiredQrFailsLocallyWithoutTouchingTheNetwork() async throws {
+        let (useCase, _) = makePairingUseCase(now: Date(timeIntervalSince1970: 1_893_456_001))
+        MockDeskURLProtocol.configure { request in
+            XCTFail("no request may be sent for an expired QR: \(request.url?.path ?? "")")
+            throw URLError(.badURL)
+        }
+        let failure = await pairingError(
+            useCase,
+            uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_old_1&env=env-1&expiresAt=1893456000000"
+        )
+
+        XCTAssertEqual(failure, PairingError(reason: .ticketExpired, exchangeSent: false))
+        XCTAssertTrue(recordedPaths().isEmpty)
+    }
+
+    func testSessionAuth401StillMeansUnauthorized() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let client = AgentFlowAPIClient(session: URLSession(configuration: config))
+        for body in [#"{"error":{"code":"unauthorized","message":"Missing or invalid token"}}"#, ""] {
+            MockDeskURLProtocol.configure { request in
+                (try self.response(try XCTUnwrap(request.url), 401), Data(body.utf8))
+            }
+            do {
+                let _: ServerHealth = try await client.get(baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")), path: "/api/health")
+                XCTFail("401 must throw")
+            } catch let error as DomainError {
+                XCTAssertEqual(error, .unauthorized)
+            }
+        }
+    }
+
+    func testTransportErrorsKeepTheirKind() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let client = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let cases: [(URLError.Code, TransportFailureKind)] = [
+            (.cannotFindHost, .hostNotFound),
+            (.dnsLookupFailed, .hostNotFound),
+            (.cannotConnectToHost, .hostUnreachable),
+            (.secureConnectionFailed, .tlsFailed),
+            (.serverCertificateUntrusted, .tlsFailed),
+            (.timedOut, .timedOut),
+            (.networkConnectionLost, .connectionLost)
+        ]
+        for (code, kind) in cases {
+            MockDeskURLProtocol.configure { _ in throw URLError(code) }
+            do {
+                let _: ServerHealth = try await client.get(baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")), path: "/api/health")
+                XCTFail("\(code) must throw")
+            } catch let DomainError.transportFailure(actual, _) {
+                XCTAssertEqual(actual, kind, "\(code)")
+            }
+        }
     }
 }

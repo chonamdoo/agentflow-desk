@@ -207,19 +207,29 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(done.state.lastResult?.afExit, .busy)
     }
 
-    func testPairingComparisonCodeComesFromDesktopExchangeCode() {
-        XCTAssertEqual(PairingVerification.comparison(code: "7k29qd-xyz"), "7K2 — 9QD")
-        XCTAssertNil(PairingVerification.comparison(code: "abc"))
-        XCTAssertNil(PairingVerification.comparison(code: nil), "token-only URIs have no code to compare")
+    func testPairingComparisonCodeComesFromDesktopSasFormula() throws {
+        let codePayload = try PairingUriParser.parse(
+            "agentflow://pair?host=https://macbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1"
+        )
+        XCTAssertEqual(PairingVerification.comparison(for: codePayload), "9ED — CA4")
+        let tokenPayload = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&token=cds_tok")
+        XCTAssertNil(PairingVerification.comparison(for: tokenPayload), "token-only URIs have no code to compare")
         XCTAssertEqual(PairingVerification.tailnetName(host: "m5-studio.tail8f2.ts.net"), "tail8f2")
         XCTAssertNil(PairingVerification.tailnetName(host: "192.168.0.4"))
     }
 
     func testPairingFailureReasonsMapToDesignCopy() {
-        XCTAssertEqual(PairingFailureReason.classify(message: "pairing code expired", vpnConnected: true), .ticketExpired)
-        XCTAssertEqual(PairingFailureReason.classify(message: "The request timed out", vpnConnected: true), .notOnTailnet)
-        XCTAssertEqual(PairingFailureReason.classify(message: "anything", vpnConnected: false), .notOnTailnet)
-        XCTAssertEqual(PairingFailureReason.classify(message: "boom", vpnConnected: true), .other("boom"))
+        XCTAssertEqual(PairingFailureReason.hostNotFound.titleKo, "Mac의 Tailscale 주소를 찾을 수 없어요")
+        XCTAssertTrue(PairingFailureReason.hostNotFound.detailKo.contains("MagicDNS"))
+        XCTAssertEqual(PairingFailureReason.codeRejected.titleKo, "연결 코드가 만료됐거나 이미 사용됐어요")
+        XCTAssertEqual(PairingFailureReason.ticketExpired.titleKo, "QR 유효 시간이 지났어요")
+        XCTAssertEqual(PairingFailureReason.codeMismatch.titleKo, "코드가 달라 연결을 중단했어요")
+        XCTAssertEqual(PairingFailureReason.responseLost.titleKo, "Mac의 응답을 받지 못했어요")
+        XCTAssertEqual(
+            PairingFailureReason.serverRejected(code: "mobile_scope_denied", message: "Requested scope exceeds pairing grant.").detailKo,
+            "Requested scope exceeds pairing grant. (mobile_scope_denied)"
+        )
+        XCTAssertFalse(PairingFailureReason.hostNotFound.detailKo.contains("30초"))
     }
 
     func testResultCodeLegendCoversEveryAfExitCode() {

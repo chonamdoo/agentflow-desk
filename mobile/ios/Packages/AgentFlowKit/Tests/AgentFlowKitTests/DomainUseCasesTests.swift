@@ -121,6 +121,7 @@ private actor StubConnectionRepository: ConnectionRepository {
 
     func exchangePairing(
         payload: PairingPayload,
+        environmentId: String,
         deviceLabel: String,
         biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
@@ -128,7 +129,7 @@ private actor StubConnectionRepository: ConnectionRepository {
             id: payload.canonicalProfileId,
             label: payload.primaryURL.host ?? "Desk",
             baseURL: payload.primaryURL,
-            environmentId: payload.environmentId,
+            environmentId: environmentId,
             scope: payload.scope
         )
         return (profile, "cds_exchanged_token")

@@ -1,0 +1,255 @@
+import AgentFlowDomain
+import Foundation
+import XCTest
+
+final class PairingRedesignTests: XCTestCase {
+    private let goldenHost = "https://macbookpro.tail64535c.ts.net"
+
+    func testSasGoldenVectorMatchesDesktopFormula() {
+        XCTAssertEqual(
+            PairingSas.verificationCode(
+                code: "afp_test_0123456789abcdef",
+                host: goldenHost,
+                environmentId: "env-test-1",
+                scope: "mobile:standard"
+            ),
+            "9ED — CA4"
+        )
+    }
+
+    func testSasNormalizesHostScopeAndWhitespace() {
+        let expected = "9ED \u{2014} CA4"
+        for host in [
+            "https://macbookpro.tail64535c.ts.net/",
+            "https://macbookpro.tail64535c.ts.net:443",
+            "HTTPS://MacBookPro.Tail64535c.TS.NET",
+            "  https://macbookpro.tail64535c.ts.net:443/  "
+        ] {
+            XCTAssertEqual(
+                PairingSas.verificationCode(code: " afp_test_0123456789abcdef ", host: host, environmentId: " env-test-1 ", scope: "mobile:standard"),
+                expected,
+                host
+            )
+        }
+        XCTAssertEqual(
+            PairingSas.verificationCode(code: "afp_test_0123456789abcdef", host: goldenHost, environmentId: "env-test-1", scope: "anything-else"),
+            expected,
+            "an unknown scope hashes as mobile:standard"
+        )
+        XCTAssertNotEqual(
+            PairingSas.verificationCode(code: "afp_test_0123456789abcdef", host: goldenHost, environmentId: "env-test-1", scope: "mobile:readonly"),
+            expected
+        )
+        XCTAssertNotEqual(
+            PairingSas.verificationCode(code: "afp_test_0123456789abcdef", host: "\(goldenHost):8443", environmentId: "env-test-1", scope: "mobile:standard"),
+            expected,
+            "a non-default port is part of the host"
+        )
+        XCTAssertEqual(PairingSas.normalizedHost("http://127.0.0.1:80/"), "http://127.0.0.1")
+        XCTAssertEqual(PairingSas.normalizedHost("http://[::1]:4317"), "http://[::1]:4317")
+        XCTAssertNil(PairingSas.verificationCode(code: nil, host: goldenHost, environmentId: "env", scope: "mobile:standard"))
+        XCTAssertNil(PairingSas.verificationCode(code: "   ", host: goldenHost, environmentId: "env", scope: "mobile:standard"))
+    }
+
+    func testSasForPayloadUsesQrValues() throws {
+        let payload = try PairingUriParser.parse(
+            "agentflow://pair?host=https://macbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1&version=0.1.0&expiresAt=1893456000000"
+        )
+        XCTAssertEqual(PairingSas.verificationCode(for: payload), "9ED — CA4")
+        let legacy = try PairingUriParser.parse(
+            "afdesk-pair://v1?url=https://macbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile:standard"
+        )
+        XCTAssertEqual(PairingSas.verificationCode(for: legacy), "9ED — CA4")
+    }
+
+    func testParserReadsExpiresAtAsEpochMillisOrIso() throws {
+        let millis = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&env=e&expiresAt=1893456000000")
+        XCTAssertEqual(millis.expiresAt, Date(timeIntervalSince1970: 1_893_456_000))
+
+        let iso = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&env=e&expiresAt=2030-01-01T00:00:00Z")
+        XCTAssertEqual(iso.expiresAt, Date(timeIntervalSince1970: 1_893_456_000))
+
+        let isoFractional = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&env=e&expiresAt=2030-01-01T00:00:00.500Z")
+        XCTAssertEqual(isoFractional.expiresAt, Date(timeIntervalSince1970: 1_893_456_000.5))
+
+        let garbage = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&env=e&expiresAt=soon")
+        XCTAssertNil(garbage.expiresAt)
+
+        let legacy = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_1&env=e&scope=mobile:readonly")
+        XCTAssertNil(legacy.expiresAt)
+        XCTAssertEqual(legacy.scope, .readonly)
+    }
+
+    func testParserPrefersTailscaleHostThenUrlThenHostThenLan() throws {
+        let tailscaleFirst = try PairingUriParser.parse(
+            "agentflow://pair?host=https://other.tail.ts.net&tailscaleHost=https://desk.tail.ts.net&lanHost=http://192.168.1.2:4317&code=afp_1"
+        )
+        XCTAssertEqual(tailscaleFirst.primaryURL.absoluteString, "https://desk.tail.ts.net")
+
+        let urlBeforeHost = try PairingUriParser.parse(
+            "afdesk-pair://v1?url=https://url.tail.ts.net&host=https://host.tail.ts.net&code=afp_1"
+        )
+        XCTAssertEqual(urlBeforeHost.primaryURL.absoluteString, "https://url.tail.ts.net")
+
+        let lanLast = try PairingUriParser.parse("agentflow://pair?lanHost=http://192.168.1.2:4317&code=afp_1")
+        XCTAssertEqual(lanLast.primaryURL.absoluteString, "http://192.168.1.2:4317")
+    }
+
+    func testExpiryCopyCountsDownFromServerExpiresAtAndOmitsSecondsWithoutIt() throws {
+        let now = Date(timeIntervalSince1970: 1_893_455_955)
+        let payload = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_1&expiresAt=1893456000000")
+        XCTAssertEqual(payload.expiryLabelKo(now: now), "QR 유효 시간 45초 남음")
+        XCTAssertEqual(payload.expiryLabelKo(now: now.addingTimeInterval(-90)), "QR 유효 시간 2분 15초 남음")
+        XCTAssertEqual(payload.expiryLabelKo(now: now.addingTimeInterval(45)), "QR 유효 시간이 지났어요")
+        XCTAssertFalse(payload.isExpired(at: now))
+        XCTAssertTrue(payload.isExpired(at: now.addingTimeInterval(45)))
+
+        let legacy = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_1&env=e")
+        XCTAssertEqual(legacy.expiryLabelKo(now: now), "1회용 QR")
+        XCTAssertFalse(legacy.isExpired(at: now))
+    }
+
+    func testPermissionSummaryIsOneLinePerScope() {
+        XCTAssertEqual(MobileScope.standard.permissionSummaryKo, "표준 접근 · 조회·승인")
+        XCTAssertEqual(MobileScope.readonly.permissionSummaryKo, "읽기 전용")
+    }
+
+    func testClassifierKeepsEachFailureToOneReason() {
+        XCTAssertEqual(
+            PairingError.classify(DomainError.transportFailure(.hostNotFound, "A server with the specified hostname could not be found."), phase: .environmentProbe),
+            PairingError(reason: .hostNotFound, exchangeSent: false)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.transportFailure(.hostNotFound, "dns"), phase: .exchange),
+            PairingError(reason: .hostNotFound, exchangeSent: false)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.transportFailure(.timedOut, "timed out"), phase: .environmentProbe),
+            PairingError(reason: .timedOut, exchangeSent: false)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.transportFailure(.timedOut, "timed out"), phase: .exchange),
+            PairingError(reason: .responseLost, exchangeSent: true)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.transportFailure(.tlsFailed, "tls"), phase: .exchange),
+            PairingError(reason: .tlsFailed, exchangeSent: false)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.serverRefused(code: "invalid_pair_code", message: "Invalid or expired pairing code."), phase: .exchange),
+            PairingError(reason: .codeRejected, exchangeSent: true)
+        )
+        XCTAssertEqual(
+            PairingError.classify(DomainError.serverRefused(code: "tailscale_unavailable", message: "Remote HTTPS Serve manager is unavailable."), phase: .exchange).reason,
+            .serverRejected(code: "tailscale_unavailable", message: "Remote HTTPS Serve manager is unavailable.")
+        )
+        XCTAssertTrue(PairingError(reason: .hostNotFound, exchangeSent: false).canRetrySameQr)
+        XCTAssertFalse(PairingError(reason: .hostNotFound, exchangeSent: true).canRetrySameQr)
+        XCTAssertFalse(PairingError(reason: .responseLost, exchangeSent: true).canRetrySameQr)
+        XCTAssertFalse(PairingError(reason: .codeRejected, exchangeSent: false).canRetrySameQr)
+        XCTAssertFalse(PairingError(reason: .ticketExpired, exchangeSent: false).canRetrySameQr)
+    }
+
+    func testFailureBeforeExchangeRetriesTheSameQrWithoutRescan() throws {
+        let reducer = ConnectionReducer()
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_retry_1&env=env-1&expiresAt=1893456000000"
+        let connecting = try connectingState(uri: uri)
+
+        let failed = reducer.reduce(state: connecting, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
+        XCTAssertEqual(failed.state.stage, .failed(.hostNotFound))
+        XCTAssertEqual(failed.state.pairingRetry?.confirmation.rawURI, uri)
+        XCTAssertNil(failed.state.pendingConfirmation)
+        XCTAssertNil(failed.state.errorMessage, "the failure card is the only message on screen")
+
+        let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date(timeIntervalSince1970: 1_893_455_900)))
+        XCTAssertEqual(retried.state.stage, .connecting)
+        XCTAssertTrue(retried.state.isPairing)
+        XCTAssertEqual(retried.effects, [.pairURI(uri)])
+        XCTAssertNil(retried.state.pairingRetry)
+    }
+
+    func testFailureAfterExchangeNeverRepostsTheSpentCode() throws {
+        let reducer = ConnectionReducer()
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_spent_1&env=env-1"
+        let connecting = try connectingState(uri: uri)
+
+        for failure in [
+            PairingError(reason: .responseLost, exchangeSent: true),
+            PairingError(reason: .codeRejected, exchangeSent: true),
+            PairingError(reason: .serverRejected(code: "storage_write_failed", message: "disk"), exchangeSent: true)
+        ] {
+            let failed = reducer.reduce(state: connecting, intent: .pairingFailed(failure))
+            XCTAssertEqual(failed.state.stage, .failed(failure.reason))
+            XCTAssertNil(failed.state.pairingRetry)
+            let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
+            XCTAssertTrue(retried.effects.isEmpty, "\(failure.reason) must not re-send the exchange")
+            XCTAssertEqual(retried.state.stage, .failed(failure.reason))
+        }
+    }
+
+    func testRetryAfterQrExpiryShowsTicketExpiredInsteadOfPosting() throws {
+        let reducer = ConnectionReducer()
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_late_1&env=env-1&expiresAt=1893456000000"
+        let failed = reducer.reduce(
+            state: try connectingState(uri: uri),
+            intent: .pairingFailed(PairingError(reason: .timedOut, exchangeSent: false))
+        )
+        XCTAssertNotNil(failed.state.pairingRetry)
+        let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date(timeIntervalSince1970: 1_893_456_001)))
+        XCTAssertEqual(retried.state.stage, .failed(.ticketExpired))
+        XCTAssertTrue(retried.effects.isEmpty)
+        XCTAssertNil(retried.state.pairingRetry)
+    }
+
+    func testDnsFailureDuringHostCheckStopsEarlyAndRetryRechecksTheHost() throws {
+        let reducer = ConnectionReducer()
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_dns_1&env=env-1"
+        let payload = try PairingUriParser.parse(uri)
+        let scanned = ConnectionState(
+            pendingConfirmation: PendingPairingConfirmation(rawURI: uri, payload: payload, existingProfile: nil),
+            stage: .scanned
+        )
+        let hostCheck = reducer.reduce(state: scanned, intent: .confirmPendingPairing).state
+
+        let failed = reducer.reduce(
+            state: hostCheck,
+            intent: .hostEnvironmentFailed(PairingError(reason: .hostNotFound, exchangeSent: false))
+        )
+        XCTAssertEqual(failed.state.stage, .failed(.hostNotFound))
+        XCTAssertEqual(failed.state.pairingRetry, .recheckHost(PendingPairingConfirmation(rawURI: uri, payload: payload, existingProfile: nil)))
+
+        let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
+        XCTAssertEqual(retried.state.stage, .hostCheck)
+        XCTAssertEqual(retried.state.hostEnvironment, .loading)
+        XCTAssertEqual(retried.effects, [.fetchHostEnvironment(payload.primaryURL)])
+
+        let oldServer = reducer.reduce(
+            state: hostCheck,
+            intent: .hostEnvironmentFailed(PairingError(reason: .serverRejected(code: "http_404", message: "not found"), exchangeSent: false))
+        )
+        XCTAssertEqual(oldServer.state.stage, .hostCheck, "a host that answered keeps the flow going")
+        XCTAssertNil(oldServer.state.pairingRetry)
+    }
+
+    func testCodeMismatchIsTerminalAndOffersNoRetry() throws {
+        let reducer = ConnectionReducer()
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_mm_1&env=env-1"
+        let payload = try PairingUriParser.parse(uri)
+        let hostCheck = ConnectionState(
+            pendingConfirmation: PendingPairingConfirmation(rawURI: uri, payload: payload, existingProfile: nil),
+            stage: .hostCheck
+        )
+        let mismatch = reducer.reduce(state: hostCheck, intent: .hostCodeMismatch)
+        XCTAssertEqual(mismatch.state.stage, .failed(.codeMismatch))
+        XCTAssertNil(mismatch.state.pairingRetry)
+    }
+
+    private func connectingState(uri: String) throws -> ConnectionState {
+        let payload = try PairingUriParser.parse(uri)
+        return ConnectionState(
+            isPairing: true,
+            pendingConfirmation: PendingPairingConfirmation(rawURI: uri, payload: payload, existingProfile: nil),
+            stage: .connecting
+        )
+    }
+}

@@ -28,7 +28,6 @@ public struct PairingFlowView: View {
     @State private var pasted = ""
     @State private var manualHost = ""
     @State private var manualCredential = ""
-    @State private var manualScope: MobileScope = .standard
     @State private var manualError: String?
     @State private var showingRelaunchGuide = false
 
@@ -112,8 +111,7 @@ public struct PairingFlowView: View {
         do {
             let uri = try PairingUriParser.buildManualPairingURI(
                 host: manualHost,
-                credential: manualCredential,
-                scope: manualScope
+                credential: manualCredential
             )
             startPairing(uri)
         } catch {
@@ -185,16 +183,8 @@ public struct PairingFlowView: View {
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                    Text("권한")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg3)
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        ForEach(MobileScope.allCases, id: \.self) { scope in
-                            FilterChip(title: scope.localizedLabelKo, isSelected: manualScope == scope) {
-                                manualScope = scope
-                            }
-                        }
-                    }
+                    Text("권한은 데스크톱이 연결 코드를 만들 때 정해지고, 연결 뒤 이 화면에 표시됩니다.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
@@ -230,10 +220,11 @@ public struct PairingFlowView: View {
             KeyValueCard(rows: [
                 ("호스트", host),
                 ("네트워크", (PairingVerification.tailnetName(host: host).map { "\($0) · Tailnet" }) ?? pending.transport.displayLabel),
-                ("환경", payload.environmentId ?? "—"),
+                ("환경", Self.environmentLabel(connection.state.hostEnvironment, payload: payload)),
                 ("엔진 버전", Self.afVersionLabel(connection.state.hostEnvironment)),
-                ("권한", payload.scope.localizedLabelKo)
+                ("권한", payload.scope.permissionSummaryKo)
             ])
+            expiryLine(payload, palette: palette)
             InlineNotice(
                 tone: .failed,
                 icon: "exclamationmark.shield",
@@ -263,6 +254,21 @@ public struct PairingFlowView: View {
         }
     }
 
+    private static func environmentLabel(_ state: HostEnvironmentState, payload: PairingPayload) -> String {
+        if case .loaded(let environment) = state, let id = environment.environmentId, !id.isEmpty {
+            return id
+        }
+        return payload.environmentId ?? "—"
+    }
+
+    private func expiryLine(_ payload: PairingPayload, palette: AgentFlowPalette) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            Label(payload.expiryLabelKo(now: context.date), systemImage: "hourglass")
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(payload.isExpired(at: context.date) ? palette.failed : palette.fg3)
+        }
+    }
+
     private static func afVersionLabel(_ state: HostEnvironmentState) -> String {
         switch state {
         case .idle: return "—"
@@ -279,8 +285,8 @@ public struct PairingFlowView: View {
             KindTag(pending.redactedSummaryURI)
             KeyValueCard(rows: [
                 ("호스트", pending.targetHost),
-                ("환경", pending.payload.environmentId ?? "—"),
-                ("권한", pending.payload.scope.localizedLabelKo)
+                ("환경", Self.environmentLabel(connection.state.hostEnvironment, payload: pending.payload)),
+                ("권한", pending.payload.scope.permissionSummaryKo)
             ])
             Button("다음") { connection.send(.qrSummaryConfirmed) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
@@ -289,13 +295,24 @@ public struct PairingFlowView: View {
 
     @ViewBuilder
     private func scopeStep(palette: AgentFlowPalette) -> some View {
-        let granted = connection.state.pendingConfirmation?.payload.scope ?? .readonly
+        let requested = connection.state.pendingConfirmation?.payload.scope ?? .standard
         stepHeader("이 기기의 권한", counter: "3 / 4", note: "나중에 데스크톱에서만 바꿀 수 있습니다", palette: palette)
-        Text("범위는 데스크톱이 QR에 담아 준 값으로 정해집니다. 바꾸려면 데스크톱에서 다시 시작하세요.")
+        HStack(spacing: AgentFlowSpace.u2) {
+            Image(systemName: "checkmark.shield")
+                .foregroundStyle(palette.done)
+                .accessibilityHidden(true)
+            Text(requested.permissionSummaryKo)
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+            Spacer(minLength: 0)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityElement(children: .combine)
+        Text("권한은 데스크톱 QR이 정합니다. 연결이 끝나면 데스크톱이 실제로 허용한 권한을 보여 드립니다.")
             .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-        scopeCard(title: "승인·검토", label: "승인 가능", detail: "확인 목록을 보고 승인·거절할 수 있습니다. 고위험 건은 Face ID가 따로 붙습니다.", selected: granted == .standard, palette: palette)
-        scopeCard(title: "보기만", label: "읽기 전용", detail: "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다.", selected: granted == .readonly, palette: palette)
-        SectionHeading(text: "어느 쪽을 골라도 막히는 것")
+        SectionHeading(text: "휴대폰에서는 막히는 것")
         VStack(spacing: 0) {
             let blockedRows: [(String, String)] = [
                 ("인계 받기", "데스크톱 로컬 전용"),
@@ -329,25 +346,6 @@ public struct PairingFlowView: View {
         .agentFlowCard()
         Button("이 권한으로 연결") { connection.send(.scopeAccepted) }
             .buttonStyle(AchromaticPrimaryButtonStyle())
-    }
-
-    private func scopeCard(title: String, label: String, detail: String, selected: Bool, palette: AgentFlowPalette) -> some View {
-        HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(selected ? palette.done : palette.fg4)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                    KindTag(label)
-                }
-                Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(AgentFlowSpace.u3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
-        .opacity(selected ? 1 : 0.5)
     }
 
     @ViewBuilder
@@ -389,9 +387,11 @@ public struct PairingFlowView: View {
             palette: palette
         )
         KeyValueCard(rows: [
-            ("기기 키", hardwareSecureEnclaveAvailable ? "기기 보안 저장소에 보관 · 서버로 나가지 않음" : "보안 칩 없음 · 생체 인증 없이 연결"),
-            ("티켓", "1회용 · 짧은 시간 뒤 만료")
+            ("기기 키", hardwareSecureEnclaveAvailable ? "기기 보안 저장소에 보관 · 서버로 나가지 않음" : "보안 칩 없음 · 생체 인증 없이 연결")
         ])
+        if let payload = state.pendingConfirmation?.payload {
+            expiryLine(payload, palette: palette)
+        }
         Button(hardwareSecureEnclaveAvailable || state.biometricRegistered ? "완료" : "생체 인증 없이 완료") {
             connection.send(.finishPairing)
         }
@@ -427,7 +427,7 @@ public struct PairingFlowView: View {
             tone: .done,
             icon: "checkmark.circle",
             title: "\(host)에 연결됐습니다",
-            detail: "권한 \(state.activeProfile?.scope.localizedLabelKo ?? "—") · Face ID \(state.biometricRegistered ? "등록됨" : "미등록")"
+            detail: "권한 \(state.activeProfile?.scope.permissionSummaryKo ?? "—") · Face ID \(state.biometricRegistered ? "등록됨" : "미등록")"
         )
         DeviceListSection(connection: connection)
         Button("확인으로") {
@@ -437,21 +437,22 @@ public struct PairingFlowView: View {
         .buttonStyle(AchromaticPrimaryButtonStyle())
     }
 
-    // 연결 실패
     @ViewBuilder
     private func failedStep(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
         Text("연결하지 못했습니다").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-        failureCard("티켓이 만료됐습니다", "QR의 티켓은 짧은 시간만 유효합니다. 데스크톱에서 코드를 다시 띄워 주세요.", active: reason == .ticketExpired, palette: palette)
-        failureCard("Tailnet에 들어와 있지 않습니다", "휴대폰이 같은 Tailnet에 연결돼 있어야 합니다. VPN을 켠 뒤 다시 시도해 주세요.", active: reason == .notOnTailnet, palette: palette)
-        failureCard("코드가 다릅니다", "연결을 중단했습니다. 다른 기기가 같은 QR을 읽었을 수 있으니 데스크톱에서 새로 시작하세요.", active: reason == .codeMismatch, palette: palette)
-        if case .other(let message) = reason {
-            RefusalNoticeBanner(title: "서버 응답", detail: message)
+        failureCard(reason, palette: palette)
+        if connection.state.pairingRetry != nil {
+            Button("다시 연결") { connection.send(.retryPairing(now: Date())) }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+            Button("새 QR 읽기") { connection.send(.dismissPairingResult) }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+        } else {
+            Button("새 QR 읽기") { connection.send(.dismissPairingResult) }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+            Button("데스크톱에서 코드 다시 띄우기 안내") { showingRelaunchGuide = true }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .sheet(isPresented: $showingRelaunchGuide) { relaunchGuide(palette: palette) }
         }
-        Button("다시 시도") { connection.send(.dismissPairingResult) }
-            .buttonStyle(AchromaticPrimaryButtonStyle())
-        Button("데스크톱에서 코드 다시 띄우기 안내") { showingRelaunchGuide = true }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
-            .sheet(isPresented: $showingRelaunchGuide) { relaunchGuide(palette: palette) }
     }
 
     private func relaunchGuide(palette: AgentFlowPalette) -> some View {
@@ -460,7 +461,7 @@ public struct PairingFlowView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     ForEach(Array([
                         "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
-                        "기존 QR이 만료됐다면 코드를 새로 띄웁니다. 티켓은 짧은 시간만 유효합니다.",
+                        "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
                         "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
                     ].enumerated()), id: \.offset) { index, text in
                         HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
@@ -484,20 +485,20 @@ public struct PairingFlowView: View {
         .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
-    private func failureCard(_ title: String, _ detail: String, active: Bool, palette: AgentFlowPalette) -> some View {
+    private func failureCard(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-            Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+            Text(reason.titleKo).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+            Text(reason.detailKo).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(
             cornerRadius: AgentFlowRadius.xl,
             elevation: .lift1,
-            borderColor: active ? palette.failed.opacity(0.65) : nil,
-            tintColor: active ? palette.failed.opacity(0.08) : nil
+            borderColor: palette.failed.opacity(0.65),
+            tintColor: palette.failed.opacity(0.08)
         )
-        .opacity(active ? 1 : 0.6)
+        .accessibilityElement(children: .combine)
     }
 }
 

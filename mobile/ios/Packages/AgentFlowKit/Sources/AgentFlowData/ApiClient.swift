@@ -178,6 +178,8 @@ public final class AgentFlowAPIClient: Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw DomainError.transportFailure(Self.transportKind(for: urlError.code), urlError.localizedDescription)
         } catch {
             throw DomainError.networkFailure(error.localizedDescription)
         }
@@ -186,13 +188,17 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.networkFailure("Invalid HTTP response")
         }
 
+        let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
+
         if http.statusCode == 401 {
-            throw DomainError.unauthorized
+            guard let code = envelope?.error?.code, !Self.sessionAuthErrorCodes.contains(code) else {
+                throw DomainError.unauthorized
+            }
+            throw DomainError.serverRefused(code: code, message: envelope?.error?.message ?? "Server returned status 401")
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            if let envelope = try? decoder.decode(ApiErrorEnvelope.self, from: data),
-               let detail = envelope.error {
+            if let detail = envelope?.error {
                 throw DomainError.serverRefused(
                     code: detail.code ?? "http_\(http.statusCode)",
                     message: detail.message ?? "Server returned status \(http.statusCode)"
@@ -202,5 +208,26 @@ public final class AgentFlowAPIClient: Sendable {
         }
 
         return (data, http)
+    }
+
+    static let sessionAuthErrorCodes: Set<String> = ["unauthorized", "sign_in_required"]
+
+    static func transportKind(for code: URLError.Code) -> TransportFailureKind {
+        switch code {
+        case .cannotFindHost, .dnsLookupFailed:
+            return .hostNotFound
+        case .cannotConnectToHost, .notConnectedToInternet, .internationalRoamingOff, .dataNotAllowed, .callIsActive:
+            return .hostUnreachable
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+             .clientCertificateRequired, .appTransportSecurityRequiresSecureConnection:
+            return .tlsFailed
+        case .timedOut:
+            return .timedOut
+        case .networkConnectionLost:
+            return .connectionLost
+        default:
+            return .other
+        }
     }
 }

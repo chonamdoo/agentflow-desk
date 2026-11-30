@@ -66,9 +66,11 @@ public struct ResolveApprovalUseCase: Sendable {
 
 public struct PairRemoteHostUseCase: Sendable {
     private let repository: any ConnectionRepository
+    private let now: @Sendable () -> Date
 
-    public init(repository: any ConnectionRepository) {
+    public init(repository: any ConnectionRepository, now: @escaping @Sendable () -> Date = { Date() }) {
         self.repository = repository
+        self.now = now
     }
 
     public func prepareConfirmation(rawURI: String) async throws -> PendingPairingConfirmation {
@@ -82,6 +84,7 @@ public struct PairRemoteHostUseCase: Sendable {
         return PendingPairingConfirmation(rawURI: trimmed, payload: payload, existingProfile: existing)
     }
 
+    /// Exchange-code failures are thrown as `PairingError`, which records whether the code may be spent.
     public func execute(rawURI: String, deviceLabel: String, biometricPublicKey: String? = nil) async throws -> RemoteHostProfile {
         let payload = try PairingUriParser.parse(rawURI)
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -105,9 +108,52 @@ public struct PairRemoteHostUseCase: Sendable {
             return try await repository.selectProfile(id: profile.id)
         }
 
-        let exchanged = try await repository.exchangePairing(payload: payload, deviceLabel: label, biometricPublicKey: biometricPublicKey)
-        try await repository.saveProfile(exchanged.profile, bearerToken: exchanged.bearerToken)
-        return try await repository.selectProfile(id: exchanged.profile.id)
+        guard !payload.isExpired(at: now()) else {
+            throw PairingError(reason: .ticketExpired, exchangeSent: false)
+        }
+        let environmentId = try await resolveEnvironmentId(for: payload)
+        let exchanged: (profile: RemoteHostProfile, bearerToken: String)
+        do {
+            exchanged = try await repository.exchangePairing(
+                payload: payload,
+                environmentId: environmentId,
+                deviceLabel: label,
+                biometricPublicKey: biometricPublicKey
+            )
+        } catch {
+            throw PairingError.classify(error, phase: .exchange)
+        }
+        do {
+            try await repository.saveProfile(exchanged.profile, bearerToken: exchanged.bearerToken)
+            return try await repository.selectProfile(id: exchanged.profile.id)
+        } catch {
+            throw PairingError(reason: .other(error.localizedDescription), exchangeSent: true)
+        }
+    }
+
+    private func resolveEnvironmentId(for payload: PairingPayload) async throws -> String {
+        let qrEnvironment = payload.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let probed: String
+        do {
+            probed = try await repository.fetchHostEnvironment(baseURL: payload.primaryURL)
+                .environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        } catch {
+            let failure = PairingError.classify(error, phase: .environmentProbe)
+            guard !failure.reason.isHostReachabilityFailure, !qrEnvironment.isEmpty else {
+                throw failure
+            }
+            return qrEnvironment
+        }
+        if !probed.isEmpty {
+            return probed
+        }
+        guard !qrEnvironment.isEmpty else {
+            throw PairingError(
+                reason: .other("Mac이 환경 ID를 알려 주지 않아 연결할 수 없어요."),
+                exchangeSent: false
+            )
+        }
+        return qrEnvironment
     }
 }
 

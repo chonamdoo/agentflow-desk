@@ -8,6 +8,7 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case approvalExpired(String)
     case serverRefused(code: String, message: String)
     case networkFailure(String)
+    case transportFailure(TransportFailureKind, String)
     case unauthorized
     case invalidInput(String)
 
@@ -29,6 +30,8 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
             }
             return "[\(code)] \(message)"
         case .networkFailure(let message):
+            return message
+        case .transportFailure(_, let message):
             return message
         case .unauthorized:
             return "인증이 필요합니다."
@@ -340,8 +343,10 @@ public protocol ConnectionRepository: Sendable {
     func selectProfile(id: String) async throws -> RemoteHostProfile
     func deleteProfile(id: String) async throws
     func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth
+    /// Spends the single-use exchange code; `environmentId` must come from the host's own environment read.
     func exchangePairing(
         payload: PairingPayload,
+        environmentId: String,
         deviceLabel: String,
         biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String)

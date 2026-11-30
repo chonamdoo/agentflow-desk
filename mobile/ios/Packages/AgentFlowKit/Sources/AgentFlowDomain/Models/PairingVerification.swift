@@ -2,17 +2,10 @@ import Foundation
 
 /// Host-check helpers for the pairing flow.
 public enum PairingVerification {
-    /// First six letters and digits of the exchange code the desktop shows, as `7K2 — 9QD`.
-    /// A URI that carries no exchange code has nothing to compare, so this returns nil.
-    public static func comparison(code: String?) -> String? {
-        guard let code else { return nil }
-        let compact = code.filter { $0.isLetter || $0.isNumber }.uppercased()
-        guard compact.count >= 6 else { return nil }
-        return String(compact.prefix(3)) + " — " + String(compact.dropFirst(3).prefix(3))
-    }
-
+    /// The `ABC — DEF` code the desktop shows next to its QR. A URI that carries no exchange
+    /// code has nothing to compare, so this returns nil.
     public static func comparison(for payload: PairingPayload) -> String? {
-        comparison(code: payload.pairingCode)
+        PairingSas.verificationCode(for: payload)
     }
 
     /// Tailnet name of a MagicDNS host (`m5-studio.tail8f2.ts.net` → `tail8f2`).

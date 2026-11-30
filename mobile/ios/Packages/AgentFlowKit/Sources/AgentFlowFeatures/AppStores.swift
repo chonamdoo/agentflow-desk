@@ -103,7 +103,7 @@ public final class AppStores {
                     do {
                         dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel, biometricPublicKey: signer.existingPublicKey())))
                     } catch {
-                        dispatch(.pairingFailed(error.localizedDescription))
+                        dispatch(.pairingFailed(PairingError.classify(error, phase: .exchange)))
                     }
                 case .activateProfile(let id):
                     do {
@@ -147,7 +147,7 @@ public final class AppStores {
                         dispatch(.devicesFailed(error.localizedDescription))
                     }
                 case .fetchHostEnvironment(let url):
-                    do { dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url))) } catch { dispatch(.hostEnvironmentFailed(error.localizedDescription)) }
+                    do { dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url))) } catch { dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe))) }
                 case .registerPendingPush:
                     if let token = PushTokenCenter.shared.currentToken {
                         do {
