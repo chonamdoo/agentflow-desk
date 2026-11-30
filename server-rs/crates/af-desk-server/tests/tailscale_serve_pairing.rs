@@ -104,6 +104,64 @@ JSON\n\
     script_path
 }
 
+fn write_stateful_stub_tailscale(
+    dir: &Path,
+    name: &str,
+    host: &str,
+    status_json: &str,
+    state_file: &Path,
+    args_log: &Path,
+    fail_off: bool,
+) -> PathBuf {
+    let script_path = dir.join(name);
+    let off_exit = if fail_off { "1" } else { "0" };
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           cat <<'JSON'\n\
+{status_json}\n\
+JSON\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"{host}:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           for a in \"$@\"; do\n\
+             if [ \"$a\" = \"off\" ]; then\n\
+               if [ \"{off_exit}\" = \"0\" ]; then\n\
+                 rm -f \"{state}\"\n\
+               else\n\
+                 printf 'simulated off failure\\n' >&2\n\
+               fi\n\
+               exit {off_exit}\n\
+             fi\n\
+           done\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        log = args_log.display(),
+        status_json = status_json,
+        state = state_file.display(),
+        host = host,
+        off_exit = off_exit,
+    );
+    write_executable_script(&script_path, &script);
+    script_path
+}
+
 async fn send_http_with_headers(
     port: u16,
     method: &str,
@@ -330,12 +388,15 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(pair_when_disabled["error"]["code"], "tailscale_not_enabled");
 
-    let ready_stub = write_stub_tailscale(
+    let serve_state = root.join("serve-state.txt");
+    let ready_stub = write_stateful_stub_tailscale(
         &bin_dir,
         "tailscale-ready",
+        "desk-mac.tailnet.ts.net",
         r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"Desk-Mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
-        "{}",
+        &serve_state,
         &args_log,
+        false,
     );
     srv.set_test_tailscale_bin(Some(ready_stub));
 
@@ -646,7 +707,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_eq!(disabled_status["state"], "disabled");
 
     let logged_after_disable = fs::read_to_string(&args_log).expect("read args log");
-    assert!(logged_after_disable.contains("serve --https=443 off"));
+    assert!(logged_after_disable.contains("serve --https=443 --set-path=/ off"));
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -814,12 +875,15 @@ async fn tailscale_status_clears_stale_last_error_on_recovery_and_enables() {
     );
     assert_eq!(status_while_stopped["httpsServeEnabled"], false);
 
-    let ready_stub = write_stub_tailscale(
+    let serve_state = root.join("serve-state.txt");
+    let ready_stub = write_stateful_stub_tailscale(
         &bin_dir,
         "tailscale-ready",
+        "desk-mac.tailnet.ts.net",
         r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
-        "{}",
+        &serve_state,
         &args_log,
+        false,
     );
     srv.set_test_tailscale_bin(Some(ready_stub));
 
@@ -880,6 +944,7 @@ async fn tailscale_enable_auto_runs_up_when_stopped_and_logged_in() {
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let args_log = root.join("tailscale-args.log");
     let up_flag = root.join("tailscale-is-up");
+    let serve_state = root.join("serve-state.txt");
 
     let stub_path = bin_dir.join("tailscale-autoup");
     let script = format!(
@@ -902,18 +967,31 @@ JSON\n\
            exit 0\n\
          fi\n\
          if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
-           cat <<'JSON'\n\
-{{}}\n\
-JSON\n\
+           if [ -s \"{}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{}\"\n\
+             printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{}\"\n\
            exit 0\n\
          fi\n\
          if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{}\"\n\
            exit 0\n\
          fi\n\
          exit 1\n",
         args_log.display(),
         up_flag.display(),
-        up_flag.display()
+        up_flag.display(),
+        serve_state.display(),
+        serve_state.display(),
+        serve_state.display(),
+        serve_state.display()
     );
     write_executable_script(&stub_path, &script);
 
@@ -1033,6 +1111,883 @@ JSON\n\
 
     let logged_args = fs::read_to_string(&args_log).expect("read args log");
     assert!(!logged_args.lines().any(|line| line == "up"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
+    let root = temp_dir("owner-reconcile");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+
+    let stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-reconcile",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        false,
+    );
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub.clone()));
+
+    let (st, enabled_status) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port = u16::try_from(
+        enabled_status["tsIngressPort"]
+            .as_u64()
+            .expect("tsIngressPort"),
+    )
+    .expect("valid ingress port");
+
+    let owner_path = data_dir.join("tailscale-serve-owner.json");
+    assert!(owner_path.is_file());
+    let owner_json: Value =
+        serde_json::from_str(&fs::read_to_string(&owner_path).expect("read owner json"))
+            .expect("parse owner json");
+    assert_eq!(owner_json["host"], "desk-mac.tailnet.ts.net");
+    assert_eq!(owner_json["serve_port"], 443);
+    assert_eq!(owner_json["path"], "/");
+    assert_eq!(owner_json["ingress_port"], ingress_port);
+    assert_eq!(owner_json["pid"], std::process::id());
+
+    let (st, _) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!owner_path.exists());
+    srv.shutdown().await;
+
+    let stale_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stale listener");
+    let stale_port = stale_listener.local_addr().expect("addr").port();
+    fs::write(&serve_state, format!("443|http://127.0.0.1:{stale_port}\n"))
+        .expect("seed serve state");
+    fs::write(
+        &owner_path,
+        serde_json::to_string_pretty(&json!({
+            "host": "desk-mac.tailnet.ts.net",
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": stale_port,
+            "pid": 999999u32,
+        }))
+        .expect("serialize stale owner"),
+    )
+    .expect("seed owner json");
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind port");
+    let child_port = probe_listener.local_addr().expect("addr").port();
+    drop(probe_listener);
+
+    let token_file = root.join("token");
+    fs::write(&token_file, TEST_TOKEN).expect("write token");
+    let mut perms = fs::metadata(&token_file).expect("stat").permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(&token_file, perms).expect("chmod token");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        .args([
+            "--port",
+            &child_port.to_string(),
+            "--token-file",
+            token_file.to_str().expect("token path"),
+            "--lock-home",
+            lock_dir.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+            "--migrations-dir",
+            migrations_dir().to_str().expect("migrations path"),
+        ])
+        .env("AFDESK_TAILSCALE_BIN", &stub)
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn child");
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok(Ok((StatusCode::OK, _))) = tokio::time::timeout(
+            Duration::from_millis(200),
+            async {
+                if TcpStream::connect(("127.0.0.1", child_port)).await.is_ok() {
+                    Ok::<_, ()>(
+                        send_http_with_headers(
+                            child_port,
+                            "GET",
+                            "/api/health",
+                            None,
+                            None,
+                            &[],
+                            None,
+                        )
+                        .await,
+                    )
+                } else {
+                    Err(())
+                }
+            },
+        )
+        .await
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "child server did not become ready");
+
+    assert!(!owner_path.exists());
+    assert!(!serve_state.exists());
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    assert!(logged.contains("serve --https=443 --set-path=/ off"));
+
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    drop(stale_listener);
+
+    let stale_listener_2 = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stale listener 2");
+    let stale_port_2 = stale_listener_2.local_addr().expect("addr").port();
+    fs::write(
+        &serve_state,
+        format!("443|http://127.0.0.1:{stale_port_2}\n"),
+    )
+    .expect("seed serve state 2");
+    let srv2: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server 2");
+    let port2 = srv2.port();
+    srv2.set_test_tailscale_bin(Some(stub));
+    fs::write(
+        &owner_path,
+        serde_json::to_string_pretty(&json!({
+            "host": "desk-mac.tailnet.ts.net",
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": stale_port_2,
+            "pid": 888888u32,
+        }))
+        .expect("serialize stale owner 2"),
+    )
+    .expect("seed owner json 2");
+
+    let (st, enabled_after_reconcile) = send_http_with_headers(
+        port2,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_after_reconcile["enabled"], true);
+    assert_ne!(
+        enabled_after_reconcile["tsIngressPort"].as_u64(),
+        Some(u64::from(stale_port_2))
+    );
+
+    srv2.shutdown().await;
+    drop(stale_listener_2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_ipv6_localhost_and_foreground_collision_detection() {
+    let root = temp_dir("v6-fg-collision");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+
+    let v4_only_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind v4 listener");
+    let v4_only_port = v4_only_listener.local_addr().expect("addr").port();
+    let fg_serve_json = format!(
+        r#"{{"Foreground":{{"sess-fg-1":{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{v4_only_port}"}}}}}}}}}}}}}}"#
+    );
+    let fg_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-fg-collision",
+        r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+        &fg_serve_json,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(fg_stub));
+
+    let (st, fg_res) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(fg_res["error"]["code"], "tailscale_route_in_use");
+
+    if TcpStream::connect(("::1", v4_only_port)).await.is_err() {
+        let dead_v6_serve_json = format!(
+            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v4_only_port}"}}}}}}}}}}"#
+        );
+        let serve_state = root.join("serve-state-dead-v6.txt");
+        let dead_v6_stub = bin_dir.join("tailscale-dead-v6");
+        let dead_v6_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"],\"CapMap\":{{\"https\":[]}}}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+               if [ -s \"{state}\" ]; then\n\
+                 IFS='|' read -r sp tgt < \"{state}\"\n\
+                 printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+               else\n\
+                 printf '%s\\n' '{dead_json}'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+               sp=\"${{4#--https=}}\"\n\
+               printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ]; then\n\
+               rm -f \"{state}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            state = serve_state.display(),
+            dead_json = dead_v6_serve_json,
+        );
+        write_executable_script(&dead_v6_stub, &dead_v6_script);
+        srv.set_test_tailscale_bin(Some(dead_v6_stub));
+
+        let (st, ok_dead_v6) = send_http_with_headers(
+            main_port,
+            "POST",
+            "/api/network/tailscale/enable",
+            None,
+            Some(TEST_TOKEN),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ok_dead_v6["enabled"], true);
+
+        let (st, _) = send_http_with_headers(
+            main_port,
+            "POST",
+            "/api/network/tailscale/disable",
+            None,
+            Some(TEST_TOKEN),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    drop(v4_only_listener);
+
+    if let Ok(v6_listener) = TcpListener::bind(("::1", 0)).await {
+        let v6_port = v6_listener.local_addr().expect("v6 addr").port();
+
+        let v6_serve_json = format!(
+            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v6_port}"}}}}}}}}}}"#
+        );
+        let v6_stub = write_stub_tailscale(
+            &bin_dir,
+            "tailscale-v6-collision",
+            r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+            &v6_serve_json,
+            &args_log,
+        );
+        srv.set_test_tailscale_bin(Some(v6_stub));
+        let (st, v6_res) = send_http_with_headers(
+            main_port,
+            "POST",
+            "/api/network/tailscale/enable",
+            None,
+            Some(TEST_TOKEN),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(v6_res["error"]["code"], "tailscale_route_in_use");
+
+        let localhost_serve_json = format!(
+            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v6_port}"}}}}}}}}}}"#
+        );
+        let localhost_stub = write_stub_tailscale(
+            &bin_dir,
+            "tailscale-localhost-collision",
+            r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+            &localhost_serve_json,
+            &args_log,
+        );
+        srv.set_test_tailscale_bin(Some(localhost_stub));
+        let (st, lh_res) = send_http_with_headers(
+            main_port,
+            "POST",
+            "/api/network/tailscale/enable",
+            None,
+            Some(TEST_TOKEN),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(lh_res["error"]["code"], "tailscale_route_in_use");
+        drop(v6_listener);
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_status_clears_route_in_use_and_detects_missing_live_route() {
+    let root = temp_dir("status-live-verify");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+
+    let occupied_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind occupied");
+    let occupied_port = occupied_listener.local_addr().expect("addr").port();
+    let collision_json = format!(
+        r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{occupied_port}"}}}}}}}}}}"#
+    );
+    let collision_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-collision",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &collision_json,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(collision_stub));
+
+    let (st, enable_err) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(enable_err["error"]["code"], "tailscale_route_in_use");
+
+    let (st, status_during) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_during["lastError"]["code"], "tailscale_route_in_use");
+
+    drop(occupied_listener);
+
+    let (st, status_resolved) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(status_resolved["lastError"].is_null());
+
+    let no_op_serve_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-noop-serve",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        "{}",
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(no_op_serve_stub));
+    let (st, enable_unverified) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(enable_unverified["error"]["code"], "tailscale_serve_failed");
+
+    let stateful_stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-stateful",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        false,
+    );
+    srv.set_test_tailscale_bin(Some(stateful_stub));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled["enabled"], true);
+
+    fs::remove_file(&serve_state).expect("simulate external serve removal");
+
+    let (st, pair_after_vanish) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(pair_after_vanish["error"]["code"], "tailscale_not_enabled");
+
+    let (st, status_after_vanish) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_after_vanish["enabled"], false);
+    assert_eq!(status_after_vanish["state"], "disabled");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_teardown_verifies_ownership_uses_set_path_and_retains_owner_on_failure() {
+    let root = temp_dir("teardown-safety");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+    let owner_path = data_dir.join("tailscale-serve-owner.json");
+
+    let ok_stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-ok",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        false,
+    );
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(ok_stub.clone()));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled["enabled"], true);
+    assert!(owner_path.is_file());
+
+    srv.set_test_tailscale_bin(Some(bin_dir.join("nonexistent-tailscale")));
+    let (st, disable_missing_cli) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        disable_missing_cli["error"]["code"],
+        "tailscale_disable_serve_failed"
+    );
+    assert!(owner_path.is_file());
+
+    let fail_off_stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-fail-off",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        true,
+    );
+    srv.set_test_tailscale_bin(Some(fail_off_stub));
+
+    let (st, disable_fail) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        disable_fail["error"]["code"],
+        "tailscale_disable_serve_failed"
+    );
+    assert!(owner_path.is_file());
+
+    srv.set_test_tailscale_bin(Some(ok_stub.clone()));
+    let (st, disable_retry_ok) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disable_retry_ok["enabled"], false);
+    assert!(!owner_path.exists());
+    assert!(!serve_state.exists());
+
+    let (st, _) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let other_owner_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind other owner");
+    let other_port = other_owner_listener.local_addr().expect("addr").port();
+    fs::write(&serve_state, format!("443|http://127.0.0.1:{other_port}\n"))
+        .expect("overwrite route with other owner");
+    let off_log_before = fs::read_to_string(&args_log).expect("read log before");
+
+    let (st, _) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!owner_path.exists());
+    let off_log_after = fs::read_to_string(&args_log).expect("read log after");
+    let new_log = &off_log_after[off_log_before.len()..];
+    assert!(
+        !new_log.contains(" off"),
+        "teardown must not turn off a foreign owner's route: {new_log}"
+    );
+    drop(other_owner_listener);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_error() {
+    let root = temp_dir("mobile-persist");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let mut codes = Vec::new();
+    for _ in 0..8 {
+        let (st, pair_resp) = send_http_with_headers(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            &[],
+            Some(&json!({ "scope": "mobile:standard" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pair_resp["scope"], "mobile:standard");
+        assert!(pair_resp["expiresAt"].as_str().is_some());
+        codes.push(pair_resp["code"].as_str().expect("code").to_string());
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, code) in codes.into_iter().enumerate() {
+        join_set.spawn(async move {
+            send_http_with_headers(
+                port,
+                "POST",
+                "/api/auth/pair/exchange",
+                None,
+                None,
+                &[],
+                Some(&json!({
+                    "code": code,
+                    "deviceName": format!("Concurrent Phone {idx}"),
+                    "platform": "ios",
+                })),
+            )
+            .await
+        });
+    }
+
+    let mut sessions = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let (st, body) = joined.expect("join exchange");
+        assert_eq!(st, StatusCode::OK);
+        sessions.push((
+            body["sessionId"].as_str().expect("sessionId").to_string(),
+            body["sessionToken"]
+                .as_str()
+                .expect("sessionToken")
+                .to_string(),
+        ));
+    }
+
+    let persisted: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access.json"),
+    )
+    .expect("parse remote-access.json");
+    assert_eq!(
+        persisted["devices"].as_array().map(Vec::len),
+        Some(8),
+        "all 8 concurrent registrations must be persisted"
+    );
+
+    let (target_id, target_token) = sessions[0].clone();
+
+    let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    readonly_dir.set_mode(0o555);
+    fs::set_permissions(&data_dir, readonly_dir).expect("chmod data_dir readonly");
+
+    let (st, pair_ro) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ro_code = pair_ro["code"].as_str().expect("ro_code").to_string();
+
+    let (st, ex_fail) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": ro_code,
+            "deviceName": "Should Fail Persist",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ex_fail["error"]["code"], "storage_write_failed");
+
+    let (st, revoke_one_fail) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{target_id}"),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_one_fail["error"]["code"], "storage_write_failed");
+
+    let (st, snap_still_valid) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&target_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(snap_still_valid.get("seq").is_some());
+
+    let (st, revoke_all_fail) = send_http_with_headers(
+        port,
+        "DELETE",
+        "/api/network/devices",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_all_fail["error"]["code"], "storage_write_failed");
+
+    let (st, snap_still_valid_2) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&target_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(snap_still_valid_2.get("seq").is_some());
+
+    let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    writable_dir.set_mode(0o755);
+    fs::set_permissions(&data_dir, writable_dir).expect("chmod data_dir writable");
+
+    let (st, revoke_one_ok) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{target_id}"),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(revoke_one_ok["revoked"], true);
+
+    let (st, snap_after_revoke) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&target_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(snap_after_revoke["error"]["code"], "unauthorized");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
