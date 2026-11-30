@@ -164,7 +164,7 @@ use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{SidebarCallbacks, TaskListPane, TaskSessionItem};
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::thread_pane::ThreadPane;
+use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
 use crate::working_card::{
     WorkingBotIdentity, WorkingCardData, WorkingDetails, WorkingHeaderKind, WorkingNote,
     WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep,
@@ -754,6 +754,132 @@ fn measure_thread_pane(
             right_of(outer)
         ));
     }
+
+    measure_thread_continuity(window, cx, &thread_pane, center_w, pane_h, &probe);
+}
+
+fn measure_thread_continuity(
+    window: &mut Window,
+    cx: &mut App,
+    pane: &Entity<ThreadPane>,
+    width: f32,
+    height: f32,
+    probe: &ProbeMap,
+) {
+    let message = |ix: i32| ThreadItemView {
+        id: format!("message-{ix}"),
+        badge: "에이전트".into(),
+        role_kind: ThreadRoleKind::Assistant,
+        body: format!("줄바꿈과 대화 위치를 확인하는 메시지 {ix}"),
+        meta: None,
+    };
+    let mut rows: Vec<_> = (0..30).map(message).collect();
+    let refresh = |cx: &mut App, rows: &[ThreadItemView]| {
+        pane.update(cx, |pane, cx| {
+            pane.set_items("scroll".into(), rows.to_vec());
+            cx.notify();
+        });
+    };
+    let draw = |window: &mut Window, cx: &mut App| {
+        prepaint_entity_in_window(pane.clone(), width, height, window, cx);
+    };
+    pane.update(cx, |pane, _| {
+        pane.begin_session_load("scroll");
+        pane.session_status = "idle".into();
+    });
+    refresh(cx, &rows);
+    draw(window, cx);
+    let list = pane.read(cx).transcript_probe().0.clone();
+    assert_eq!(list.logical_scroll_top().item_ix, 30);
+    list.scroll_to(gpui::ListOffset { item_ix: 8, offset_in_item: px(11.) });
+    draw(window, cx);
+    let before = list.bounds_for_item(8).expect("visible anchor before update");
+    rows.splice(0..0, [message(-2), message(-1)]);
+    refresh(cx, &rows);
+    draw(window, cx);
+    assert!(pane.read(cx).transcript_probe().1.is_none(), "history is not unread");
+    rows[2].body.push_str("\n\n긴 문단이 추가되어 이전 메시지 높이가 바뀝니다.");
+    rows[31].body.push_str(" 이어지는 답변");
+    refresh(cx, &rows);
+    draw(window, cx);
+    assert!(pane.read(cx).transcript_probe().1.is_none(), "tokens are not messages");
+    pane.update(cx, |pane, cx| {
+        pane.open_search(window, cx);
+        gpui::EntityInputHandler::replace_text_in_range(pane, None, "메시지 30", window, cx);
+    });
+    draw(window, cx);
+    assert_eq!(pane.read(cx).transcript_probe().0.item_count(), 0);
+    rows.push(message(30));
+    refresh(cx, &rows);
+    draw(window, cx);
+    assert_eq!(pane.read(cx).transcript_probe().0.item_count(), 1);
+    pane.update(cx, |pane, cx| pane.close_search(cx));
+    draw(window, cx);
+    let after = list.bounds_for_item(10).expect("same visible anchor after insert");
+    assert_eq!(list.logical_scroll_top().item_ix, 10);
+    assert!((px_f(before.top()) - px_f(after.top())).abs() <= EPS);
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
+    pane.update(cx, |pane, cx| pane.open_search(window, cx));
+    draw(window, cx);
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
+    pane.update(cx, |pane, cx| pane.close_search(cx));
+    draw(window, cx);
+    assert_eq!(list.logical_scroll_top().item_ix, 10);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(11.));
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
+    let (viewport, jump) = {
+        let map = probe.lock().unwrap();
+        (map["thread-list"], map["thread-jump"])
+    };
+    println!(
+        "[thread continuity] {width}x{height} {:?}: anchor {:.1} → {:.1}, viewport bottom {:.1}, jump top {:.1}",
+        pane.read(cx).theme_mode, px_f(before.top()), px_f(after.top()),
+        bottom_of(viewport), px_f(jump.top()),
+    );
+    assert!(viewport.size.height > px(0.) && jump.size.height > px(0.));
+    assert!(bottom_of(viewport) <= px_f(jump.top()) + EPS, "jump covers transcript");
+    rows.remove(10);
+    rows.extend((31..51).map(message));
+    refresh(cx, &rows);
+    draw(window, cx);
+    let top = list.logical_scroll_top();
+    assert_eq!(rows[top.item_ix].id, "message-9", "fold should retain next visible row");
+    assert_eq!(top.offset_in_item, px(0.));
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-30"));
+    let unread_ix = rows.iter().position(|row| row.id == "message-30").unwrap();
+    let unread_top = gpui::ListOffset { item_ix: unread_ix, offset_in_item: px(0.) };
+    list.scroll_to(unread_top);
+    draw(window, cx);
+    let marked_height = list.bounds_for_item(unread_ix).expect("visible unread row").size.height;
+    list.scroll_to(gpui::ListOffset { item_ix: list.item_count(), offset_in_item: px(0.) });
+    draw(window, cx);
+    assert!(pane.read(cx).transcript_probe().1.is_none());
+    assert!(!probe.lock().unwrap().contains_key("thread-jump"));
+    list.scroll_to(unread_top);
+    draw(window, cx);
+    let read_height = list.bounds_for_item(unread_ix).expect("visible read row").size.height;
+    assert!(marked_height > read_height, "unread divider must add visible height");
+    list.scroll_to(gpui::ListOffset { item_ix: list.item_count(), offset_in_item: px(0.) });
+    rows.push(message(51));
+    refresh(cx, &rows);
+    draw(window, cx);
+    assert_eq!(list.logical_scroll_top().item_ix, list.item_count());
+    list.scroll_to(gpui::ListOffset { item_ix: 4, offset_in_item: px(5.) });
+    rows.extend([message(52), message(53)]);
+    refresh(cx, &rows);
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-52"));
+    rows.retain(|item| item.id != "message-52");
+    refresh(cx, &rows);
+    assert_eq!(pane.read(cx).transcript_probe().1, Some("message-53"));
+    pane.update(cx, |pane, cx| {
+        pane.begin_session_load("another");
+        pane.set_items("another".into(), vec![message(1)]);
+        cx.notify();
+    });
+    draw(window, cx);
+    assert_eq!(list.logical_scroll_top().item_ix, 1);
+    assert!(pane.read(cx).transcript_probe().1.is_none());
+    assert!(!probe.lock().unwrap().contains_key("thread-jump"));
 }
 
 fn measure_task_pane(
@@ -1488,9 +1614,14 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     let viewports = [(900.0f32, 640.0f32), (1024.0f32, 700.0f32), (1280.0f32, 800.0f32)];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
+    let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
 
     for theme in themes {
         for &(win_w, win_h) in &viewports {
+            if thread_only {
+                measure_thread_pane(window, cx, win_w, win_h, theme, &mut failures);
+                continue;
+            }
             measure_qa_browser_and_diff(window, cx, win_w, win_h, theme, &mut failures);
             measure_bots_pane(window, cx, win_w, win_h, theme, &mut failures);
             measure_thread_pane(window, cx, win_w, win_h, theme, &mut failures);

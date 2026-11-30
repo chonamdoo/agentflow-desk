@@ -247,6 +247,7 @@ fn make_reports_fixture(populated: bool) -> (
             resets_at: Some("2026-11-30T11:30:00Z".to_string()),
             observed_at: "2026-11-30T08:00:00Z".to_string(),
             session_id: None,
+            stale: false,
         },
         UsageRateLimitWindowRecord {
             account_id: "acct-codex-1".to_string(),
@@ -258,6 +259,7 @@ fn make_reports_fixture(populated: bool) -> (
             resets_at: Some("2026-12-03T00:00:00Z".to_string()),
             observed_at: "2026-11-30T08:00:00Z".to_string(),
             session_id: None,
+            stale: false,
         },
     ];
 
@@ -422,6 +424,10 @@ fn measure_reports_pane(
     let pane_w = (win_w - 260.0).max(320.0);
     let pane_h = (win_h - 82.0).max(320.0);
     let (projects, report, limits, budgets, prices) = make_reports_fixture(populated);
+    let accounts = [
+        reports_pane::ReportQuotaAccount { id: "acct-claude-1".into(), label: "개인".into(), provider: "claude".into(), subscribed: true },
+        reports_pane::ReportQuotaAccount { id: "acct-claude-2".into(), label: "회사".into(), provider: "claude".into(), subscribed: true },
+    ];
     let snap = ReportsRenderSnapshot {
         from_date: "2026-11-01",
         to_date: "2026-11-30",
@@ -433,6 +439,7 @@ fn measure_reports_pane(
         report: &report,
         buckets: &report.by_provider,
         limits: &limits,
+        quota_accounts: if populated { &accounts } else { &[] },
         budgets: &budgets,
         bundled_prices: &prices,
         rate_limit_warn_percent: 85,
@@ -555,6 +562,52 @@ fn measure_reports_pane(
     Ok(())
 }
 
+fn measure_narrow_quota_card(window: &mut Window, cx: &mut App, palette: &'static ThemePalette) -> Result<(), String> {
+    let accounts = [reports_pane::ReportQuotaAccount {
+        id: "team-a".into(), label: "회사".into(), provider: "codex".into(), subscribed: true,
+    }];
+    let width = px(172.0);
+    let bounds = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&bounds);
+    let grid = reports_pane::render_quota_grid(&[], &accounts, 85, palette)
+        .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
+    let mut host = div().w(width).child(grid).into_any_element();
+    host.prepaint_as_root(point(px(0.0), px(0.0)), size(AvailableSpace::Definite(width), AvailableSpace::MinContent), window, cx);
+    let cards = bounds.borrow();
+    if cards.len() != 1 || cards[0].left() < px(0.0) || cards[0].right() > width || cards[0].size.width != width || cards[0].size.height <= px(0.0) {
+        return Err(format!("narrow unobserved subscription quota: {cards:?}"));
+    }
+    Ok(())
+}
+
+fn measure_shell_quota(window: &mut Window, cx: &mut App, palette: &'static ThemePalette) -> Result<(), String> {
+    for (pct, status, reset, width) in [
+        (Some(0), Some("없음"), Some("12/3 00:00"), 250.0),
+        (Some(45), None, None, 120.0),
+        (None, Some("최신 한도 미확인"), None, 150.0),
+    ] {
+        let bounds = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&bounds);
+        let row = ui_components::render_shell_quota_window("주간".into(), pct, status, reset, 20.0, palette.done, palette)
+            .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
+        let mut host = div().flex().w(px(width)).h(px(24.0)).font_family(theme::MONO_FONT_FAMILY)
+            .text_size(px(10.0)).items_center().child(row).into_any_element();
+        host.prepaint_as_root(point(px(0.0), px(0.0)), size(AvailableSpace::Definite(px(width)), AvailableSpace::Definite(px(24.0))), window, cx);
+        let children = bounds.borrow();
+        let expected = 1 + usize::from(pct.is_some()) * 2 + usize::from(status.is_some()) + usize::from(reset.is_some());
+        if children.len() != expected || children.iter().any(|b| b.size.width <= px(0.0) || b.right() > px(width + 1.0) || b.bottom() > px(25.0))
+            || children.windows(2).any(|pair| pair[0].right() > pair[1].left()) {
+            return Err(format!("shell quota geometry: {width}px, {pct:?}, {children:?}"));
+        }
+        if pct.is_some() {
+            let bar = children[2 + usize::from(status.is_some())];
+            if bar.size != size(px(20.0), px(4.0)) { return Err(format!("quota meter geometry: {bar:?}")); }
+        }
+        println!("QUOTA {} @ {width}px: {pct:?}, {} visible elements", palette.mode.label(), children.len());
+    }
+    Ok(())
+}
+
 fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     let themes = [ThemeMode::Dark, ThemeMode::Light];
@@ -562,6 +615,8 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     for mode in themes {
         let palette = ThemePalette::for_mode(mode);
+        if let Err(err) = measure_shell_quota(window, cx, palette) { failures.push(err); }
+        if let Err(err) = measure_narrow_quota_card(window, cx, palette) { failures.push(err); }
         for (win_w, win_h) in VIEWPORTS {
             for (hit_count, q) in [(0, ""), (4, "검색어"), (18, long_query)] {
                 if let Err(err) = measure_search_modal(window, cx, win_w, win_h, hit_count, q, palette)
@@ -588,7 +643,7 @@ impl Render for ProbeRoot {
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_all_checks(window, cx)));
                 match outcome {
                     Ok(failures) if failures.is_empty() => {
-                        println!("search_reports_layout: all 30 CoreText/Taffy checks passed");
+                        println!("search_reports_layout: all CoreText/Taffy checks passed");
                         std::process::exit(0);
                     }
                     Ok(failures) => {

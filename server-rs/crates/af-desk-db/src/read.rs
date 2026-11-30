@@ -1301,6 +1301,7 @@ impl DeskDb {
                 if !range.contains(dt_utc) {
                     continue;
                 }
+                let inp = uncached_ledger_input(&provider, inp, cw);
                 let day = dt_utc
                     .with_timezone(&range.offset)
                     .format("%Y-%m-%d")
@@ -1420,6 +1421,7 @@ impl DeskDb {
                 if !range.contains(dt_utc) {
                     continue;
                 }
+                let inp = uncached_ledger_input(&prov, inp, cw);
                 let (effective_cost, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
                         provider: &prov,
@@ -1503,6 +1505,7 @@ impl DeskDb {
                         continue;
                     }
                 }
+                let inp = uncached_ledger_input(&provider, inp, cw);
                 let cost_val = resolve_turn_cost_usd(
                     &TurnCostInput {
                         provider: &provider,
@@ -1561,6 +1564,7 @@ impl DeskDb {
             })?;
             for row in rows {
                 let (provider, model, inp, outp, cr, cw, reas, cost) = row?;
+                let inp = uncached_ledger_input(&provider, inp, cw);
                 let cost_val = resolve_turn_cost_usd(
                     &TurnCostInput {
                         provider: &provider,
@@ -1709,6 +1713,7 @@ impl DeskDb {
                     if dt_utc < monthly_start_utc || dt_utc >= tomorrow_start_utc {
                         continue;
                     }
+                    let inp = uncached_ledger_input(&provider, inp, cw);
                     let cost_val = resolve_turn_cost_usd(
                         &TurnCostInput {
                             provider: &provider,
@@ -1935,6 +1940,14 @@ fn empty_totals() -> TokenCountsSummary {
         total_tokens: 0,
         cost_usd: 0.0,
         turns: 0,
+    }
+}
+
+fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i64 {
+    if provider == "codex" {
+        input.saturating_sub(cache_writes).max(0)
+    } else {
+        input
     }
 }
 
@@ -2196,31 +2209,31 @@ const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
     ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
     ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
     ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
-    ("codex", "gpt-6.2-astra", "GPT-6.2 Astra", 8.0, 40.0, 0.4, 0.0),
-    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 0.0),
-    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 0.0),
-    ("codex", "gpt-6.1-terra", "GPT-6.1 Terra", 1.0, 5.0, 0.05, 0.0),
-    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 0.0),
-    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 0.0),
-    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.0),
-    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 0.0),
-    ("codex", "gpt-5.6-terra", "GPT-5.6 Terra", 2.0, 12.0, 0.2, 0.0),
-    ("codex", "gpt-5.6-luna", "GPT-5.6 Luna", 0.2, 1.2, 0.02, 0.0),
-    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 0.0),
-    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 0.0),
-    ("codex", "gpt-5.4-mini", "GPT-5.4 mini", 0.75, 4.5, 0.075, 0.0),
-    ("codex", "gpt-5.3-codex", "GPT-5.3 Codex", 1.75, 14.0, 0.175, 0.0),
-    ("codex", "gpt-5.2-codex", "GPT-5.2 Codex", 1.75, 14.0, 0.175, 0.0),
-    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 0.0),
-    ("codex", "gpt-5.1-codex-max", "GPT-5.1 Codex Max", 1.25, 10.0, 0.125, 0.0),
-    ("codex", "gpt-5.1-codex-mini", "GPT-5.1 Codex mini", 0.25, 2.0, 0.025, 0.0),
-    ("codex", "gpt-5.1-codex", "GPT-5.1 Codex", 1.25, 10.0, 0.125, 0.0),
-    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 0.0),
-    ("codex", "gpt-5-codex", "GPT-5 Codex", 1.25, 10.0, 0.125, 0.0),
-    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.0),
-    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 0.0),
-    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 0.0),
-    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 0.0),
+    ("codex", "gpt-6.2-astra", "GPT-6.2 Astra", 8.0, 40.0, 0.4, 10.0),
+    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 2.5),
+    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 2.5),
+    ("codex", "gpt-6.1-terra", "GPT-6.1 Terra", 1.0, 5.0, 0.05, 1.25),
+    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 2.5),
+    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 12.5),
+    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.125),
+    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 5.0),
+    ("codex", "gpt-5.6-terra", "GPT-5.6 Terra", 2.0, 12.0, 0.2, 2.5),
+    ("codex", "gpt-5.6-luna", "GPT-5.6 Luna", 0.2, 1.2, 0.02, 0.25),
+    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 5.0),
+    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 2.5),
+    ("codex", "gpt-5.4-mini", "GPT-5.4 mini", 0.75, 4.5, 0.075, 0.75),
+    ("codex", "gpt-5.3-codex", "GPT-5.3 Codex", 1.75, 14.0, 0.175, 1.75),
+    ("codex", "gpt-5.2-codex", "GPT-5.2 Codex", 1.75, 14.0, 0.175, 1.75),
+    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 1.75),
+    ("codex", "gpt-5.1-codex-max", "GPT-5.1 Codex Max", 1.25, 10.0, 0.125, 1.25),
+    ("codex", "gpt-5.1-codex-mini", "GPT-5.1 Codex mini", 0.25, 2.0, 0.025, 0.25),
+    ("codex", "gpt-5.1-codex", "GPT-5.1 Codex", 1.25, 10.0, 0.125, 1.25),
+    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 1.25),
+    ("codex", "gpt-5-codex", "GPT-5 Codex", 1.25, 10.0, 0.125, 1.25),
+    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.25),
+    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 1.25),
+    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 2.0),
+    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 1.1),
     ("gemini", "gemini-5-pro", "Gemini 5 Pro", 1.25, 10.0, 0.125, 0.0),
     ("gemini", "gemini-4-neon", "Gemini 4 Neon", 1.25, 10.0, 0.125, 0.0),
     ("gemini", "gemini-4-flash", "Gemini 4 Flash", 0.3, 2.5, 0.03, 0.0),
@@ -2246,6 +2259,7 @@ fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
             if provider.is_empty() || model.is_empty() {
                 return None;
             }
+            let provider = normalize_provider_id(&provider.to_ascii_lowercase()).to_owned();
             let input = entry
                 .get("inputPerMTok")
                 .and_then(Value::as_f64)
@@ -2263,9 +2277,9 @@ fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
                 .get("cacheWritePerMTok")
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
+                .unwrap_or(if provider == "codex" { input } else { 0.0 });
             Some(ModelPriceRate {
-                provider: normalize_provider_id(&provider.to_ascii_lowercase()).to_string(),
+                provider,
                 model: model.to_string(),
                 input_per_m_tok: input,
                 output_per_m_tok: output,
@@ -2460,6 +2474,7 @@ pub(crate) fn sum_project_effective_cost_since(
     let mut total = 0.0f64;
     for row in rows {
         let (provider, model, inp, outp, cr, cw, reas, reported) = row?;
+        let inp = uncached_ledger_input(&provider, inp, cw);
         total += resolve_turn_cost_usd(
             &TurnCostInput {
                 provider: &provider,
@@ -2526,14 +2541,14 @@ mod tests {
             project_id: None,
             provider: "codex".to_string(),
             account_id: None,
-            model: "gpt-5.4".to_string(),
+            model: "gpt-6.2-astra".to_string(),
             role: "bot".to_string(),
             source: "bot".to_string(),
             automation_id: None,
             input_tokens: 1_000,
             output_tokens: 500,
             cache_read_tokens: 0,
-            cache_write_tokens: 0,
+            cache_write_tokens: 300,
             reasoning_tokens: 100,
             reported_cost_usd: None,
             ts: Some("2026-11-29T15:30:00Z".to_string()),
@@ -2545,6 +2560,8 @@ mod tests {
             .expect("kst report");
         assert_eq!(report_kst.totals.turns, 1);
         assert_eq!(report_kst.totals.total_tokens, 1_500);
+        assert_eq!(report_kst.totals.input_tokens, 700);
+        assert_eq!(report_kst.totals.cache_write_tokens, 300);
         assert_eq!(report_kst.by_day.len(), 1);
         assert_eq!(report_kst.by_day[0].key, "2026-11-30");
         assert_eq!(report_kst.by_project.len(), 1);
@@ -2560,7 +2577,7 @@ mod tests {
             .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 540)
             .expect("csv");
         assert!(csv.contains("costUsd,costSource"));
-        assert!(csv.contains(",0.010000,estimated"));
+        assert!(csv.contains(",700,500,0,300,100,,0.028600,estimated"));
 
         let sess_kst = db
             .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 540)
@@ -2576,6 +2593,20 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_codex_cache_creation_counts_as_input_once() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "legacy".into(), turn_id: "one".into(), thread_id: "thread".into(),
+            project_id: None, provider: "codex".into(), account_id: None, model: "gpt-5.5".into(),
+            role: "agent".into(), source: "user".into(), automation_id: None,
+            input_tokens: 1_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 1_000,
+            reasoning_tokens: 0, reported_cost_usd: None, ts: Some("2026-11-30T12:00:00Z".into()),
+        }).expect("record turn");
+        let csv = db.usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0).expect("export");
+        assert!(csv.contains(",0,0,0,1000,0,,0.005000,estimated"));
     }
 
     #[test]

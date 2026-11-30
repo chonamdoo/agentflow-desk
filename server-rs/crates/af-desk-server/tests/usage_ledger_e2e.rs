@@ -163,7 +163,7 @@ fn write_fake_cli(path: &Path, future_reset: &str) {
         r#"#!/bin/sh
 set -eu
 case "$*" in
-  *--output-format\ json*)
+  *--output-format\ stream-json*|*--output-format\ json*)
     case "$*" in
       *"claude-model-usage-only"*)
         printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"claude-mu-1","result":"claude model usage ok","total_cost_usd":0.05,"usage":{{"input_tokens":0,"output_tokens":0}},"modelUsage":{{"claude-sonnet-5-5":{{"inputTokens":400,"outputTokens":100,"cacheReadInputTokens":50,"cacheCreationInputTokens":25}}}}}}'
@@ -333,10 +333,11 @@ fn parses_claude_codex_and_agy_cli_usage_snapshots() {
         "\n",
         r#"{"type":"token_count","rate_limits":{"primary":{"used_percent":85.0,"window_minutes":300,"resets_at":1796061600},"secondary":{"used_percent":10.0,"window_minutes":10080,"resets_at":1796580000}}}"#,
         "\n",
-        r#"{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":500,"output_tokens":300,"reasoning_output_tokens":50}}"#
+        r#"{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":500,"cache_write_input_tokens":300,"output_tokens":300,"reasoning_output_tokens":50}}"#
     );
     let codex_snap = extract_cli_usage_snapshot("codex", codex).expect("codex snapshot");
     assert_eq!(codex_snap.input_tokens, 1000);
+    assert_eq!(codex_snap.cache_write_tokens, 300);
     assert_eq!(codex_snap.cache_read_tokens, 500);
     assert_eq!(codex_snap.output_tokens, 300);
     assert_eq!(codex_snap.reasoning_tokens, 50);
@@ -346,6 +347,18 @@ fn parses_claude_codex_and_agy_cli_usage_snapshots() {
     assert_eq!(codex_snap.rate_limits[0].status, "warning");
     assert_eq!(codex_snap.rate_limits[1].window_id, "weekly");
     assert_eq!(codex_snap.rate_limits[1].status, "ok");
+
+    let codex = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"rateLimitReachedType":"workspace_member_credits_depleted","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":12,"windowDurationMins":10080}}}}"#;
+    let codex = extract_cli_usage_snapshot("codex", codex).expect("account limit update");
+    assert!(codex.rate_limits.iter().any(|w| w.window_id == "account" && w.status == "restricted"));
+    assert!(codex.rate_limits.iter().any(|w| w.window_id == "weekly" && w.status == "ok" && w.used_percent == Some(12.0)));
+    let sparse = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"rateLimitReachedType":null,"secondary":{"usedPercent":38,"windowDurationMins":10080}}}}"#;
+    let sparse = extract_cli_usage_snapshot("codex", sparse).expect("sparse weekly update");
+    assert_eq!(sparse.rate_limits.len(), 1);
+    assert_eq!(sparse.rate_limits[0].window_id, "weekly");
+    let claude = r#"{"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":0.75}}}"#;
+    let claude = extract_cli_usage_snapshot("claude", claude).expect("weekly plan observation");
+    assert_eq!(claude.rate_limits[0].used_percent, Some(0.75));
 
     let agy = r#"{"model":"gemini-4-neon","response":{"usageMetadata":{"promptTokenCount":900,"candidatesTokenCount":150,"cachedContentTokenCount":300,"thoughtsTokenCount":40}}}"#;
     let agy_snap = extract_cli_usage_snapshot("agy", agy).expect("agy snapshot");

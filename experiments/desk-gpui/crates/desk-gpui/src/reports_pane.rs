@@ -27,7 +27,10 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
     neutral_chip, primary_action_style, radius, status_pill,
 };
-use crate::ui_components::{render_block_scroll_viewport, truncate_utf8_preview};
+use crate::ui_components::{
+    quota_period_name, quota_reading, quota_reset_label, quota_reset_passed, render_block_scroll_viewport, render_quota_meter,
+    truncate_utf8_preview,
+};
 
 actions!(desk_reports, [ReportsPaste]);
 
@@ -330,106 +333,14 @@ pub fn evaluate_budget_progress(
     }
 }
 
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() < 19
-        || bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
-    {
-        return None;
-    }
-    let year: i32 = s.get(0..4)?.parse().ok()?;
-    let month: u8 = s.get(5..7)?.parse().ok()?;
-    let day: u8 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let minute: i64 = s.get(14..16)?.parse().ok()?;
-    let second: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    let rest = s.get(19..)?;
-    let tz_start = rest.find(['Z', 'z', '+', '-'])?;
-    let tz = &rest[tz_start..];
-    let offset_secs: i64 = if tz.eq_ignore_ascii_case("z") {
-        0
-    } else {
-        let sign = if tz.starts_with('-') { -1 } else { 1 };
-        let digits = tz.get(1..)?;
-        let (hh_str, mm_str) = if let Some((h, m)) = digits.split_once(':') {
-            (h, m)
-        } else if digits.len() >= 4 {
-            (&digits[..2], &digits[2..4])
-        } else {
-            return None;
-        };
-        let off_h: i64 = hh_str.parse().ok()?;
-        let off_m: i64 = mm_str.parse().ok()?;
-        sign * (off_h * 3600 + off_m * 60)
-    };
-    let days = days_from_civil(CivilDate::new(year, month, day));
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
-}
 
 /// Returns whether a rate-limit window is expired relative to `now_secs`.
 pub fn is_rate_limit_expired_at(window: &UsageRateLimitWindowRecord, now_secs: i64) -> bool {
-    window.status.eq_ignore_ascii_case("expired")
-        || window
-            .resets_at
-            .as_deref()
-            .and_then(parse_rfc3339_unix_secs)
-            .is_some_and(|reset_secs| reset_secs <= now_secs)
+    window.status.eq_ignore_ascii_case("expired") || window.status.eq_ignore_ascii_case("stale")
+        || quota_reset_passed(window.resets_at.as_deref(), now_secs)
 }
 
-/// Maps a rate-limit window record to `(label, tone)` at `now_secs`.
-pub fn rate_limit_status_spec_at(
-    window: &UsageRateLimitWindowRecord,
-    warn_percent: i64,
-    now_secs: i64,
-) -> (&'static str, StatusTone) {
-    if is_rate_limit_expired_at(window, now_secs) {
-        return ("만료·리셋됨", StatusTone::Idle);
-    }
-    if window.status.eq_ignore_ascii_case("unobserved")
-        || window.status.eq_ignore_ascii_case("unknown")
-        || (window.used_percent.is_none()
-            && !window.status.eq_ignore_ascii_case("limited")
-            && !window.status.eq_ignore_ascii_case("warning"))
-    {
-        return ("미관측", StatusTone::Idle);
-    }
-    let pct = window.used_percent.unwrap_or(0.0);
-    if window.status.eq_ignore_ascii_case("limited") || pct >= 100.0 {
-        ("한도 도달", StatusTone::Failed)
-    } else if window.status.eq_ignore_ascii_case("warning") || pct >= warn_percent as f64 {
-        ("주의", StatusTone::Needs)
-    } else {
-        ("정상", StatusTone::Done)
-    }
-}
 
-/// Maps a rate-limit window record to `(label, tone)`.
-pub fn rate_limit_status_spec(
-    window: &UsageRateLimitWindowRecord,
-    warn_percent: i64,
-) -> (&'static str, StatusTone) {
-    rate_limit_status_spec_at(window, warn_percent, now_unix_secs())
-}
 
 /// Selects a palette accent hex token for chart/breakdown series index without raw hex literals.
 pub fn series_color_hex(palette: &ThemePalette, ix: usize) -> u32 {
@@ -537,6 +448,7 @@ pub struct ReportsPane {
     breakdown_gen: u64,
     limits: Option<UsageLimitsResponse>,
     limits_error: Option<String>,
+    quota_accounts: Vec<ReportQuotaAccount>,
     budgets: Option<UsageBudgetsResponse>,
     budgets_error: Option<String>,
     settings_resp: Option<UsageSettingsResponse>,
@@ -598,6 +510,7 @@ impl ReportsPane {
             breakdown_gen: 0,
             limits: None,
             limits_error: None,
+            quota_accounts: Vec::new(),
             budgets: None,
             budgets_error: None,
             settings_resp: None,
@@ -758,6 +671,24 @@ impl ReportsPane {
                 self.breakdown = None;
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_connection_quota(&mut self, cx: &mut Context<Self>) {
+        self.quota_accounts.clear();
+        self.limits = None;
+        self.limits_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_quota_accounts(&mut self, accounts: &[desk_protocol::ProviderAccountWithStatus], cx: &mut Context<Self>) {
+        self.quota_accounts = accounts.iter().map(|a| ReportQuotaAccount {
+            provider: a.account.provider_kind.clone(),
+            id: a.account.id.clone(),
+            label: a.account.label.clone(),
+            subscribed: a.account.enabled && a.account.archived_at.is_none()
+                && a.account.auth_mode == desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
+        }).collect();
         cx.notify();
     }
 
@@ -1393,7 +1324,7 @@ fn render_kpi_row(totals: &TokenCountsSummary, day_count: usize, palette: &'stat
         .flex_wrap()
         .gap(px(10.0))
         .child(render_kpi_tile(
-            "총 비용",
+            "집계 비용 (추정 포함)",
             format_usd(totals.cost_usd),
             format!("일 평균 {}", format_usd(avg_day)),
             palette,
@@ -1674,17 +1605,42 @@ fn render_breakdown_rows(
     list
 }
 
+
+pub struct ReportQuotaAccount {
+    pub provider: String,
+    pub id: String,
+    pub label: String,
+    pub subscribed: bool,
+}
+
+fn report_quota_reading(window: &UsageRateLimitWindowRecord, warn_percent: i64, now: i64) -> (Option<u8>, &'static str, StatusTone) {
+    quota_reading(if window.stale { "stale" } else { &window.status }, window.used_percent, is_rate_limit_expired_at(window, now), warn_percent as f64)
+}
+
+fn sorted_report_quota_windows(windows: &mut Vec<&UsageRateLimitWindowRecord>) {
+    windows.sort_unstable_by(|a, b| quota_period_name(&a.window_id).cmp(&quota_period_name(&b.window_id))
+        .then_with(|| {
+            let observed = |w: &UsageRateLimitWindowRecord| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
+            observed(b).cmp(&observed(a))
+        }));
+    windows.dedup_by(|a, b| quota_period_name(&a.window_id) == quota_period_name(&b.window_id));
+}
+
 fn render_rate_limits_section(
     windows: &[UsageRateLimitWindowRecord],
+    accounts: &[ReportQuotaAccount],
     warn_percent: i64,
     limits_error: Option<&str>,
     palette: &'static ThemePalette,
 ) -> Div {
     let mut header_right = div().flex().items_center().flex_wrap().gap(px(6.0));
     if limits_error.is_none() && windows.is_empty() {
-        header_right = header_right.child(status_pill(palette, "•", "미관측", StatusTone::Idle));
+        header_right = header_right.child(status_pill(palette, "•", "확인 안 됨", StatusTone::Idle));
     }
-    header_right = header_right.child(neutral_chip(palette, format!("경고 기준 {warn_percent}%")));
+    header_right = header_right.child(neutral_chip(
+        palette,
+        format!("사용 {warn_percent}%부터 경고"),
+    ));
 
     let card = div()
         .w_full()
@@ -1710,7 +1666,7 @@ fn render_rate_limits_section(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("구독 · 호출 한도 (Rate Limits)"),
+                        .child("계정별 남은 한도"),
                 )
                 .child(header_right),
         );
@@ -1730,7 +1686,7 @@ fn render_rate_limits_section(
         );
     }
 
-    if windows.is_empty() {
+    if windows.is_empty() && !accounts.iter().any(|a| a.subscribed) {
         return card.child(
             div()
                 .w_full()
@@ -1741,20 +1697,41 @@ fn render_rate_limits_section(
                 .border_color(rgba(palette.line))
                 .text_size(px(11.5))
                 .text_color(rgb(palette.fg3))
-                .child("미관측 · 아직 수집된 한도 창 기록이 없습니다. 프로바이더가 한도 이벤트를 반환하면 자동으로 업데이트됩니다."),
+                .child("아직 확인된 한도 정보가 없습니다. 프로바이더가 한도를 알려주면 여기에 표시됩니다."),
         );
     }
 
-    let mut by_provider: BTreeMap<String, Vec<&UsageRateLimitWindowRecord>> = BTreeMap::new();
-    for w in windows {
-        by_provider.entry(w.provider.clone()).or_default().push(w);
-    }
+    card.child(render_quota_grid(windows, accounts, warn_percent, palette))
+}
 
+pub(crate) fn render_quota_grid(
+    windows: &[UsageRateLimitWindowRecord],
+    accounts: &[ReportQuotaAccount],
+    warn_percent: i64,
+    palette: &'static ThemePalette,
+) -> Div {
+    let now = chrono::Utc::now().timestamp();
+    let mut groups = BTreeMap::<(&str, &str), Vec<&UsageRateLimitWindowRecord>>::new();
+    for w in windows {
+        groups.entry((&w.provider, &w.account_id)).or_default().push(w);
+    }
+    for a in accounts.iter().filter(|a| a.subscribed) {
+        groups.entry((&a.provider, &a.id)).or_default();
+    }
     let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(10.0));
-    for (prov, items) in by_provider {
+    for ((prov, id), mut items) in groups {
+        sorted_report_quota_windows(&mut items);
+        let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
+        let display = provider_display_name(prov);
+        let label = account.map(|a| a.label.trim()).filter(|s| !s.is_empty());
+        let title = match label {
+            Some(s) if s.starts_with(display) => s.to_owned(),
+            Some(s) => format!("{display} · {s}"),
+            None if id.is_empty() || id.starts_with("default:") => display.to_string(),
+            None => format!("{display} · {id}"),
+        };
         let mut p_card = div()
-            .flex_1()
-            .min_w(px(240.0))
+            .w(px(240.0)).min_w_0().max_w_full().flex_grow()
             .p(px(12.0))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
@@ -1768,26 +1745,22 @@ fn render_rate_limits_section(
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child(provider_display_name(&prov)),
+                    .child(title),
             );
 
+        if account.is_some_and(|a| a.subscribed) && items.first().is_none_or(|w| quota_period_name(&w.window_id).0 != 0) {
+            p_card = p_card.child(div().text_xs().text_color(rgb(palette.fg3)).child("주간 한도 미확인"));
+        }
         for w in items {
-            let (label, tone) = rate_limit_status_spec(w, warn_percent);
-            let is_expired = label == "만료·리셋됨";
-            let is_unobserved = label == "미관측";
-            let pct = if is_expired || is_unobserved {
-                0.0_f32
-            } else {
-                w.used_percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32
+            let (_, period) = quota_period_name(&w.window_id);
+            let (remaining, label, tone) = report_quota_reading(w, warn_percent, now);
+            let pill_text = match remaining {
+                Some(p) if tone == StatusTone::Failed && p > 0 => format!("{p}% 남음 · {label}"),
+                Some(p) => format!("{p}% 남음"),
+                None if tone == StatusTone::Needs => "주의 · 남은 양 미확인".to_string(),
+                None => label.to_string(),
             };
-            let pill_text = if is_expired || is_unobserved {
-                label.to_string()
-            } else {
-                match w.used_percent {
-                    Some(p) => format!("유효 · {label} ({}%)", p.round() as i64),
-                    None => format!("유효 · {label}"),
-                }
-            };
+            let resets_at = w.resets_at.as_deref().and_then(|raw| quota_reset_label(raw, None));
             let bar_hex = palette.tone_hex(tone);
             p_card = p_card.child(
                 div()
@@ -1807,42 +1780,28 @@ fn render_rate_limits_section(
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg2))
-                                    .child(format!("{} · {}", w.window_id, w.account_id)),
+                                    .child(period.to_string()),
                             )
                             .child(status_pill(palette, "•", pill_text, tone)),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(5.0))
-                            .rounded_full()
-                            .bg(rgb(palette.s2))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(pct / 100.0))
-                                    .rounded_full()
-                                    .bg(rgb(bar_hex)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(10.0))
-                            .text_color(rgb(palette.fg4))
-                            .child(match w.resets_at.as_deref() {
-                                Some(r) if is_expired => format!("만료·리셋 시각: {r}"),
-                                Some(r) => format!("초기화: {r}"),
-                                None => format!("관측: {}", w.observed_at),
-                            }),
-                    ),
+                    .when_some(remaining, |row, pct| {
+                        row.child(render_quota_meter(pct, bar_hex, palette).h(px(5.0)))
+                    })
+                    .when_some(resets_at, |row, reset| {
+                        row.child(
+                            div()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(10.0))
+                                .text_color(rgb(palette.fg4))
+                                .child(format!("{reset} 초기화")),
+                        )
+                    }),
             );
         }
         grid = grid.child(p_card);
     }
 
-    card.child(grid)
+    grid
 }
 
 /// Snapshot input shared between live [`ReportsPane`] rendering and CoreText/Taffy layout verification.
@@ -1857,6 +1816,7 @@ pub struct ReportsRenderSnapshot<'a> {
     pub report: &'a UsageReportResponse,
     pub buckets: &'a [UsageBucket],
     pub limits: &'a [UsageRateLimitWindowRecord],
+    pub quota_accounts: &'a [ReportQuotaAccount],
     pub budgets: &'a [UsageBudgetEntry],
     pub bundled_prices: &'a [UsageModelPrice],
     pub rate_limit_warn_percent: i64,
@@ -2944,6 +2904,7 @@ pub fn render_reports_inner(
     .child(spend_card)
     .child(render_rate_limits_section(
         snap.limits,
+        snap.quota_accounts,
         snap.rate_limit_warn_percent,
         limits_error,
         palette,
@@ -3137,6 +3098,7 @@ impl Render for ReportsPane {
             report: report_ref,
             buckets,
             limits: limit_windows,
+            quota_accounts: &self.quota_accounts,
             budgets: budget_entries,
             bundled_prices,
             rate_limit_warn_percent,
@@ -3307,10 +3269,11 @@ mod tests {
             resets_at: None,
             observed_at: "2026-11-30T00:00:00Z".to_string(),
             session_id: None,
+            stale: false,
         };
         assert_eq!(
-            rate_limit_status_spec_at(&win, 85, now_secs),
-            ("주의", StatusTone::Needs)
+            report_quota_reading(&win, 85, now_secs),
+            (Some(8), "주의", StatusTone::Needs)
         );
 
         let expired_status_win = UsageRateLimitWindowRecord {
@@ -3319,8 +3282,8 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            rate_limit_status_spec_at(&expired_status_win, 85, now_secs),
-            ("만료·리셋됨", StatusTone::Idle)
+            report_quota_reading(&expired_status_win, 85, now_secs),
+            (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
         let expired_time_win = UsageRateLimitWindowRecord {
@@ -3330,8 +3293,8 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            rate_limit_status_spec_at(&expired_time_win, 85, now_secs),
-            ("만료·리셋됨", StatusTone::Idle)
+            report_quota_reading(&expired_time_win, 85, now_secs),
+            (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
         let unobserved_win = UsageRateLimitWindowRecord {
@@ -3340,8 +3303,8 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            rate_limit_status_spec_at(&unobserved_win, 85, now_secs),
-            ("미관측", StatusTone::Idle)
+            report_quota_reading(&unobserved_win, 85, now_secs),
+            (None, "확인 안 됨", StatusTone::Idle)
         );
 
         let warning_no_pct_win = UsageRateLimitWindowRecord {
@@ -3350,19 +3313,35 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            rate_limit_status_spec_at(&warning_no_pct_win, 85, now_secs),
-            ("주의", StatusTone::Needs)
+            report_quota_reading(&warning_no_pct_win, 85, now_secs),
+            (None, "주의", StatusTone::Needs)
         );
 
         let limited_no_pct_win = UsageRateLimitWindowRecord {
             status: "limited".to_string(),
             used_percent: None,
-            ..win
+            ..win.clone()
         };
         assert_eq!(
-            rate_limit_status_spec_at(&limited_no_pct_win, 85, now_secs),
-            ("한도 도달", StatusTone::Failed)
+            report_quota_reading(&limited_no_pct_win, 85, now_secs),
+            (None, "사용 제한", StatusTone::Failed)
         );
+        let limited = UsageRateLimitWindowRecord { used_percent: Some(80.0), ..limited_no_pct_win.clone() };
+        assert_eq!(report_quota_reading(&limited, 85, now_secs), (Some(20), "사용 제한", StatusTone::Failed));
+        let older = UsageRateLimitWindowRecord { window_id: "seven_day".into(), ..win.clone() };
+        let newest = UsageRateLimitWindowRecord { window_id: "weekly".into(), observed_at: "2026-12-01T00:00:00Z".into(), ..limited };
+        let mut observations = vec![&older, &newest];
+        sorted_report_quota_windows(&mut observations);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].window_id, "weekly");
+        let reset = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap().timestamp();
+        assert!(!quota_reset_passed(Some("2026-12-01"), reset - 1));
+        assert!(quota_reset_passed(Some("2026-12-01"), reset));
+        let almost_exhausted = UsageRateLimitWindowRecord {
+            used_percent: Some(99.9),
+            ..win
+        };
+        assert_eq!(report_quota_reading(&almost_exhausted, 85, now_secs).0, Some(1));
 
         assert_eq!(
             inclusive_calendar_days("2026-11-01", "2026-11-30"),
@@ -3459,6 +3438,7 @@ mod tests {
                 report: &report,
                 buckets: &report.by_provider,
                 limits: &[],
+                quota_accounts: &[],
                 budgets: &[],
                 bundled_prices: &[],
                 rate_limit_warn_percent: 85,

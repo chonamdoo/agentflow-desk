@@ -488,9 +488,20 @@ fn upsert_rate_limit_window_on_conn(
     let next_resets_at = non_empty_trimmed(input.resets_at.as_deref());
     let session_id = non_empty_trimmed(input.session_id.as_deref());
 
+    if window_id == "account" && status == "ok" {
+        conn.execute(
+            "DELETE FROM rate_limit_windows WHERE account_id = ?1 AND window_id = 'account' AND provider = ?2",
+            params![account_id, provider],
+        )?;
+        return Ok(());
+    }
     let prev = load_stored_window(conn, &account_id, &window_id)?;
+    let same_period = prev.as_ref().filter(|old| {
+        old.resets_at.as_deref().zip(next_resets_at.as_deref())
+            .is_some_and(|(old, new)| same_reset(old, new))
+    });
     let (used_percent, used_percent_at) =
-        resolve_percent_fields(input.used_percent, prev.as_ref(), &observed_at);
+        resolve_percent_fields(input.used_percent, same_period, &observed_at);
     let resets_at = match (
         prev.as_ref().and_then(|p| p.resets_at.as_deref()),
         next_resets_at.as_deref(),
@@ -618,6 +629,39 @@ impl DeskDb {
         })
     }
 
+    /// Reservations live on the shared connection: in-flight probes cannot survive a restart.
+    pub fn begin_codex_quota_probe(&self, account: &str) -> Result<i64, DbError> {
+        self.with_write_tx(|tx| {
+            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS codex_quota_probes (
+                account_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)")?;
+            Ok(tx.query_row("INSERT INTO codex_quota_probes VALUES (?1, 1)
+                ON CONFLICT(account_id) DO UPDATE SET generation = generation + 1 RETURNING generation",
+                [account], |row| row.get(0))?)
+        })
+    }
+
+    /// A manual account read is a complete snapshot of the ordinary meter, not a turn event.
+    /// Keep prior windows as stale when the provider omits them or the read fails.
+    pub fn apply_codex_quota_probe(&self, account: &str, generation: i64, started: &str, limits: Vec<RecordRateLimitWindowInput>) -> Result<bool, DbError> {
+        self.with_write_tx(|tx| {
+            let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM codex_quota_probes
+                WHERE account_id = ?1 AND generation = ?2)", params![account, generation], |row| row.get(0))?;
+            if !current {
+                return Ok(false);
+            }
+            tx.execute("UPDATE rate_limit_windows SET status = 'stale' WHERE account_id = ?1 AND provider = 'codex'
+                AND window_id != 'account' AND julianday(observed_at) <= julianday(?2)", params![account, started])?;
+            for input in &limits {
+                let newer: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM rate_limit_windows WHERE account_id = ?1
+                    AND window_id = ?2 AND julianday(observed_at) > julianday(?3))", params![account, input.window_id, started], |r| r.get(0))?;
+                if !newer {
+                    upsert_rate_limit_window_on_conn(tx, input)?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
     pub fn record_turn_usage_and_limits(
         &self,
         usage: Option<RecordTurnUsageInput>,
@@ -741,7 +785,7 @@ mod tests {
         let obs_1 = base.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let obs_2 = (base + Duration::hours(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs_after = (base + Duration::hours(4))
+        let obs_after = (base + Duration::hours(2))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
@@ -793,6 +837,21 @@ mod tests {
         let limits_after = db.usage_limits().expect("limits after reset");
         assert_eq!(limits_after.windows[0].status, "ok");
         assert_eq!(limits_after.windows[0].used_percent, None);
+    }
+
+    #[test]
+    fn older_quota_probe_cannot_resurrect_an_omitted_window() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let id = "subscribed";
+        let observed = "2026-12-01T00:00:00Z";
+        let older = db.begin_codex_quota_probe(id).unwrap();
+        let newer = db.begin_codex_quota_probe(id).unwrap();
+        assert!(db.apply_codex_quota_probe(id, newer, observed, vec![]).unwrap());
+        let weekly = RecordRateLimitWindowInput { account_id: id.into(), provider: "codex".into(),
+            window_id: "weekly".into(), status: "ok".into(), used_percent: Some(1.0),
+            resets_at: None, observed_at: Some(observed.into()), session_id: None };
+        assert!(!db.apply_codex_quota_probe(id, older, observed, vec![weekly]).unwrap());
+        assert!(db.usage_limits().unwrap().windows.is_empty());
     }
 
     #[test]

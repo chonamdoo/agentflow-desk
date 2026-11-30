@@ -93,7 +93,6 @@ pub struct ThreadItemView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadRoleKind {
-    TurnHeader,
     User,
     Assistant,
     Tool,
@@ -447,7 +446,7 @@ pub struct ThreadPane {
     cursor_blink: CursorBlink,
     list_state: ListState,
     approvals_scroll_handle: ScrollHandle,
-    force_scroll_to_bottom: bool,
+    unread_message_id: Option<String>,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
     composer_scroll_y: Pixels,
@@ -461,6 +460,7 @@ pub struct ThreadPane {
     search_focused: bool,
     search_composer: ComposerBuffer,
     search_match_indices: Vec<usize>,
+    search_list_state: Option<ListState>,
     context_menu: Option<ContextMenuTarget>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
@@ -542,7 +542,7 @@ impl ThreadPane {
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             approvals_scroll_handle: ScrollHandle::new(),
-            force_scroll_to_bottom: false,
+            unread_message_id: None,
             composer_bounds: None,
             composer_caret_pos: None,
             composer_scroll_y: px(0.0),
@@ -556,6 +556,7 @@ impl ThreadPane {
             search_focused: false,
             search_composer: ComposerBuffer::new(),
             search_match_indices: Vec::new(),
+            search_list_state: None,
             context_menu: None,
             on_decide_approval: None,
             on_send,
@@ -910,14 +911,14 @@ impl ThreadPane {
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.new_task_draft = true;
-        self.force_scroll_to_bottom = false;
+        self.unread_message_id = None;
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.displayed_session_id = None;
         self.items.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
-        self.search_match_indices.clear();
+        self.reset_transcript_search();
         self.list_state.reset(0);
         self.selected_item_id = None;
         self.context_menu = None;
@@ -938,7 +939,7 @@ impl ThreadPane {
     }
 
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.sending || !self.can_send() || text.trim().is_empty() {
+        if self.is_turn_active() || !self.can_send() || text.trim().is_empty() {
             return;
         }
         let now = Instant::now();
@@ -952,7 +953,6 @@ impl ThreadPane {
         self.working_last_prompt = Some(text.clone());
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
-        self.force_scroll_to_bottom = true;
         self.snap_to_bottom();
         if let Some(handler) = &self.on_send_with_attachments {
             handler(text, Vec::new());
@@ -1107,7 +1107,7 @@ impl ThreadPane {
             now,
         )?;
         if card.visual_state == WorkingVisualState::Active {
-            card.phase_label = self.working_progress.phase_label.clone();
+            card.phase_label = card.phase_label.or_else(|| self.working_progress.phase_label.clone());
         }
         Some(card)
     }
@@ -1137,7 +1137,7 @@ impl ThreadPane {
     }
 
     fn retry_last_working_prompt(&mut self, cx: &mut Context<Self>) {
-        if self.sending || !self.can_send() {
+        if self.is_turn_active() || !self.can_send() {
             return;
         }
         let prompt = self
@@ -1185,11 +1185,11 @@ impl ThreadPane {
         self.session_id = Some(sid.to_string());
         if changed {
             self.displayed_session_id = None;
-            self.force_scroll_to_bottom = false;
+            self.unread_message_id = None;
             self.items.clear();
             self.pending_approvals.clear();
             self.folded_approvals.clear();
-            self.search_match_indices.clear();
+            self.reset_transcript_search();
             self.list_state.reset(0);
             self.selected_item_id = None;
             self.context_menu = None;
@@ -1234,32 +1234,83 @@ impl ThreadPane {
         }
     }
 
-    fn is_near_bottom(&self) -> bool {
-        if self.list_state.logical_scroll_top().item_ix >= self.visible_item_count() {
-            return true;
+    fn is_following_latest(&self) -> bool {
+        self.list_state.logical_scroll_top().item_ix == self.list_state.item_count()
+    }
+
+    fn clear_unread_marker(&mut self) -> bool {
+        let Some(id) = self.unread_message_id.take() else {
+            return false;
+        };
+        if let Some(ix) = self
+                .items
+                .iter()
+                .filter(|item| is_visible_thread_item(item))
+                .position(|item| item.id == id)
+        {
+            self.list_state.splice(ix..ix + 1, 1);
         }
-        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
-        let cur_y = (-f32::from(self.list_state.scroll_px_offset_for_scrollbar().y)).max(0.0);
-        max_y <= 1.0 || (max_y - cur_y) <= 96.0
+        true
     }
 
     fn snap_to_bottom(&mut self) {
-        let count = self.visible_item_count();
-        self.list_state.reset(count);
-        if count > 0 {
-            self.list_state.scroll_to(gpui::ListOffset {
-                item_ix: count,
-                offset_in_item: px(0.0),
-            });
-        }
+        self.clear_unread_marker();
+        self.list_state.scroll_to(gpui::ListOffset {
+            item_ix: self.list_state.item_count(),
+            offset_in_item: px(0.0),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transcript_probe(&self) -> (&ListState, Option<&str>) {
+        (self.active_list_state(), self.unread_message_id.as_deref())
     }
 
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
-        let old_count = self.visible_item_count();
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
-        let should_scroll =
-            should_scroll_on_items_update(was_same_session, self.is_near_bottom(), self.force_scroll_to_bottom);
+        if !was_same_session {
+            self.unread_message_id = None;
+            self.reset_transcript_search();
+        } else {
+            if items_changed && let Some(state) = &self.search_list_state {
+                let matches = search_matching_thread_indices(&items, self.search_composer.text());
+                update_thread_list(
+                    state,
+                    self.search_match_indices.iter().map(|&ix| &self.items[ix]),
+                    matches.iter().map(|&ix| &items[ix]),
+                );
+                self.search_match_indices = matches;
+            }
+            if self.is_following_latest() {
+                self.clear_unread_marker();
+            } else if items_changed
+                && self.unread_message_id.as_deref().is_none_or(|id| {
+                    !items.iter().any(|item| item.id == id && is_chat_message(item))
+                })
+            {
+                let still_unread = self.unread_message_id.as_deref().and_then(|id| {
+                    let start = self.items.iter().position(|item| item.id == id)?;
+                    let unread_ids: HashSet<_> = self.items[start..].iter()
+                        .filter(|item| is_chat_message(item))
+                        .map(|item| item.id.as_str())
+                        .collect();
+                    items.iter().find(|item| {
+                        is_chat_message(item) && unread_ids.contains(item.id.as_str())
+                    })
+                });
+                self.unread_message_id = still_unread
+                    .or_else(|| first_appended_message(&self.items, &items))
+                    .map(|item| item.id.clone());
+            }
+            if items_changed {
+                update_thread_list(
+                    &self.list_state,
+                    self.items.iter().filter(|item| is_visible_thread_item(item)),
+                    items.iter().filter(|item| is_visible_thread_item(item)),
+                );
+            }
+        }
         self.displayed_session_id = Some(sid);
         self.items = items;
         if let Some(last_user) = self
@@ -1298,26 +1349,25 @@ impl ThreadPane {
         }
         self.loading = false;
         self.last_submitted_draft = None;
-        self.recompute_search_matches();
-        let count = self.visible_item_count();
-        if should_scroll || self.is_search_filtering() {
-            self.list_state.reset(count);
-            if self.force_scroll_to_bottom && count > 0 {
-                self.list_state.scroll_to(gpui::ListOffset {
-                    item_ix: count,
-                    offset_in_item: px(0.0),
-                });
-            }
-            if items_changed && self.force_scroll_to_bottom {
-                self.force_scroll_to_bottom = false;
-            }
-        } else {
-            self.list_state.splice(0..old_count, count);
+        if !was_same_session {
+            self.list_state.reset(self.visible_item_count());
         }
     }
 
+    fn reset_transcript_search(&mut self) {
+        self.search_open = false;
+        self.search_focused = false;
+        self.search_composer.clear();
+        self.search_match_indices.clear();
+        self.search_list_state = None;
+    }
+
     fn is_search_filtering(&self) -> bool {
-        self.search_open && !self.search_composer.text().trim().is_empty()
+        self.search_list_state.is_some()
+    }
+
+    fn active_list_state(&self) -> &ListState {
+        self.search_list_state.as_ref().unwrap_or(&self.list_state)
     }
 
     fn visible_item_count(&self) -> usize {
@@ -1338,19 +1388,20 @@ impl ThreadPane {
         }
     }
 
-    fn recompute_search_matches(&mut self) {
+    fn sync_search_list(&mut self) {
         let query = self.search_composer.text();
         if !self.search_open || query.trim().is_empty() {
             self.search_match_indices.clear();
+            self.search_list_state = None;
             return;
         }
         self.search_match_indices = search_matching_thread_indices(&self.items, query);
-    }
-
-    fn sync_search_list(&mut self) {
-        self.recompute_search_matches();
-        let count = self.visible_item_count();
-        self.list_state.reset(count);
+        let count = self.search_match_indices.len();
+        if let Some(state) = &self.search_list_state {
+            state.reset(count);
+        } else {
+            self.search_list_state = Some(ListState::new(count, ListAlignment::Bottom, px(400.0)));
+        }
     }
 
     fn active_composer(&self) -> &ComposerBuffer {
@@ -1395,10 +1446,7 @@ impl ThreadPane {
     fn format_transcript(&self) -> String {
         let mut lines = Vec::new();
         for item in &self.items {
-            if matches!(
-                item.role_kind,
-                ThreadRoleKind::TurnHeader | ThreadRoleKind::HookSummary
-            ) {
+            if item.role_kind == ThreadRoleKind::HookSummary {
                 continue;
             }
             let body = item.body.trim();
@@ -1415,21 +1463,17 @@ impl ThreadPane {
         lines.join("\n\n")
     }
 
-    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.model_picker.close();
         self.search_open = true;
         self.search_focused = true;
         self.focus_handle.focus(window);
-        self.sync_search_list();
         cx.notify();
     }
 
-    fn close_search(&mut self, cx: &mut Context<Self>) {
-        self.search_open = false;
-        self.search_focused = false;
-        self.search_composer.clear();
-        self.sync_search_list();
+    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.reset_transcript_search();
         cx.notify();
     }
 
@@ -1477,7 +1521,7 @@ impl ThreadPane {
     }
 
     fn trigger_send(&mut self, cx: &mut Context<Self>) {
-        if self.sending || !self.can_send() {
+        if self.is_turn_active() || !self.can_send() {
             return;
         }
         let raw_text = self.composer.take_for_send().unwrap_or_default();
@@ -1504,7 +1548,6 @@ impl ThreadPane {
         self.working_last_prompt = Some(prompt_preview.clone());
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
-        self.force_scroll_to_bottom = true;
         self.snap_to_bottom();
 
         if attachments.is_empty() {
@@ -2266,12 +2309,17 @@ impl Render for ThreadPane {
         let composer_focused = is_focused && !self.search_focused;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let item_count = self.visible_item_count();
+        if !self.is_search_filtering() && self.is_following_latest() {
+            self.clear_unread_marker();
+        }
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let can_send = self.can_send();
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
-        let send_enabled = !self.sending && can_send && has_draft;
+        let turn_active = self.is_turn_active();
+        let send_enabled = !turn_active && can_send && has_draft;
+        let show_jump = item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
             .selected_item_id
@@ -2607,8 +2655,22 @@ impl Render for ThreadPane {
                 )
         } else {
             let pane_entity = cx.entity().clone();
-            div().flex_1().w_full().min_h_0().child(
-                list(self.list_state.clone(), move |visible_ix, _window, cx| {
+            div().flex().flex_col().flex_1().w_full().min_h_0()
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(viewport) = children.first() {
+                                map.insert("thread-list", *viewport);
+                            }
+                            if let Some(jump) = children.get(1) {
+                                map.insert("thread-jump", *jump);
+                            } else {
+                                map.remove("thread-jump");
+                            }
+                        }
+                    })
+                }).child(
+                list(self.active_list_state().clone(), move |visible_ix, _window, cx| {
                     let (
                         orig_ix,
                         item_opt,
@@ -2622,7 +2684,7 @@ impl Render for ThreadPane {
                         a2ui_tx,
                         can_submit_a2ui,
                         has_later_user_message,
-                        is_last_visible,
+                        show_unread,
                         mention_candidates,
                         on_open_image_preview,
                         on_open_loopback_url,
@@ -2644,7 +2706,9 @@ impl Render for ThreadPane {
                                     rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
                                 })
                         });
-                        let is_last_visible = visible_ix + 1 == pane.visible_item_count();
+                        let show_unread = !pane.is_search_filtering() && item.as_ref().is_some_and(
+                            |item| pane.unread_message_id.as_deref() == Some(item.id.as_str()),
+                        );
                         (
                             orig_ix,
                             item,
@@ -2656,9 +2720,9 @@ impl Render for ThreadPane {
                             pane.submitted_a2ui_labels.clone(),
                             pane.a2ui_toggle_overrides.clone(),
                             pane.a2ui_action_tx.clone(),
-                            !pane.sending && pane.can_send(),
+                            !pane.is_turn_active() && pane.can_send(),
                             has_later_user_message,
-                            is_last_visible,
+                            show_unread,
                             pane.mention_candidates.clone(),
                             pane.on_open_image_preview.clone(),
                             pane.on_open_loopback_url.clone(),
@@ -2689,20 +2753,56 @@ impl Render for ThreadPane {
                         &mention_candidates,
                         &media_callbacks,
                     );
-                    if is_last_visible {
-                        div()
-                            .w_full()
-                            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
-                            .child(row_el)
-                            .into_any_element()
+                    if show_unread {
+                        div().w_full().child(render_unread_divider(row_palette))
+                            .child(row_el).into_any_element()
                     } else {
                         row_el
                     }
                 })
-                .size_full()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .pt_4()
                 .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
             )
+            .when(show_jump, |body| {
+                body.child(
+                    div()
+                        .flex_shrink_0()
+                        .py_1()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("thread-jump-to-latest")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .bg(rgb(palette.s2))
+                                .hover(|button| button.bg(rgb(palette.s3)))
+                                .shadow(palette.lift_1())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.snap_to_bottom();
+                                    cx.notify();
+                                }))
+                                .child(icon_svg(IconName::ChevronDown, 14.0, Hsla::from(rgb(palette.fg2))))
+                                .child(if self.unread_message_id.is_some() {
+                                    "새 메시지 보기"
+                                } else {
+                                    "최신 메시지"
+                                }),
+                        ),
+                )
+            })
         };
 
         let mut root = root.child(body);
@@ -2900,6 +3000,16 @@ impl Render for ThreadPane {
         }
 
         let composer_card = composer_card
+            .when(turn_active && has_draft, |card| {
+                card.child(
+                    div()
+                        .px_3p5()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(rgb(palette.fg3))
+                        .child("응답이 끝나면 보낼 수 있습니다."),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -3513,7 +3623,6 @@ fn render_thread_item(
     media_callbacks: &ThreadMediaCallbacks,
 ) -> AnyElement {
     match item.role_kind {
-        ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
         ThreadRoleKind::User => render_user_message(
             ix,
             item,
@@ -3553,38 +3662,18 @@ fn render_thread_item(
     }
 }
 
-fn render_turn_divider(
-    ix: usize,
-    item: &ThreadItemView,
-    palette: &'static ThemePalette,
-) -> AnyElement {
-    let label = match &item.meta {
-        Some(meta) if !meta.is_empty() => format!("{} · {}", item.badge, meta),
-        _ => item.badge.clone(),
-    };
+fn render_unread_divider(palette: &'static ThemePalette) -> Div {
     centered_reading_row(
         div()
-            .id(("thread-turn-divider", ix))
-            .w_full()
-            .min_w_0()
-            .py_3()
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgba(palette.line)))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w_full()
-                    .truncate()
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.5))
-                    .text_color(rgb(palette.fg4))
-                    .child(label),
-            )
-            .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgba(palette.line))),
+            .py_2()
+            .text_xs()
+            .text_color(rgb(palette.running))
+            .child(div().flex_shrink_0().child("새 메시지"))
+            .child(div().flex_1().h(px(1.0)).bg(rgb(palette.running))),
     )
-    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4113,12 +4202,70 @@ fn is_composer_turn_stoppable(
             || (sending && can_stop_session(session_status)))
 }
 
-fn should_scroll_on_items_update(
-    was_same_session: bool,
-    is_near_bottom: bool,
-    force_scroll_to_bottom: bool,
-) -> bool {
-    !was_same_session || is_near_bottom || force_scroll_to_bottom
+fn first_appended_message<'a>(
+    previous: &[ThreadItemView],
+    next: &'a [ThreadItemView],
+) -> Option<&'a ThreadItemView> {
+    let established = |item: &ThreadItemView| {
+        is_visible_thread_item(item)
+            && (item.role_kind != ThreadRoleKind::Assistant || is_chat_message(item))
+    };
+    let last = previous.iter().rfind(|item| is_chat_message(item))
+        .or_else(|| previous.iter().rfind(|item| established(item)));
+    let boundary = last.and_then(|last| {
+        next.iter().rposition(|item| item.id == last.id).or_else(|| {
+            let old_ids: HashSet<_> = previous.iter()
+                .filter(|item| established(item))
+                .map(|item| item.id.as_str())
+                .collect();
+            next.iter().rposition(|item| old_ids.contains(item.id.as_str()))
+        })
+    });
+    next[boundary.map_or(0, |ix| ix + 1)..].iter().find(|item| is_chat_message(item))
+}
+
+fn is_chat_message(item: &ThreadItemView) -> bool {
+    matches!(item.role_kind, ThreadRoleKind::User | ThreadRoleKind::Assistant)
+        && !item.body.trim().is_empty()
+}
+
+fn update_thread_list<'a>(
+    state: &ListState,
+    previous: impl DoubleEndedIterator<Item = &'a ThreadItemView> + Clone,
+    next: impl DoubleEndedIterator<Item = &'a ThreadItemView> + Clone,
+) {
+    let prefix = previous.clone().zip(next.clone())
+        .take_while(|(old, new)| old == new).count();
+    let old_count = state.item_count();
+    let new_count = next.clone().count();
+    if prefix == old_count && prefix == new_count {
+        return;
+    }
+    let suffix = previous.clone().rev().zip(next.clone().rev())
+        .take(old_count.min(new_count) - prefix)
+        .take_while(|(old, new)| old == new).count();
+    let replaced = prefix..old_count - suffix;
+    let anchor = state.logical_scroll_top();
+    let new_anchor = if replaced.contains(&anchor.item_ix) {
+        previous.clone().nth(anchor.item_ix).and_then(|row| {
+            if let Some(item_ix) = next.clone().position(|candidate| candidate.id == row.id) {
+                return Some(gpui::ListOffset { item_ix, ..anchor });
+            }
+            let positions: HashMap<_, _> =
+                next.enumerate().map(|(ix, item)| (item.id.as_str(), ix)).collect();
+            let nearest = previous.clone().skip(anchor.item_ix + 1)
+                .find_map(|item| positions.get(item.id.as_str()))
+                .or_else(|| previous.rev().skip(old_count - anchor.item_ix)
+                    .find_map(|item| positions.get(item.id.as_str())));
+            nearest.map(|&item_ix| gpui::ListOffset { item_ix, offset_in_item: px(0.) })
+        })
+    } else {
+        None
+    };
+    state.splice(replaced, new_count - prefix - suffix);
+    if let Some(anchor) = new_anchor {
+        state.scroll_to(anchor);
+    }
 }
 
 pub(crate) fn render_composer_stop_button<F>(
@@ -4717,6 +4864,8 @@ pub(crate) fn build_thread_working_card_data(
     let mut files = Vec::new();
     let mut turn_error: Option<String> = None;
     let mut has_streaming_reply = false;
+    let mut running_tools = 0;
+    let mut failed_tools = 0;
 
     for item in turn_items {
         match item.role_kind {
@@ -4740,17 +4889,29 @@ pub(crate) fn build_thread_working_card_data(
                 }
                 let phase_label = classify_tool_phase_label(item, is_read);
                 let step = match item.meta.as_deref().map(str::trim) {
-                    Some(meta) if meta.starts_with("실패") => WorkingStep::failed(
-                        kind,
-                        if is_read { "파일 읽기 실패" } else { "명령 실패" },
-                        None,
-                    ),
+                    Some(meta) if meta.starts_with("실패") => {
+                        failed_tools += 1;
+                        WorkingStep::failed(
+                            kind,
+                            if is_read { "파일 읽기 실패" } else { "명령 실패" },
+                            None,
+                        )
+                    }
                     Some("취소됨") => WorkingStep::skipped(
                         kind,
                         if is_read { "파일 읽기 취소됨" } else { "명령 취소됨" },
                         None,
                     ),
-                    Some("실행 중") => WorkingStep::running(kind, phase_label, None),
+                    Some("실행 중") if is_stopped_status && !is_active => WorkingStep::skipped(
+                        kind,
+                        if is_read { "파일 읽기 취소됨" } else { "명령 취소됨" },
+                        None,
+                    ),
+                    Some("실행 중") if is_active => {
+                        running_tools += 1;
+                        WorkingStep::running(kind, phase_label, None)
+                    }
+                    Some("실행 중") => continue,
                     _ => WorkingStep::done(kind, phase_label, None),
                 };
                 push_compact_working_step(&mut steps, step);
@@ -4771,42 +4932,19 @@ pub(crate) fn build_thread_working_card_data(
                     has_streaming_reply = true;
                 }
             }
-            ThreadRoleKind::TurnHeader
-            | ThreadRoleKind::User
+            ThreadRoleKind::User
             | ThreadRoleKind::HookSummary
             | ThreadRoleKind::Other => {}
         }
     }
 
     let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
-    let is_waiting = matches!(normalized_status.as_str(), "waiting" | "queued");
     let is_failed = !is_active && (is_failed_status || turn_error.is_some());
     let is_stopped = !is_active && !is_failed && is_stopped_status;
     let has_real_work = !commands.is_empty() || !files.is_empty();
 
-    if (is_active
-        && has_streaming_reply
-        && !has_real_work
-        && !is_late
-        && !is_waiting
-        && turn_error.is_none())
-        || (!is_active && !is_failed && !is_stopped && !has_real_work)
-    {
+    if !is_active && !is_failed && !is_stopped && !has_real_work {
         return None;
-    }
-
-    if is_active {
-        if let Some(last) = steps.last_mut()
-            && !has_streaming_reply
-            && last.status == crate::working_card::WorkingStepStatus::Done
-        {
-            last.status = crate::working_card::WorkingStepStatus::Running;
-        }
-    } else if is_stopped
-        && let Some(last) = steps.last_mut()
-        && last.status != crate::working_card::WorkingStepStatus::Failed
-    {
-        last.status = crate::working_card::WorkingStepStatus::Skipped;
     }
 
     let visual_state = if is_late {
@@ -4847,6 +4985,13 @@ pub(crate) fn build_thread_working_card_data(
     } else {
         None
     };
+    let phase_label = match (running_tools, failed_tools) {
+        (0, failed) if is_active && failed > 0 => Some(format!("도구 {failed}개 실패")),
+        (0, _) if has_streaming_reply => Some("답변 작성 중".to_string()),
+        (0, _) => None,
+        (running, 0) => Some(format!("도구 {running}개 실행 중")),
+        (running, failed) => Some(format!("도구 {running}개 실행 중 · {failed}개 실패")),
+    };
 
     Some(WorkingCardData {
         id: format!("thread-{session_key}"),
@@ -4854,7 +4999,7 @@ pub(crate) fn build_thread_working_card_data(
         stage,
         visual_state,
         elapsed_ms,
-        phase_label: None,
+        phase_label,
         done_summary,
         steps,
         streaming_prose: None,
@@ -5183,7 +5328,7 @@ mod tests {
         assert_eq!(stopped.visual_state, WorkingVisualState::Stopped);
         assert_eq!(
             stopped.steps.last().map(|s| s.status),
-            Some(crate::working_card::WorkingStepStatus::Skipped)
+            Some(crate::working_card::WorkingStepStatus::Done)
         );
 
         let done = build_thread_working_card_data(
@@ -5223,22 +5368,21 @@ mod tests {
                 meta: Some("작성 중…".to_string()),
             },
         ];
-        assert!(
-            build_thread_working_card_data(
-                "sess-plain",
-                "working",
-                false,
-                &plain_items,
-                None,
-                Some(base),
-                Some(base + Duration::from_secs(2)),
-                None,
-                false,
-                false,
-                base + Duration::from_secs(3),
-            )
-            .is_none()
-        );
+        let streaming = build_thread_working_card_data(
+            "sess-plain",
+            "working",
+            false,
+            &plain_items,
+            None,
+            Some(base),
+            Some(base + Duration::from_secs(2)),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(3),
+        )
+        .expect("streaming reply should keep its progress visible");
+        assert_eq!(streaming.stage, WorkingStage::Writing);
         assert!(
             build_thread_working_card_data(
                 "sess-plain",
@@ -5443,6 +5587,7 @@ mod tests {
         assert_eq!(card.steps[2].status, WorkingStepStatus::Running);
         assert_eq!(card.steps[2].label, "작업 확인 중");
         assert_eq!(card.steps[2].detail, None);
+        assert_eq!(card.header_status_label(), "도구 1개 실행 중 · 2개 실패");
         assert_eq!(card.details.commands.len(), 3);
         assert_eq!(card.details.files.len(), 1);
 
@@ -5579,18 +5724,38 @@ mod tests {
     }
 
     #[test]
-    fn trigger_send_forces_scroll_to_bottom_even_when_scrolled_up() {
-        assert!(should_scroll_on_items_update(true, false, true));
-        assert!(!should_scroll_on_items_update(true, false, false));
-        assert!(should_scroll_on_items_update(true, true, false));
-        assert!(should_scroll_on_items_update(false, false, false));
-
-        let list_state = gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(400.0));
-        list_state.reset(12);
-        list_state.scroll_to_reveal_item(0);
-        list_state.reset(13);
-        list_state.scroll_to_reveal_item(12);
-        assert!(list_state.logical_scroll_top().item_ix <= 13);
+    fn streaming_keeps_scroll_anchor_and_marks_only_new_messages() {
+        let rows = |count| {
+            (0..count)
+                .map(|idx| ThreadItemView {
+                    id: format!("message-{idx}"),
+                    badge: "에이전트".to_string(),
+                    role_kind: ThreadRoleKind::Assistant,
+                    body: format!("답변 {idx}"),
+                    meta: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = rows(12);
+        let mut next = rows(13);
+        next[3].body.push_str(" 이어지는 내용");
+        let state = ListState::new(old.len(), ListAlignment::Bottom, px(400.0));
+        state.scroll_to(gpui::ListOffset { item_ix: 5, offset_in_item: px(11.0) });
+        update_thread_list(&state, old.iter(), next.iter());
+        assert_eq!(state.logical_scroll_top().item_ix, 5);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(11.0));
+        assert_eq!(first_appended_message(&old, &next).map(|item| item.id.as_str()), Some("message-12"));
+        assert!(first_appended_message(&old, &next[..12]).is_none());
+        let mut pending = rows(13);
+        pending[12].body.clear();
+        assert!(first_appended_message(&old, &pending).is_none());
+        assert_eq!(
+            first_appended_message(&pending, &next).map(|item| item.id.as_str()),
+            Some("message-12"),
+        );
+        state.scroll_to(gpui::ListOffset { item_ix: next.len(), offset_in_item: px(0.0) });
+        update_thread_list(&state, next.iter(), rows(14).iter());
+        assert_eq!(state.logical_scroll_top().item_ix, 14);
     }
 
     #[test]

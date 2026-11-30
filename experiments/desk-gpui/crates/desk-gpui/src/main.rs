@@ -283,34 +283,12 @@ impl StatusBarWidthTier {
     }
 }
 
-fn status_bar_meter_windows(
-    meter: &StatusBarQuotaMeter,
-    tier: StatusBarWidthTier,
-) -> Vec<&StatusBarQuotaWindow> {
-    if meter.windows.is_empty() {
-        return meter.primary_window.iter().collect();
-    }
-    match tier {
-        StatusBarWidthTier::Wide => {
-            let mut out: Vec<&StatusBarQuotaWindow> = meter.windows.iter().take(2).collect();
-            if let Some(primary) = meter.primary_window.as_ref()
-                && !out.iter().any(|w| w.window_id == primary.window_id)
-            {
-                if out.len() >= 2 {
-                    out[1] = primary;
-                } else {
-                    out.push(primary);
-                }
-            }
-            out
-        }
-        StatusBarWidthTier::Medium | StatusBarWidthTier::Narrow => meter
-            .primary_window
-            .as_ref()
-            .or_else(|| meter.windows.first())
-            .into_iter()
-            .collect(),
-    }
+fn status_bar_meter_windows(meter: &StatusBarQuotaMeter) -> impl Iterator<Item = &StatusBarQuotaWindow> {
+    let first = meter.windows.iter().find(|w| crate::ui_components::quota_period_name(&w.window_id).0 == 0)
+        .or(meter.primary_window.as_ref());
+    first.into_iter().chain(meter.windows.iter().filter(move |w| {
+        (w.is_limited || w.is_warning) && first.is_none_or(|first| first.window_id != w.window_id)
+    }))
 }
 
 fn format_status_bar_window_label(
@@ -318,25 +296,10 @@ fn format_status_bar_window_label(
     index: usize,
     tier: StatusBarWidthTier,
 ) -> String {
-    match tier {
-        StatusBarWidthTier::Wide => {
-            if index == 0 {
-                win.window_label_ko.clone()
-            } else {
-                win.window_label_ko
-                    .strip_suffix(" 남음")
-                    .unwrap_or(&win.window_label_ko)
-                    .trim()
-                    .to_string()
-            }
-        }
-        StatusBarWidthTier::Medium => win
-            .window_label_ko
-            .strip_suffix(" 남음")
-            .unwrap_or(&win.window_label_ko)
-            .trim()
-            .to_string(),
-        StatusBarWidthTier::Narrow => String::new(),
+    if tier == StatusBarWidthTier::Wide && index == 0 && win.remaining_percent.is_some() {
+        win.window_label_ko.clone()
+    } else {
+        win.window_label_ko.trim_end_matches(" 남음").to_string()
     }
 }
 
@@ -345,6 +308,8 @@ fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalet
         palette.failed
     } else if win.is_warning {
         palette.needs
+    } else if win.remaining_percent.is_none() {
+        palette.text_tertiary
     } else {
         palette.done
     }
@@ -1589,6 +1554,7 @@ struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     refreshing_usage: bool,
+    quota_connection_generation: u64,
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
@@ -3248,6 +3214,7 @@ impl DeskApp {
             pending_account_search_focus: false,
             provider_accounts_slot,
             refreshing_usage: false,
+            quota_connection_generation: 0,
             status_bar_session_usage_cache: BoundedSessionUsageCache::new(
                 MAX_SESSION_USAGE_CACHE_ENTRIES,
             ),
@@ -3428,10 +3395,11 @@ impl DeskApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                let alive = this.update(cx, |app, cx| {
+                let alive = this.update(cx, |app, _| {
                     if app.surface_state.connection.connected {
-                        if !app.refreshing_usage {
-                            app.refresh_provider_usage(cx);
+                        app.backend.refresh_usage_limits();
+                        if app.center_mode == CenterMode::Reports {
+                            app.backend.load_usage_server_limits();
                         }
                         app.sync_status_bar_usage(false);
                     }
@@ -4343,6 +4311,20 @@ impl DeskApp {
         session_slot: &Arc<Mutex<Option<String>>>,
         cx: &mut Context<Self>,
     ) {
+        let generation = self.backend.connection_generation();
+        if self.quota_connection_generation != generation {
+            self.quota_connection_generation = generation;
+            self.refreshing_usage = false;
+            self.provider_accounts_state = Default::default();
+            self.provider_accounts_slot.lock().expect("provider accounts").clear();
+            self.new_session_modal.update(cx, |m, _| m.state.sync_accounts(Vec::new()));
+            self.add_bot_modal.update(cx, |m, _| m.state.sync_accounts(Vec::new()));
+            self.reports_pane.update(cx, |pane, cx| pane.clear_connection_quota(cx));
+            cx.notify();
+        }
+        if msg.from_previous_quota_connection(generation) {
+            return;
+        }
         match msg {
             BackendMsg::ServerReady {
                 auto_discovered,
@@ -7222,7 +7204,7 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::ProviderAccountsLoaded(res) => match res {
+            BackendMsg::ProviderAccountsLoaded(_, res) => match res {
                 Ok(list) => {
                     *self
                         .provider_accounts_slot
@@ -7231,6 +7213,7 @@ impl DeskApp {
                     self.provider_accounts_state.host_kind = list.host_kind;
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.provider_accounts_state.accounts = list.accounts.clone();
+                    self.reports_pane.update(cx, |pane, cx| pane.set_quota_accounts(&list.accounts, cx));
                     self.provider_accounts_state.probing_account_id = None;
                     self.provider_accounts_state.error_message = None;
                     self.new_session_modal.update(cx, |modal, _| {
@@ -7247,14 +7230,15 @@ impl DeskApp {
                     cx.notify();
                 }
             },
-            BackendMsg::UsageLimitsLoaded(res) => {
-                if let Ok(limits) = res {
-                    self.provider_accounts_state.windows = limits.windows;
-                    cx.notify();
-                }
+            BackendMsg::UsageLimitsLoaded(_, res) => {
+                self.provider_accounts_state.windows = res.map(|limits| limits.windows).unwrap_or_default();
+                cx.notify();
             }
-            BackendMsg::UsageRefreshFinished => {
+            BackendMsg::UsageRefreshFinished(_) => {
                 self.refreshing_usage = false;
+                if self.center_mode == CenterMode::Reports {
+                    self.backend.load_usage_server_limits();
+                }
                 cx.notify();
             }
             BackendMsg::FactorySettingsLoaded(res) => {
@@ -7277,7 +7261,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ProviderLimitReached(notice) => self.open_limit_switch(notice, cx),
-            BackendMsg::ProviderAccountCreated(res) => match res {
+            BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;
                     let host_kind = self.provider_accounts_state.host_kind;
@@ -7295,22 +7279,30 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::ProviderAccountActionResult(res) => {
+            BackendMsg::ProviderAccountActionResult(_, res) => {
+                if res.is_ok() {
+                    self.backend.refresh_usage_limits();
+                }
                 self.provider_accounts_state.probing_account_id = None;
                 self.provider_accounts_state.error_message = res.err();
                 cx.notify();
             }
-            BackendMsg::AccountLoginCommandLoaded(res) => match res {
+            BackendMsg::AccountLoginCommandLoaded(_, res) => match res {
                 Ok(cmd) => {
                     self.provider_accounts_state.login_command = Some(cmd);
                     self.provider_accounts_state.error_message = None;
                     cx.notify();
                 }
                 Err(err) => {
+                    self.provider_accounts_state.login_command = None;
                     self.provider_accounts_state.error_message = Some(err);
                     cx.notify();
                 }
             },
+            BackendMsg::DismissAccountLoginCommand(_) => {
+                self.provider_accounts_state.login_command = None;
+                cx.notify();
+            }
             BackendMsg::OpenAddAccountModal => {
                 let host_kind = self.provider_accounts_state.host_kind;
                 self.show_add_account_modal = true;
@@ -7846,7 +7838,7 @@ impl DeskApp {
                     pane.apply_breakdown_result(request_gen, result, cx);
                 });
             }
-            BackendMsg::UsageServerLimitsLoaded(result) => {
+            BackendMsg::UsageServerLimitsLoaded(_, result) => {
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_limits_result(result, cx);
                 });
@@ -11057,6 +11049,7 @@ impl DeskApp {
 
         let provider_accounts_section = {
             let backend = self.backend.clone();
+            let view_generation = self.quota_connection_generation;
             let ui_tx = self.backend.ui_tx.clone();
             let search_tx = self.backend.ui_tx.clone();
             let card = render_provider_accounts_settings_observed_with_search(
@@ -11086,9 +11079,7 @@ impl DeskApp {
                         backend.delete_provider_account(id);
                     }
                     ProviderSettingsAction::DismissLoginCommand => {
-                        let _ = ui_tx.try_send(BackendMsg::AccountLoginCommandLoaded(Err(
-                            String::new(),
-                        )));
+                        let _ = ui_tx.try_send(BackendMsg::DismissAccountLoginCommand(view_generation));
                     }
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
                         backend.patch_provider_settings(patch);
@@ -12084,6 +12075,7 @@ fn build_status_bar_element(
         28.0
     };
     let mut meters_strip = div()
+        .id("status-account-quotas")
         .flex()
         .items_center()
         .gap(px(if width_tier == StatusBarWidthTier::Narrow {
@@ -12091,7 +12083,7 @@ fn build_status_bar_element(
         } else {
             8.0
         }))
-        .overflow_hidden()
+        .overflow_x_scroll()
         .min_w_0()
         .flex_1();
 
@@ -12107,7 +12099,7 @@ fn build_status_bar_element(
             );
         }
 
-        let windows = status_bar_meter_windows(&meter, width_tier);
+        let mut windows = status_bar_meter_windows(&meter).peekable();
         let mut item = div()
             .id(("status-quota-meter", idx))
             .flex()
@@ -12119,8 +12111,11 @@ fn build_status_bar_element(
             .text_color(rgb(palette.text_secondary))
             .child(div().whitespace_nowrap().child(meter.label.clone()));
 
-        if !windows.is_empty() {
-            for (win_idx, win) in windows.into_iter().enumerate() {
+        if windows.peek().is_some() {
+            if let Some(note) = &meter.status_label_ko {
+                item = item.child(div().text_color(rgb(palette.text_tertiary)).child(note.clone()));
+            }
+            for (win_idx, win) in windows.enumerate() {
                 if win_idx > 0 {
                     item = item.child(
                         div()
@@ -12131,96 +12126,17 @@ fn build_status_bar_element(
                 }
                 let win_color = status_bar_window_tone_color(win, palette);
                 let win_label = format_status_bar_window_label(win, win_idx, width_tier);
-                if !win_label.is_empty() {
-                    item = item.child(
-                        div()
-                            .text_color(rgb(palette.text_tertiary))
-                            .whitespace_nowrap()
-                            .child(win_label),
-                    );
-                }
-                let remaining = win.remaining_percent.clamp(0, 100);
-                item = item.child(
-                    div()
-                        .text_color(rgb(win_color))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .whitespace_nowrap()
-                        .child(format!("{remaining}%")),
-                );
-                if width_tier != StatusBarWidthTier::Narrow
-                    && let Some(sev) = win.severity_label_ko.as_ref()
-                {
-                    item = item.child(
-                        div()
-                            .text_color(rgb(win_color))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .child(sev.clone()),
-                    );
-                }
-                let fill_ratio = remaining as f32 / 100.0;
-                item = item.child(
-                    div()
-                        .w(px(bar_width))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(rgb(palette.sunk))
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(bar_width * fill_ratio))
-                                .rounded_full()
-                                .bg(rgb(win_color)),
-                        ),
-                );
-                let show_reset = match width_tier {
-                    StatusBarWidthTier::Wide => true,
-                    StatusBarWidthTier::Medium => win_idx == 0,
-                    StatusBarWidthTier::Narrow => false,
-                };
-                if show_reset && let Some(reset) = win.resets_at_short.as_ref() {
-                    item = item.child(
-                        div()
-                            .text_color(rgb(palette.text_tertiary))
-                            .whitespace_nowrap()
-                            .child(format!("↻ {reset}")),
-                    );
-                }
+                let show_reset = width_tier == StatusBarWidthTier::Wide ||
+                    (width_tier == StatusBarWidthTier::Medium && win_idx == 0);
+                let severity = win.severity_label_ko.as_deref().filter(|_| {
+                    win.is_limited || win.remaining_percent.is_none() || width_tier != StatusBarWidthTier::Narrow
+                });
+                item = item.child(crate::ui_components::render_shell_quota_window(
+                    win_label, win.remaining_percent, severity,
+                    win.resets_at_short.as_deref().filter(|_| show_reset),
+                    bar_width, win_color, palette,
+                ));
             }
-        } else if let Some(remaining) = meter.remaining_percent {
-            let pct_color = if meter.is_limited {
-                palette.failed
-            } else if meter.is_warning {
-                palette.needs
-            } else {
-                palette.done
-            };
-            let fill_ratio = remaining as f32 / 100.0;
-            item = item
-                .child(
-                    div()
-                        .w(px(bar_width))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(rgb(palette.sunk))
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(bar_width * fill_ratio))
-                                .rounded_full()
-                                .bg(rgb(pct_color)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(pct_color))
-                        .whitespace_nowrap()
-                        .child(format!("{remaining}%")),
-                );
         } else {
             let pct_color = if meter.is_limited {
                 palette.failed
@@ -15004,7 +14920,7 @@ mod tests {
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
                     window_label_ko: "주간 남음".to_string(),
-                    remaining_percent: 0,
+                    remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
@@ -15013,7 +14929,7 @@ mod tests {
                 windows: vec![StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
                     window_label_ko: "주간 남음".to_string(),
-                    remaining_percent: 0,
+                    remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
@@ -15031,7 +14947,7 @@ mod tests {
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
                     window_label_ko: "주간 남음".to_string(),
-                    remaining_percent: 45,
+                    remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
                     severity_label_ko: None,
                     is_warning: false,
@@ -15040,7 +14956,7 @@ mod tests {
                 windows: vec![StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
                     window_label_ko: "주간 남음".to_string(),
-                    remaining_percent: 45,
+                    remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
                     severity_label_ko: None,
                     is_warning: false,
@@ -15058,7 +14974,7 @@ mod tests {
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
                     window_label_ko: "주간 남음".to_string(),
-                    remaining_percent: 21,
+                    remaining_percent: Some(21),
                     resets_at_short: Some("12/3".to_string()),
                     severity_label_ko: Some("적음".to_string()),
                     is_warning: true,
@@ -15068,7 +14984,7 @@ mod tests {
                     StatusBarQuotaWindow {
                         window_id: "5h".to_string(),
                         window_label_ko: "5시간 남음".to_string(),
-                        remaining_percent: 74,
+                        remaining_percent: Some(74),
                         resets_at_short: Some("11/30 13:30".to_string()),
                         severity_label_ko: None,
                         is_warning: false,
@@ -15077,7 +14993,7 @@ mod tests {
                     StatusBarQuotaWindow {
                         window_id: "weekly".to_string(),
                         window_label_ko: "주간 남음".to_string(),
-                        remaining_percent: 21,
+                        remaining_percent: Some(21),
                         resets_at_short: Some("12/3".to_string()),
                         severity_label_ko: Some("적음".to_string()),
                         is_warning: true,
@@ -15102,28 +15018,26 @@ mod tests {
         assert_eq!(StatusBarWidthTier::from_width(1024.0), StatusBarWidthTier::Medium);
         assert_eq!(StatusBarWidthTier::from_width(720.0), StatusBarWidthTier::Narrow);
 
-        let gemini_wide = status_bar_meter_windows(&meters[2], StatusBarWidthTier::Wide);
-        assert_eq!(gemini_wide.len(), 2);
+        let mut windows = status_bar_meter_windows(&meters[2]);
+        let gemini_weekly = windows.next().unwrap();
+        assert!(windows.next().is_none());
         assert_eq!(
-            format_status_bar_window_label(gemini_wide[0], 0, StatusBarWidthTier::Wide),
-            "5시간 남음"
+            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Wide),
+            "주간 남음"
         );
         assert_eq!(
-            format_status_bar_window_label(gemini_wide[1], 1, StatusBarWidthTier::Wide),
+            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Narrow),
             "주간"
         );
 
-        let gemini_med = status_bar_meter_windows(&meters[2], StatusBarWidthTier::Medium);
-        assert_eq!(gemini_med.len(), 1);
-        assert_eq!(gemini_med[0].window_id, "weekly");
-        assert_eq!(
-            format_status_bar_window_label(gemini_med[0], 0, StatusBarWidthTier::Medium),
-            "주간"
-        );
-        assert_eq!(
-            format_status_bar_window_label(gemini_med[0], 0, StatusBarWidthTier::Narrow),
-            ""
-        );
+        let mut short_window_limited = meters[2].clone();
+        short_window_limited.windows[0].is_limited = true;
+        short_window_limited.windows.push(StatusBarQuotaWindow {
+            window_id: "account".into(), window_label_ko: "계정".into(), remaining_percent: None,
+            severity_label_ko: Some("사용 제한".into()), resets_at_short: None, is_warning: false, is_limited: true,
+        });
+        let ids: Vec<_> = status_bar_meter_windows(&short_window_limited).map(|w| w.window_id.as_str()).collect();
+        assert_eq!(ids, ["weekly", "5h", "account"]);
 
         let sess_usage = UsageSessionSummary {
             session_id: "sess-1".to_string(),

@@ -548,6 +548,32 @@ impl ModelDiscoveryCache {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
+    pub(crate) fn has_verified_host_codex(&self) -> bool {
+        self.account_models.lock().is_ok_and(|entries| entries.get("host:codex").is_some_and(|e|
+            e.provider == "codex" && e.status == "live" && !e.models.is_empty()))
+    }
+
+    pub(crate) async fn codex_account_quota(
+        &self, data_dir: &Path, account: Option<&Value>,
+    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+        let (home, path) = self.effective_env(data_dir);
+        let bin = resolve_discovery_binary("codex", Some(&home), path.as_deref())?;
+        let env = subscription_child_env(data_dir, &home, path.as_deref(), "codex", account)?;
+        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+            let mut cmd = Command::new(bin);
+            cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+            apply_child_discovery_env(&mut cmd, &env);
+            let mut child = cmd.spawn().ok()?;
+            let mut stdin = child.stdin.take()?;
+            let mut lines = BufReader::new(child.stdout.take()?).lines();
+            initialize_codex_metadata(&mut stdin, &mut lines, true).await.ok()?;
+            stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n").await.ok()?;
+            stdin.flush().await.ok()?;
+            let reply = read_json_line_matching(&mut lines, |v| v["id"] == 43).await.ok()?;
+            crate::session_runner::codex_account_quota_response(reply.get("result")?)
+        }).await.ok().flatten()
+    }
+
     async fn account_model_options(
         &self,
         data_dir: &Path,
@@ -564,17 +590,9 @@ impl ModelDiscoveryCache {
         let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
             return Vec::new();
         };
-        let mut child_env = build_child_discovery_env(&home, path.as_deref());
-        let isolated = account.is_some_and(|a| a["profileIsolation"] == "isolated_dir");
-        let profile = account
-            .and_then(|a| a["profileDir"].as_str())
-            .filter(|_| isolated);
-        if isolated && profile.is_none_or(|path| path.trim().is_empty()) {
+        let Some(child_env) = subscription_child_env(data_dir, &home, path.as_deref(), provider, account) else {
             return Vec::new();
-        }
-        child_env.extra = resolve_isolated_profile_env(data_dir, provider, profile);
-        child_env.subscription_only = true;
-        child_env.remove = subscription_env_removals(provider, isolated);
+        };
         let Some(fingerprint) =
             compute_fingerprint(&binary, child_env.extra.values().next().cloned())
         else {
@@ -763,6 +781,19 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
         remove: Vec::new(),
         subscription_only: false,
     }
+}
+
+fn subscription_child_env(data: &Path, home: &Path, path: Option<&str>, provider: &str, account: Option<&Value>) -> Option<ChildDiscoveryEnv> {
+    let isolated = account.is_some_and(|a| a["profileIsolation"] == "isolated_dir");
+    let profile = account.and_then(|a| a["profileDir"].as_str()).filter(|_| isolated);
+    if isolated && profile.is_none_or(|p| p.trim().is_empty()) {
+        return None;
+    }
+    let mut env = build_child_discovery_env(home, path);
+    env.extra = resolve_isolated_profile_env(data, provider, profile);
+    env.subscription_only = true;
+    env.remove = subscription_env_removals(provider, isolated);
+    Some(env)
 }
 
 pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<String> {
@@ -1138,6 +1169,31 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
     Ok((out, next_cursor))
 }
 
+async fn initialize_codex_metadata(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    subscription_only: bool,
+) -> Result<(), String> {
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"af-desk\",\"version\":\"0.1\"}}}\n")
+        .await.map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+    let init = read_json_line_matching(lines, |v| v["id"] == 1).await?;
+    if let Some(error) = init.get("error") {
+        return Err(non_empty_str(error.get("message")).unwrap_or("Codex initialize failed").to_owned());
+    }
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n").await.map_err(|e| e.to_string())?;
+    if subscription_only {
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n").await.map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let response = read_json_line_matching(lines, |v| v["id"] == 42).await?;
+        let a = &response["result"]["account"];
+        if a["type"] != "chatgpt" || !non_empty_str(a.get("planType")).is_some_and(|p| !matches!(p, "free" | "unknown")) {
+            return Err("No active ChatGPT subscription login".to_owned());
+        }
+    }
+    Ok(())
+}
+
 async fn discover_codex_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
@@ -1164,59 +1220,8 @@ async fn discover_codex_models(
     let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
 
     let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": { "name": "af-desk", "version": "0.1" }
-            }
-        });
-        stdin
-            .write_all(format!("{init_req}\n").as_bytes())
-            .await
-            .map_err(|err| format!("Failed writing codex initialize request: {err}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|err| format!("Failed flushing codex initialize request: {err}"))?;
-
         let mut lines = BufReader::new(stdout).lines();
-        let init_resp = read_json_line_matching(&mut lines, |val| {
-            val.get("id").and_then(Value::as_i64) == Some(1)
-        })
-        .await?;
-        if let Some(err_obj) = init_resp.get("error") {
-            let msg = non_empty_str(err_obj.get("message"))
-                .unwrap_or("Codex app-server initialize failed");
-            return Err(msg.to_string());
-        }
-
-        let initialized_note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        stdin
-            .write_all(format!("{initialized_note}\n").as_bytes())
-            .await
-            .map_err(|err| format!("Failed writing codex initialized notification: {err}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|err| format!("Failed flushing codex initialized notification: {err}"))?;
-
-        if child_env.subscription_only {
-            let account_req = r#"{"jsonrpc":"2.0","id":42,"method":"account/read","params":{"refreshToken":false}}"#;
-            stdin
-                .write_all(format!("{account_req}\n").as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            stdin.flush().await.map_err(|e| e.to_string())?;
-            let response = read_json_line_matching(&mut lines, |v| v["id"] == 42).await?;
-            let account = &response["result"]["account"];
-            let paid = non_empty_str(account.get("planType"))
-                .is_some_and(|plan| !matches!(plan, "free" | "unknown"));
-            if account["type"] != "chatgpt" || !paid {
-                return Err("No active ChatGPT subscription login".to_string());
-            }
-        }
+        initialize_codex_metadata(&mut stdin, &mut lines, child_env.subscription_only).await?;
         let mut all_models = Vec::new();
         let mut cursor: Option<String> = None;
         for page in 0..CODEX_MAX_PAGES {

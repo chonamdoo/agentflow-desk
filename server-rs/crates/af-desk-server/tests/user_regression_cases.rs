@@ -2404,6 +2404,63 @@ exit 64
 }
 
 #[tokio::test]
+async fn codex_quota_probe_reads_only_account_metadata_and_preserves_profile_identity() {
+    let root = unique_temp_dir("codex-quota");
+    let script = root.join("bin/codex");
+    write_executable(&script, r#"#!/bin/sh
+set -eu
+[ "$1" = app-server ]
+case "$CODEX_HOME" in */team-a) pct=31 ;; */team-b) pct=87 ;; *) exit 1 ;; esac
+[ -z "${OPENAI_API_KEY:-}" ]
+while IFS= read -r msg; do
+  case "$msg" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{}}';;
+    *'"method":"initialized"'*) ;;
+    *'"method":"account/read"'*'"refreshToken":false'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}';;
+    *'"method":"account/rateLimits/read"'*) printf '{"id":43,"result":{"ordinaryUsageAllowed":false,"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":%s,"windowDurationMins":10080,"resetsAt":4102444800}}}}\n' "$pct";;
+    *) exit 2;;
+  esac
+done
+"#);
+    let srv = spawn_server_subprocess(&root, &[
+        ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1".into()),
+        ("AFDESK_TEST_DISCOVERY_BIN_CODEX", script.display().to_string()),
+        ("OPENAI_API_KEY", "test-must-not-inherit".into()),
+    ]).await;
+    for (id, provider) in [("team-a", "codex"), ("team-b", "codex"), ("team-c", "claude")] {
+        let (code, _) = http_req(srv.port(), Method::POST, "/api/provider-accounts", Some(json!({
+            "id": id, "label": id, "providerKind": provider, "authMode":"subscription_cli",
+            "profileIsolation":"isolated_dir","profileDir":format!("profiles/{id}")
+        }))).await;
+        assert_eq!(code, StatusCode::CREATED);
+    }
+    let (_, before) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(before["windows"], json!([]));
+    let (status, response) = http_req(srv.port(), Method::POST, "/api/provider-accounts/probe-all", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["results"].as_array().unwrap().len(), 2);
+    assert!(response["results"].as_array().unwrap().iter().all(|r| r["ok"] == true));
+    let (_, limits) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
+    let windows = limits["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 6);
+    for (id, pct) in [("team-a", 31.0), ("team-b", 87.0)] {
+        let record = |period: &str| windows.iter().find(|w| w["accountId"] == id && w["windowId"] == period).unwrap();
+        assert_eq!(record("weekly")["usedPercent"].as_f64(), Some(pct));
+        assert!(record("weekly")["resetsAt"].as_str().unwrap().starts_with("2100-01-01"));
+        assert_eq!(record("5h")["status"], "limited");
+        assert_eq!(record("account")["status"], "restricted");
+    }
+    write_executable(&script, "#!/bin/sh\nexit 1\n");
+    let (_, failed) = http_req(srv.port(), Method::POST, "/api/provider-accounts/team-a/probe", None).await;
+    assert_eq!(failed["ok"], false);
+    let (_, limits) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
+    assert!(limits["windows"].as_array().unwrap().iter().any(|w|
+        w["accountId"] == "team-a" && w["windowId"] == "weekly" && w["status"] == "stale"));
+    drop(srv);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn regression_9_settings_provider_accounts_and_mcp_marketplace_wire_contracts() {
     let root = unique_temp_dir("reg9-settings-contracts");
     let srv = spawn_in_process_server(&root, None).await;

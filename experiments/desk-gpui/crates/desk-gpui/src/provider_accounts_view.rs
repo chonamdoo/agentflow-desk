@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
@@ -16,12 +16,15 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
 };
+use crate::ui_components::{quota_period_name, quota_reading, quota_reset_label, quota_reset_passed};
+
+type AccountWindows<'a> = BTreeMap<(&'a str, Cow<'a, str>), Vec<&'a RateLimitWindow>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusBarQuotaWindow {
     pub window_id: String,
     pub window_label_ko: String,
-    pub remaining_percent: i64,
+    pub remaining_percent: Option<u8>,
     pub resets_at_short: Option<String>,
     pub severity_label_ko: Option<String>,
     pub is_warning: bool,
@@ -372,210 +375,62 @@ impl ProviderAccountsViewState {
             .collect()
     }
 
-    pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
-        self.status_bar_meters_with_tz_offset(local_tz_offset_minutes())
+    fn account_windows(&self) -> AccountWindows<'_> {
+        let mut by_account = AccountWindows::new();
+        for item in &self.accounts {
+            for w in &item.status.quota_snapshot.windows {
+                if w.provider == item.account.provider_kind
+                    && w.account_id.as_deref().is_none_or(|id| id == item.account.id)
+                {
+                    insert_quota_window(
+                        by_account.entry((&w.provider, Cow::Borrowed(item.account.id.as_str()))).or_default(), w,
+                    );
+                }
+            }
+        }
+        for w in &self.windows {
+            let id = w.account_id.as_deref().map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(format!("default:{}", w.provider)));
+            insert_quota_window(by_account.entry((&w.provider, id)).or_default(), w);
+        }
+        by_account
     }
 
-    pub fn status_bar_meters_with_tz_offset(
-        &self,
-        tz_offset_minutes: i32,
-    ) -> Vec<StatusBarQuotaMeter> {
-        let mut windows_by_account: HashMap<String, Vec<&RateLimitWindow>> = HashMap::new();
-        let mut window_order: Vec<String> = Vec::new();
-        for w in &self.windows {
-            if is_window_inactive(w) {
+    pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
+        self.status_bar_meters_at(chrono::Utc::now().timestamp(), None)
+    }
+
+    fn status_bar_meters_at(&self, now: i64, offset: Option<chrono::FixedOffset>) -> Vec<StatusBarQuotaMeter> {
+        let mut by_account = self.account_windows();
+        let mut meters = Vec::new();
+        for item in &self.accounts {
+            let a = &item.account;
+            let raw = by_account.remove(&(a.provider_kind.as_str(), Cow::Borrowed(a.id.as_str()))).unwrap_or_default();
+            if !a.enabled || a.archived_at.is_some() || self.is_provider_disabled(&a.provider_kind) {
                 continue;
             }
-            let key = w
-                .account_id
-                .clone()
-                .unwrap_or_else(|| format!("default:{}", w.provider));
-            let entry = windows_by_account.entry(key.clone()).or_insert_with(|| {
-                window_order.push(key);
-                Vec::new()
-            });
-            let norm_id = normalize_window_id(&w.window_id);
-            if let Some(pos) = entry
-                .iter()
-                .position(|prev| normalize_window_id(&prev.window_id) == norm_id)
-            {
-                if window_used_score(w) > window_used_score(entry[pos]) {
-                    entry[pos] = w;
-                }
+            let connected = matches!(item.status.auth_state, AccountAuthState::Ready | AccountAuthState::Expiring);
+            let custom = !a.id.starts_with("default:")
+                && !matches!(item.status.auth_state, AccountAuthState::NotConnected | AccountAuthState::Unknown);
+            if !connected && !custom && !raw.iter().any(|w| !window_expired(w, now)) {
+                continue;
+            }
+            let (status, warning) = status_bar_auth_copy(item.status.auth_state);
+            let fallback = if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
+                "주간 한도 미확인"
             } else {
-                entry.push(w);
+                status
+            };
+            meters.push(build_account_meter(&a.id, &a.provider_kind, &a.label, &raw, now, offset, fallback, warning));
+        }
+        for ((provider, account), raw) in by_account {
+            if !self.is_provider_disabled(provider) && raw.iter().any(|w| !window_expired(w, now)) {
+                let label = raw.iter().find_map(|w| w.account_label.as_deref()).unwrap_or_else(|| {
+                    if account.starts_with("default:") { "" } else { account.as_ref() }
+                });
+                meters.push(build_account_meter(&account, provider, label, &raw, now, offset, "한도 미확인", false));
             }
         }
-
-        let all_account_ids: HashSet<&str> = self
-            .accounts
-            .iter()
-            .map(|item| item.account.id.as_str())
-            .collect();
-        let visible_accounts: Vec<&ProviderAccountWithStatus> = self
-            .accounts
-            .iter()
-            .filter(|item| {
-                if !item.account.enabled || item.account.archived_at.is_some() {
-                    return false;
-                }
-                let has_active_window = windows_by_account.contains_key(&item.account.id)
-                    || item
-                        .status
-                        .quota_snapshot
-                        .windows
-                        .iter()
-                        .any(|w| !is_window_inactive(w));
-                let is_connected_state = matches!(
-                    item.status.auth_state,
-                    AccountAuthState::Ready | AccountAuthState::Expiring
-                );
-                let is_custom_active = !item.account.id.starts_with("default:")
-                    && !matches!(
-                        item.status.auth_state,
-                        AccountAuthState::NotConnected | AccountAuthState::Unknown
-                    );
-                has_active_window || is_connected_state || is_custom_active
-            })
-            .collect();
-        let orphan_keys: Vec<String> = window_order
-            .into_iter()
-            .filter(|key| !all_account_ids.contains(key.as_str()))
-            .collect();
-
-        let mut provider_counts: HashMap<&str, usize> = HashMap::new();
-        for item in &visible_accounts {
-            *provider_counts
-                .entry(item.account.provider_kind.as_str())
-                .or_insert(0) += 1;
-        }
-        for key in &orphan_keys {
-            if let Some(ws) = windows_by_account.get(key)
-                && let Some(first) = ws.first()
-            {
-                *provider_counts.entry(first.provider.as_str()).or_insert(0) += 1;
-            }
-        }
-
-        let mut meters = Vec::with_capacity(visible_accounts.len() + orphan_keys.len());
-        for item in visible_accounts {
-            let provider_kind = &item.account.provider_kind;
-            let base_name = display_provider_name(provider_kind);
-            let multi = provider_counts.get(provider_kind.as_str()).copied().unwrap_or(0) > 1;
-            let trimmed_label = item.account.label.trim();
-            let label = if multi && !trimmed_label.is_empty() {
-                format!("{base_name} · {trimmed_label}")
-            } else {
-                base_name.to_string()
-            };
-
-            let raw_windows: Vec<&RateLimitWindow> = windows_by_account
-                .get(&item.account.id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    item.status
-                        .quota_snapshot
-                        .windows
-                        .iter()
-                        .filter(|w| !is_window_inactive(w))
-                        .collect()
-                });
-            let (windows, primary_window) =
-                collect_sorted_windows(&raw_windows, tz_offset_minutes);
-
-            if let Some(primary) = &primary_window {
-                meters.push(StatusBarQuotaMeter {
-                    account_key: item.account.id.clone(),
-                    provider_kind: provider_kind.clone(),
-                    label,
-                    remaining_percent: Some(primary.remaining_percent.clamp(0, 100) as u8),
-                    status_label_ko: None,
-                    is_warning: primary.is_warning,
-                    is_limited: primary.is_limited,
-                    primary_window,
-                    windows,
-                });
-                continue;
-            }
-
-            let (status_text, auth_warning) = status_bar_auth_copy(item.status.auth_state);
-            let window_warning = raw_windows
-                .iter()
-                .any(|w| w.status.trim().eq_ignore_ascii_case("warning"));
-            meters.push(StatusBarQuotaMeter {
-                account_key: item.account.id.clone(),
-                provider_kind: provider_kind.clone(),
-                label,
-                remaining_percent: None,
-                status_label_ko: Some(status_text.to_string()),
-                is_warning: auth_warning || window_warning,
-                is_limited: false,
-                primary_window: None,
-                windows: Vec::new(),
-            });
-        }
-
-        for key in orphan_keys {
-            let Some(raw_windows) = windows_by_account.get(&key) else {
-                continue;
-            };
-            let Some(first) = raw_windows.first() else {
-                continue;
-            };
-            let (windows, primary_window) =
-                collect_sorted_windows(raw_windows, tz_offset_minutes);
-            let multi = provider_counts
-                .get(first.provider.as_str())
-                .copied()
-                .unwrap_or(0)
-                > 1;
-            let base_name = display_provider_name(&first.provider);
-            let label = match first
-                .account_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(acct) if multi => format!("{base_name} · {acct}"),
-                _ => base_name.to_string(),
-            };
-            let remaining = primary_window
-                .as_ref()
-                .map(|w| w.remaining_percent.clamp(0, 100) as u8);
-            let is_limited = primary_window
-                .as_ref()
-                .map(|w| w.is_limited)
-                .unwrap_or_else(|| {
-                    raw_windows
-                        .iter()
-                        .any(|w| w.status.trim().eq_ignore_ascii_case("limited"))
-                });
-            let is_warning = primary_window
-                .as_ref()
-                .map(|w| w.is_warning)
-                .unwrap_or_else(|| {
-                    !is_limited
-                        && raw_windows
-                            .iter()
-                            .any(|w| w.status.trim().eq_ignore_ascii_case("warning"))
-                });
-            meters.push(StatusBarQuotaMeter {
-                account_key: key,
-                provider_kind: first.provider.clone(),
-                label,
-                remaining_percent: remaining,
-                status_label_ko: if remaining.is_none() {
-                    Some("—".to_string())
-                } else {
-                    None
-                },
-                is_warning,
-                is_limited,
-                primary_window,
-                windows,
-            });
-        }
-
         meters
     }
 
@@ -649,309 +504,97 @@ pub fn display_provider_name(kind: &str) -> &str {
     }
 }
 
-fn is_window_inactive(w: &RateLimitWindow) -> bool {
-    w.stale || w.status.trim().eq_ignore_ascii_case("expired")
+fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
+    w.stale || w.status.eq_ignore_ascii_case("expired") || w.status.eq_ignore_ascii_case("stale")
+        || quota_reset_passed(w.resets_at.as_deref(), now)
 }
 
-fn normalize_window_id(id: &str) -> String {
-    match id.trim().to_ascii_lowercase().as_str() {
-        "five_hour" | "5hour" | "5h" => "5h".to_string(),
-        "seven_day" | "7d" | "week" | "weekly" => "weekly".to_string(),
-        "seven_day_opus" | "weekly_opus" | "weekly-opus" => "weekly-opus".to_string(),
-        "seven_day_sonnet" | "weekly_sonnet" | "weekly-sonnet" => "weekly-sonnet".to_string(),
-        "1d" | "24h" | "daily" => "daily".to_string(),
-        "30d" | "monthly" => "monthly".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn window_sort_rank(window_id: &str) -> u8 {
-    match normalize_window_id(window_id).as_str() {
-        "5h" | "session" => 0,
-        "daily" => 1,
-        "weekly" => 2,
-        "weekly-opus" => 3,
-        "weekly-sonnet" => 4,
-        "monthly" => 5,
-        _ => 6,
-    }
-}
-
-pub fn format_window_label_ko(window_id: &str, label: &str) -> String {
-    match normalize_window_id(window_id).as_str() {
-        "5h" | "5시간" => return "5시간 남음".to_string(),
-        "weekly" | "주간" => return "주간 남음".to_string(),
-        "weekly-opus" => return "주간(Opus) 남음".to_string(),
-        "weekly-sonnet" => return "주간(Sonnet) 남음".to_string(),
-        "daily" | "일간" => return "일간 남음".to_string(),
-        "monthly" | "월간" => return "월간 남음".to_string(),
-        "session" => return "세션 남음".to_string(),
-        "rpm" => return "분당 요청 남음".to_string(),
-        "tpm" => return "분당 토큰 남음".to_string(),
-        _ => {}
-    }
-    let norm_label = normalize_window_id(label);
-    match norm_label.as_str() {
-        "5h" | "5시간" => return "5시간 남음".to_string(),
-        "weekly" | "주간" => return "주간 남음".to_string(),
-        "weekly-opus" => return "주간(Opus) 남음".to_string(),
-        "weekly-sonnet" => return "주간(Sonnet) 남음".to_string(),
-        "daily" | "일간" => return "일간 남음".to_string(),
-        "monthly" | "월간" => return "월간 남음".to_string(),
-        _ => {}
-    }
-    let base = if !label.trim().is_empty() {
-        label.trim()
+fn insert_quota_window<'a>(windows: &mut Vec<&'a RateLimitWindow>, new: &'a RateLimitWindow) {
+    let period = quota_period_name(&new.window_id);
+    if let Some(prev) = windows.iter_mut().find(|w| quota_period_name(&w.window_id) == period) {
+        let observed = |w: &RateLimitWindow| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
+        if observed(new) >= observed(prev) {
+            *prev = new;
+        }
     } else {
-        window_id.trim()
+        windows.push(new);
+    }
+}
+
+fn build_status_bar_window(w: &RateLimitWindow, now: i64, offset: Option<chrono::FixedOffset>) -> StatusBarQuotaWindow {
+    let (remaining_percent, state, tone) = quota_reading(if w.stale { "stale" } else { &w.status }, w.used_percent, window_expired(w, now), 80.0);
+    let (_, period) = quota_period_name(&w.window_id);
+    let severity_label_ko = match (remaining_percent, tone) {
+        (None, _) => Some(state.to_string()),
+        (Some(0), StatusTone::Failed) => Some("없음".to_string()),
+        (Some(_), StatusTone::Failed) => Some(state.to_string()),
+        (Some(_), StatusTone::Needs) => Some("적음".to_string()),
+        _ => None,
     };
-    if base.is_empty() {
-        "한도 남음".to_string()
-    } else if base.ends_with("남음") {
-        base.to_string()
-    } else {
-        format!("{base} 남음")
-    }
-}
-
-fn window_used_score(w: &RateLimitWindow) -> f64 {
-    w.used_percent.unwrap_or(if w.status.trim().eq_ignore_ascii_case("limited") {
-        100.0
-    } else {
-        -1.0
-    })
-}
-
-fn window_remaining_percent(w: &RateLimitWindow) -> Option<u8> {
-    let used = w.used_percent.map(|u| u.round().clamp(0.0, 100.0) as u8).or(
-        if w.status.trim().eq_ignore_ascii_case("limited") {
-            Some(100)
-        } else {
-            None
-        },
-    );
-    used.map(|u| 100u8.saturating_sub(u))
-}
-
-fn build_status_bar_window(
-    w: &RateLimitWindow,
-    tz_offset_minutes: i32,
-) -> Option<StatusBarQuotaWindow> {
-    let remaining = window_remaining_percent(w)?;
-    let is_limited = w.status.trim().eq_ignore_ascii_case("limited") || remaining == 0;
-    let is_warning =
-        !is_limited && (w.status.trim().eq_ignore_ascii_case("warning") || remaining <= 20);
-    let severity_label_ko = if is_limited {
-        Some("없음".to_string())
-    } else if is_warning {
-        Some("적음".to_string())
-    } else {
-        None
-    };
-    let resets_at_short = w
-        .resets_at
-        .as_deref()
-        .and_then(|raw| format_resets_at_short_with_offset(raw, tz_offset_minutes));
-    Some(StatusBarQuotaWindow {
+    StatusBarQuotaWindow {
         window_id: w.window_id.clone(),
-        window_label_ko: format_window_label_ko(&w.window_id, &w.label),
-        remaining_percent: i64::from(remaining),
-        resets_at_short,
+        window_label_ko: if remaining_percent.is_some() { format!("{period} 남음") } else { period.to_string() },
+        remaining_percent,
+        resets_at_short: w.resets_at.as_deref().and_then(|t| quota_reset_label(t, offset)),
         severity_label_ko,
-        is_warning,
-        is_limited,
-    })
-}
-
-fn collect_sorted_windows(
-    raw_windows: &[&RateLimitWindow],
-    tz_offset_minutes: i32,
-) -> (Vec<StatusBarQuotaWindow>, Option<StatusBarQuotaWindow>) {
-    let mut windows: Vec<StatusBarQuotaWindow> = raw_windows
-        .iter()
-        .filter_map(|w| build_status_bar_window(w, tz_offset_minutes))
-        .collect();
-    windows.sort_by_key(|w| window_sort_rank(&w.window_id));
-    let primary_window = windows
-        .iter()
-        .max_by_key(|w| (w.is_limited, w.is_warning, std::cmp::Reverse(w.remaining_percent)))
-        .cloned();
-    (windows, primary_window)
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
+        is_limited: tone == StatusTone::Failed,
+        is_warning: tone == StatusTone::Needs,
     }
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    (y, m as u8, d as u8)
-}
-
-fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("z") {
-        return Some(0);
-    }
-    let sign = match trimmed.as_bytes().first().copied() {
-        Some(b'+') => 1,
-        Some(b'-') => -1,
-        _ => return None,
-    };
-    let digits = &trimmed[1..];
-    let (hours, minutes): (i32, i32) = if let Some((h, m)) = digits.split_once(':') {
-        if h.len() != 2 || m.len() != 2 {
-            return None;
-        }
-        (h.parse().ok()?, m.parse().ok()?)
-    } else if digits.len() == 4 {
-        (digits[..2].parse().ok()?, digits[2..4].parse().ok()?)
-    } else if digits.len() == 2 {
-        (digits.parse().ok()?, 0)
+#[expect(clippy::too_many_arguments, reason = "Render one account with its observed windows and authentication fallback")]
+fn build_account_meter(account: &str, provider: &str, label: &str, raw: &[&RateLimitWindow],
+                       now: i64, offset: Option<chrono::FixedOffset>, fallback: &str, auth_warning: bool) -> StatusBarQuotaMeter {
+    let mut windows: Vec<_> = raw.iter()
+        .filter(|w| !window_expired(w, now) || quota_period_name(&w.window_id).0 == 0)
+        .map(|w| build_status_bar_window(w, now, offset)).collect();
+    windows.sort_by(|a, b| quota_period_name(&a.window_id).cmp(&quota_period_name(&b.window_id)));
+    let primary_window = windows.iter().max_by_key(|w| {
+        (w.is_limited, w.is_warning, w.remaining_percent.map(std::cmp::Reverse))
+    }).cloned();
+    let name = display_provider_name(provider);
+    let label = label.trim();
+    let label = if label.is_empty() || label.eq_ignore_ascii_case(name) {
+        name.to_string()
+    } else if label.starts_with(name) {
+        label.to_string()
     } else {
-        return None;
+        format!("{name} · {label}")
     };
-    if hours > 14 || minutes >= 60 {
-        return None;
+    StatusBarQuotaMeter {
+        account_key: account.to_string(),
+        provider_kind: provider.to_string(),
+        label,
+        remaining_percent: primary_window.as_ref().and_then(|w| w.remaining_percent),
+        status_label_ko: (primary_window.is_none() || (fallback == "주간 한도 미확인"
+            && !windows.iter().any(|w| quota_period_name(&w.window_id).0 == 0))).then(|| fallback.to_string()),
+        is_warning: primary_window.as_ref().map_or(auth_warning, |w| w.is_warning),
+        is_limited: primary_window.as_ref().is_some_and(|w| w.is_limited),
+        primary_window,
+        windows,
     }
-    Some(sign * (hours * 60 + minutes))
 }
 
-fn local_tz_offset_minutes() -> i32 {
-    static OFFSET: OnceLock<i32> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        std::process::Command::new("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| parse_utc_offset_minutes(&s))
-            .unwrap_or(540)
-    })
-}
-
-#[allow(dead_code)]
-pub fn format_resets_at_short(raw: &str) -> Option<String> {
-    format_resets_at_short_with_offset(raw, local_tz_offset_minutes())
-}
-
-pub fn format_resets_at_short_with_offset(raw: &str, tz_offset_minutes: i32) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
+fn account_quota_detail(raw: &[&RateLimitWindow], subscribed: bool, now: i64) -> String {
+    let mut rows: Vec<_> = raw.iter().map(|w| (quota_period_name(&w.window_id), *w)).collect();
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut parts = Vec::new();
+    if subscribed && rows.first().is_none_or(|((rank, _), _)| *rank != 0) {
+        parts.push("주간 한도 미확인".to_string());
     }
-    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        let year: i64 = s[0..4].parse().ok()?;
-        let month: i64 = s[5..7].parse().ok()?;
-        let day: i64 = s[8..10].parse().ok()?;
-        if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
-            return None;
+    for ((_, period), w) in rows {
+        let (pct, state, tone) = quota_reading(if w.stale { "stale" } else { &w.status }, w.used_percent, window_expired(w, now), 80.0);
+        let mut text = match pct {
+            Some(pct) if tone == StatusTone::Failed && pct > 0 => format!("{period} {pct}% 남음 · {state}"),
+            Some(pct) => format!("{period} {pct}% 남음"),
+            None => format!("{period} {state}"),
+        };
+        if let Some(reset) = w.resets_at.as_deref().and_then(|t| quota_reset_label(t, None)) {
+            text.push_str(&format!(" ({reset} 초기화)"));
         }
-        return Some(format!("{month}/{day}"));
+        parts.push(text);
     }
-    if s.len() < 16 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-    {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let minute: i64 = s[14..16].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=days_in_month(year, month)).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-    {
-        return None;
-    }
-    let mut rest = &s[16..];
-    let mut second: i64 = 0;
-    if let Some(after_colon) = rest.strip_prefix(':') {
-        let sec_str = after_colon.get(..2)?;
-        if !sec_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        second = sec_str.parse().ok()?;
-        if !(0..=60).contains(&second) {
-            return None;
-        }
-        rest = &after_colon[2..];
-    }
-    if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
-        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if frac_len == 0 {
-            return None;
-        }
-        rest = &after_dot[frac_len..];
-    }
-    let tz = rest.trim();
-    let (local_month, local_day, local_hour, local_minute) = if tz.is_empty() {
-        (month as u8, day as u8, hour, minute)
-    } else {
-        let src_offset_mins = parse_utc_offset_minutes(tz)?;
-        let utc_secs = days_from_civil(year, month, day) * 86_400
-            + hour * 3600
-            + minute * 60
-            + second
-            - i64::from(src_offset_mins) * 60;
-        let local_secs = utc_secs + i64::from(tz_offset_minutes) * 60;
-        let local_days = local_secs.div_euclid(86_400);
-        let sec_of_day = local_secs.rem_euclid(86_400);
-        let (_, m, d) = civil_from_days(local_days);
-        (m, d, sec_of_day / 3600, (sec_of_day % 3600) / 60)
-    };
-    if local_hour == 0 && local_minute == 0 {
-        Some(format!("{local_month}/{local_day}"))
-    } else {
-        Some(format!(
-            "{local_month}/{local_day} {local_hour:02}:{local_minute:02}"
-        ))
-    }
+    if parts.is_empty() { "한도 미확인".to_string() } else { parts.join(" · ") }
 }
 
 fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
@@ -1301,20 +944,16 @@ fn render_provider_accounts_settings_observed_internal(
         }
         accounts_card = accounts_card.child(empty_row);
     } else {
+        let quota_windows = state.account_windows();
+        let now = chrono::Utc::now().timestamp();
         for (visible_pos, (idx, item)) in filtered_accounts.into_iter().enumerate() {
             let acct = &item.account;
             let status = &item.status;
             let is_active_account = active_ids.contains(acct.id.as_str());
             let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
-            let quota_copy = if status.auth_state == AccountAuthState::NotConnected {
-                "연결되지 않음".to_string()
-            } else {
-                status
-                    .quota_snapshot
-                    .worst_remaining_percent
-                    .map(|p| format!("잔여 {}%", p.round() as i64))
-                    .unwrap_or_else(|| "한도 미수집".to_string())
-            };
+            let windows = quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
+            let quota_copy = account_quota_detail(windows.map(Vec::as_slice).unwrap_or_default(),
+                acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli, now);
             let mut row = div()
                 .when(visible_pos == 0, |el| {
                     el.when_some(probe.clone(), |el, probe| {
@@ -1403,7 +1042,6 @@ fn render_provider_accounts_settings_observed_internal(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(match &status.account_email {
@@ -2085,20 +1723,20 @@ mod tests {
         assert_eq!(meters.len(), 3);
         assert_eq!(meters[0].account_key, "a1");
         assert_eq!(meters[0].provider_kind, "claude");
-        assert_eq!(meters[0].label, "Claude · Claude 개인");
+        assert_eq!(meters[0].label, "Claude 개인");
         assert_eq!(meters[0].remaining_percent, Some(0));
-        assert_eq!(meters[0].status_label_ko, None);
+        assert_eq!(meters[0].status_label_ko.as_deref(), Some("주간 한도 미확인"));
         assert!(meters[0].is_limited);
         assert_eq!(meters[1].account_key, "a2");
         assert_eq!(meters[1].provider_kind, "claude");
-        assert_eq!(meters[1].label, "Claude · Claude 회사");
+        assert_eq!(meters[1].label, "Claude 회사");
         assert_eq!(meters[1].remaining_percent, Some(85));
         assert_eq!(meters[1].status_label_ko, None);
         assert_eq!(meters[2].account_key, "a3");
         assert_eq!(meters[2].provider_kind, "codex");
-        assert_eq!(meters[2].label, "Codex");
+        assert_eq!(meters[2].label, "Codex #1");
         assert_eq!(meters[2].remaining_percent, None);
-        assert_eq!(meters[2].status_label_ko.as_deref(), Some("—"));
+        assert_eq!(meters[2].status_label_ko.as_deref(), Some("주간 한도 미확인"));
         assert!(!meters[2].is_warning);
         assert!(!meters[2].is_limited);
 
@@ -2176,13 +1814,13 @@ mod tests {
 
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 3);
-        assert_eq!(meters[0].label, "Codex");
+        assert_eq!(meters[0].label, "Codex API");
         assert_eq!(meters[0].status_label_ko.as_deref(), Some("키 없음"));
         assert!(meters[0].is_warning);
-        assert_eq!(meters[1].label, "Antigravity");
+        assert_eq!(meters[1].label, "Antigravity · AGY");
         assert_eq!(meters[1].status_label_ko.as_deref(), Some("오류"));
         assert!(meters[1].is_warning);
-        assert_eq!(meters[2].label, "Grok");
+        assert_eq!(meters[2].label, "Grok (기본)");
         assert_eq!(meters[2].remaining_percent, Some(18));
         assert!(meters[2].is_warning);
     }
@@ -2271,11 +1909,11 @@ mod tests {
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 3);
         assert_eq!(meters[0].account_key, "default:claude");
-        assert_eq!(meters[0].label, "Claude · Claude (기본)");
+        assert_eq!(meters[0].label, "Claude (기본)");
         assert_eq!(meters[0].remaining_percent, Some(28));
         assert_eq!(meters[1].account_key, "default:codex");
-        assert_eq!(meters[1].label, "Codex");
-        assert_eq!(meters[1].status_label_ko.as_deref(), Some("—"));
+        assert_eq!(meters[1].label, "Codex (기본)");
+        assert_eq!(meters[1].status_label_ko.as_deref(), Some("주간 한도 미확인"));
         assert_eq!(meters[2].account_key, "acct-api-err");
 
         let single_claude_state = ProviderAccountsViewState {
@@ -2299,7 +1937,7 @@ mod tests {
         };
         let single_meters = single_claude_state.status_bar_meters();
         assert_eq!(single_meters.len(), 1);
-        assert_eq!(single_meters[0].label, "Claude");
+        assert_eq!(single_meters[0].label, "Claude (기본)");
 
         let eligible: Vec<&str> = state
             .eligible_chain_candidates()
@@ -2546,6 +2184,9 @@ mod tests {
 
     #[test]
     fn local_reset_time_formatting_handles_offsets_rollovers_and_midnight() {
+        let format_resets_at_short_with_offset = |t: &str, m: i32| {
+            quota_reset_label(t, chrono::FixedOffset::east_opt(m * 60))
+        };
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T04:00:00Z", 540).as_deref(),
             Some("12/1 13:00")
@@ -2560,7 +2201,7 @@ mod tests {
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-02T15:00:00Z", 540).as_deref(),
-            Some("12/3")
+            Some("12/3 00:00")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-03", 540).as_deref(),
@@ -2671,7 +2312,8 @@ mod tests {
             ..Default::default()
         };
 
-        let meters = state.status_bar_meters_with_tz_offset(540);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T01:01:00Z").unwrap().timestamp();
+        let meters = state.status_bar_meters_at(now, chrono::FixedOffset::east_opt(540 * 60));
         assert_eq!(meters.len(), 3);
 
         assert_eq!(meters[0].label, "Claude");
@@ -2679,7 +2321,7 @@ mod tests {
         let claude_p = meters[0].primary_window.as_ref().expect("claude primary");
         assert_eq!(claude_p.window_id, "seven_day");
         assert_eq!(claude_p.window_label_ko, "주간 남음");
-        assert_eq!(claude_p.remaining_percent, 0);
+        assert_eq!(claude_p.remaining_percent, Some(0));
         assert_eq!(claude_p.severity_label_ko.as_deref(), Some("없음"));
         assert_eq!(claude_p.resets_at_short.as_deref(), Some("12/1 13:00"));
         assert!(claude_p.is_limited);
@@ -2688,30 +2330,42 @@ mod tests {
         assert_eq!(meters[1].label, "Codex");
         let codex_p = meters[1].primary_window.as_ref().expect("codex primary");
         assert_eq!(codex_p.window_label_ko, "주간 남음");
-        assert_eq!(codex_p.remaining_percent, 45);
+        assert_eq!(codex_p.remaining_percent, Some(45));
         assert_eq!(codex_p.severity_label_ko, None);
         assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52"));
 
         assert_eq!(meters[2].label, "Gemini");
         assert_eq!(meters[2].windows.len(), 2);
-        assert_eq!(meters[2].windows[0].window_label_ko, "5시간 남음");
-        assert_eq!(meters[2].windows[0].remaining_percent, 74);
-        assert_eq!(
-            meters[2].windows[0].resets_at_short.as_deref(),
-            Some("11/30 13:30")
-        );
-        assert_eq!(meters[2].windows[0].severity_label_ko, None);
-
-        assert_eq!(meters[2].windows[1].window_label_ko, "주간 남음");
-        assert_eq!(meters[2].windows[1].remaining_percent, 21);
-        assert_eq!(meters[2].windows[1].severity_label_ko.as_deref(), Some("적음"));
-        assert_eq!(meters[2].windows[1].resets_at_short.as_deref(), Some("12/3"));
-        assert!(meters[2].windows[1].is_warning);
+        assert_eq!(meters[2].windows[0].window_label_ko, "주간 남음");
+        assert_eq!(meters[2].windows[0].remaining_percent, Some(21));
+        assert_eq!(meters[2].windows[0].severity_label_ko.as_deref(), Some("적음"));
+        assert_eq!(meters[2].windows[0].resets_at_short.as_deref(), Some("12/3 00:00"));
+        assert!(meters[2].windows[0].is_warning);
+        assert_eq!(meters[2].windows[1].window_label_ko, "5시간 남음");
+        assert_eq!(meters[2].windows[1].remaining_percent, Some(74));
+        assert_eq!(meters[2].windows[1].resets_at_short.as_deref(), Some("11/30 13:30"));
+        assert_eq!(meters[2].windows[1].severity_label_ko, None);
 
         let gemini_p = meters[2].primary_window.as_ref().expect("gemini primary");
-        assert_eq!(gemini_p.remaining_percent, 21);
+        assert_eq!(gemini_p.remaining_percent, Some(21));
         assert_eq!(meters[2].remaining_percent, Some(21));
         assert!(meters[2].is_warning);
+
+        let mut updated = state.clone();
+        let mut stale_week = state.windows[2].clone();
+        stale_week.window_id = "seven_day".into();
+        stale_week.stale = true;
+        stale_week.observed_at = "2026-11-30T01:00:00Z".into();
+        updated.accounts[1].status.quota_snapshot.windows.push(stale_week);
+        let merged = updated.status_bar_meters_at(now, None);
+        assert_eq!(merged[1].windows.len(), 1);
+        assert_eq!(merged[1].windows[0].remaining_percent, None);
+        assert!(!merged[1].is_limited);
+        assert!(!merged[1].is_warning);
+        let detail = account_quota_detail(&[&state.windows[3], &state.windows[4]], true, now);
+        assert!(detail.starts_with("주간 21% 남음"));
+        assert!(detail.contains("5시간 74% 남음"));
+        assert!(detail.contains("초기화"));
 
         for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);

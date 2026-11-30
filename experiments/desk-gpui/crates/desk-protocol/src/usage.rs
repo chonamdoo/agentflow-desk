@@ -465,6 +465,8 @@ pub struct UsageRateLimitWindowRecord {
     pub observed_at: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Response payload from `GET /api/usage/limits` matching `RateLimitsResponse` in `af-desk-db`.

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
 use desk_protocol::{
@@ -445,15 +446,16 @@ pub enum BackendMsg {
         message: Option<String>,
         installs: Result<Vec<McpMarketplaceInstallView>, String>,
     },
-    ProviderAccountsLoaded(Result<ProviderAccountsListResponse, String>),
-    UsageLimitsLoaded(Result<RateLimitsResponse, String>),
-    UsageRefreshFinished,
+    ProviderAccountsLoaded(u64, Result<ProviderAccountsListResponse, String>),
+    UsageLimitsLoaded(u64, Result<RateLimitsResponse, String>),
+    UsageRefreshFinished(u64),
     FactorySettingsLoaded(Result<FactorySettings, String>),
     ProviderFailoverToast(ProviderFailoverEvent),
     ProviderLimitReached(ProviderLimitReachedNotice),
-    ProviderAccountCreated(Result<(), String>),
-    ProviderAccountActionResult(Result<(), String>),
-    AccountLoginCommandLoaded(Result<AccountLoginCommandResponse, String>),
+    ProviderAccountCreated(u64, Result<(), String>),
+    ProviderAccountActionResult(u64, Result<(), String>),
+    AccountLoginCommandLoaded(u64, Result<AccountLoginCommandResponse, String>),
+    DismissAccountLoginCommand(u64),
     OpenAddAccountModal,
     CloseAddAccountModal,
     OpenSettingsFromToast,
@@ -540,7 +542,7 @@ pub enum BackendMsg {
         request_gen: u64,
         result: Result<UsageBreakdownResponse, String>,
     },
-    UsageServerLimitsLoaded(Result<UsageLimitsResponse, String>),
+    UsageServerLimitsLoaded(u64, Result<UsageLimitsResponse, String>),
     UsageBudgetsLoaded(Result<UsageBudgetsResponse, String>),
     UsageSettingsLoaded {
         saved: bool,
@@ -565,6 +567,25 @@ pub enum BackendMsg {
     },
     ProviderAccountSearch(crate::provider_accounts_view::ProviderAccountSearchAction),
     CloseGlobalSearchModal,
+}
+
+impl BackendMsg {
+    pub(crate) fn from_previous_quota_connection(&self, current: u64) -> bool {
+        match self {
+            Self::ProviderAccountsLoaded(generation, _) | Self::UsageLimitsLoaded(generation, _)
+            | Self::UsageRefreshFinished(generation) | Self::UsageServerLimitsLoaded(generation, _)
+            | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, _)
+            | Self::AccountLoginCommandLoaded(generation, _)
+            | Self::DismissAccountLoginCommand(generation) => *generation != current,
+            _ => false,
+        }
+    }
+}
+
+fn install_desk_client(slot: &Mutex<Option<DeskClient>>, generation: &AtomicU64, client: &DeskClient) -> u64 {
+    let mut slot = slot.lock().expect("client slot");
+    *slot = Some(client.clone());
+    generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 #[derive(Debug, Default)]
@@ -894,12 +915,20 @@ impl BackendController {
         self.client_slot.clone()
     }
 
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.realtime_gen.load(Ordering::Acquire)
+    }
+
+    fn scoped_desk_client(&self) -> (u64, Option<DeskClient>) {
+        let slot = self.client_slot.lock().expect("client slot");
+        (self.connection_generation(), slot.clone())
+    }
+
     pub fn connect_client(&self, client: DeskClient) {
-        *self.client_slot.lock().expect("client slot") = Some(client.clone());
+        let expected_gen = install_desk_client(&self.client_slot, &self.realtime_gen, &client);
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
-        let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.tailscale_op_gen.fetch_add(1, Ordering::AcqRel);
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let tx = self.ui_tx.clone();
@@ -945,12 +974,11 @@ impl BackendController {
                         if let Some(mut old) = prev_tunnel {
                             let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                         }
-                        *client_slot.lock().expect("client slot") = Some(attached.client.clone());
+                        let expected_gen = install_desk_client(&client_slot, &rt_gen, &attached.client);
                         let old_rt = rt_slot.lock().expect("realtime slot").take();
                         if let Some(prev) = old_rt {
                             prev.shutdown().await;
                         }
-                        let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let _ = tx
                             .send(BackendMsg::ServerReady {
                                 auto_discovered: false,
@@ -1028,12 +1056,11 @@ impl BackendController {
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    *client_slot.lock().expect("client slot") = Some(client.clone());
+                    let expected_gen = install_desk_client(&client_slot, &rt_gen, &client);
                     let old_rt = rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
                     }
-                    let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = tx
                         .send(BackendMsg::ServerReady {
                             auto_discovered,
@@ -1686,7 +1713,7 @@ impl BackendController {
     }
 
     pub fn refresh_provider_accounts(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1695,24 +1722,25 @@ impl BackendController {
                 .list_provider_accounts()
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ProviderAccountsLoaded(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, res)).await;
         });
     }
 
     pub fn refresh_usage_limits(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.get_usage_limits().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UsageLimitsLoaded(res)).await;
+            let _ = tx.send(BackendMsg::UsageLimitsLoaded(generation, res)).await;
         });
     }
 
     pub fn refresh_all_provider_usage(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageRefreshFinished);
+        let (generation, client) = self.scoped_desk_client();
+        let Some(client) = client else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageRefreshFinished(generation));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1722,19 +1750,20 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
-                .send(BackendMsg::ProviderAccountsLoaded(accounts_res))
+                .send(BackendMsg::ProviderAccountsLoaded(generation, accounts_res))
                 .await;
             let limits_res = client.get_usage_limits().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UsageLimitsLoaded(limits_res)).await;
-            let _ = tx.send(BackendMsg::UsageRefreshFinished).await;
+            let _ = tx.send(BackendMsg::UsageLimitsLoaded(generation, limits_res)).await;
+            let _ = tx.send(BackendMsg::UsageRefreshFinished(generation)).await;
         });
     }
 
     pub fn create_provider_account(&self, req: CreateProviderAccountRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, client) = self.scoped_desk_client();
+        let Some(client) = client else {
             let _ = self
                 .ui_tx
-                .try_send(BackendMsg::ProviderAccountCreated(Err(
+                .try_send(BackendMsg::ProviderAccountCreated(generation, Err(
                     "Desk 서버에 연결되지 않았습니다.".to_string(),
                 )));
             return;
@@ -1747,12 +1776,12 @@ impl BackendController {
                         .list_provider_accounts()
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(BackendMsg::ProviderAccountsLoaded(list_res)).await;
-                    let _ = tx.send(BackendMsg::ProviderAccountCreated(Ok(()))).await;
+                    let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, list_res)).await;
+                    let _ = tx.send(BackendMsg::ProviderAccountCreated(generation, Ok(()))).await;
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(Err(err.to_string())))
+                        .send(BackendMsg::ProviderAccountCreated(generation, Err(err.to_string())))
                         .await;
                 }
             }
@@ -1760,7 +1789,7 @@ impl BackendController {
     }
 
     pub fn toggle_provider_account(&self, account_id: String, enabled: bool) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1777,14 +1806,14 @@ impl BackendController {
             if res.is_ok()
                 && let Ok(list) = client.list_provider_accounts().await
             {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
     pub fn reorder_provider_accounts(&self, account_ids: Vec<String>) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1797,14 +1826,14 @@ impl BackendController {
             if res.is_ok()
                 && let Ok(list) = client.list_provider_accounts().await
             {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
     pub fn delete_provider_account(&self, account_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1816,14 +1845,14 @@ impl BackendController {
             if res.is_ok()
                 && let Ok(list) = client.list_provider_accounts().await
             {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
     pub fn probe_provider_account(&self, account_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1836,14 +1865,14 @@ impl BackendController {
             if res.is_ok()
                 && let Ok(list) = client.list_provider_accounts().await
             {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
     pub fn fetch_account_login_command(&self, account_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1852,12 +1881,12 @@ impl BackendController {
                 .account_login_command(&account_id)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::AccountLoginCommandLoaded(res)).await;
+            let _ = tx.send(BackendMsg::AccountLoginCommandLoaded(generation, res)).await;
         });
     }
 
     pub fn patch_provider_settings(&self, patch: serde_json::Value) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1867,12 +1896,12 @@ impl BackendController {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
     pub fn set_provider_enabled(&self, provider_id: String, enabled: bool) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (generation, Some(client)) = self.scoped_desk_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1886,7 +1915,7 @@ impl BackendController {
             if res.is_ok() {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
         });
     }
 
@@ -3577,8 +3606,9 @@ impl BackendController {
 
     /// Queries `GET /api/usage/limits` and posts [`BackendMsg::UsageServerLimitsLoaded`].
     pub fn load_usage_server_limits(&self) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageServerLimitsLoaded(Err(
+        let (generation, client) = self.scoped_desk_client();
+        let Some(client) = client else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageServerLimitsLoaded(generation, Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
@@ -3589,7 +3619,7 @@ impl BackendController {
                 .get_usage_rate_limits()
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::UsageServerLimitsLoaded(res)).await;
+            let _ = tx.send(BackendMsg::UsageServerLimitsLoaded(generation, res)).await;
         });
     }
 
@@ -6228,6 +6258,9 @@ fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
         b'-' => (-1, &trimmed[1..]),
         _ => return None,
     };
+    if !rest.is_ascii() {
+        return None;
+    }
     let (hh_str, mm_str) = match rest.len() {
         2 if rest.bytes().all(|b| b.is_ascii_digit()) => (rest, "00"),
         4 if rest.bytes().all(|b| b.is_ascii_digit()) => (&rest[0..2], &rest[2..4]),
@@ -6417,6 +6450,7 @@ impl PendingHookBatch {
 
 pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut out = Vec::new();
+    let mut dated_user_days = HashSet::new();
     let mut items_by_turn: HashMap<&str, Vec<&desk_protocol::ItemRecord>> = HashMap::new();
     for rec in &snap.items {
         items_by_turn
@@ -6428,50 +6462,24 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         group.sort_by_key(|r| r.position);
     }
 
-    let total_turns = snap.turns.len();
-    for (ix, turn) in snap.turns.iter().enumerate() {
-        let mut turn_views = Vec::new();
+    for turn in &snap.turns {
         let turn_ended = !matches!(turn.status, TurnStatus::Running);
         if let Some(records) = items_by_turn.remove(turn.id.as_str()) {
-            collect_item_views(&records, turn_ended, &mut turn_views);
+            collect_item_views(&records, turn_ended, &mut dated_user_days, &mut out);
         }
-        if turn_views.is_empty() {
-            continue;
-        }
-        let turn_time = format_iso_hhmm(&turn.started_at);
-        let status_suffix = match turn.status {
-            TurnStatus::Failed => Some("실패"),
-            TurnStatus::Interrupted => Some("종료됨"),
-            _ => None,
-        };
-        let meta = match (turn_time, status_suffix) {
-            (Some(t), Some(s)) => Some(format!("{t} · {s}")),
-            (Some(t), None) => Some(t),
-            (None, Some(s)) => Some(s.to_string()),
-            (None, None) => None,
-        };
-        if total_turns > 1 || meta.is_some() {
-            out.push(ThreadItemView {
-                id: format!("turn-header-{}", ix + 1),
-                badge: format!("Turn {}", ix + 1),
-                role_kind: ThreadRoleKind::TurnHeader,
-                body: String::new(),
-                meta,
-            });
-        }
-        out.extend(turn_views);
     }
 
     let mut remaining: Vec<&desk_protocol::ItemRecord> =
         items_by_turn.into_values().flatten().collect();
     remaining.sort_by_key(|r| r.position);
-    collect_item_views(&remaining, false, &mut out);
+    collect_item_views(&remaining, false, &mut dated_user_days, &mut out);
     out
 }
 
 fn collect_item_views(
     records: &[&desk_protocol::ItemRecord],
     turn_ended: bool,
+    dated_user_days: &mut HashSet<NaiveDate>,
     out: &mut Vec<ThreadItemView>,
 ) {
     let mut pending_hooks = PendingHookBatch::default();
@@ -6498,7 +6506,7 @@ fn collect_item_views(
             }
         }
 
-        if let Some(view) = item_to_view(rec, turn_ended) {
+        if let Some(view) = item_to_view(rec, turn_ended, dated_user_days) {
             pending_hooks.flush(out);
             out.push(view);
         }
@@ -6550,7 +6558,11 @@ fn format_failed_hook_item(
     }
 }
 
-fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<ThreadItemView> {
+fn item_to_view(
+    rec: &desk_protocol::ItemRecord,
+    turn_ended: bool,
+    dated_user_days: &mut HashSet<NaiveDate>,
+) -> Option<ThreadItemView> {
     let id = rec.item.id().unwrap_or("item").to_string();
 
     match &rec.item {
@@ -6580,7 +6592,7 @@ fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<Thr
                 badge: "나".to_string(),
                 role_kind: ThreadRoleKind::User,
                 body,
-                meta: format_iso_hhmm(&rec.created_at),
+                meta: thread_timestamp(&rec.created_at, Some(dated_user_days)),
             })
         }
         Item::AssistantMessage(a) => {
@@ -6592,7 +6604,7 @@ fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<Thr
             let meta = if a.status == ItemStatus::InProgress {
                 Some("작성 중…".to_string())
             } else {
-                format_iso_hhmm(&rec.created_at)
+                thread_timestamp(&rec.created_at, None)
             };
             Some(ThreadItemView {
                 id,
@@ -6661,6 +6673,32 @@ fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<Thr
         }
         Item::Other(v) => format_other_item(id, rec.item.kind_name(), v, turn_ended),
     }
+}
+
+fn thread_timestamp(raw: &str, dated_user_days: Option<&mut HashSet<NaiveDate>>) -> Option<String> {
+    let raw = raw.trim();
+    let local = DateTime::parse_from_rfc3339(raw).ok()
+        .or_else(|| parse_thread_minute_timestamp(raw))?
+        .with_timezone(&Local);
+    let first_on_day = dated_user_days.is_some_and(|days| days.insert(local.date_naive()));
+    Some(if first_on_day {
+        format!("{}/{} {:02}:{:02}", local.month(), local.day(), local.hour(), local.minute())
+    } else {
+        format!("{:02}:{:02}", local.hour(), local.minute())
+    })
+}
+
+fn parse_thread_minute_timestamp(raw: &str) -> Option<DateTime<chrono::FixedOffset>> {
+    use chrono::{FixedOffset, NaiveTime, TimeZone};
+
+    let (minute, zone) = raw.split_at_checked(16)?;
+    if !minute.is_ascii() || !matches!(minute.as_bytes()[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(&minute[..10], "%Y-%m-%d").ok()?;
+    let time = NaiveTime::parse_from_str(&minute[11..], "%H:%M").ok()?;
+    let offset = FixedOffset::east_opt(parse_utc_offset_minutes(zone)? * 60)?;
+    offset.from_local_datetime(&date.and_time(time)).single()
 }
 
 fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
@@ -6909,6 +6947,22 @@ mod tests {
         TranscriptUserInput, Turn, UserMessageFields,
     };
 
+    #[test]
+    fn quota_replies_from_the_previous_connection_are_ignored() {
+        for message in [
+            BackendMsg::ProviderAccountsLoaded(3, Err("server A".into())),
+            BackendMsg::UsageLimitsLoaded(3, Err("server A".into())),
+            BackendMsg::UsageServerLimitsLoaded(3, Err("server A".into())),
+            BackendMsg::UsageRefreshFinished(3),
+            BackendMsg::ProviderAccountActionResult(3, Ok(())),
+            BackendMsg::AccountLoginCommandLoaded(3, Err("server A".into())),
+            BackendMsg::DismissAccountLoginCommand(3),
+        ] {
+            assert!(message.from_previous_quota_connection(4));
+            assert!(!message.from_previous_quota_connection(3));
+        }
+    }
+
     fn sample_session() -> Session {
         Session {
             id: "sess-1".to_string(),
@@ -7028,6 +7082,82 @@ Idle: 2
 
         let normal_with_angles = "Compare x < y and keep <div> in Korean 한글 테스트";
         assert_eq!(sanitize_user_prompt(normal_with_angles), normal_with_angles);
+    }
+
+    #[test]
+    fn thread_dates_use_message_local_day_across_turns_and_years() {
+        use chrono::{TimeZone, Utc};
+
+        let timestamp = |year, month, day, hour, minute| {
+            Local.with_ymd_and_hms(year, month, day, hour, minute, 0)
+                .single().unwrap().with_timezone(&Utc).to_rfc3339()
+        };
+        let start = timestamp(2025, 7, 1, 23, 57);
+        let midnight = timestamp(2025, 7, 2, 0, 2);
+        let mut snap = SessionSnapshot {
+            seq: 1,
+            session: sample_session(),
+            threads: vec![],
+            turns: vec![],
+            items: vec![],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        for (ix, (turn, body, at)) in [
+            ("first", "", start.clone()),
+            ("first", "a", start.clone()),
+            ("second", "b", start.clone()),
+            ("second", "invalid", "2025-02-30T22:15:00Z".into()),
+            ("second", "missing date", "10:25".into()),
+            ("second", "c", midnight),
+            ("second", "d", timestamp(2025, 12, 31, 23, 59)),
+            ("second", "e", timestamp(2026, 1, 1, 0, 1)),
+            ("second", "f", timestamp(2026, 7, 1, 23, 57)),
+        ].into_iter().enumerate() {
+            let mut record = make_record(turn, ix as u64, Item::UserMessage(UserMessageFields {
+                id: format!("u-{ix}"),
+                status: ItemStatus::Completed,
+                input: TranscriptUserInput { text: body.into(), attachments: vec![], from: None },
+            }));
+            record.created_at = at;
+            snap.items.push(record);
+        }
+        for id in ["first", "second"] {
+            snap.turns.push(Turn {
+                id: id.into(), thread_id: "thread-1".into(), session_id: "sess-1".into(),
+                status: TurnStatus::Completed, started_at: start.clone(), row_id: None,
+                completed_at: None, error: None, fork_point: None, kind: None,
+            });
+        }
+        let items = build_thread_items(&snap);
+        assert_eq!(
+            items.iter().map(|item| item.meta.as_deref()).collect::<Vec<_>>(),
+            [Some("7/1 23:57"), Some("23:57"), None, None, Some("7/2 00:02"),
+             Some("12/31 23:59"), Some("1/1 00:01"), Some("7/1 23:57")]
+        );
+    }
+
+    #[test]
+    fn thread_dates_accept_minute_precision_with_a_valid_date_and_zone() {
+        let canonical = "2026-11-29T04:39:00Z";
+        let first = thread_timestamp(canonical, Some(&mut HashSet::new())).unwrap();
+        let clock = thread_timestamp(canonical, None).unwrap();
+        for equivalent in [
+            "2026-11-29t04:39z", "2026-11-29 13:39+09", "2026-11-29T13:39+0900",
+            "2026-11-28T23:39-05:00",
+        ] {
+            let mut days = HashSet::new();
+            assert_eq!(thread_timestamp(equivalent, Some(&mut days)).as_ref(), Some(&first));
+            assert_eq!(thread_timestamp(canonical, Some(&mut days)).as_ref(), Some(&clock));
+        }
+        for invalid in [
+            "2026-02-30T04:39Z", "2026-11-29T24:39Z", "2026-11-29T04:60Z",
+            "2026-11-29T04:39+09:60", "2026-11-29T04:39+é:x", "2026-11-29T04:39",
+            "04:39Z",
+        ] {
+            assert!(thread_timestamp(invalid, None).is_none(), "{invalid}");
+        }
     }
 
     #[test]
@@ -7152,17 +7282,15 @@ Idle: 2
             );
         }
 
-        let turn_header = items
-            .iter()
-            .find(|i| i.role_kind == ThreadRoleKind::TurnHeader)
-            .expect("turn header");
-        assert_eq!(turn_header.badge, "Turn 1");
-        assert_eq!(turn_header.body, "");
         assert_eq!(
-            turn_header.meta,
-            format_iso_hhmm("2026-11-26T20:44:12.000Z")
+            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            [
+                ThreadRoleKind::HookSummary,
+                ThreadRoleKind::User,
+                ThreadRoleKind::Tool,
+                ThreadRoleKind::Assistant,
+            ]
         );
-        assert!(turn_header.meta.is_some());
 
         let hook_summaries: Vec<_> = items
             .iter()

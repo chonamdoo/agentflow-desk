@@ -20,6 +20,120 @@ use crate::theme::{
 
 pub const DEEP_DRILL_SLUG: &str = "deep-drill";
 
+pub(crate) fn quota_period_name(window_id: &str) -> (u8, &str) {
+    match window_id.trim() {
+        "weekly" | "week" | "7d" | "seven_day" | "주간" => (0, "주간"),
+        "5h" | "five_hour" | "5hour" | "5시간" => (1, "5시간"),
+        "weekly-opus" | "weekly_opus" | "seven_day_opus" => (2, "주간 (Opus)"),
+        "weekly-sonnet" | "weekly_sonnet" | "seven_day_sonnet" => (3, "주간 (Sonnet)"),
+        "daily" | "1d" | "24h" | "일간" => (4, "일간"),
+        "monthly" | "월간" => (5, "월간"),
+        "30d" => (5, "30일"),
+        "rpm" => (6, "분당 요청"),
+        "tpm" => (7, "분당 토큰"),
+        "primary" => (8, "기본 한도"),
+        "secondary" => (8, "추가 한도"),
+        "session" => (8, "세션"),
+        "account" => (8, "계정"),
+        "" | "unknown" => (9, "기간 미확인"),
+        other => (9, other),
+    }
+}
+
+fn remaining_quota_percent(used_percent: Option<f64>) -> Option<u8> {
+    used_percent.filter(|used| used.is_finite()).map(|used| {
+        if used >= 100.0 {
+            0
+        } else {
+            (100.0 - used.clamp(0.0, 100.0)).round().max(1.0) as u8
+        }
+    })
+}
+
+pub(crate) fn quota_reset_passed(raw: Option<&str>, now: i64) -> bool {
+    raw.and_then(|s| {
+        chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp()).or_else(|| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|t| t.and_utc().timestamp())
+        })
+    }).is_some_and(|reset| reset <= now)
+}
+
+pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) -> Option<String> {
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Some(date.format("%-m/%-d").to_string());
+    }
+    let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let local = match offset {
+        Some(offset) => instant.with_timezone(&offset),
+        None => instant.with_timezone(&chrono::Local).fixed_offset(),
+    };
+    Some(local.format("%-m/%-d %H:%M").to_string())
+}
+
+pub(crate) fn quota_reading(
+    status: &str,
+    used: Option<f64>,
+    expired: bool,
+    warn_at: f64,
+) -> (Option<u8>, &'static str, StatusTone) {
+    let status = status.trim();
+    if status.eq_ignore_ascii_case("stale") {
+        return (None, "최신 한도 미확인", StatusTone::Idle);
+    }
+    if expired || status.eq_ignore_ascii_case("expired") {
+        return (None, "초기화 후 미확인", StatusTone::Idle);
+    }
+    let remaining = remaining_quota_percent(used);
+    if status.eq_ignore_ascii_case("restricted") || (status.eq_ignore_ascii_case("limited") && remaining != Some(0)) {
+        return (remaining, "사용 제한", StatusTone::Failed);
+    }
+    if status.eq_ignore_ascii_case("unknown") || status.eq_ignore_ascii_case("unobserved") {
+        return (None, "확인 안 됨", StatusTone::Idle);
+    }
+    match remaining {
+        Some(0) => (remaining, "한도 도달", StatusTone::Failed),
+        _ if status.eq_ignore_ascii_case("warning") || used.is_some_and(|p| p >= warn_at) =>
+            (remaining, "주의", StatusTone::Needs),
+        Some(_) => (remaining, "정상", StatusTone::Done),
+        None => (None, "확인 안 됨", StatusTone::Idle),
+    }
+}
+
+pub(crate) fn render_quota_meter(remaining: u8, fill_color: u32, palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .rounded_full()
+        .bg(rgb(palette.s2))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(f32::from(remaining) / 100.0))
+                .rounded_full()
+                .bg(rgb(fill_color)),
+        )
+}
+
+pub(crate) fn render_shell_quota_window(
+    period: String,
+    remaining: Option<u8>,
+    status: Option<&str>,
+    reset: Option<&str>,
+    bar_width: f32,
+    color: u32,
+    palette: &ThemePalette,
+) -> Div {
+    div().flex().items_center().gap(px(5.0)).flex_shrink_0().whitespace_nowrap()
+        .child(div().flex_shrink_0().text_color(rgb(palette.text_tertiary)).child(period))
+        .when_some(remaining, |row, pct| row.child(
+            div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(format!("{pct}%"))
+        ))
+        .when_some(status, |row, text| row.child(div().flex_shrink_0().text_color(rgb(color)).child(text.to_owned())))
+        .when_some(remaining, |row, pct| row.child(render_quota_meter(pct, color, palette).w(px(bar_width)).h(px(4.0))))
+        .when_some(reset, |row, text| row.child(div().flex_shrink_0().text_color(rgb(palette.text_tertiary)).child(format!("↻ {text}"))))
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum BotExecutionMode {
     #[default]

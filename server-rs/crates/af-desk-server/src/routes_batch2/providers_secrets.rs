@@ -8,6 +8,7 @@ use af_desk_db::{
     read_disabled_providers, read_settings_json,
 };
 use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -156,10 +157,25 @@ pub async fn handle(
         return Some(match res {
             Ok(list) => {
                 let secrets = read_secrets_map(ctx.data_dir);
-                let results: Vec<Value> = list
-                    .iter()
-                    .map(|acc| json!({ "id": acc["id"], "ok": true }))
-                    .collect();
+                let include_host = ctx.model_discovery.is_some_and(|cache| cache.has_verified_host_codex())
+                    && !list.iter().any(is_host_codex_subscription);
+                let candidates = list.iter().filter(|a| eligible_codex_subscription(a))
+                    .filter_map(|a| Some((a["id"].as_str()?, Some(a))))
+                    .chain(include_host.then_some(("default:codex", None)));
+                let mut pending = stream::FuturesUnordered::new();
+                let mut results = Vec::new();
+                for (id, account) in candidates {
+                    pending.push(async move {
+                        probe_codex_quota(id, account, ctx).await.map(|ok| json!({ "id": id, "ok": ok }))
+                    });
+                    if pending.len() == 4 && let Some(Some(result)) = pending.next().await {
+                        results.push(result);
+                    }
+                }
+                while let Some(result) = pending.next().await {
+                    results.extend(result);
+                }
+                drop(pending);
                 let mut payload = build_provider_accounts_list_response(list, &secrets);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("results".to_string(), Value::Array(results));
@@ -207,10 +223,11 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            let fresh = refresh_account_quota(&acc, ctx).await;
                             let secrets = read_secrets_map(ctx.data_dir);
                             let mut wrapped = wrap_provider_account_with_status(acc, &secrets);
-                            if let Some(obj) = wrapped.as_object_mut() {
-                                obj.insert("ok".to_string(), Value::Bool(true));
+                            if let (Some(obj), Some(fresh)) = (wrapped.as_object_mut(), fresh) {
+                                obj.insert("ok".to_string(), Value::Bool(fresh));
                             }
                             json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
                         }
@@ -627,6 +644,41 @@ fn infer_account_host_compatibility(account: &Value) -> &'static str {
     }
 }
 
+fn is_host_codex_subscription(account: &Value) -> bool {
+    account["providerKind"] == "codex" && account["authMode"] == "subscription_cli"
+        && (account["profileIsolation"] == "host_default" || account["id"] == "host:codex" || account["id"] == "default:codex")
+}
+
+fn eligible_codex_subscription(account: &Value) -> bool {
+    account["providerKind"] == "codex" && account["authMode"] == "subscription_cli"
+        && account["enabled"] == true && account["archivedAt"].is_null()
+}
+
+async fn refresh_account_quota(account: &Value, ctx: &Batch2Context<'_>) -> Option<bool> {
+    if !eligible_codex_subscription(account) {
+        return None;
+    }
+    probe_codex_quota(account["id"].as_str()?, Some(account), ctx).await
+}
+
+async fn probe_codex_quota(id: &str, account: Option<&Value>, ctx: &Batch2Context<'_>) -> Option<bool> {
+    if is_provider_disabled("codex", &read_disabled_providers(ctx.data_dir)) {
+        return None;
+    }
+    let account_id = id.to_owned();
+    let started = now_iso();
+    let cache = ctx.model_discovery?;
+    let key = account_id.clone();
+    let generation = run_db(ctx.db, move |db| db.begin_codex_quota_probe(&key)).await.ok()?;
+    let observed = cache.codex_account_quota(ctx.data_dir, account).await;
+    let fresh = observed.is_some();
+    let windows = observed.unwrap_or_default().into_iter().map(|w| af_desk_db::RecordRateLimitWindowInput {
+        account_id: account_id.clone(), provider: "codex".into(), window_id: w.window_id, status: w.status,
+        used_percent: w.used_percent, resets_at: w.resets_at, observed_at: Some(started.clone()), session_id: None,
+    }).collect();
+    Some(run_db(ctx.db, move |db| db.apply_codex_quota_probe(&account_id, generation, &started, windows)).await.unwrap_or(false) && fresh)
+}
+
 fn wrap_provider_account_with_status(
     account: Value,
     secrets_map: &BTreeMap<String, String>,
@@ -824,6 +876,16 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
 mod tests {
     use super::select_active_account_for_provider;
     use serde_json::json;
+
+    #[test]
+    fn host_api_key_does_not_shadow_a_verified_codex_subscription() {
+        let mut account = json!({ "id":"work", "providerKind":"codex", "authMode":"api_key", "profileIsolation":"host_default" });
+        assert!(!super::is_host_codex_subscription(&account));
+        account["authMode"] = json!("subscription_cli");
+        assert!(super::is_host_codex_subscription(&account));
+        account["profileIsolation"] = json!("isolated_dir");
+        assert!(!super::is_host_codex_subscription(&account));
+    }
 
     #[test]
     fn select_active_account_matches_antigravity_alias_for_agy() {
