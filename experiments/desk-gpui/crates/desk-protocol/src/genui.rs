@@ -836,6 +836,7 @@ pub struct GenUiBlock {
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
     pub approval_id: Option<String>,
+    pub submitted_values: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -875,6 +876,8 @@ struct GenUiBlockWire {
     updated_at: Option<i64>,
     #[serde(default)]
     approval_id: Option<String>,
+    #[serde(default)]
+    submitted_values: Option<Value>,
 }
 
 impl From<GenUiBlockWire> for GenUiBlock {
@@ -945,6 +948,16 @@ impl From<GenUiBlockWire> for GenUiBlock {
                 .unwrap_or(Value::Null),
         };
 
+        let submitted_values = wire
+            .submitted_values
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                content_ref
+                    .and_then(|c| c.get("submittedValues"))
+                    .filter(|v| !v.is_null())
+                    .cloned()
+            });
+
         let a2ui_candidate = content_ref
             .and_then(|c| c.get("a2ui"))
             .or_else(|| {
@@ -980,6 +993,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         created_at: wire.created_at,
                         updated_at: wire.updated_at,
                         approval_id: wire.approval_id,
+                        submitted_values,
                     };
                 }
                 Ok((_, validated)) if raw_kind.trim().is_empty() => {
@@ -1005,6 +1019,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         created_at: wire.created_at,
                         updated_at: wire.updated_at,
                         approval_id: wire.approval_id,
+                        submitted_values,
                     };
                 }
                 Ok(_) => {}
@@ -1028,6 +1043,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
             created_at: wire.created_at,
             updated_at: wire.updated_at,
             approval_id: wire.approval_id,
+            submitted_values,
         }
     }
 }
@@ -2177,5 +2193,29 @@ mod tests {
         assert_eq!(prev.code.as_deref(), Some("[package]\nname = \"desk\""));
         assert_eq!(prev.language.as_deref(), Some("toml"));
         assert_eq!(prev.markdown.as_deref(), Some("# 요약\n- 항목"));
+    }
+
+    #[test]
+    fn genui_block_deserializes_server_persisted_submitted_values() {
+        let block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "gen_bd_persisted",
+            "botId": "bot-1",
+            "kind": "breakdown",
+            "status": "submitted",
+            "title": "월간 예산",
+            "submittedValues": { "rent": 42, "food": 18.5 },
+            "content": {
+                "items": [
+                    { "id": "rent", "label": "주거비", "amount": 10 },
+                    { "id": "food", "label": "식비", "amount": 20 }
+                ]
+            }
+        }))
+        .expect("deserialize breakdown with submittedValues");
+
+        assert_eq!(
+            block.submitted_values,
+            Some(serde_json::json!({ "rent": 42, "food": 18.5 }))
+        );
     }
 }

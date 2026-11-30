@@ -6262,7 +6262,8 @@ impl DeskApp {
                 let fresh_prefs: Vec<_> = prefs
                     .into_iter()
                     .filter(|(bot_id, _, _)| {
-                        self.backend.should_apply_bot_snapshot(bot_id, requested_at)
+                        self.backend
+                            .should_apply_bot_model_snapshot(bot_id, requested_at)
                     })
                     .collect();
                 if fresh_prefs.is_empty() {
@@ -6312,7 +6313,9 @@ impl DeskApp {
                     .iter()
                     .filter(|b| {
                         (b.provider_preference.is_some() || b.provider_binding.is_some())
-                            && self.backend.should_apply_bot_snapshot(&b.bot_id, requested_at)
+                            && self
+                                .backend
+                                .should_apply_bot_model_snapshot(&b.bot_id, requested_at)
                     })
                     .map(|b| {
                         (
@@ -6332,7 +6335,10 @@ impl DeskApp {
                 let views = merge_bot_views_preserving_recent_patches(
                     incoming_views,
                     &existing_views,
-                    |bot_id| self.backend.should_apply_bot_snapshot(bot_id, requested_at),
+                    |bot_id| {
+                        self.backend
+                            .should_apply_bot_metadata_snapshot(bot_id, requested_at)
+                    },
                 );
                 let sidebar_bots = build_bot_sidebar_items(&views, estop);
                 self.task_pane.update(cx, |pane, cx| {
@@ -6349,7 +6355,10 @@ impl DeskApp {
                     pane.set_bots(views, next_selected, cx);
                     pane.seed_bot_model_preferences(model_prefs, cx);
                     for (bot_id, cfg) in subagent_configs {
-                        if self.backend.should_apply_bot_snapshot(&bot_id, requested_at) {
+                        if self
+                            .backend
+                            .should_apply_bot_metadata_snapshot(&bot_id, requested_at)
+                        {
                             pane.set_bot_subagent_config(&bot_id, cfg, cx);
                         }
                     }
@@ -6459,12 +6468,15 @@ impl DeskApp {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
                 let walkthrough_view = walkthrough.map(walkthrough_to_view);
-                let allow_bot_snapshot = self
+                let allow_metadata_snapshot = self
                     .backend
-                    .should_apply_bot_snapshot(&bot_id, requested_at);
+                    .should_apply_bot_metadata_snapshot(&bot_id, requested_at);
+                let allow_model_snapshot = self
+                    .backend
+                    .should_apply_bot_model_snapshot(&bot_id, requested_at);
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
-                    if allow_bot_snapshot {
+                    if allow_metadata_snapshot {
                         if let Some(settings) = settings {
                             pane.set_bot_settings(&bot_id, requested_at, settings, cx);
                         }
@@ -6482,7 +6494,7 @@ impl DeskApp {
                         cx,
                     );
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
-                    if allow_bot_snapshot {
+                    if allow_model_snapshot {
                         pane.set_bot_model_preference(
                             &bot_id,
                             detail_loaded,
@@ -15490,5 +15502,66 @@ mod tests {
         assert_eq!(same_project_scope, Some((proj_a.clone(), None)));
         assert!(!tracker.qa_dirty);
         assert_eq!(tracker.qa_hydrated_scope, Some((proj_a, None)));
+    }
+
+    #[test]
+    fn active_model_patch_does_not_block_bots_loaded_approval_mode_on_views_and_sidebar() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx);
+
+        let make_view = |id: &str, name: &str, approval_mode: &str, autonomy_level: u8| {
+            crate::bots_pane::BotListItemView {
+                bot_id: id.to_string(),
+                slug: id.to_string(),
+                execution_mode: None,
+                name: name.to_string(),
+                role: "worker".to_string(),
+                origin_template_id: None,
+                avatar_seed: None,
+                state: "idle".to_string(),
+                autonomy_level,
+                approval_mode: Some(approval_mode.to_string()),
+                exec_tier: 1,
+                policy_epoch: 1,
+                soul_sha256: None,
+                is_primary: id == "bot-1",
+            }
+        };
+
+        let existing = vec![
+            make_view("bot-1", "Bot One", "always_ask", 0),
+            make_view("bot-2", "Bot Two", "ask_when_needed", 1),
+        ];
+        let incoming = vec![
+            make_view("bot-1", "Bot One", "autonomous", 2),
+            make_view("bot-2", "Bot Two", "ask_when_needed", 1),
+        ];
+
+        backend.begin_bot_model_patch_for_test("bot-1");
+        let requested_at = std::time::Instant::now();
+        assert!(!backend.should_apply_bot_model_snapshot("bot-1", requested_at));
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", requested_at));
+
+        let views = merge_bot_views_preserving_recent_patches(incoming, &existing, |bot_id| {
+            backend.should_apply_bot_metadata_snapshot(bot_id, requested_at)
+        });
+        assert_eq!(views[0].approval_mode.as_deref(), Some("autonomous"));
+        assert_eq!(views[0].autonomy_level, 2);
+
+        let sidebar_bots = build_bot_sidebar_items(&views, false);
+        assert_eq!(
+            sidebar_bots[0].permission_hint.as_deref(),
+            Some(
+                crate::bots_pane::BotApprovalMode::from_bot(Some("autonomous"), 2).short_label()
+            )
+        );
+
+        backend.finish_bot_model_patch_for_test("bot-1", true);
     }
 }

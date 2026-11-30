@@ -122,6 +122,7 @@ pub enum GenUiResolvedView {
         breakdown: GenUiBreakdown,
         submit_label: Option<String>,
         submitted: bool,
+        submitted_values: Option<HashMap<String, f64>>,
     },
     Fallback {
         kind: String,
@@ -386,12 +387,41 @@ fn dispatch_breakdown_submit(
     }
 }
 
+fn extract_submitted_breakdown_values(
+    raw: Option<&serde_json::Value>,
+) -> Option<HashMap<String, f64>> {
+    let serde_json::Value::Object(map) = raw? else {
+        return None;
+    };
+    let mut parsed = HashMap::new();
+    for (key, value) in map {
+        if let Some(num) = value.as_f64()
+            && num.is_finite()
+            && num >= 0.0
+        {
+            parsed.insert(key.clone(), num);
+        }
+    }
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn valid_breakdown_amount(map: Option<&HashMap<String, f64>>, key: &str) -> Option<f64> {
+    map.and_then(|m| m.get(key))
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 fn resolve_breakdown_state(
     scope_key: &str,
     block_id: &str,
     breakdown: &GenUiBreakdown,
     submitted: bool,
     breakdown_values: Option<&HashMap<String, f64>>,
+    submitted_values: Option<&HashMap<String, f64>>,
 ) -> GenUiBreakdownState {
     let stored_map = breakdown_state_store().lock().ok().and_then(|guard| {
         if submitted {
@@ -408,19 +438,17 @@ fn resolve_breakdown_state(
         } else {
             item.submit_key().to_string()
         };
-        if let Some(override_val) = breakdown_values.and_then(|m| m.get(&key)).copied()
-            && override_val.is_finite()
-            && override_val >= 0.0
-        {
-            state.set_amount(idx, override_val);
-        } else if let Some(stored_val) = stored_map.as_ref().and_then(|m| m.get(&key)).copied()
-            && stored_val.is_finite()
-            && stored_val >= 0.0
-        {
-            state.set_amount(idx, stored_val);
-        } else {
-            state.set_amount(idx, item.safe_amount());
-        }
+        let amount = valid_breakdown_amount(breakdown_values, &key)
+            .or_else(|| {
+                if submitted {
+                    valid_breakdown_amount(submitted_values, &key)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| valid_breakdown_amount(stored_map.as_ref(), &key))
+            .unwrap_or_else(|| item.safe_amount());
+        state.set_amount(idx, amount);
     }
     state
 }
@@ -538,16 +566,25 @@ pub fn resolve_genui_view_with_step(
             subtitle: effective.subtitle.clone(),
             toggles: effective.toggles(),
         },
-        GenUiKind::Breakdown => GenUiResolvedView::Breakdown {
-            title: effective.title.clone(),
-            subtitle: effective.subtitle.clone(),
-            breakdown: effective.breakdown(),
-            submit_label: effective
-                .submit_label
-                .as_deref()
-                .map(|_| effective.effective_submit_label()),
-            submitted: effective.status.eq_ignore_ascii_case("submitted"),
-        },
+        GenUiKind::Breakdown => {
+            let submitted = effective.status.eq_ignore_ascii_case("submitted");
+            let submitted_values = if submitted {
+                extract_submitted_breakdown_values(effective.submitted_values.as_ref())
+            } else {
+                None
+            };
+            GenUiResolvedView::Breakdown {
+                title: effective.title.clone(),
+                subtitle: effective.subtitle.clone(),
+                breakdown: effective.breakdown(),
+                submit_label: effective
+                    .submit_label
+                    .as_deref()
+                    .map(|_| effective.effective_submit_label()),
+                submitted,
+                submitted_values,
+            }
+        }
         GenUiKind::Unsupported(kind) => GenUiResolvedView::Fallback {
             kind: kind.clone(),
             reason: FALLBACK_HEADING,
@@ -777,6 +814,7 @@ fn render_resolved_genui_view(
             breakdown,
             submit_label,
             submitted,
+            submitted_values,
         } => render_breakdown_body(
             block_id,
             scope_key,
@@ -785,6 +823,7 @@ fn render_resolved_genui_view(
             &breakdown,
             submit_label.as_deref(),
             submitted,
+            submitted_values.as_ref(),
             ctx,
         ),
         GenUiResolvedView::Fallback {
@@ -1522,6 +1561,7 @@ fn render_breakdown_body(
     breakdown: &GenUiBreakdown,
     submit_label: Option<&str>,
     submitted: bool,
+    submitted_values: Option<&HashMap<String, f64>>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
@@ -1531,6 +1571,7 @@ fn render_breakdown_body(
         breakdown,
         submitted,
         ctx.breakdown_values,
+        submitted_values,
     );
     let total = state.total();
     let total_label = state.breakdown.effective_total_label().to_string();
@@ -2725,12 +2766,13 @@ mod tests {
             panic!("expected Breakdown");
         };
         assert!(submitted);
-        let draft_state = resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, false, None);
+        let draft_state =
+            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, false, None, None);
         assert_eq!(draft_state.breakdown.items[0].amount, 43.0);
         assert_eq!(draft_state.total(), 63.0);
 
         let resolved_state =
-            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, true, None);
+            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, true, None, None);
         assert_eq!(resolved_state.breakdown.items[0].amount, 42.0);
         assert_eq!(resolved_state.breakdown.items[1].amount, 20.0);
         assert_eq!(resolved_state.total(), 62.0);
@@ -2743,6 +2785,7 @@ mod tests {
             &breakdown,
             true,
             Some(&override_vals),
+            None,
         );
         assert_eq!(overridden_state.total(), 119.0);
 
@@ -2755,6 +2798,82 @@ mod tests {
         if let Ok(mut global) = breakdown_state_store().lock() {
             global.remove_block("bot-submit", "blk-sub");
         }
+    }
+
+    #[test]
+    fn submitted_breakdown_renders_server_persisted_submitted_values_when_store_is_empty() {
+        let block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-persisted-empty-store",
+            "botId": "bot-persisted",
+            "status": "submitted",
+            "kind": "breakdown",
+            "title": "월간 지출",
+            "submittedValues": { "rent": 42, "invalid_neg": -5 },
+            "content": {
+                "currency": "₩",
+                "totalLabel": "합계",
+                "items": [
+                    { "id": "rent", "label": "주거비", "amount": 10 },
+                    { "id": "invalid_neg", "label": "기타", "amount": 15 }
+                ]
+            }
+        }))
+        .unwrap();
+
+        if let Ok(mut global) = breakdown_state_store().lock() {
+            global.remove_block("bot-persisted", "blk-persisted-empty-store");
+        }
+
+        let GenUiResolvedView::Breakdown {
+            breakdown,
+            submitted,
+            submitted_values,
+            ..
+        } = resolve_genui_view(&block)
+        else {
+            panic!("expected Breakdown");
+        };
+        assert!(submitted);
+        assert_eq!(
+            submitted_values.as_ref().and_then(|m| m.get("rent").copied()),
+            Some(42.0)
+        );
+        assert_eq!(
+            submitted_values
+                .as_ref()
+                .and_then(|m| m.get("invalid_neg").copied()),
+            None
+        );
+
+        let resolved_state = resolve_breakdown_state(
+            "bot-persisted",
+            "blk-persisted-empty-store",
+            &breakdown,
+            submitted,
+            None,
+            submitted_values.as_ref(),
+        );
+        assert_eq!(resolved_state.breakdown.items[0].amount, 42.0);
+        assert_eq!(resolved_state.breakdown.items[1].amount, 15.0);
+        assert_eq!(resolved_state.total(), 57.0);
+
+        let mut override_vals = HashMap::new();
+        override_vals.insert("rent".to_string(), 75.0);
+        let overridden_state = resolve_breakdown_state(
+            "bot-persisted",
+            "blk-persisted-empty-store",
+            &breakdown,
+            submitted,
+            Some(&override_vals),
+            submitted_values.as_ref(),
+        );
+        assert_eq!(overridden_state.breakdown.items[0].amount, 75.0);
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let mut ctx = GenUiRenderContext::new("예산 봇", palette, &callbacks);
+        ctx.scope_key = Some("bot-persisted");
+        let _rendered = render_genui_block(&block, &ctx);
     }
 
     #[test]

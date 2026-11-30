@@ -596,8 +596,33 @@ pub struct BackendController {
     active_bot_slot: Arc<Mutex<Option<String>>>,
     active_qa_scope: Arc<Mutex<Option<QaScope>>>,
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
+    active_bot_patches: Arc<Mutex<HashMap<String, usize>>>,
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
+    last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
+    if let Ok(mut active) = map.lock() {
+        *active.entry(bot_id.to_string()).or_insert(0) += 1;
+    }
+}
+
+fn decrement_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
+    if let Ok(mut active) = map.lock()
+        && let Some(count) = active.get_mut(bot_id)
+    {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            active.remove(bot_id);
+        }
+    }
+}
+
+fn record_bot_patch_completed(map: &Arc<Mutex<HashMap<String, Instant>>>, bot_id: &str) {
+    if let Ok(mut completed) = map.lock() {
+        completed.insert(bot_id.to_string(), Instant::now());
+    }
 }
 
 fn map_import_preview_response(
@@ -775,8 +800,10 @@ impl BackendController {
         let active_bot_slot = Arc::new(Mutex::new(None));
         let active_qa_scope = Arc::new(Mutex::new(None));
         let bot_patch_queues = Arc::new(Mutex::new(HashMap::new()));
+        let active_bot_patches = Arc::new(Mutex::new(HashMap::new()));
         let active_bot_model_patches = Arc::new(Mutex::new(HashMap::new()));
         let last_bot_patch_completed_at = Arc::new(Mutex::new(HashMap::new()));
+        let last_bot_model_patch_completed_at = Arc::new(Mutex::new(HashMap::new()));
 
         Self {
             runtime,
@@ -791,8 +818,10 @@ impl BackendController {
             active_bot_slot,
             active_qa_scope,
             bot_patch_queues,
+            active_bot_patches,
             active_bot_model_patches,
             last_bot_patch_completed_at,
+            last_bot_model_patch_completed_at,
         }
     }
 
@@ -2510,24 +2539,37 @@ impl BackendController {
         is_latest
     }
 
-    pub fn has_in_flight_bot_patch(&self, bot_id: &str) -> bool {
-        let settings_in_flight = self
+    pub fn has_in_flight_bot_metadata_patch(&self, bot_id: &str) -> bool {
+        let queue_in_flight = self
             .bot_patch_queues
             .lock()
             .expect("bot patch queues")
             .get(bot_id)
             .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen);
-        let model_in_flight = self
-            .active_bot_model_patches
+        let direct_in_flight = self
+            .active_bot_patches
+            .lock()
+            .expect("bot metadata patches")
+            .get(bot_id)
+            .is_some_and(|&count| count > 0);
+        queue_in_flight || direct_in_flight
+    }
+
+    pub fn has_in_flight_bot_model_patch(&self, bot_id: &str) -> bool {
+        self.active_bot_model_patches
             .lock()
             .expect("bot model patches")
             .get(bot_id)
-            .is_some_and(|&count| count > 0);
-        settings_in_flight || model_in_flight
+            .is_some_and(|&count| count > 0)
     }
 
-    pub fn should_apply_bot_snapshot(&self, bot_id: &str, requested_at: Instant) -> bool {
-        if self.has_in_flight_bot_patch(bot_id) {
+    #[cfg(test)]
+    pub fn has_in_flight_bot_patch(&self, bot_id: &str) -> bool {
+        self.has_in_flight_bot_metadata_patch(bot_id) || self.has_in_flight_bot_model_patch(bot_id)
+    }
+
+    pub fn should_apply_bot_metadata_snapshot(&self, bot_id: &str, requested_at: Instant) -> bool {
+        if self.has_in_flight_bot_metadata_patch(bot_id) {
             return false;
         }
         self.last_bot_patch_completed_at
@@ -2537,10 +2579,44 @@ impl BackendController {
             .is_none_or(|done_at| requested_at >= *done_at)
     }
 
+    pub fn should_apply_bot_model_snapshot(&self, bot_id: &str, requested_at: Instant) -> bool {
+        if self.has_in_flight_bot_model_patch(bot_id) {
+            return false;
+        }
+        self.last_bot_model_patch_completed_at
+            .lock()
+            .expect("bot model patch completed at")
+            .get(bot_id)
+            .is_none_or(|done_at| requested_at >= *done_at)
+    }
+
+    #[cfg(test)]
+    pub fn should_apply_bot_snapshot(&self, bot_id: &str, requested_at: Instant) -> bool {
+        self.should_apply_bot_metadata_snapshot(bot_id, requested_at)
+            && self.should_apply_bot_model_snapshot(bot_id, requested_at)
+    }
+
+    #[cfg(test)]
+    pub fn begin_bot_model_patch_for_test(&self, bot_id: &str) {
+        increment_bot_patch_counter(&self.active_bot_model_patches, bot_id);
+    }
+
+    #[cfg(test)]
+    pub fn finish_bot_model_patch_for_test(&self, bot_id: &str, succeeded: bool) {
+        decrement_bot_patch_counter(&self.active_bot_model_patches, bot_id);
+        if succeeded {
+            record_bot_patch_completed(&self.last_bot_model_patch_completed_at, bot_id);
+        }
+    }
+
     pub fn clear_bot_patch_state(&self, bot_id: &str) {
         self.bot_patch_queues
             .lock()
             .expect("bot patch queues")
+            .remove(bot_id);
+        self.active_bot_patches
+            .lock()
+            .expect("bot metadata patches")
             .remove(bot_id);
         self.active_bot_model_patches
             .lock()
@@ -2549,6 +2625,10 @@ impl BackendController {
         self.last_bot_patch_completed_at
             .lock()
             .expect("bot patch completed at")
+            .remove(bot_id);
+        self.last_bot_model_patch_completed_at
+            .lock()
+            .expect("bot model patch completed at")
             .remove(bot_id);
     }
 
@@ -2717,8 +2797,11 @@ impl BackendController {
             )));
             return;
         };
+        increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_ref = self.active_bot_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let patch = BotPatchRequest {
@@ -2726,17 +2809,22 @@ impl BackendController {
                 autonomy_level: Some(autonomy_level),
                 ..Default::default()
             };
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+            let patch_outcome = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => Ok(()),
                 Err(DeskError::HttpStatus { status: 400, .. }) => {
                     let fallback = BotPatchRequest {
                         autonomy_level: Some(autonomy_level),
                         ..Default::default()
                     };
-                    match client.patch_bot(&bot_id, &fallback).await {
-                        Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
-                        Err(err) => Err(err.to_string()),
-                    }
+                    client.patch_bot(&bot_id, &fallback).await.map(|_| ())
+                }
+                Err(err) => Err(err),
+            };
+            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let result = match patch_outcome {
+                Ok(()) => {
+                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -2757,16 +2845,10 @@ impl BackendController {
             });
             return;
         };
-        {
-            let mut active = self
-                .active_bot_model_patches
-                .lock()
-                .expect("bot model patches");
-            *active.entry(bot_id.clone()).or_insert(0) += 1;
-        }
+        increment_bot_patch_counter(&self.active_bot_model_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_ref = self.active_bot_model_patches.clone();
-        let completed_ref = self.last_bot_patch_completed_at.clone();
+        let completed_ref = self.last_bot_model_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let patch = BotPatchRequest {
                 agent_harness: Some(harness),
@@ -2774,19 +2856,10 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            if let Ok(mut active) = active_ref.lock()
-                && let Some(count) = active.get_mut(&bot_id)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    active.remove(&bot_id);
-                }
-            }
+            decrement_bot_patch_counter(&active_ref, &bot_id);
             match patch_outcome {
                 Ok(_) => {
-                    if let Ok(mut completed) = completed_ref.lock() {
-                        completed.insert(bot_id.clone(), Instant::now());
-                    }
+                    record_bot_patch_completed(&completed_ref, &bot_id);
                     let result = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
                 }
@@ -2811,16 +2884,24 @@ impl BackendController {
             )));
             return;
         };
+        increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_ref = self.active_bot_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let patch = BotPatchRequest {
                 state: Some(next_state),
                 ..Default::default()
             };
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+            let patch_outcome = client.patch_bot(&bot_id, &patch).await;
+            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let result = match patch_outcome {
+                Ok(_) => {
+                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -2834,16 +2915,24 @@ impl BackendController {
             )));
             return;
         };
+        increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let active_ref = self.active_bot_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let patch = BotPatchRequest {
                 avatar_seed: Some(avatar_seed),
                 ..Default::default()
             };
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+            let patch_outcome = client.patch_bot(&bot_id, &patch).await;
+            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let result = match patch_outcome {
+                Ok(_) => {
+                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -2923,7 +3012,10 @@ impl BackendController {
             )));
             return;
         };
+        increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
         let tx = self.ui_tx.clone();
+        let active_ref = self.active_bot_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let existing = client
@@ -2961,8 +3053,13 @@ impl BackendController {
                 capabilities: Some(next_caps),
                 ..Default::default()
             };
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+            let patch_outcome = client.patch_bot(&bot_id, &patch).await;
+            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let result = match patch_outcome {
+                Ok(_) => {
+                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -7843,5 +7940,52 @@ Idle: 2
 
         backend.clear_bot_patch_state("bot-1");
         assert!(backend.should_apply_bot_snapshot("bot-1", t0));
+    }
+
+    #[test]
+    fn bot_model_patch_and_metadata_patch_guards_are_independent() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx);
+
+        let t0 = Instant::now();
+        assert!(backend.should_apply_bot_model_snapshot("bot-1", t0));
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t0));
+
+        backend.begin_bot_model_patch_for_test("bot-1");
+        assert!(!backend.should_apply_bot_model_snapshot("bot-1", t0));
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t0));
+
+        std::thread::sleep(Duration::from_millis(2));
+        backend.finish_bot_model_patch_for_test("bot-1", true);
+        assert!(!backend.has_in_flight_bot_model_patch("bot-1"));
+        assert!(!backend.should_apply_bot_model_snapshot("bot-1", t0));
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t0));
+
+        std::thread::sleep(Duration::from_millis(2));
+        let t_after_model = Instant::now();
+        assert!(backend.should_apply_bot_model_snapshot("bot-1", t_after_model));
+
+        let g_meta = backend.patch_bot_settings("bot-1".to_string(), BotPatchRequest::default());
+        assert!(!backend.should_apply_bot_metadata_snapshot("bot-1", t_after_model));
+        assert!(backend.should_apply_bot_model_snapshot("bot-1", t_after_model));
+
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(backend.mark_bot_patch_handled("bot-1", g_meta));
+        assert!(!backend.should_apply_bot_metadata_snapshot("bot-1", t_after_model));
+        assert!(backend.should_apply_bot_model_snapshot("bot-1", t_after_model));
+
+        std::thread::sleep(Duration::from_millis(2));
+        let t_after_meta = Instant::now();
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t_after_meta));
+
+        backend.clear_bot_patch_state("bot-1");
+        assert!(backend.should_apply_bot_model_snapshot("bot-1", t0));
+        assert!(backend.should_apply_bot_metadata_snapshot("bot-1", t0));
     }
 }
