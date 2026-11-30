@@ -233,9 +233,8 @@ impl BreakdownCacheStore {
             .cloned()
     }
 
-    fn set_item(&mut self, scope_key: String, block_id: String, item_key: String, value: f64) {
-        let key = (scope_key, block_id);
-        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+    fn touch_key(&mut self, key: &(String, String)) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
             self.order.remove(pos);
         } else {
             while self.entries.len() >= self.capacity {
@@ -247,7 +246,18 @@ impl BreakdownCacheStore {
             }
         }
         self.order.push_back(key.clone());
+    }
+
+    fn set_item(&mut self, scope_key: String, block_id: String, item_key: String, value: f64) {
+        let key = (scope_key, block_id);
+        self.touch_key(&key);
         self.entries.entry(key).or_default().insert(item_key, value);
+    }
+
+    fn set_snapshot(&mut self, scope_key: String, block_id: String, snapshot: HashMap<String, f64>) {
+        let key = (scope_key, block_id);
+        self.touch_key(&key);
+        self.entries.insert(key, snapshot);
     }
 
     #[cfg(test)]
@@ -258,9 +268,73 @@ impl BreakdownCacheStore {
     }
 }
 
-fn breakdown_state_store() -> &'static Mutex<BreakdownCacheStore> {
-    static STORE: OnceLock<Mutex<BreakdownCacheStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(BreakdownCacheStore::new(MAX_BREAKDOWN_CACHE_ENTRIES)))
+struct BreakdownStateStore {
+    drafts: BreakdownCacheStore,
+    submitted_snapshots: BreakdownCacheStore,
+}
+
+impl BreakdownStateStore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            drafts: BreakdownCacheStore::new(capacity),
+            submitted_snapshots: BreakdownCacheStore::new(capacity),
+        }
+    }
+
+    fn get_draft(&self, scope_key: &str, block_id: &str) -> Option<HashMap<String, f64>> {
+        self.drafts.get(scope_key, block_id)
+    }
+
+    fn get_submitted_snapshot(
+        &self,
+        scope_key: &str,
+        block_id: &str,
+    ) -> Option<HashMap<String, f64>> {
+        self.submitted_snapshots.get(scope_key, block_id)
+    }
+
+    fn set_draft_item(
+        &mut self,
+        scope_key: String,
+        block_id: String,
+        item_key: String,
+        value: f64,
+    ) {
+        self.drafts.set_item(scope_key, block_id, item_key, value);
+    }
+
+    fn set_submitted_snapshot(
+        &mut self,
+        scope_key: String,
+        block_id: String,
+        snapshot: HashMap<String, f64>,
+    ) {
+        self.submitted_snapshots
+            .set_snapshot(scope_key, block_id, snapshot);
+    }
+
+    #[cfg(test)]
+    fn remove_block(&mut self, scope_key: &str, block_id: &str) {
+        self.drafts.remove_block(scope_key, block_id);
+        self.submitted_snapshots.remove_block(scope_key, block_id);
+    }
+}
+
+fn breakdown_state_store() -> &'static Mutex<BreakdownStateStore> {
+    static STORE: OnceLock<Mutex<BreakdownStateStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BreakdownStateStore::new(MAX_BREAKDOWN_CACHE_ENTRIES)))
+}
+
+fn extract_numeric_snapshot(numeric_payload: &serde_json::Value) -> HashMap<String, f64> {
+    let mut snapshot = HashMap::new();
+    if let Some(obj) = numeric_payload.as_object() {
+        for (key, value) in obj {
+            if let Some(num) = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                snapshot.insert(key.clone(), num);
+            }
+        }
+    }
+    snapshot
 }
 
 fn resolve_breakdown_scope_key<'a>(block: &'a GenUiBlock, ctx: &'a GenUiRenderContext<'a>) -> &'a str {
@@ -292,13 +366,19 @@ fn dispatch_form_submit(
 }
 
 fn dispatch_breakdown_submit(
-    _scope_key: &str,
+    scope_key: &str,
     block_id: &str,
     numeric_payload: &serde_json::Value,
     string_payload: &HashMap<String, String>,
     typed_cb: Option<&GenUiTypedSubmitHandler>,
     legacy_cb: Option<&GenUiFormSubmitHandler>,
 ) {
+    let snapshot = extract_numeric_snapshot(numeric_payload);
+    if !snapshot.is_empty()
+        && let Ok(mut guard) = breakdown_state_store().lock()
+    {
+        guard.set_submitted_snapshot(scope_key.to_string(), block_id.to_string(), snapshot);
+    }
     if let Some(cb) = typed_cb {
         cb(block_id.to_string(), numeric_payload.clone());
     } else if let Some(cb) = legacy_cb {
@@ -310,12 +390,16 @@ fn resolve_breakdown_state(
     scope_key: &str,
     block_id: &str,
     breakdown: &GenUiBreakdown,
+    submitted: bool,
     breakdown_values: Option<&HashMap<String, f64>>,
 ) -> GenUiBreakdownState {
-    let stored_map = breakdown_state_store()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(scope_key, block_id));
+    let stored_map = breakdown_state_store().lock().ok().and_then(|guard| {
+        if submitted {
+            guard.get_submitted_snapshot(scope_key, block_id)
+        } else {
+            guard.get_draft(scope_key, block_id)
+        }
+    });
 
     let mut state = GenUiBreakdownState::from_breakdown(breakdown.clone());
     for (idx, item) in breakdown.items.iter().enumerate() {
@@ -1441,7 +1525,13 @@ fn render_breakdown_body(
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
-    let state = resolve_breakdown_state(scope_key, block_id, breakdown, ctx.breakdown_values);
+    let state = resolve_breakdown_state(
+        scope_key,
+        block_id,
+        breakdown,
+        submitted,
+        ctx.breakdown_values,
+    );
     let total = state.total();
     let total_label = state.breakdown.effective_total_label().to_string();
 
@@ -1542,7 +1632,7 @@ fn render_breakdown_body(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     if let Ok(mut guard) = breakdown_state_store().lock() {
-                        guard.set_item(
+                        guard.set_draft_item(
                             scope_dec.clone(),
                             block_dec.clone(),
                             key_dec.clone(),
@@ -1571,7 +1661,7 @@ fn render_breakdown_body(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     if let Ok(mut guard) = breakdown_state_store().lock() {
-                        guard.set_item(
+                        guard.set_draft_item(
                             scope_inc.clone(),
                             block_inc.clone(),
                             key_inc.clone(),
@@ -2574,18 +2664,40 @@ mod tests {
         assert!(store.get("bot-c", "blk-1").is_some());
 
         if let Ok(mut global) = breakdown_state_store().lock() {
-            global.set_item("bot-submit".to_string(), "blk-sub".to_string(), "a".to_string(), 42.0);
+            global.remove_block("bot-1", "b2");
+            global.set_draft_item(
+                "bot-submit".to_string(),
+                "blk-sub".to_string(),
+                "a".to_string(),
+                42.0,
+            );
         }
         let payload = json!({ "a": 42 });
         let strings = HashMap::new();
         dispatch_breakdown_submit("bot-submit", "blk-sub", &payload, &strings, None, None);
-        let after_submit = breakdown_state_store()
+        if let Ok(mut global) = breakdown_state_store().lock() {
+            global.set_draft_item(
+                "bot-submit".to_string(),
+                "blk-sub".to_string(),
+                "a".to_string(),
+                43.0,
+            );
+        }
+        let after_submit_snapshot = breakdown_state_store()
             .lock()
             .ok()
-            .and_then(|g| g.get("bot-submit", "blk-sub"));
+            .and_then(|g| g.get_submitted_snapshot("bot-submit", "blk-sub"));
         assert_eq!(
-            after_submit.and_then(|m| m.get("a").copied()),
+            after_submit_snapshot.and_then(|m| m.get("a").copied()),
             Some(42.0)
+        );
+        let after_submit_draft = breakdown_state_store()
+            .lock()
+            .ok()
+            .and_then(|g| g.get_draft("bot-submit", "blk-sub"));
+        assert_eq!(
+            after_submit_draft.and_then(|m| m.get("a").copied()),
+            Some(43.0)
         );
 
         let submitted_block: GenUiBlock = serde_json::from_value(json!({
@@ -2613,15 +2725,25 @@ mod tests {
             panic!("expected Breakdown");
         };
         assert!(submitted);
-        let resolved_state = resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, None);
+        let draft_state = resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, false, None);
+        assert_eq!(draft_state.breakdown.items[0].amount, 43.0);
+        assert_eq!(draft_state.total(), 63.0);
+
+        let resolved_state =
+            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, true, None);
         assert_eq!(resolved_state.breakdown.items[0].amount, 42.0);
         assert_eq!(resolved_state.breakdown.items[1].amount, 20.0);
         assert_eq!(resolved_state.total(), 62.0);
 
         let mut override_vals = HashMap::new();
         override_vals.insert("a".to_string(), 99.0);
-        let overridden_state =
-            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, Some(&override_vals));
+        let overridden_state = resolve_breakdown_state(
+            "bot-submit",
+            "blk-sub",
+            &breakdown,
+            true,
+            Some(&override_vals),
+        );
         assert_eq!(overridden_state.total(), 119.0);
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
@@ -2633,5 +2755,24 @@ mod tests {
         if let Ok(mut global) = breakdown_state_store().lock() {
             global.remove_block("bot-submit", "blk-sub");
         }
+    }
+
+    #[test]
+    fn breakdown_state_store_keeps_drafts_and_submitted_snapshots_independently_bounded() {
+        let mut store = BreakdownStateStore::new(2);
+        store.set_draft_item("bot-1".to_string(), "blk-1".to_string(), "a".to_string(), 11.0);
+        store.set_draft_item("bot-2".to_string(), "blk-1".to_string(), "a".to_string(), 22.0);
+        let mut snap1 = HashMap::new();
+        snap1.insert("a".to_string(), 10.0);
+        store.set_submitted_snapshot("bot-1".to_string(), "blk-1".to_string(), snap1);
+
+        store.set_draft_item("bot-3".to_string(), "blk-1".to_string(), "a".to_string(), 33.0);
+        assert!(store.get_draft("bot-1", "blk-1").is_none());
+        assert_eq!(
+            store
+                .get_submitted_snapshot("bot-1", "blk-1")
+                .and_then(|m| m.get("a").copied()),
+            Some(10.0)
+        );
     }
 }

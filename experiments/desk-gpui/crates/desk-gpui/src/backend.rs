@@ -146,6 +146,10 @@ pub enum BackendMsg {
         servers: Vec<McpPreviewServer>,
     },
     QaActionResult(Result<(), String>),
+    RequestQaRefresh {
+        project_id: Option<String>,
+        af_run: Option<String>,
+    },
     QaResultUpdated {
         project_id: Option<String>,
         af_run: String,

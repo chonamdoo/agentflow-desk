@@ -507,6 +507,51 @@ impl SecondaryHydrationTracker {
         center_mode == CenterMode::Bots
             || (center_mode == CenterMode::Project && project_tab == ProjectTab::Qa)
     }
+}
+
+fn resolve_qa_result_updated_scope(
+    hydration: &mut SecondaryHydrationTracker,
+    center_mode: CenterMode,
+    project_tab: ProjectTab,
+    active_project_id: &Option<String>,
+    active_qa_run: &Option<String>,
+    event_project_id: &Option<String>,
+    event_af_run: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    if !SecondaryHydrationTracker::should_hydrate_qa_now(center_mode, project_tab) {
+        hydration.qa_dirty = true;
+        return None;
+    }
+    if center_mode == CenterMode::Bots {
+        hydration.mark_qa_hydrated(None, None);
+        return Some((None, None));
+    }
+    let current_scope = match hydration.qa_hydrated_scope.as_ref() {
+        Some((Some(pid), run))
+            if active_project_id.is_none()
+                || active_project_id.as_deref() == Some(pid.as_str()) =>
+        {
+            (Some(pid.clone()), run.clone())
+        }
+        _ => (active_project_id.clone(), active_qa_run.clone()),
+    };
+    if let Some(ev_pid) = event_project_id.as_deref()
+        && current_scope.0.as_deref() != Some(ev_pid)
+    {
+        hydration.qa_dirty = true;
+        return None;
+    }
+    if let Some(cur_run) = current_scope.1.as_deref()
+        && cur_run != event_af_run
+    {
+        hydration.qa_dirty = true;
+        return None;
+    }
+    hydration.mark_qa_hydrated(current_scope.0.clone(), current_scope.1.clone());
+    Some(current_scope)
+}
+
+impl SecondaryHydrationTracker {
 
     fn should_hydrate_connections_now(
         center_mode: CenterMode,
@@ -2489,7 +2534,7 @@ impl DeskApp {
             modal
         });
 
-        let qa_backend_refresh = backend.clone();
+        let qa_refresh_tx = backend.ui_tx.clone();
         let qa_backend_create = backend.clone();
         let qa_backend_approve = backend.clone();
         let qa_backend_cancel = backend.clone();
@@ -2502,7 +2547,10 @@ impl DeskApp {
                     let _ = qa_browser_open.try_send(BackendMsg::OpenQaBrowser);
                 }),
                 on_refresh: Arc::new(move |pid, run| {
-                    qa_backend_refresh.refresh_qa_requests(pid, run);
+                    let _ = qa_refresh_tx.try_send(BackendMsg::RequestQaRefresh {
+                        project_id: pid,
+                        af_run: run,
+                    });
                 }),
                 on_create_request: Arc::new(move |pid, run, platforms| {
                     qa_backend_create.create_qa_request(pid, run, platforms);
@@ -4468,22 +4516,22 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::RequestQaRefresh { project_id, af_run } => {
+                self.hydration
+                    .mark_qa_hydrated(project_id.clone(), af_run.clone());
+                self.backend.refresh_qa_requests(project_id, af_run);
+            }
             BackendMsg::QaResultUpdated { project_id, af_run } => {
-                let target_pid = project_id.or_else(|| self.active_project_id.clone());
-                if SecondaryHydrationTracker::should_hydrate_qa_now(
+                if let Some((req_pid, req_run)) = resolve_qa_result_updated_scope(
+                    &mut self.hydration,
                     self.center_mode,
                     self.project_tab,
+                    &self.active_project_id,
+                    &self.active_qa_run,
+                    &project_id,
+                    &af_run,
                 ) {
-                    let (req_pid, req_run) = if self.center_mode == CenterMode::Bots {
-                        (None, None)
-                    } else {
-                        (target_pid, Some(af_run))
-                    };
-                    self.hydration
-                        .mark_qa_hydrated(req_pid.clone(), req_run.clone());
                     self.backend.refresh_qa_requests(req_pid, req_run);
-                } else {
-                    self.hydration.qa_dirty = true;
                 }
             }
             BackendMsg::HostStatusLoaded(res) => {
@@ -6278,42 +6326,15 @@ impl DeskApp {
                     .iter()
                     .map(|b| (b.bot_id.clone(), b.subagent_config.clone()))
                     .collect();
-                let views: Vec<BotListItemView> =
+                let incoming_views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
-                let distinct_levels = {
-                    let mut levels: Vec<u8> = views.iter().map(|b| b.autonomy_level).collect();
-                    levels.sort_unstable();
-                    levels.dedup();
-                    levels.len()
-                };
-                let mixed_permissions = distinct_levels > 1;
-                let sidebar_bots: Vec<BotSidebarItem> = views
-                    .iter()
-                    .map(|bot| BotSidebarItem {
-                        bot_id: bot.bot_id.clone(),
-                        title: display_bot_title(bot).to_string(),
-                        working: matches!(
-                            bot.state.trim().to_ascii_lowercase().as_str(),
-                            "running" | "working" | "thinking" | "browsing" | "delegating"
-                        ),
-                        needs_confirm: matches!(
-                            bot.state.trim().to_ascii_lowercase().as_str(),
-                            "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
-                        ),
-                        paused: bot.state.trim().eq_ignore_ascii_case("paused"),
-                        estopped: estop || bot.state.trim().eq_ignore_ascii_case("estopped"),
-                        is_primary: bot.is_primary,
-                        permission_hint: mixed_permissions.then(|| {
-                            crate::bots_pane::BotApprovalMode::from_bot(
-                                bot.approval_mode.as_deref(),
-                                bot.autonomy_level,
-                            )
-                            .short_label()
-                            .to_string()
-                        }),
-                        avatar_seed: bot.avatar_seed.clone(),
-                    })
-                    .collect();
+                let existing_views = self.bots_pane.read(cx).bots().to_vec();
+                let views = merge_bot_views_preserving_recent_patches(
+                    incoming_views,
+                    &existing_views,
+                    |bot_id| self.backend.should_apply_bot_snapshot(bot_id, requested_at),
+                );
+                let sidebar_bots = build_bot_sidebar_items(&views, estop);
                 self.task_pane.update(cx, |pane, cx| {
                     pane.bots = sidebar_bots;
                     cx.notify();
@@ -8605,6 +8626,64 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         soul_sha256: bot.soul_sha256,
         is_primary,
     }
+}
+
+fn merge_bot_views_preserving_recent_patches<F>(
+    incoming: Vec<BotListItemView>,
+    existing: &[BotListItemView],
+    should_apply: F,
+) -> Vec<BotListItemView>
+where
+    F: Fn(&str) -> bool,
+{
+    incoming
+        .into_iter()
+        .map(|view| {
+            if !should_apply(&view.bot_id)
+                && let Some(local) = existing.iter().find(|b| b.bot_id == view.bot_id)
+            {
+                return local.clone();
+            }
+            view
+        })
+        .collect()
+}
+
+fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSidebarItem> {
+    let distinct_levels = {
+        let mut levels: Vec<u8> = views.iter().map(|b| b.autonomy_level).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        levels.len()
+    };
+    let mixed_permissions = distinct_levels > 1;
+    views
+        .iter()
+        .map(|bot| BotSidebarItem {
+            bot_id: bot.bot_id.clone(),
+            title: display_bot_title(bot).to_string(),
+            working: matches!(
+                bot.state.trim().to_ascii_lowercase().as_str(),
+                "running" | "working" | "thinking" | "browsing" | "delegating"
+            ),
+            needs_confirm: matches!(
+                bot.state.trim().to_ascii_lowercase().as_str(),
+                "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
+            ),
+            paused: bot.state.trim().eq_ignore_ascii_case("paused"),
+            estopped: estop || bot.state.trim().eq_ignore_ascii_case("estopped"),
+            is_primary: bot.is_primary,
+            permission_hint: mixed_permissions.then(|| {
+                crate::bots_pane::BotApprovalMode::from_bot(
+                    bot.approval_mode.as_deref(),
+                    bot.autonomy_level,
+                )
+                .short_label()
+                .to_string()
+            }),
+            avatar_seed: bot.avatar_seed.clone(),
+        })
+        .collect()
 }
 
 fn bot_mention_candidate(bot: &BotListItemView) -> BotMentionCandidate {
@@ -15319,5 +15398,97 @@ mod tests {
             Some("2026-11-30"),
         ));
         assert!(should_update_status_bar_session_usage(None, None));
+    }
+
+    #[test]
+    fn stale_bots_loaded_preserves_local_bot_name_and_approval_mode_in_views_and_sidebar() {
+        let make_view = |id: &str, name: &str, approval_mode: &str, autonomy_level: u8| {
+            BotListItemView {
+                bot_id: id.to_string(),
+                slug: id.to_string(),
+                execution_mode: None,
+                name: name.to_string(),
+                role: "worker".to_string(),
+                origin_template_id: None,
+                avatar_seed: None,
+                state: "idle".to_string(),
+                autonomy_level,
+                approval_mode: Some(approval_mode.to_string()),
+                exec_tier: 1,
+                policy_epoch: 1,
+                soul_sha256: None,
+                is_primary: id == "bot-1",
+            }
+        };
+
+        let existing = vec![
+            make_view("bot-1", "Renamed Bot", "always_ask", 0),
+            make_view("bot-2", "Old Peer", "ask_when_needed", 1),
+        ];
+        let incoming = vec![
+            make_view("bot-1", "Stale Name", "autonomous", 2),
+            make_view("bot-2", "Fresh Peer", "autonomous", 2),
+        ];
+
+        let merged = merge_bot_views_preserving_recent_patches(incoming, &existing, |bot_id| {
+            bot_id != "bot-1"
+        });
+        assert_eq!(merged[0].name, "Renamed Bot");
+        assert_eq!(merged[0].approval_mode.as_deref(), Some("always_ask"));
+        assert_eq!(merged[0].autonomy_level, 0);
+        assert_eq!(merged[1].name, "Fresh Peer");
+        assert_eq!(merged[1].approval_mode.as_deref(), Some("autonomous"));
+
+        let sidebar = build_bot_sidebar_items(&merged, false);
+        assert_eq!(sidebar[0].title, "Renamed Bot");
+        assert_eq!(
+            sidebar[0].permission_hint.as_deref(),
+            Some(
+                crate::bots_pane::BotApprovalMode::from_bot(Some("always_ask"), 0).short_label()
+            )
+        );
+        assert_eq!(sidebar[1].title, "Fresh Peer");
+        assert_eq!(
+            sidebar[1].permission_hint.as_deref(),
+            Some(
+                crate::bots_pane::BotApprovalMode::from_bot(Some("autonomous"), 2).short_label()
+            )
+        );
+    }
+
+    #[test]
+    fn unrelated_project_qa_result_updated_does_not_hijack_active_project_qa_scope() {
+        let mut tracker = SecondaryHydrationTracker::default();
+        let proj_a = Some("proj-A".to_string());
+        let proj_b = Some("proj-B".to_string());
+        tracker.mark_qa_hydrated(proj_a.clone(), None);
+
+        let refresh_scope = resolve_qa_result_updated_scope(
+            &mut tracker,
+            CenterMode::Project,
+            ProjectTab::Qa,
+            &proj_a,
+            &None,
+            &proj_b,
+            "run-B",
+        );
+        assert!(refresh_scope.is_none());
+        assert!(tracker.qa_dirty);
+        assert_eq!(tracker.qa_hydrated_scope, Some((proj_a.clone(), None)));
+        assert!(tracker.should_apply_qa_requests(&proj_a, &None));
+        assert!(!tracker.should_apply_qa_requests(&proj_b, &Some("run-B".to_string())));
+
+        let same_project_scope = resolve_qa_result_updated_scope(
+            &mut tracker,
+            CenterMode::Project,
+            ProjectTab::Qa,
+            &proj_a,
+            &None,
+            &proj_a,
+            "run-A",
+        );
+        assert_eq!(same_project_scope, Some((proj_a.clone(), None)));
+        assert!(!tracker.qa_dirty);
+        assert_eq!(tracker.qa_hydrated_scope, Some((proj_a, None)));
     }
 }
