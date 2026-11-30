@@ -265,6 +265,7 @@ public struct RootView: View {
                 projectName: projectName,
                 initialTitle: initialTitle,
                 store: stores.projectSession,
+                modelRepository: stores.composerModelRepository,
                 cachedSession: cached,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
@@ -277,6 +278,10 @@ public struct RootView: View {
                 botId: botId,
                 botName: botName,
                 runId: runId ?? stores.bots.state.queuedRunIds[botId],
+                modelRepository: stores.composerModelRepository,
+                currentModel: stores.bots.state.botModels[botId],
+                sending: stores.bots.state.sendingPromptBotIds.contains(botId),
+                sentCount: stores.bots.state.sentPromptCounts[botId] ?? 0,
                 botSummary: stores.bots.state.bots.first { $0.id == botId },
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
                 deliverables: stores.bots.state.deliverables,
@@ -365,13 +370,14 @@ public struct RootView: View {
                 onRefreshMessages: {
                     stores.bots.send(.loadBotMessages(botId: botId))
                 },
-                onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
+                onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0, model: $1)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onOpenApprovals: {
                     router.selectedTab = .confirmations
                 }
             )
+            .id(botId)
         case .roomDetail(let roomId, let roomName):
             RoomDetailView(
                 roomId: roomId,

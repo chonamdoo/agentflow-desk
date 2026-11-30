@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
@@ -104,7 +105,8 @@ interface BotStreamRepository {
 
 interface BotChatRepository {
     suspend fun loadMessages(botId: String, conversationId: String? = null): Result<BotChatThread>
-    suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null): Result<BotChatSendResult>
+    suspend fun loadModels(botId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
+    suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null, selection: ChatModelOption? = null): Result<BotChatSendResult>
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
     suspend fun toggleBotMcpInstall(
         installId: String,
@@ -197,7 +199,8 @@ interface QuickInstructionRepository {
 
 interface ProjectSessionRepository {
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
-    suspend fun sendMessage(sessionId: String, text: String): Result<String>
+    suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
+    suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption? = null): Result<String>
 }
 
 interface NotificationReadStore {

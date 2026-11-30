@@ -137,6 +137,9 @@ public struct BotsState: Sendable, Equatable {
     public var deliverables: [DeliverableReceipt]
     public var diffFiles: [DiffFile]
     /// Runs the server accepted for a prompt, by bot; the transcript only changes via the stream.
+    public var sendingPromptBotIds: Set<String> = []
+    public var sentPromptCounts: [String: Int] = [:]
+    public var botModels: [String: String] = [:]
     public var queuedRunIds: [String: String]
     /// Form submissions (keyed by GenUI block id) the server accepted, with the approval id it created.
     public var acceptedSubmissions: [String: String]
@@ -297,8 +300,8 @@ public enum BotsIntent: Sendable, Equatable {
     case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
-    case sendPrompt(botId: String, prompt: String)
-    case promptQueued(botId: String, runId: String)
+    case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil)
+    case promptQueued(botId: String, runId: String?)
     case promptFailed(botId: String, message: String)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case genUiSubmitted(GenUiSubmission)
@@ -372,7 +375,7 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
-    case dispatchPrompt(botId: String, prompt: String)
+    case dispatchPrompt(botId: String, prompt: String, model: ComposerModel? = nil)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case fetchMcpInstalls
     case patchMcpInstall(installId: String, botId: String, enabled: Bool)
@@ -441,6 +444,7 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next, effects: effects)
 
         case .botDetailLoaded(let botId, let detail):
+            next.botModels[botId] = detail.model
             next.deliverables = detail.deliverables
             next.routinesByBotId[botId] = detail.routines
             next.browserCapabilitiesByBotId[botId] = detail.browserCapabilities
@@ -458,17 +462,20 @@ public struct BotsReducer: MviReducer {
             next.diffFiles = files
             return ReduceResult(state: next)
 
-        case .sendPrompt(let botId, let prompt):
+        case .sendPrompt(let botId, let prompt, let model):
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return ReduceResult(state: next) }
+            guard !cleaned.isEmpty, next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
             next.promptErrors[botId] = nil
-            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned)])
+            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, model: model)])
 
         case .promptQueued(let botId, let runId):
+            next.sendingPromptBotIds.remove(botId)
+            next.sentPromptCounts[botId, default: 0] += 1
             next.queuedRunIds[botId] = runId
-            return ReduceResult(state: next, effects: [.fetchBots])
+            return ReduceResult(state: next, effects: [.fetchBotMessages(botId: botId), .fetchBots])
 
         case .promptFailed(let botId, let message):
+            next.sendingPromptBotIds.remove(botId)
             next.promptErrors[botId] = message
             return ReduceResult(state: next)
 
@@ -760,6 +767,9 @@ public struct BotsReducer: MviReducer {
             next.botDeleteError = nil
             next.bots.removeAll { $0.id == botId }
             next.queuedRunIds[botId] = nil
+            next.botModels[botId] = nil
+            next.sendingPromptBotIds.remove(botId)
+            next.sentPromptCounts[botId] = nil
             next.promptErrors[botId] = nil
             next.routinesByBotId[botId] = nil
             next.browserCapabilitiesByBotId[botId] = nil
@@ -991,6 +1001,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var projectName: String
     public var session: ProjectSessionSummary?
     public var messages: [ProjectSessionMessage]
+    public var selectedModel: ComposerModel?
     public var composerText: String
     public var isLoading: Bool
     public var isFetching: Bool
@@ -1034,6 +1045,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case refresh
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
+    case selectModel(ComposerModel?)
     case updateComposer(String)
     case sendMessage
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
@@ -1042,7 +1054,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
 
 public enum ProjectSessionEffect: Sendable, Equatable {
     case fetchSession(sessionId: String, generation: Int)
-    case postMessage(sessionId: String, text: String, sendToken: Int)
+    case postMessage(sessionId: String, text: String, sendToken: Int, model: ComposerModel? = nil)
 }
 
 public struct ProjectSessionPollPolicy: Sendable, Equatable {
@@ -1086,6 +1098,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.composerText = ""
+                next.selectedModel = nil
                 next.activeSendToken = nil
                 next.isSending = false
             } else {
@@ -1137,6 +1150,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = message
             return ReduceResult(state: next)
 
+        case .selectModel(let model):
+            next.selectedModel = model
+            return ReduceResult(state: next)
+
         case .updateComposer(let text):
             next.composerText = text
             return ReduceResult(state: next)
@@ -1151,7 +1168,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = token
             next.isSending = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token)])
+            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel)])
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
             guard next.sessionId == sentSessionId, next.activeSendToken == sendToken else {

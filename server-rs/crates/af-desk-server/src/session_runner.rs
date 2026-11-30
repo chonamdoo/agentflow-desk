@@ -3799,12 +3799,17 @@ pub(crate) async fn resolve_session_account_isolation(
     data_dir: &Path,
     provider: &str,
     account_id: Option<&str>,
+    turn: Option<(&str, &str)>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>), CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
-    let explicit_id = account_id
-        .map(str::trim)
-        .filter(|s| !is_default_host_account_alias(s));
-    let accounts = run_db(db, |d| d.list_provider_accounts())
+    let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
+    let (accounts, selected) = run_db(db, move |d| {
+        let selected = match turn {
+            Some((sid, tid)) => d.turn_subscription_model(&sid, &tid)?,
+            None => None,
+        };
+        Ok((d.list_provider_accounts()?, selected))
+    })
         .await
         .map_err(|err| {
             CliTurnError::new(
@@ -3812,8 +3817,23 @@ pub(crate) async fn resolve_session_account_isolation(
                 format!("Failed to load provider accounts: {err}"),
             )
         })?;
+    let subscription_only = selected.is_some();
+    if let Some(selected) = &selected
+        && (selected.provider != norm_provider || selected.account_id.as_deref() != account_id)
+    {
+        return Err(CliTurnError::new(
+            "model_unavailable",
+            "선택한 모델의 계정이 바뀌었습니다.",
+        ));
+    }
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| subscription_only || !is_default_host_account_alias(s));
     let matched = if let Some(req_id) = explicit_id {
-        if norm_provider == "agy" && crate::agy_account::is_legacy_agy_alias(req_id) {
+        if !subscription_only
+            && norm_provider == "agy"
+            && crate::agy_account::is_legacy_agy_alias(req_id)
+        {
             None
         } else {
             let Some(found) = accounts
@@ -3832,7 +3852,11 @@ pub(crate) async fn resolve_session_account_isolation(
                 .and_then(Value::as_str)
                 .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
                 .unwrap_or_default();
-            if !enabled || archived || kind != norm_provider {
+            if !enabled
+                || archived
+                || kind != norm_provider
+                || (subscription_only && found["authMode"] != "subscription_cli")
+            {
                 return Err(CliTurnError::new(
                     "account_unavailable",
                     format!("선택한 계정({req_id})을 사용할 수 없습니다."),
@@ -3840,6 +3864,8 @@ pub(crate) async fn resolve_session_account_isolation(
             }
             Some(found.clone())
         }
+    } else if subscription_only {
+        None
     } else {
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
@@ -3855,7 +3881,12 @@ pub(crate) async fn resolve_session_account_isolation(
     } else {
         BTreeMap::new()
     };
-    let env_remove = if let Some(ref acc) = matched
+    let env_remove = if subscription_only {
+        let isolated = matched
+            .as_ref()
+            .is_some_and(|a| a["profileIsolation"] == "isolated_dir");
+        crate::model_discovery::subscription_env_removals(&norm_provider, isolated)
+    } else if let Some(ref acc) = matched
         && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
         && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
     {
@@ -4087,7 +4118,8 @@ async fn run_session_bot_handoff(
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
     });
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
-        prepare_bot_chat_turn(
+        let selected = db.turn_subscription_model(&session_id, &turn_id)?;
+        let (response, mut bot_turn) = prepare_bot_chat_turn(
             db,
             &bot_id,
             &body,
@@ -4100,7 +4132,11 @@ async fn run_session_bot_handoff(
                 context,
                 parent_invocation_id,
             },
-        )
+        )?;
+        if let Some(turn) = &mut bot_turn {
+            turn.model_selection = selected;
+        }
+        Ok((response, bot_turn))
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
@@ -4629,6 +4665,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             &data_dir,
             &session.provider,
             session.account_id.as_deref(),
+            Some((&session.id, &turn_id)),
         )
         .await
         {
@@ -6926,6 +6963,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             &dir,
             "gemini",
             Some("acc-gemini-iso"),
+            None,
         )
         .await
         .expect("gemini iso");
@@ -6964,6 +7002,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             &dir,
             "claude",
             Some("acc-claude-iso"),
+            None,
         )
         .await
         .expect("claude iso");
@@ -6982,6 +7021,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             &dir,
             "codex",
             Some("acc-codex-iso"),
+            None,
         )
         .await
         .expect("codex iso");
@@ -7000,6 +7040,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             &dir,
             "claude",
             Some("acc-missing-id"),
+            None,
         )
         .await
         .expect_err("explicit missing account must fail closed");
@@ -7020,6 +7061,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             &dir,
             "claude",
             Some("acc-claude-disabled"),
+            None,
         )
         .await
         .expect_err("explicit disabled account must fail closed");

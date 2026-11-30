@@ -9,6 +9,7 @@ use af_desk_db::read_bots::{
     BotSubagentSpec, REWRITE_AND_EXECUTE, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
     SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
 };
+use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
     DbError, DeskDb, RateLimitWindowRecord, is_provider_disabled, normalize_provider_id,
     read_disabled_providers, resolve_enabled_provider, truncate_preview_ellipsis,
@@ -22,6 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agy_account::resolve_user_home_dir;
+use crate::model_discovery::subscription_env_removals;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
@@ -307,6 +309,7 @@ pub(crate) enum BotChatOrigin {
 
 #[derive(Clone)]
 pub(crate) struct BotChatTurn {
+    pub(crate) model_selection: Option<ChatTurnModel>,
     bot: Value,
     conversation_id: String,
     message_id: String,
@@ -359,6 +362,7 @@ pub(crate) fn prepare_bot_chat_turn(
         } => InvocationTrace::child(parent_invocation_id.clone()),
     };
     let turn = BotChatTurn {
+        model_selection: None,
         bot,
         conversation_id: result["conversationId"]
             .as_str()
@@ -872,11 +876,15 @@ async fn resolve_account_runtime_env(
     provider: &str,
     account_id: Option<&str>,
     profile_dir: Option<&str>,
+    subscription_only: bool,
 ) -> Result<AccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        if subscription_only {
+            env_remove = subscription_env_removals(&norm_provider, false);
+        }
         return Ok(AccountRuntimeEnv { env, env_remove });
     };
     let accounts = run_db(db, |d| d.list_provider_accounts())
@@ -934,6 +942,9 @@ async fn resolve_account_runtime_env(
         }
     }
     let auth_mode = acc.get("authMode").and_then(Value::as_str);
+    if subscription_only && auth_mode != Some("subscription_cli") {
+        return Err(CliTurnError::new("account_unavailable", "선택한 구독 계정을 사용할 수 없습니다."));
+    }
     if auth_mode == Some("api_key") {
         let secret_keys = read_vault_secret_keys(data_dir);
         let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
@@ -945,6 +956,8 @@ async fn resolve_account_runtime_env(
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
         bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
+    } else if subscription_only {
+        env_remove = subscription_env_removals(&norm_provider, is_isolated_dir);
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(isolated_subscription_env_removals(&norm_provider));
     }
@@ -959,6 +972,7 @@ struct BotCliSpec<'a> {
     account_id: Option<String>,
     effort: Option<String>,
     profile_dir: Option<String>,
+    subscription_only: bool,
     context: Option<String>,
     instructions: Option<String>,
     skill_events: Vec<Value>,
@@ -977,6 +991,7 @@ impl BotCliTurn {
             &spec.provider,
             spec.account_id.as_deref(),
             spec.profile_dir.as_deref(),
+            spec.subscription_only,
         )
         .await?;
         let cli = ProviderCli::resolve(&runtime.state, &spec.provider, &runtime.data_dir, spec.cwd)?;
@@ -1022,12 +1037,21 @@ impl BotCliTurn {
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
+        selection: Option<ChatTurnModel>,
     ) -> Result<Self, CliTurnError> {
         let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
         let bot_id_for_db = bot_id.clone();
+        let explicit_subscription = selection.is_some();
         let (provider, model, account_id, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
-                let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+                let (provider, model, account_id) = match selection {
+                    Some(selected) => (
+                        selected.provider,
+                        Some(selected.model),
+                        selected.account_id,
+                    ),
+                    None => resolve_bot_provider(db, &bot_id_for_db)?,
+                };
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 Ok((
@@ -1051,6 +1075,7 @@ impl BotCliTurn {
                 account_id,
                 effort: None,
                 profile_dir: None,
+                subscription_only: explicit_subscription,
                 context,
                 instructions,
                 skill_events,
@@ -1082,6 +1107,7 @@ impl BotCliTurn {
             context,
             turn.trace.clone(),
             &turn.origin,
+            turn.model_selection.clone(),
         )
         .await
     }
@@ -1435,6 +1461,7 @@ async fn run_delegated_bot_turn(
         None,
         trace.clone(),
         &BotChatOrigin::Direct,
+        None,
     )
     .await?;
     let mut delegated_events = Vec::new();
@@ -2496,6 +2523,7 @@ async fn resolve_cli_for_slot(
             account_id: slot.account_id.clone(),
             effort: slot.effort.clone(),
             profile_dir: slot.profile_dir.clone(),
+            subscription_only: false,
             context: shared.context,
             instructions: shared.instructions,
             skill_events: shared.skill_events,
@@ -3094,7 +3122,7 @@ async fn run_bot_passes(
     let primary_provider_for_pool = cli.provider.clone();
     let primary_account_for_pool = cli.account_id.clone();
     let data_dir_for_pool = runtime.data_dir.clone();
-    let pool = run_db(&runtime.db, move |db| {
+    let mut pool = run_db(&runtime.db, move |db| {
         resolve_subagent_pool_on_db(
             db,
             &data_dir_for_pool,
@@ -3106,6 +3134,10 @@ async fn run_bot_passes(
     })
     .await
     .map_err(bot_db_error)?;
+
+    if turn.model_selection.is_some() {
+        pool.failover_on_limit = false;
+    }
 
     if pool.primary_limited && pool.failover_on_limit {
         let effective_primary = pool
@@ -4177,6 +4209,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(resolve_mentioned_bot("@딥드릴러 조사", &bots), None);
 
         let turn = BotChatTurn {
+            model_selection: None,
             bot: host,
             conversation_id: "conv-host".to_string(),
             message_id: "msg-1".to_string(),
@@ -4767,13 +4800,25 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write secrets");
 
-        let claude_env = resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None)
+        let claude_env = resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None, false)
             .await
             .expect("claude env");
         assert_eq!(claude_env.env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-test-1"));
         assert!(claude_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
 
-        let codex_env = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None)
+        let subscription_error = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-key"),
+            None,
+            true,
+        )
+        .await
+        .expect_err("subscription selection cannot run with API credentials");
+        assert_eq!(subscription_error.code, "account_unavailable");
+
+        let codex_env = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, false)
             .await
             .expect("codex env");
         assert_eq!(codex_env.env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-test-1"));
@@ -4790,7 +4835,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("codex ep");
         let codex_ep_env =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-ep"), None)
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-ep"), None, false)
                 .await
                 .expect("codex ep env");
         assert_eq!(
@@ -4800,7 +4845,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(!codex_ep_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
         assert!(codex_ep_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
 
-        let gemini_env = resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None)
+        let gemini_env = resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None, false)
             .await
             .expect("gemini env");
         assert_eq!(gemini_env.env.get("GEMINI_API_KEY").map(String::as_str), Some("gem-test-1"));
@@ -4817,7 +4862,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("gemini iso");
         let gemini_iso_env =
-            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-iso"), None)
+            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-iso"), None, false)
                 .await
                 .expect("gemini iso env");
         let expected_gemini_home = dir.join("profiles/gemini-iso-1");
@@ -4856,7 +4901,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("claude iso");
         let claude_iso_env =
-            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-iso"), None)
+            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-iso"), None, false)
                 .await
                 .expect("claude iso env");
         assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_API_KEY".to_string()));
@@ -4874,7 +4919,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("codex iso");
         let codex_iso_env =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-iso"), None)
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-iso"), None, false)
                 .await
                 .expect("codex iso env");
         assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_KEY".to_string()));
@@ -4897,6 +4942,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "unknown_harness",
             Some("acc-unknown-iso"),
             None,
+            false,
         )
         .await
         .expect_err("unknown isolated provider must fail closed");
@@ -4917,18 +4963,19 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "gemini",
             Some("acc-gemini-empty-dir"),
             None,
+            false,
         )
         .await
         .expect_err("empty profileDir on isolated_dir must fail closed");
         assert_eq!(empty_dir_err.code, "account_binding_unsupported");
 
-        let missing_err = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None)
+        let missing_err = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None, false)
             .await
             .expect_err("missing vault key must fail closed");
         assert_eq!(missing_err.code, "auth_required");
         assert!(!missing_err.message.contains("sk-"));
 
-        let deleted_err = resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None)
+        let deleted_err = resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None, false)
             .await
             .expect_err("deleted account must fail closed");
         assert_eq!(deleted_err.code, "account_unavailable");

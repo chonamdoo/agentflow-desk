@@ -9,6 +9,7 @@ public struct ProjectSessionView: View {
     private let projectName: String
     private let initialTitle: String
     private let store: ProjectSessionStore
+    private let modelRepository: (any ComposerModelRepository)?
     private let cachedSession: ProjectSessionSummary?
     private let sessionScope: MobileScope?
     private let estopActive: Bool
@@ -20,6 +21,7 @@ public struct ProjectSessionView: View {
         projectName: String,
         initialTitle: String,
         store: ProjectSessionStore,
+        modelRepository: (any ComposerModelRepository)? = nil,
         cachedSession: ProjectSessionSummary? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
@@ -29,6 +31,7 @@ public struct ProjectSessionView: View {
         self.projectName = projectName
         self.initialTitle = initialTitle
         self.store = store
+        self.modelRepository = modelRepository
         self.cachedSession = cachedSession
         self.sessionScope = sessionScope
         self.estopActive = estopActive
@@ -123,13 +126,6 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("새로고침") {
-                    store.send(.refresh)
-                }
-            }
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(state: state, palette: palette)
         }
@@ -232,6 +228,16 @@ public struct ProjectSessionView: View {
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
             } else {
+                if let modelRepository {
+                    let session = state.session ?? cachedSession
+                    ComposerModelPicker(repository: modelRepository,
+                                        target: .session(sessionId),
+                                        currentModel: session?.model,
+                                        selection: Binding(get: { store.state.selectedModel },
+                                                           set: { store.send(.selectModel($0)) }))
+                    .disabled(state.isSending)
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 HStack(spacing: AgentFlowSpace.u2) {
                     TextField(
                         "프로젝트 대화에 메시지 보내기",

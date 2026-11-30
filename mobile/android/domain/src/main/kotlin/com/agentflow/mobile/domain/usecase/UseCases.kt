@@ -1,9 +1,6 @@
 package com.agentflow.mobile.domain.usecase
 
-import com.agentflow.mobile.core.agui.AgUiConnectionStatus
-import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
-import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalPromptText
@@ -29,7 +26,6 @@ import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import javax.inject.Inject
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.runningFold
 
 class OrderApprovalsNarrowFirstUseCase @Inject constructor() {
     operator fun invoke(items: List<BotApprovalItem>): List<BotApprovalItem> =
@@ -198,15 +194,6 @@ class ConnectRemoteHostUseCase @Inject constructor(
 class ObserveBotLiveRunUseCase @Inject constructor(
     private val botStreamRepository: BotStreamRepository,
 ) {
-    operator fun invoke(botId: String, runId: String? = null): Flow<AgUiStreamState> =
-        botStreamRepository.observeBotStream(botId, runId).runningFold(AgUiStreamState()) { state, signal ->
-            when (signal) {
-                is AgUiStreamSignal.ConnectionChanged -> state.copy(connectionStatus = signal.status)
-                is AgUiStreamSignal.EventReceived -> AgUiStateReducer.reduce(state, signal.event)
-                is AgUiStreamSignal.StreamError -> state.copy(
-                    connectionStatus = if (signal.willRetry) AgUiConnectionStatus.RECONNECTING else AgUiConnectionStatus.FAILED,
-                    lastError = signal.message,
-                )
-            }
-        }
+    operator fun invoke(botId: String, runId: String? = null): Flow<AgUiStreamSignal> =
+        botStreamRepository.observeBotStream(botId, runId)
 }

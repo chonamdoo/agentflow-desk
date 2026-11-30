@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
@@ -230,6 +231,12 @@ interface AgentFlowApiService {
     suspend fun getQaEvidence(
         @Query("runId") runId: String,
     ): Response<QaEvidenceListDto>
+
+    @GET("/api/sessions/{id}/chat-models")
+    suspend fun getSessionChatModels(@Path("id") sessionId: String): Response<ChatModelsResponseDto>
+
+    @GET("/api/bots/{botId}/chat-models")
+    suspend fun getBotChatModels(@Path("botId") botId: String): Response<ChatModelsResponseDto>
 
     @GET("/api/sessions/{id}")
     suspend fun getSessionDetail(

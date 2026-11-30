@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiRunOutcome
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
@@ -124,7 +125,7 @@ class WaveBViewModelsAndUiHelpersTest {
         val chatRepo = object : BotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) =
                 Result.success(BotChatThread())
-            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?) =
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.success(BotChatSendResult())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(

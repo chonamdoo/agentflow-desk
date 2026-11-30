@@ -110,6 +110,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserActivityState
@@ -147,6 +148,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
@@ -403,6 +405,8 @@ fun BotThreadScreen(
     onSubmitForm: (GenUiGateResult.Allowed, Map<String, String>) -> Unit,
     onEditChatInput: (String) -> Unit = {},
     onSendChatMessage: () -> Unit = {},
+    onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
+    onSelectModel: (ChatModelOption?) -> Unit,
     canToggleMcp: Boolean = false,
     onToggleMcpInstall: (String, Boolean) -> Unit = { _, _ -> },
     onOpenApproval: (String) -> Unit,
@@ -594,6 +598,10 @@ fun BotThreadScreen(
             BotChatComposerSlot(
                 composerStateFlow = composerStateFlow,
                 placeholder = "${bot.displayName}에게 말하기",
+                botId = bot.botId,
+                canSelectModel = MobileScope.isMobileOwner(scope),
+                onLoadModels = onLoadModels,
+                onSelectModel = onSelectModel,
                 onEdit = onEditChatInput,
                 onSend = onSendChatMessage,
             )
@@ -1634,6 +1642,10 @@ private fun BotChatMessageItem(
 
 @Composable
 private fun BotChatComposerSlot(
+    botId: String,
+    canSelectModel: Boolean,
+    onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
+    onSelectModel: (ChatModelOption?) -> Unit,
     composerStateFlow: StateFlow<BotChatComposerState>,
     placeholder: String,
     onEdit: (String) -> Unit,
@@ -1653,6 +1665,9 @@ private fun BotChatComposerSlot(
     )
     Column(modifier = Modifier.fillMaxWidth().background(tokens.s1).navigationBarsPadding()) {
         HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        if (canSelectModel) {
+            ChatModelPicker(botId, composer.selectedModel, !composer.isSending, onLoadModels, onSelectModel)
+        }
         composer.errorMessage?.let { error ->
             Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp)) {
                 NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)

@@ -2,6 +2,8 @@ package com.agentflow.mobile.domain.mvi
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamState
@@ -11,6 +13,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -218,6 +221,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
 @Immutable
 data class BotChatComposerState(
     val input: String = "",
+    val selectedModel: ChatModelOption? = null,
     val isSending: Boolean = false,
     val errorMessage: String? = null,
 )
@@ -229,7 +233,7 @@ object BotChatComposerReducer {
     fun sending(state: BotChatComposerState): BotChatComposerState =
         state.copy(isSending = true, errorMessage = null)
 
-    fun sent(): BotChatComposerState = BotChatComposerState()
+    fun sent(state: BotChatComposerState): BotChatComposerState = BotChatComposerState(selectedModel = state.selectedModel)
 
     fun failed(state: BotChatComposerState, message: String): BotChatComposerState =
         state.copy(isSending = false, errorMessage = message)
@@ -266,7 +270,7 @@ data class BotLiveUiState(
 @Stable
 sealed interface BotLiveUiIntent {
     @Immutable data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
-    @Immutable data class StreamUpdated(val stream: AgUiStreamState) : BotLiveUiIntent
+    @Immutable data class StreamUpdated(val signal: AgUiStreamSignal) : BotLiveUiIntent
     @Immutable data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
     @Immutable data object HistoryLoading : BotLiveUiIntent
     @Immutable data class HistoryLoaded(val conversationId: String?, val messages: List<BotChatMessage>) : BotLiveUiIntent
@@ -318,9 +322,16 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
     override fun reduce(state: BotLiveUiState, intent: BotLiveUiIntent): Reduction<BotLiveUiState, BotLiveUiEffect> =
         when (intent) {
             is BotLiveUiIntent.BotLoaded -> Reduction(state.copy(bot = intent.bot))
-            is BotLiveUiIntent.StreamUpdated -> Reduction(
-                state.copy(streamState = intent.stream, isLiveAttached = true),
-            )
+            is BotLiveUiIntent.StreamUpdated -> {
+                val stream = when (val signal = intent.signal) {
+                    is AgUiStreamSignal.ConnectionChanged -> state.streamState.copy(connectionStatus = signal.status)
+                    is AgUiStreamSignal.EventReceived -> AgUiStateReducer.reduce(state.streamState, signal.event)
+                    is AgUiStreamSignal.StreamError -> state.streamState.copy(
+                        connectionStatus = if (signal.willRetry) AgUiConnectionStatus.RECONNECTING else AgUiConnectionStatus.FAILED,
+                    )
+                }
+                Reduction(state.copy(streamState = stream, isLiveAttached = true))
+            }
             is BotLiveUiIntent.GenUiEvaluated -> Reduction(
                 state.copy(genUiBlocks = intent.results.toImmutableList()),
             )

@@ -338,7 +338,11 @@ public struct BotLiveRunView: View {
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
     private let onRefreshMessages: (() -> Void)?
-    private let onSendPrompt: (String) -> Void
+    private let modelRepository: (any ComposerModelRepository)?
+    private let currentModel: String?
+    private let sending: Bool
+    private let sentCount: Int
+    private let onSendPrompt: (String, ComposerModel?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
@@ -349,6 +353,8 @@ public struct BotLiveRunView: View {
     @State private var lastEventAt: Date?
     @State private var finishedElapsedSeconds: Double = 0
     @State private var userStopped = false
+    @State private var selectedModel: ComposerModel?
+    @State private var lastSubmittedModel: ComposerModel?
     @State private var lastSubmittedPrompt: String?
     @State private var deleteAlertPresented = false
     @FocusState private var composerFocused: Bool
@@ -357,6 +363,10 @@ public struct BotLiveRunView: View {
         botId: String,
         botName: String,
         runId: String?,
+        modelRepository: (any ComposerModelRepository)? = nil,
+        currentModel: String? = nil,
+        sending: Bool = false,
+        sentCount: Int = 0,
         botSummary: BotSummary? = nil,
         chatMessages: [BotChatMessage] = [],
         deliverables: [DeliverableReceipt] = [],
@@ -413,7 +423,7 @@ public struct BotLiveRunView: View {
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
         onRefreshMessages: (() -> Void)? = nil,
-        onSendPrompt: @escaping (String) -> Void,
+        onSendPrompt: @escaping (String, ComposerModel?) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
         onOpenApprovals: @escaping () -> Void
@@ -477,6 +487,10 @@ public struct BotLiveRunView: View {
         self.onDismissResumableNotice = onDismissResumableNotice
         self.onLoadPreSendContext = onLoadPreSendContext
         self.onRefreshMessages = onRefreshMessages
+        self.modelRepository = modelRepository
+        self.currentModel = currentModel
+        self.sending = sending
+        self.sentCount = sentCount
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -486,6 +500,8 @@ public struct BotLiveRunView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
+        let canCompose = sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
+        let canSend = canCompose && !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -792,36 +808,42 @@ public struct BotLiveRunView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                TextField("\(botName)에게 말하기", text: $draft)
-                    .focused($composerFocused)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                Button {
-                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    lastSubmittedPrompt = text
-                    userStopped = false
-                    runStartedAt = Date()
-                    lastEventAt = Date()
-                    onSendPrompt(text)
-                    draft = ""
-                    composerFocused = false
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(palette.actionInk)
-                        .frame(width: 44, height: 44)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
+            VStack(alignment: .leading, spacing: 0) {
+                if let modelRepository {
+                    ComposerModelPicker(repository: modelRepository, target: .bot(botId), currentModel: currentModel, selection: $selectedModel)
+                        .disabled(!canCompose || sending)
                 }
-                .buttonStyle(.plain)
-                .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.36 : 1.0)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityLabel("보내기")
+                HStack(spacing: AgentFlowSpace.u2) {
+                    TextField("\(botName)에게 말하기", text: $draft)
+                        .focused($composerFocused)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    Button {
+                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { return }
+                        lastSubmittedPrompt = text
+                        userStopped = false
+                        runStartedAt = Date()
+                        lastEventAt = Date()
+                        lastSubmittedModel = selectedModel
+                        onSendPrompt(text, selectedModel)
+                        composerFocused = false
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.actionInk)
+                            .frame(width: 44, height: 44)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(canSend ? 1.0 : 0.36)
+                    .disabled(!canSend)
+                    .accessibilityLabel("보내기")
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u2)
@@ -830,6 +852,9 @@ public struct BotLiveRunView: View {
             .overlay(alignment: .top) {
                 Rectangle().fill(palette.line2).frame(height: 0.5)
             }
+        }
+        .onChange(of: sentCount) { _, _ in
+            if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
             if isRunning && !wasRunning {
@@ -913,7 +938,7 @@ public struct BotLiveRunView: View {
             runStartedAt = Date()
             lastEventAt = Date()
             if let prompt = lastSubmittedPrompt {
-                onSendPrompt(prompt)
+                onSendPrompt(prompt, lastSubmittedModel)
             } else {
                 viewModel.reconnect()
             }

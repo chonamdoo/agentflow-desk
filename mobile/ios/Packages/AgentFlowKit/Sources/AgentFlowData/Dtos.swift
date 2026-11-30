@@ -107,6 +107,11 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let needsYouCardId: String?
     }
 
+    public struct ProviderPreference: Decodable, Sendable {
+        public let model: String?
+    }
+
+    public let providerPreference: ProviderPreference?
     public let bot: BotsListResponseDTO.BotItemDTO?
     public let executionMode: String?
     public let capabilities: [CapabilityDTO]?
@@ -454,7 +459,10 @@ public struct SendSessionMessageRequestDTO: Encodable, Sendable {
     public let input: InputDTO
     public let whenBusy: String
 
-    public init(text: String, whenBusy: String = "queue") {
+    let modelSelection: ComposerSelectionDTO?
+
+    public init(text: String, whenBusy: String = "queue", model: ComposerModel? = nil) {
+        self.modelSelection = model.map(ComposerSelectionDTO.init)
         self.input = InputDTO(text: text)
         self.whenBusy = whenBusy
     }
@@ -466,12 +474,33 @@ public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let turnId: String?
 }
 
-public struct BotRunPromptRequestDTO: Encodable, Sendable {
-    public let prompt: String
+struct ComposerCatalogDTO: Decodable {
+    let models: [ComposerModel]
 }
 
-public struct BotRunPromptResponseDTO: Decodable, Sendable {
-    public let runId: String?
+public struct ComposerSelectionDTO: Encodable, Sendable {
+    let accountId: String
+    let model: String
+
+    init(_ selected: ComposerModel) {
+        accountId = selected.accountId
+        model = selected.model
+    }
+}
+
+struct BotChatRequest: Encodable {
+    let content: String
+    let clientMessageId: String
+    let modelSelection: ComposerSelectionDTO?
+}
+
+struct BotChatReceipt: Decodable {
+    struct Message: Decodable {
+        let linkedRunId: String?
+    }
+
+    let conversationId: String
+    let assistantMessage: Message?
 }
 
 enum DtoMapper {
@@ -783,6 +812,7 @@ extension DtoMapper {
         let routines = (dto.routines ?? []).map(mapRoutine)
         return BotDetailSnapshot(
             bot: dto.bot.map { mapBot($0, fallbackExecutionMode: dto.executionMode) },
+            model: dto.providerPreference?.model,
             deliverables: mapDeliverables(dto),
             routines: routines,
             browserCapabilities: browserCaps

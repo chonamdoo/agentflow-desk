@@ -1022,6 +1022,18 @@ async fn handle_bot_subroute(
     let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
 
+    if tail == "chat-models" && *method == Method::GET {
+        let accounts = run_db(ctx.db, move |db| {
+            db.get_bot(&bot_id)?;
+            db.list_provider_accounts()
+        })
+        .await;
+        return Some(match accounts {
+            Ok(accounts) => ctx.chat_models(&accounts).await,
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
     if tail == "runs" {
         if *method == Method::GET {
             let bid = bot_id.clone();
@@ -1313,6 +1325,10 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let selection = match ctx.chat_model_selection(&body).await {
+                Ok(selection) => selection,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
             let content_text = body
                 .get("content")
                 .or_else(|| body.get("message"))
@@ -1334,6 +1350,13 @@ async fn handle_bot_subroute(
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
                 if let Some(binding) = resolved.release_binding {
+                    if selection.is_some() {
+                        return Some(ctx.err(
+                            StatusCode::CONFLICT,
+                            "skill_model_fixed",
+                            "This skill controls its own model",
+                        ));
+                    }
                     if is_non_chat_mode(false, &body, content_text) {
                         return Some(ctx.err(
                             StatusCode::CONFLICT,
@@ -1405,7 +1428,12 @@ async fn handle_bot_subroute(
                 }
             }
             let res = run_db(ctx.db, move |db| {
-                prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)
+                let (payload, mut turn) =
+                    prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
+                if let Some(turn) = turn.as_mut() {
+                    turn.model_selection = selection;
+                }
+                Ok((payload, turn))
             })
             .await;
             return Some(match res {

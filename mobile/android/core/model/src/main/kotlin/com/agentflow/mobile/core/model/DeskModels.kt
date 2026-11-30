@@ -429,6 +429,10 @@ data class EstopState(
     val updatedAtEpochMs: Long = 0L,
 )
 
+@Immutable
+@Serializable
+data class ChatModelOption(val accountId: String, val provider: String, val model: String, val label: String)
+
 data class DeskSnapshot(
     val serverVersion: String,
     val generatedAt: String,

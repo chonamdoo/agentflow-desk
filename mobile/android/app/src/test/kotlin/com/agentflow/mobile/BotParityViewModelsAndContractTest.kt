@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -161,7 +162,7 @@ class BotParityViewModelsAndContractTest {
         val chatRepo = object : BotChatRepository {
             override suspend fun loadMessages(botId: String, conversationId: String?) =
                 Result.success(com.agentflow.mobile.core.model.BotChatThread())
-            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?) =
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
                 Result.failure<com.agentflow.mobile.core.model.BotChatSendResult>(UnsupportedOperationException())
         }
         val genUiRepo = object : GenUiRepository {

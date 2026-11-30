@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
@@ -201,6 +202,11 @@ class BotChatRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : BotChatRepository {
 
+    override suspend fun loadModels(botId: String) = runCatching {
+        hostRepository.requireActiveHost()
+        api.getBotChatModels(botId).chatModels()
+    }
+
     override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
         runCatching {
             hostRepository.requireActiveHost()
@@ -218,7 +224,7 @@ class BotChatRepositoryImpl @Inject constructor(
                 throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
             }
             BotChatThread(
-                conversationId = body.conversationId.ifBlank { conversationId },
+                conversationId = body.conversationId?.takeIf { it.isNotBlank() } ?: conversationId,
                 messages = body.messages.map(::mapMessage),
             )
         }
@@ -227,6 +233,7 @@ class BotChatRepositoryImpl @Inject constructor(
         botId: String,
         prompt: String,
         conversationId: String?,
+        selection: ChatModelOption?,
     ): Result<BotChatSendResult> = runCatching {
         hostRepository.requireActiveHost()
         val trimmed = prompt.trim()
@@ -240,9 +247,10 @@ class BotChatRepositoryImpl @Inject constructor(
                 content = trimmed,
                 conversationId = conversationId,
                 clientMessageId = clientMessageId,
+                modelSelection = selection?.toSelectionDto(),
             ),
         )
-        if (response.code() == 404 || response.code() == 405) {
+        if (selection == null && (response.code() == 404 || response.code() == 405)) {
             return@runCatching sendViaRunsFallback(botId, trimmed, conversationId, clientMessageId)
         }
         val body = response.body()

@@ -2201,6 +2201,7 @@ async fn dispatch_authenticated(
             ));
         }
         let batch3_ctx = Batch3Context {
+            model_discovery: &state.model_discovery,
             db,
             b2: &state.batch2_state,
             state: &state.batch3_state,

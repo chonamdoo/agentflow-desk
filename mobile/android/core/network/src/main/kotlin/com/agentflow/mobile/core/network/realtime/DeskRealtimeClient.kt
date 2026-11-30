@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.realtime
 
+import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
@@ -97,17 +98,7 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
-            "bot.chat.message" -> {
-                val phase = payload.optionalString("phase").orEmpty().lowercase()
-                if (phase != "done" && phase != "failed") return null
-                DeskRealtimeEvent.BotChatMessageTerminal(
-                    botId = payload.optionalString("botId").orEmpty(),
-                    conversationId = payload.optionalString("conversationId").orEmpty(),
-                    messageId = payload.optionalString("messageId").orEmpty(),
-                    phase = phase,
-                    timestampEpochMs = timestampMs,
-                )
-            }
+            "bot.chat.message" -> AgUiEventParser.parseChatTerminal(payload, timestampMs)
 
             "room.message" -> {
                 val roomId = payload.optionalString("roomId") ?: return null

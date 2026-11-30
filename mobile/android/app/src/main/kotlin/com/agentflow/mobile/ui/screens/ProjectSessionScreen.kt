@@ -45,15 +45,16 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
@@ -65,6 +66,8 @@ fun ProjectSessionScreen(
     hostMode: HostMode,
     onEditInput: (String) -> Unit,
     onSendMessage: () -> Unit,
+    onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
+    onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -84,14 +87,7 @@ fun ProjectSessionScreen(
     ) {
         ScreenList(modifier = Modifier.weight(1f)) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BackHeader(onBack = onBack, label = "프로젝트")
-                    TextAction("새로고침", onClick = onRetry)
-                }
+                BackHeader(onBack = onBack, label = "프로젝트")
             }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -167,6 +163,10 @@ fun ProjectSessionScreen(
         }
         SessionComposerBar(
             input = state.inputText,
+            sessionId = state.sessionId,
+            selectedModel = state.selectedModel,
+            onLoadModels = onLoadModels,
+            onSelectModel = onSelectModel,
             canCompose = canSendRole,
             isSending = state.isSending,
             estopActive = estopActive,
@@ -233,6 +233,10 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
 
 @Composable
 private fun SessionComposerBar(
+    sessionId: String,
+    selectedModel: ChatModelOption?,
+    onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
+    onSelectModel: (ChatModelOption?) -> Unit,
     input: String,
     canCompose: Boolean,
     isSending: Boolean,
@@ -268,6 +272,7 @@ private fun SessionComposerBar(
             )
             return@Column
         }
+        ChatModelPicker(sessionId, selectedModel, !isSending, onLoadModels, onSelectModel)
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -64,6 +64,40 @@ fn json_text(value: Option<&Value>) -> Option<String> {
     })
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnModel {
+    pub provider: String,
+    pub model: String,
+    pub account_id: Option<String>,
+}
+
+impl ChatTurnModel {
+    fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
+        conn.execute(
+            "UPDATE sessions SET
+                resume_token = CASE WHEN provider = ?2 AND account_id IS ?3 THEN resume_token END,
+                effort = CASE WHEN provider = ?2 AND model = ?4 THEN effort END,
+                provider = ?2, account_id = ?3, model = ?4 WHERE id = ?1",
+            params![session_id, self.provider, self.account_id, self.model],
+        )?;
+        Ok(())
+    }
+}
+
+fn turn_model_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<ChatTurnModel>, DbError> {
+    let raw: Option<String> = conn.query_row(
+        "SELECT json_extract(data, '$.subscriptionModel') FROM items
+         WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' ORDER BY position LIMIT 1",
+        params![session_id, turn_id], |row| row.get(0),
+    ).optional()?.flatten();
+    Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 struct MutableSessionRow {
     role: String,
     root_thread_id: Option<String>,
@@ -641,6 +675,24 @@ impl DeskDb {
         action: &str,
         body: &Value,
     ) -> Result<Value, DbError> {
+        self.append_session_turn_with_model(session_id, action, body, None)
+    }
+
+    pub fn turn_subscription_model(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<ChatTurnModel>, DbError> {
+        self.with_conn(|conn| turn_model_on_conn(conn, session_id, turn_id))
+    }
+
+    pub fn append_session_turn_with_model(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        selection: Option<&ChatTurnModel>,
+    ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -843,7 +895,7 @@ impl DeskDb {
                     [&sid],
                     |r| r.get(0),
                 )?;
-                let item_json = json!({
+                let mut item_json = json!({
                     "id": item_id,
                     "kind": "user_message",
                     "status": "completed",
@@ -852,6 +904,12 @@ impl DeskDb {
                         "attachments": attachments
                     }
                 });
+                if let Some(selected) = selection {
+                    item_json["subscriptionModel"] = serde_json::to_value(selected)?;
+                    if !should_queue {
+                        selected.apply(tx, &sid)?;
+                    }
+                }
                 let data_json = serde_json::to_string(&item_json)?;
                 tx.execute(
                     "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
@@ -1059,6 +1117,9 @@ impl DeskDb {
                 )?;
                 if changed == 0 {
                     return Ok(false);
+                }
+                if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
+                    selected.apply(tx, &sid)?;
                 }
                 let mut stmt = tx.prepare(
                     "SELECT id FROM items \
@@ -2457,6 +2518,42 @@ mod tests {
 
     fn migrations_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn subscription_model_follows_its_queued_message() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({"provider":"codex","cwd":"/tmp","effort":"high"}))
+            .unwrap();
+        db.append_session_turn_message(&session.id, "messages", &json!({"text":"first"}))
+            .unwrap();
+        let selected = super::ChatTurnModel {
+            provider: "claude".into(),
+            model: "alpha".into(),
+            account_id: Some("qa".into()),
+        };
+        let queued = db
+            .append_session_turn_with_model(
+                &session.id,
+                "messages",
+                &json!({"text":"second"}),
+                Some(&selected),
+            )
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(db.get_session(&session.id).unwrap().provider, "codex");
+        db.start_queued_session_turn(
+            &session.id,
+            queued["threadId"].as_str().unwrap(),
+            queued["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        let updated = db.get_session(&session.id).unwrap();
+        assert_eq!(updated.provider, "claude");
+        assert_eq!(updated.model.as_deref(), Some("alpha"));
+        assert_eq!(updated.account_id.as_deref(), Some("qa"));
+        assert!(updated.effort.is_none());
     }
 
     #[test]

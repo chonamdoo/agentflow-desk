@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.StrictDateTimeValidator
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
@@ -287,14 +288,20 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun sendMessage(sessionId: String, text: String): Result<String> = runCatching {
+    override suspend fun loadModels(sessionId: String) = runCatching {
+        hostRepository.requireHost()
+        api.getSessionChatModels(sessionId).chatModels()
+    }
+
+    override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = runCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         if (!MobileScope.isMobileOwner(active.scope)) {
             throw IllegalStateException("거부 — 보기만 권한에서는 메시지를 보낼 수 없습니다")
         }
         val trimmed = text.trim()
         require(trimmed.isNotEmpty()) { "메시지를 입력하세요" }
-        val response = api.sendSessionMessage(sessionId, SendMessageRequestDto(SendMessageInputDto(trimmed)))
+        val request = SendMessageRequestDto(SendMessageInputDto(trimmed), modelSelection = selection?.toSelectionDto())
+        val response = api.sendSessionMessage(sessionId, request)
         if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful) {
             val err = parseApiError(response.errorBody()?.string())

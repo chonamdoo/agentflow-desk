@@ -1646,11 +1646,11 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
 
     write_executable(
         &bin_dir.join("claude"),
-        "#!/bin/sh\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
+        "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"free\"}'; exit 0; fi\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
     );
     write_executable(
         &bin_dir.join("codex"),
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
     );
     write_executable(
         &bin_dir.join("agy"),
@@ -1661,7 +1661,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let fake_cli = root.join("fake-codex-logger");
     let script = format!(
         "#!/bin/sh\n\
-         echo \"$@\" >> \"{}\"\n\
+         echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{}\"\n\
          echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
          echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
         calls_log.display()
@@ -1674,6 +1674,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
         .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
+        .env("OPENAI_API_KEY", "synthetic-api-key")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .env("HOME", &home_dir)
         .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
@@ -1838,6 +1839,247 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert!(first_line.contains("--skip-git-repo-check"));
     assert!(first_line.contains("-m gpt-5.4"));
     assert!(first_line.contains("-c model_reasoning_effort=high"));
+
+    let (status, bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "displayName": "Picker", "role": "assistant", "kind": "primary"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let bot_id = bot["bot"]["botId"].as_str().unwrap();
+    let catalog_path = format!("/api/bots/{bot_id}/chat-models");
+    let messages_path = format!("/api/bots/{bot_id}/messages");
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\nprintf 'agy-model\\tAgy Model\\n'\n",
+    );
+    let (status, agy_account) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({ "providerKind": "agy", "authMode": "subscription_cli", "enabled": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, agy_catalog) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/agy/refresh-models",
+        Some(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(agy_catalog["models"][0]["id"], "agy-model");
+    let (status, host) = http_req(port, Method::GET, &catalog_path, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(host["models"][0]["accountId"], "host:codex");
+    assert!(
+        host["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["provider"] != "agy")
+    );
+    let (status, error) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({
+            "content": "unverified subscription",
+            "modelSelection": {"accountId": agy_account["id"], "model": "agy-model"}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "model_unavailable");
+    let mut subscription_id = String::new();
+    for mode in ["api_key", "subscription_cli"] {
+        let (status, response) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "label": mode, "providerKind": "codex", "authMode": mode,
+                "profileIsolation": "isolated_dir", "profileDir": "profiles/paid"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        if mode == "subscription_cli" {
+            subscription_id = response["id"].as_str().unwrap().to_owned();
+        }
+    }
+    let (status, _) = http_req(port, Method::POST, "/api/provider-accounts", Some(json!({
+        "providerKind": "codex", "authMode": "subscription_cli", "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/free", "label": "Free profile"
+    }))).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, options) = http_req(port, Method::GET, &catalog_path, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let entries = options["models"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|option| option["accountId"] == "host:codex")
+    );
+    assert!(
+        entries.iter().any(|option| {
+            option["accountId"] == subscription_id && option["model"] == "gpt-5.4"
+        })
+    );
+    let selected = json!({"accountId":subscription_id,"model":"gpt-5.4"});
+    let invalid = json!({"accountId":subscription_id,"model":"unknown"});
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({"content":"invalid", "modelSelection":invalid})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, history) = http_req(port, Method::GET, &messages_path, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["messages"], json!([]));
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({"content":"use selected model","modelSelection":selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        if calls
+            .lines()
+            .skip(1)
+            .any(|args| args.contains("-m gpt-5.4") && args.starts_with("profile=paid apiKey= "))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "selected model never reached CLI"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let session_path = format!("/api/sessions/{sid}");
+    let (status, session_models) = http_req(
+        port,
+        Method::GET,
+        &format!("{session_path}/chat-models"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(session_models, options);
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("{session_path}/messages"),
+        Some(json!({"input":{"text":"unavailable"},"modelSelection":invalid})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("{session_path}/messages"),
+        Some(json!({"input":{"text":"selected subscription"},"modelSelection":selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let result = wait_for_session_idle(port, &sid, 2).await;
+    assert_eq!(result["session"]["accountId"], subscription_id);
+    assert_eq!(result["session"]["model"], "gpt-5.4");
+    assert!(
+        fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .skip(call_count)
+            .any(|args| args.contains("-m gpt-5.4") && args.starts_with("profile=paid apiKey= "))
+    );
+
+    let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("{session_path}/messages"),
+        Some(json!({"input":{"text":"@Picker check this"},"modelSelection":selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let result = wait_for_session_idle(port, &sid, 3).await;
+    assert!(
+        result["items"].as_array().unwrap().last().unwrap()["item"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[Picker]")
+    );
+    assert!(
+        fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .skip(call_count)
+            .any(|args| args.contains("-m gpt-5.4") && args.starts_with("profile=paid apiKey= "))
+    );
+
+    fs::write(home_dir.join("free-plan"), "").unwrap();
+    let (status, error) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({"content": "subscription changed", "modelSelection": selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "model_unavailable");
+    fs::rename(home_dir.join("free-plan"), home_dir.join("paid-plan")).unwrap();
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/provider-accounts/{subscription_id}"),
+        Some(json!({"enabled":false})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &messages_path,
+        Some(json!({"content":"stale model","modelSelection":selected})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);

@@ -157,7 +157,7 @@ public struct EmptyBody: Encodable, Sendable {
     public init() {}
 }
 
-public final class LiveAgentFlowRepository: BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
+public final class LiveAgentFlowRepository: ComposerModelRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
@@ -583,19 +583,30 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return DtoMapper.mapDiffFiles(dto)
     }
 
-    public func sendBotPrompt(botId: String, prompt: String) async throws -> String {
+    public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
         let (profile, token) = try await activeContext()
+        let path: String
+        switch target {
+        case .bot(let id): path = "/api/bots/\(try encodedSegment(id, field: "botId"))/chat-models"
+        case .session(let id): path = "/api/sessions/\(try encodedSegment(id, field: "sessionId"))/chat-models"
+        }
+        let catalog: ComposerCatalogDTO = try await apiClient.get(baseURL: profile.baseURL, path: path, bearerToken: token)
+        return catalog.models
+    }
+
+    public func sendBotPrompt(botId: String, prompt: String, model: ComposerModel? = nil) async throws -> String? {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
+        }
         let encodedBot = try encodedSegment(botId, field: "botId")
-        let response: BotRunPromptResponseDTO = try await apiClient.post(
+        let response: BotChatReceipt = try await apiClient.post(
             baseURL: profile.baseURL,
-            path: "/api/bots/\(encodedBot)/runs",
-            body: BotRunPromptRequestDTO(prompt: prompt),
+            path: "/api/bots/\(encodedBot)/messages",
+            body: BotChatRequest(content: prompt, clientMessageId: UUID().uuidString, modelSelection: model.map(ComposerSelectionDTO.init)),
             bearerToken: token
         )
-        guard let runId = response.runId, !runId.isEmpty else {
-            throw DomainError.networkFailure("호스트가 run id를 돌려주지 않았습니다. 접수되지 않았을 수 있습니다.")
-        }
-        return runId
+        return response.assistantMessage?.linkedRunId
     }
 
     public func fetchMcpInstalls() async throws -> [McpInstallSummary] {
@@ -891,7 +902,7 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         }
     }
 
-    public func sendSessionMessage(sessionId: String, text: String) async throws -> String {
+    public func sendSessionMessage(sessionId: String, text: String, model: ComposerModel? = nil) async throws -> String {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
@@ -904,7 +915,7 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
-            body: SendSessionMessageRequestDTO(text: trimmed),
+            body: SendSessionMessageRequestDTO(text: trimmed, model: model),
             bearerToken: token
         )
         return response.status ?? "sent"

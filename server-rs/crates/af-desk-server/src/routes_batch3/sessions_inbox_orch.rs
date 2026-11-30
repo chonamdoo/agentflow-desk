@@ -66,6 +66,11 @@ async fn dispatch_session_turn_action(
     action: String,
     body: Value,
 ) -> Result<Value, DbError> {
+    let selection = if action == "messages" {
+        ctx.chat_model_selection(&body).await?
+    } else {
+        None
+    };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
 
@@ -75,7 +80,7 @@ async fn dispatch_session_turn_action(
     let act = action.clone();
     let sid_c = sid.clone();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
-        let val = db.append_session_turn_message(&sid_c, &act, &body)?;
+        let val = db.append_session_turn_with_model(&sid_c, &act, &body, selection.as_ref())?;
         if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
             && let Some(prompt) = extract_prompt_text(&body)
         {
@@ -256,6 +261,18 @@ pub async fn handle(
             return None;
         }
         let sub = parts.next();
+
+        if sub == Some("chat-models") && *method == Method::GET {
+            let accounts = run_db(ctx.db, move |db| {
+                db.get_session(&sid)?;
+                db.list_provider_accounts()
+            })
+            .await;
+            return Some(match accounts {
+                Ok(accounts) => ctx.chat_models(&accounts).await,
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
 
         if sub.is_none() && *method == Method::PATCH {
             let body = match ctx.parse_json() {

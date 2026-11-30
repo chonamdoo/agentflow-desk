@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.dto
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotToolEventInput
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
@@ -638,6 +639,12 @@ data class QaEvidenceListDto(
 )
 
 @Serializable
+data class ChatModelsResponseDto(val models: List<ChatModelOption> = emptyList())
+
+@Serializable
+data class ChatModelSelectionDto(val accountId: String, val model: String)
+
+@Serializable
 data class SendMessageInputDto(
     val text: String,
 )
@@ -646,6 +653,7 @@ data class SendMessageInputDto(
 data class SendMessageRequestDto(
     val input: SendMessageInputDto,
     val whenBusy: String = "queue",
+    val modelSelection: ChatModelSelectionDto? = null,
 )
 
 @Serializable
@@ -851,7 +859,7 @@ data class BotChatMessageDto(
 @Serializable
 data class BotChatMessagesResponseDto(
     val ok: Boolean = false,
-    val conversationId: String = "",
+    val conversationId: String? = null,
     val botId: String = "",
     val messages: List<BotChatMessageDto> = emptyList(),
 )
@@ -862,6 +870,7 @@ data class BotChatSendRequestDto(
     val content: String = prompt,
     val conversationId: String? = null,
     val clientMessageId: String? = null,
+    val modelSelection: ChatModelSelectionDto? = null,
 )
 
 @Serializable

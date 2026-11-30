@@ -46,6 +46,7 @@ public final class AppStores {
     public let roomRealtimeClient: any RoomRealtimeClient
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
+    let composerModelRepository: any ComposerModelRepository
     private let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
@@ -76,6 +77,7 @@ public final class AppStores {
         self.roomRealtimeClient = roomRealtimeClient
         self.biometrics = biometrics
         self.signer = signer
+        self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
@@ -182,9 +184,9 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
-                case .dispatchPrompt(let botId, let prompt):
+                case .dispatchPrompt(let botId, let prompt, let model):
                     do {
-                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt)))
+                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt, model: model)))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
@@ -441,9 +443,9 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .postMessage(let sessionId, let text, let sendToken):
+                case .postMessage(let sessionId, let text, let sendToken, let model):
                     do {
-                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text)
+                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text, model: model)
                         dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)

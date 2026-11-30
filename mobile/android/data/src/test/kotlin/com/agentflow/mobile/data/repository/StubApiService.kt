@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
@@ -124,6 +125,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> = unused()
     override suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto> = unused()
     override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> = unused()
+    override suspend fun getBotChatModels(botId: String): Response<ChatModelsResponseDto> = unused()
+    override suspend fun getSessionChatModels(sessionId: String): Response<ChatModelsResponseDto> = unused()
     override suspend fun getBotMessages(botId: String, conversationId: String?, afterSeq: Int?, limit: Int?): Response<BotChatMessagesResponseDto> = unused()
     override suspend fun sendBotMessage(botId: String, request: BotChatSendRequestDto): Response<BotChatSendResponseDto> = unused()
     override suspend fun startBotRun(botId: String, request: BotRunPromptRequestDto): Response<BotRunPromptResponseDto> = unused()

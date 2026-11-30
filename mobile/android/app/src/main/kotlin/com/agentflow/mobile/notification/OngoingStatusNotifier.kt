@@ -1,15 +1,12 @@
 package com.agentflow.mobile.notification
 
-import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BoardProjection
@@ -23,16 +20,11 @@ import javax.inject.Singleton
 class OngoingStatusNotifier @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    fun canPost(): Boolean =
-        Build.VERSION.SDK_INT < 33 ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-
-    fun update(cards: List<BoardCard>) {
+    fun update(cards: List<BoardCard>) = context.postNotificationIfPermitted(NOTIFICATION_ID) {
         val counts = BoardProjection.ongoingCounts(cards)
-        if (!canPost()) return
         ensureChannel()
         val open = PendingIntentFactory.openApp(context)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_agentflow)
             .setContentTitle(BoardProjection.ongoingText(counts.working, counts.needsYou))
             .setOngoing(true)
@@ -41,7 +33,6 @@ class OngoingStatusNotifier @Inject constructor(
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(open)
             .build()
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
     }
 
     fun clear() {

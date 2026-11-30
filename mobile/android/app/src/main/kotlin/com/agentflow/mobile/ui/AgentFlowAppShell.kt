@@ -490,6 +490,8 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onEditInput = projectSessionViewModel::editInput,
                         onSendMessage = projectSessionViewModel::sendMessage,
+                        onLoadModels = projectSessionViewModel::loadModels,
+                        onSelectModel = projectSessionViewModel::selectModel,
                         onRetry = projectSessionViewModel::refresh,
                         onBack = ::pop,
                     )
@@ -739,6 +741,8 @@ fun AgentFlowAppShell(
                         onSubmitForm = onSubmitForm,
                         onEditChatInput = botLiveViewModel::editChatInput,
                         onSendChatMessage = onSendChatMessage,
+                        onLoadModels = botLiveViewModel::loadChatModels,
+                        onSelectModel = botLiveViewModel::selectChatModel,
                         canToggleMcp = canToggleMcp,
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,

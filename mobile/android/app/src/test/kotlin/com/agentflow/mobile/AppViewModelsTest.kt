@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -140,7 +141,7 @@ class AppViewModelsTest {
                     ),
                 )
 
-            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?): Result<BotChatSendResult> =
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?): Result<BotChatSendResult> =
                 Result.failure(UnsupportedOperationException())
         }
         val genUiRepo = object : GenUiRepository {
@@ -188,6 +189,7 @@ class AppViewModelsTest {
         vm.attach(botRun3)
         runCurrent()
         assertEquals(AgUiConnectionStatus.FAILED, vm.state.value.streamState.connectionStatus)
+        assertEquals(null, vm.state.value.streamState.lastError)
 
         completeStreamImmediately = false
         vm.attach(botRun3)

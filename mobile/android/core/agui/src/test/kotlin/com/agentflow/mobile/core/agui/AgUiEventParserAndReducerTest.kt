@@ -12,6 +12,20 @@ import org.junit.Test
 class AgUiEventParserAndReducerTest {
 
     @Test
+    fun openingBotAcceptsHostSnapshotAndReplayedEvents() {
+        val frames = listOf(
+            """{"type":"STATE_SNAPSHOT","snapshot":{"bot":{"botId":"b"},"asOfRunRowId":1}}""",
+            """{"type":"bot.run.created","runRowId":1,"runId":"r","seq":1,"payload":{"botId":"b"},"at":123}""",
+            """{"type":"CUSTOM","name":"bot.chat.progress","seq":4,"value":{"botId":"b","messageId":"m"}}""",
+        )
+        val state = frames.fold(AgUiStreamState()) { state, frame ->
+            AgUiStateReducer.reduce(state, AgUiEventParser.parse(frame))
+        }
+        assertNull(state.lastError)
+        assertEquals("b", state.sharedState["bot"]!!.jsonObject["botId"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun parsesAndReducesAllSeventeenAgUiEventTypes() {
         val frames = listOf(
             """{"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"},"pendingApprovalCount":0},"timestamp":100}""",

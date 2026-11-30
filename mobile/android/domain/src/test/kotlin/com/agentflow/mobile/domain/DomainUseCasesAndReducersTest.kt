@@ -346,7 +346,7 @@ class DomainUseCasesAndReducersTest {
             loaded,
             BotLiveUiIntent.ChatMessagesAppended("conv_1", listOf(m3)),
         ).state
-        val clearedComposer = BotChatComposerReducer.sent()
+        val clearedComposer = BotChatComposerReducer.sent(sending)
         assertFalse(clearedComposer.isSending)
         assertEquals("", clearedComposer.input)
         assertNull(clearedComposer.errorMessage)

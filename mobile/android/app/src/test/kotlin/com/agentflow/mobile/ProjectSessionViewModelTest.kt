@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
@@ -59,7 +60,7 @@ class ProjectSessionViewModelTest {
                 ),
             )
 
-            override suspend fun sendMessage(sessionId: String, text: String): Result<String> {
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
                 storedMessages += ProjectSessionMessage("m3", BotChatRole.USER, text)
                 return Result.success("running")
             }
@@ -102,7 +103,7 @@ class ProjectSessionViewModelTest {
                 ),
             )
 
-            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = gate.await()
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = gate.await()
         }
 
         val vm = ProjectSessionViewModel(repo)
@@ -126,7 +127,7 @@ class ProjectSessionViewModelTest {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
                     repo.loadSession(sessionId)
 
-                override suspend fun sendMessage(sessionId: String, text: String): Result<String> = gateTwo.await()
+                override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = gateTwo.await()
             },
         )
         vmSwitch.openSession("sess-1")
@@ -172,7 +173,7 @@ class ProjectSessionViewModelTest {
                 )
             }
 
-            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = Result.success("running")
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = Result.success("running")
         }
 
         val cached = ProjectSessionSummary(
@@ -248,7 +249,7 @@ class ProjectSessionViewModelTest {
                 )
             }
 
-            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = Result.success("running")
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> = Result.success("running")
         }
 
         val cached = ProjectSessionSummary(
@@ -296,7 +297,7 @@ class ProjectSessionViewModelTest {
                 ),
             )
 
-            override suspend fun sendMessage(sessionId: String, text: String): Result<String> {
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
                 sendCount += 1
                 return if (sendCount == 1) firstGate.await() else secondGate.await()
             }

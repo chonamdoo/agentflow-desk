@@ -134,7 +134,7 @@ import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
     fun mapBot(dto: BotDto, fallbackExecutionMode: String? = null): BotSummary {
-        val cardState = mapCardState(dto.state)
+        val cardState = if (dto.state.equals("active", ignoreCase = true)) CardState.IDLE else mapCardState(dto.state)
         val seed = dto.avatarSeed ?: dto.botId
         return BotSummary(
             botId = dto.botId,

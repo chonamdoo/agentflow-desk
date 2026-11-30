@@ -3,6 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -29,6 +30,7 @@ data class ProjectSessionUiState(
     val session: ProjectSessionSummary? = null,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val inputText: String = "",
+    val selectedModel: ChatModelOption? = null,
     val isLoading: Boolean = false,
     val isSending: Boolean = false,
     val errorMessage: String? = null,
@@ -114,6 +116,12 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
+    suspend fun loadModels(sessionId: String) = repository.loadModels(sessionId)
+
+    fun selectModel(selection: ChatModelOption?) {
+        mutableState.value = mutableState.value.copy(selectedModel = selection)
+    }
+
     fun editInput(text: String) {
         mutableState.value = mutableState.value.copy(inputText = text)
     }
@@ -134,7 +142,7 @@ class ProjectSessionViewModel internal constructor(
         activeSendId = sendId
         mutableState.value = current.copy(isSending = true, errorMessage = null)
         viewModelScope.launch {
-            repository.sendMessage(sentSessionId, sentText)
+            repository.sendMessage(sentSessionId, sentText, current.selectedModel)
                 .onSuccess {
                     val latest = mutableState.value
                     if (latest.sessionId == sentSessionId && activeSendId == sendId) {

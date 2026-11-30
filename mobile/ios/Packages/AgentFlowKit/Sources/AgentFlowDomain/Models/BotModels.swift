@@ -1084,17 +1084,20 @@ public struct BotTemplatesCatalog: Sendable, Equatable, Hashable {
 
 public struct BotDetailSnapshot: Sendable, Equatable, Hashable {
     public let bot: BotSummary?
+    public let model: String?
     public let deliverables: [DeliverableReceipt]
     public let routines: [BotRoutineSummary]
     public let browserCapabilities: BotBrowserCapabilities
 
     public init(
         bot: BotSummary? = nil,
+        model: String? = nil,
         deliverables: [DeliverableReceipt] = [],
         routines: [BotRoutineSummary] = [],
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities()
     ) {
         self.bot = bot
+        self.model = model
         self.deliverables = deliverables
         self.routines = routines
         self.browserCapabilities = browserCapabilities

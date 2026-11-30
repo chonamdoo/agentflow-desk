@@ -100,6 +100,57 @@ final class LiveRepositoryContractTests: XCTestCase {
         return data
     }
 
+    func testOpeningBotWithNoConversationDecodesInitialHistoryAndSnapshot() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots/new-bot/messages")
+            return (try self.response(url, 200), Data(#"{"botId":"new-bot","conversationId":null,"messages":[]}"#.utf8))
+        }
+        let thread = try await repo.fetchBotMessages(botId: "new-bot", conversationId: nil)
+        XCTAssertNil(thread.conversationId)
+        XCTAssertTrue(thread.messages.isEmpty)
+        let initial = Data(#"{"type":"STATE_SNAPSHOT","snapshot":{"afterSeq":0}}"#.utf8)
+        let event = try JSONDecoder().decode(AgUiEvent.self, from: initial)
+        guard case .stateSnapshot = event else { return XCTFail("Expected the initial bot snapshot") }
+    }
+
+    func testSubscriptionSelectionIsScopedToItsBotOrProjectMessage() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/chat-models") {
+                return (try self.response(url), Data(#"{"models":[{"accountId":"sub-a","provider":"codex","model":"fixture","label":"Fixture"}]}"#.utf8))
+            }
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+            XCTAssertEqual(body["modelSelection"] as? [String: String], ["accountId": "sub-a", "model": "fixture"])
+            return (try self.response(url, 201), Data(#"{"conversationId":"thread","status":"sent"}"#.utf8))
+        }
+        let botModels = try await repo.fetchComposerModels(for: .bot("bot-1"))
+        let sessionModels = try await repo.fetchComposerModels(for: .session("s1"))
+        XCTAssertEqual(botModels.map(\.label), ["Fixture"])
+        _ = try await repo.sendBotPrompt(botId: "bot-1", prompt: "hello", model: try XCTUnwrap(botModels.first))
+        _ = try await repo.sendSessionMessage(sessionId: "s1", text: "hello", model: try XCTUnwrap(sessionModels.first))
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, [
+            "/api/bots/bot-1/chat-models", "/api/sessions/s1/chat-models", "/api/bots/bot-1/messages", "/api/sessions/s1/messages"
+        ])
+    }
+
+    func testBotComposerSendsAnOrdinaryChatMessage() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots/bot-1/messages")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: String])
+            XCTAssertNil(body["modelSelection"])
+            XCTAssertEqual(body["content"], "hello")
+            XCTAssertNotNil(body["clientMessageId"])
+            return (try self.response(url, 201), Data(#"{"conversationId":"thread-1","duplicate":false}"#.utf8))
+        }
+        _ = try await repo.sendBotPrompt(botId: "bot-1", prompt: "hello")
+    }
+
     func testFetchDeliverablesDiffAndIssuesHitRealDeskEndpoints() async throws {
         let (repo, _) = try await makeRepository()
 

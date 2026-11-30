@@ -1,11 +1,13 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import java.time.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -27,9 +29,11 @@ object AgUiEventParser {
         val isProgressType = type == EVENT_AGENT_TURN_PROGRESS ||
             type == EVENT_BOT_CHAT_PROGRESS ||
             type == EVENT_ROOM_PROGRESS
+        val isBotRunEvent = root.containsKey("runRowId") && (type.startsWith("bot.") || type.startsWith("deliverable."))
         val timestamp = when {
-            type.startsWith("bot.browser.") -> root.flexibleTimestamp()
+            isBotRunEvent || type.startsWith("bot.browser.") -> root.flexibleTimestamp()
             isProgressType -> root.flexibleTimestampOrNull() ?: System.currentTimeMillis()
+            (type == "STATE_SNAPSHOT" || type == "CUSTOM") && !root.containsKey("timestamp") -> System.currentTimeMillis()
             else -> root.requiredLong("timestamp")
         }
 
@@ -188,8 +192,24 @@ object AgUiEventParser {
                 timestamp = timestamp,
             )
 
-            else -> throw AgUiParseException("Unsupported AG-UI event type: $type")
+            else -> if (isBotRunEvent) {
+                AgUiEvent.Custom(type, root.getValue("payload"), timestamp)
+            } else {
+                throw AgUiParseException("Unsupported AG-UI event type: $type")
+            }
         }
+    }
+
+    fun parseChatTerminal(payload: JsonObject, timestamp: Long): DeskRealtimeEvent.BotChatMessageTerminal? {
+        val phase = payload.optionalString("phase")?.lowercase()
+        if (phase != "done" && phase != "failed") return null
+        return DeskRealtimeEvent.BotChatMessageTerminal(
+            botId = payload.optionalString("botId") ?: return null,
+            conversationId = payload.optionalString("conversationId").orEmpty(),
+            messageId = payload.optionalString("messageId") ?: return null,
+            phase = phase,
+            timestampEpochMs = timestamp,
+        )
     }
 
     internal fun parseTurnProgress(
@@ -293,7 +313,7 @@ object AgUiEventParser {
             ?: throw AgUiParseException("Missing required string field: $key")
 
     private fun JsonObject.optionalString(key: String): String? =
-        this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+        (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
     private fun JsonObject.requiredLong(key: String): Long =
         this[key]?.jsonPrimitive?.longOrNull

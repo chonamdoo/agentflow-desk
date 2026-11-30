@@ -50,12 +50,16 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+public protocol ComposerModelRepository: Sendable {
+    func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel]
+}
+
 public protocol BotRepository: Sendable {
     func fetchBots() async throws -> [BotSummary]
     func fetchRooms() async throws -> [RoomSummary]
     func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt]
     func fetchRunDiff(runId: String) async throws -> [DiffFile]
-    func sendBotPrompt(botId: String, prompt: String) async throws -> String
+    func sendBotPrompt(botId: String, prompt: String, model: ComposerModel?) async throws -> String?
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
@@ -264,7 +268,7 @@ public protocol ProjectRepository: Sendable {
     func fetchIssues(projectId: String) async throws -> [IssueSummary]
     func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage
     func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail
-    func sendSessionMessage(sessionId: String, text: String) async throws -> String
+    func sendSessionMessage(sessionId: String, text: String, model: ComposerModel?) async throws -> String
 }
 
 public protocol EstopRepository: Sendable {

@@ -1,6 +1,13 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
@@ -33,6 +40,48 @@ import org.junit.Test
 import retrofit2.Response
 
 class HostFeatureRepositoriesTest {
+
+    @Test
+    fun bothComposersLoadScopedModelsAndSendOnlyTheSelectedAccountAndModel() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            val models = """{"models":[{"accountId":"sub-1","provider":"codex","model":"gpt-test","label":"Test subscription"}]}"""
+            listOf(models, """{"ok":true,"conversationId":"conv"}""", models, """{"status":"sent"}""").forEach {
+                server.enqueue(MockResponse().setBody(it))
+            }
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val botRepo = BotChatRepositoryImpl(FakeHostRepository(), api)
+            val sessionRepo = ProjectSessionRepositoryImpl(FakeHostRepository(), api)
+            val botModel = botRepo.loadModels("b").getOrThrow().single()
+            botRepo.sendMessage("b", "Hello", selection = botModel).getOrThrow()
+            val sessionModel = sessionRepo.loadModels("s").getOrThrow().single()
+            sessionRepo.sendMessage("s", "Hello", sessionModel).getOrThrow()
+            for (path in listOf("/api/bots/b", "/api/sessions/s")) {
+                assertEquals("$path/chat-models", server.takeRequest().path)
+                val send = server.takeRequest()
+                assertEquals("$path/messages", send.path)
+                assertEquals(
+                    json.parseToJsonElement("""{"accountId":"sub-1","model":"gpt-test"}"""),
+                    json.parseToJsonElement(send.body.readUtf8()).jsonObject["modelSelection"],
+                )
+            }
+        }
+    }
+
+    @Test
+    fun emptyBotHistoryAcceptsNullConversationIdFromHost() = runTest {
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(botId: String, conversationId: String?, afterSeq: Int?, limit: Int?) =
+                Response.success(kotlinx.serialization.json.Json.decodeFromString<BotChatMessagesResponseDto>(
+                    """{"ok":true,"botId":"b","conversationId":null,"messages":[]}""",
+                ))
+        }
+        val history = BotChatRepositoryImpl(FakeHostRepository(), api).loadMessages("b").getOrThrow()
+        assertNull(history.conversationId)
+        assertTrue(history.messages.isEmpty())
+    }
 
     @Test
     fun genUiSubmitSendsOnlyTheValuesAndReturnsTheApprovalTheHostCreated() = runTest {
@@ -352,6 +401,9 @@ class HostFeatureRepositoriesTest {
         val emptyHistory = repo.loadMessages("bot-legacy").getOrThrow()
         assertTrue(emptyHistory.messages.isEmpty())
 
+        val explicit = ChatModelOption("account", "codex", "model", "구독 모델")
+        assertTrue(repo.sendMessage("bot-legacy", "빌드 확인", selection = explicit).isFailure)
+        assertNull(runPrompt)
         val fallback = repo.sendMessage("bot-legacy", "빌드 확인").getOrThrow()
         assertEquals("빌드 확인", runPrompt)
         assertEquals("run_fallback_1", fallback.linkedRunId)

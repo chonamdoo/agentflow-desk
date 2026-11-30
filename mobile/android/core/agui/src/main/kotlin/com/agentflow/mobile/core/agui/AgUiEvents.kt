@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.model.BotBrowserScreenshot
@@ -199,7 +200,13 @@ sealed interface AgUiEvent {
         val name: String,
         val value: JsonElement,
         override val timestamp: Long,
-    ) : AgUiEvent
+    ) : AgUiEvent {
+        fun terminalChatMessage(): DeskRealtimeEvent.BotChatMessageTerminal? {
+            if (name != "bot.chat.message") return null
+            val payload = value as? JsonObject ?: return null
+            return AgUiEventParser.parseChatTerminal(payload, timestamp)
+        }
+    }
 
     @Immutable
     data class BotBrowserStepEvent(

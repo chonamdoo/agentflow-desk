@@ -10,19 +10,20 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use af_desk_db::DeskDb;
+use af_desk_db::write_sessions::ChatTurnModel;
+use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::routes_batch1::Batch1Context;
+use crate::routes_batch1::{Batch1Context, run_db};
 use crate::routes_batch2::{
     Batch2Context, Batch2State, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_batch4::Batch4State;
-use crate::routes_wave0::{HostRuntimeState, json_error_opts};
+use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts};
 
 /// Cancellation handle for an active background turn process tied to its `turn_id`.
 pub struct ActiveTurnHandle {
@@ -97,6 +98,7 @@ impl Batch3State {
 }
 
 pub struct Batch3Context<'a> {
+    pub model_discovery: &'a crate::model_discovery::ModelDiscoveryCache,
     pub db: &'a Arc<DeskDb>,
     pub b2: &'a Arc<Batch2State>,
     pub state: &'a Arc<Batch3State>,
@@ -136,6 +138,54 @@ impl<'a> Batch3Context<'a> {
 
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         self.as_batch2().as_batch1()
+    }
+
+    pub(crate) async fn chat_models(&self, accounts: &[Value]) -> Response<Full<Bytes>> {
+        let models = self
+            .model_discovery
+            .subscription_models(self.data_dir, accounts, None)
+            .await;
+        json_response_opts(
+            StatusCode::OK,
+            &json!({ "models": models }),
+            self.csp_host,
+            self.skip_csp,
+        )
+    }
+
+    pub(crate) async fn chat_model_selection(
+        &self,
+        body: &Value,
+    ) -> Result<Option<ChatTurnModel>, DbError> {
+        let Some(request) = body.get("modelSelection").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let (Some(account), Some(model)) =
+            (request["accountId"].as_str(), request["model"].as_str())
+        else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_model_selection",
+                message: "accountId and model are required".into(),
+            });
+        };
+        let accounts = run_db(self.db, |db| db.list_provider_accounts()).await?;
+        let options = self
+            .model_discovery
+            .subscription_models(self.data_dir, &accounts, Some(account))
+            .await;
+        options
+            .into_iter()
+            .find(|option| option.model == model)
+            .map(|selected| ChatTurnModel {
+                account_id: (!selected.host_default).then_some(selected.account_id),
+                provider: selected.provider,
+                model: selected.model,
+            })
+            .map(Some)
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "model_unavailable",
+                message: "This subscription model is unavailable".into(),
+            })
     }
 
     pub fn parse_json(&self) -> Result<Value, Box<Response<Full<Bytes>>>> {

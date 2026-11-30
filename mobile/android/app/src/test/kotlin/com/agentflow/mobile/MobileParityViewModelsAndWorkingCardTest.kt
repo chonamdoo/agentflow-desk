@@ -1,7 +1,9 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
@@ -14,6 +16,8 @@ import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotExecutionMode
@@ -57,6 +61,7 @@ import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -154,6 +159,96 @@ class MobileParityViewModelsAndWorkingCardTest {
         )!!
         assertEquals(WorkingStatus.LATE, stalledCard.status)
         assertNotNull(stalledCard.note)
+    }
+
+    @Test
+    fun terminalBotReplyReplacesPendingAndSurvivesDelayedPostAndBotSwitch() = runTest(mainDispatcher) {
+        val bot = sampleBot()
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val refreshing = CompletableDeferred<Unit>()
+        val post = CompletableDeferred<BotChatSendResult>()
+        val lateHistory = CompletableDeferred<Unit>()
+        val initial = BotChatMessage("a", "conv", 2, BotChatRole.ASSISTANT, "대기 중")
+        val final = initial.copy(content = "답변을 마쳤습니다")
+        val failed = initial.copy(messageId = "failure", seq = 3, content = "요청을 실행하지 못했습니다")
+        val user = BotChatMessage("u", "conv", 1, BotChatRole.USER, "질문")
+        val loads = mutableListOf<Pair<String, String?>>()
+        val repo = object : BotChatRepository by FakeBotChatRepo {
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(post.await())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
+                loads += botId to conversationId
+                val rows = when {
+                    botId != bot.botId -> emptyList()
+                    conversationId == null -> listOf(initial)
+                    loads.count { it == botId to conversationId } == 1 -> {
+                        refreshing.await()
+                        listOf(user, final)
+                    }
+                    loads.count { it == botId to conversationId } == 2 -> listOf(user, final, failed)
+                    else -> {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { lateHistory.await() }
+                        listOf(final.copy(messageId = "late"))
+                    }
+                }
+                return Result.success(BotChatThread(conversationId, rows))
+            }
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(object : BotStreamRepository {
+                override fun observeBotStream(botId: String, runId: String?) = signals
+            }),
+            genUi = FakeGenUiRepo, botChat = repo, botBrowser = FakeBotBrowserRepo, botOperations = FakeBotOpsRepo(),
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+            },
+        )
+        vm.attach(bot)
+        runCurrent()
+        vm.editChatInput(user.content)
+        vm.sendChatMessage(bot.botId)
+        runCurrent()
+        assertEquals(listOf(initial), vm.state.value.chatMessages)
+        val event = DeskRealtimeEvent.BotChatMessageTerminal(bot.botId, "conv", "a", "done", 500L)
+        suspend fun sse(phase: String, messageId: String, botId: String = bot.botId) {
+            val frame = """{"type":"CUSTOM","name":"bot.chat.message","seq":9,"value":{"phase":"$phase","botId":"$botId","conversationId":"conv","messageId":"$messageId"}}"""
+            signals.emit(AgUiStreamSignal.EventReceived(AgUiEventParser.parse(frame)))
+        }
+        sse("thinking", "a")
+        sse("done", "a", "other")
+        runCurrent()
+        assertEquals(listOf(bot.botId to null), loads)
+        sse("done", "a")
+        runCurrent()
+        assertEquals(listOf(bot.botId to null, bot.botId to "conv"), loads)
+        events.emit(event)
+        sse("done", "a")
+        runCurrent()
+        refreshing.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(user, final), vm.state.value.chatMessages)
+        events.emit(event)
+        runCurrent()
+        assertEquals(2, loads.size)
+        post.complete(BotChatSendResult("conv", user, initial))
+        runCurrent()
+        assertEquals(listOf(user, final), vm.state.value.chatMessages)
+        sse("failed", "failure")
+        runCurrent()
+        assertEquals(listOf(user, final, failed), vm.state.value.chatMessages)
+        signals.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        runCurrent()
+        assertTrue("failure" in vm.state.value.streamState.terminalMessageIds)
+        sse("done", "late")
+        runCurrent()
+        vm.attach(bot.copy(botId = "other"))
+        runCurrent()
+        lateHistory.complete(Unit)
+        events.emit(event)
+        runCurrent()
+        assertTrue(vm.state.value.chatMessages.isEmpty())
+        assertEquals(listOf(bot.botId to null, bot.botId to "conv", bot.botId to "conv", bot.botId to "conv", "other" to null), loads)
     }
 
     @Test
@@ -635,7 +730,7 @@ class MobileParityViewModelsAndWorkingCardTest {
     private object FakeBotChatRepo : BotChatRepository {
         override suspend fun loadMessages(botId: String, conversationId: String?) =
             Result.success(com.agentflow.mobile.core.model.BotChatThread())
-        override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?) =
+        override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
             Result.failure<com.agentflow.mobile.core.model.BotChatSendResult>(UnsupportedOperationException())
     }
 

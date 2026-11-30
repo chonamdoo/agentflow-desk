@@ -3,6 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -77,6 +78,7 @@ import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
@@ -444,6 +446,10 @@ class BotLiveViewModel @Inject constructor(
     private var realtimeJob: Job? = null
     private var historyJob: Job? = null
     private var attachedRunId: String? = null
+    private var botGeneration = 0L
+    private val refreshedReplies = mutableSetOf<String>()
+    private val pendingReplies = mutableMapOf<String, String?>()
+    private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
     fun attach(bot: BotSummary) {
@@ -462,23 +468,18 @@ class BotLiveViewModel @Inject constructor(
 
         attachedRunId = bot.activeRunId
         if (!sameBot) {
+            botGeneration++
+            refreshedReplies.clear()
+            replyRefreshJob?.cancel()
+            replyRefreshJob = null
+            pendingReplies.clear()
             mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
             mutableComposerState.value = BotChatComposerState()
             historyJob?.cancel()
+            val generation = botGeneration
             historyJob = viewModelScope.launch {
-                botChat.loadMessages(bot.botId)
-                    .onSuccess { thread ->
-                        mutableState.value = BotLiveReducer.reduce(
-                            mutableState.value,
-                            BotLiveUiIntent.HistoryLoaded(thread.conversationId, thread.messages),
-                        ).state
-                    }
-                    .onFailure { error ->
-                        mutableState.value = BotLiveReducer.reduce(
-                            mutableState.value,
-                            BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
-                        ).state
-                    }
+                loadHistory(bot.botId)
+                if (generation != botGeneration) return@launch
                 botChat.loadMcpInstalls()
                     .onSuccess { installs ->
                         mutableState.value = BotLiveReducer.reduce(
@@ -505,11 +506,14 @@ class BotLiveViewModel @Inject constructor(
         }
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
-            observeBotLiveRun(bot.botId, bot.activeRunId).collect { streamState ->
+            observeBotLiveRun(bot.botId, bot.activeRunId).collect { signal ->
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
-                    BotLiveUiIntent.StreamUpdated(streamState),
+                    BotLiveUiIntent.StreamUpdated(signal),
                 ).state
+                val custom = (signal as? AgUiStreamSignal.EventReceived)?.event as? AgUiEvent.Custom
+                custom?.terminalChatMessage()?.let { handleRealtimeEvent(bot.botId, it) }
+                val streamState = mutableState.value.streamState
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.GenUiEvaluated(
@@ -522,6 +526,43 @@ class BotLiveViewModel @Inject constructor(
         realtimeJob = viewModelScope.launch {
             deskRealtime.observeEvents().collect { event ->
                 handleRealtimeEvent(bot.botId, event)
+            }
+        }
+    }
+
+    private suspend fun loadHistory(botId: String, conversationId: String? = null, terminalIds: Set<String> = emptySet()) {
+        val generation = botGeneration
+        val result = botChat.loadMessages(botId, conversationId)
+        if (generation != botGeneration || mutableState.value.bot?.botId != botId) return
+        result.onSuccess { thread ->
+            val incoming = thread.messages.filterNot { it.messageId in refreshedReplies }
+            for (message in incoming) {
+                if (message.messageId in terminalIds) refreshedReplies.add(message.messageId)
+            }
+            mutableState.value = BotLiveReducer.reduce(
+                mutableState.value,
+                BotLiveUiIntent.HistoryLoaded(if (terminalIds.isEmpty()) thread.conversationId else null, incoming),
+            ).state
+        }.onFailure { error ->
+            mutableState.value = BotLiveReducer.reduce(
+                mutableState.value,
+                BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
+            ).state
+        }
+    }
+
+    private fun refreshReply(botId: String, event: DeskRealtimeEvent.BotChatMessageTerminal) {
+        val messageId = event.messageId
+        if (messageId in refreshedReplies || messageId in pendingReplies) return
+        pendingReplies[messageId] = event.conversationId.takeIf { it.isNotBlank() }
+        if (replyRefreshJob?.isActive == true) return
+        val generation = botGeneration
+        replyRefreshJob = viewModelScope.launch {
+            while (generation == botGeneration && pendingReplies.isNotEmpty()) {
+                val conversationId = pendingReplies.values.first()
+                val batch = pendingReplies.filterValues { it == conversationId }.keys
+                loadHistory(botId, conversationId, batch)
+                if (generation == botGeneration) pendingReplies.keys.removeAll(batch)
             }
         }
     }
@@ -544,8 +585,14 @@ class BotLiveViewModel @Inject constructor(
                 )
             }
             is DeskRealtimeEvent.BotChatMessageTerminal -> {
-                if (event.botId.isNotEmpty() && event.botId != botId) return
-                BotLiveUiIntent.TerminalMessageRecorded(event.messageId)
+                if (event.botId != botId || event.messageId.isBlank()) return
+                val conversation = mutableState.value.conversationId
+                if (conversation != null && event.conversationId != conversation) return
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value, BotLiveUiIntent.TerminalMessageRecorded(event.messageId),
+                ).state
+                refreshReply(botId, event)
+                return
             }
             is DeskRealtimeEvent.AgentTurnProgress -> {
                 if (!mutableState.value.streamState.isRunning) return
@@ -600,6 +647,12 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    suspend fun loadChatModels(botId: String) = botChat.loadModels(botId)
+
+    fun selectChatModel(selection: ChatModelOption?) {
+        mutableComposerState.value = mutableComposerState.value.copy(selectedModel = selection)
+    }
+
     fun editChatInput(text: String) {
         mutableComposerState.value = BotChatComposerReducer.edit(mutableComposerState.value, text)
     }
@@ -608,12 +661,15 @@ class BotLiveViewModel @Inject constructor(
         val composer = mutableComposerState.value
         val trimmed = composer.input.trim()
         if (trimmed.isEmpty() || composer.isSending) return
+        if (mutableState.value.bot?.botId != botId) return
+        val generation = botGeneration
         val conversationId = mutableState.value.conversationId
         mutableComposerState.value = BotChatComposerReducer.sending(composer)
         viewModelScope.launch {
-            botChat.sendMessage(botId, trimmed, conversationId)
+            botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel)
                 .onSuccess { result ->
-                    val appended = listOfNotNull(result.userMessage, result.assistantMessage)
+                    if (generation != botGeneration) return@onSuccess
+                    val appended = listOfNotNull(result.userMessage, result.assistantMessage).filterNot { it.messageId in refreshedReplies }
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.ChatMessagesAppended(
@@ -621,12 +677,13 @@ class BotLiveViewModel @Inject constructor(
                             appended = appended,
                         ),
                     ).state
-                    mutableComposerState.value = BotChatComposerReducer.sent()
+                    mutableComposerState.value = BotChatComposerReducer.sent(composer)
                     if (result.hasPendingApproval || !result.linkedRunId.isNullOrBlank()) {
                         submittedChannel.trySend(result.linkedRunId ?: "chat-update")
                     }
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val message = error.message ?: "메시지를 보내지 못했습니다"
                     mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
                     effectChannel.trySend(message)
@@ -639,8 +696,11 @@ class BotLiveViewModel @Inject constructor(
     }
 
     private suspend fun loadDetailInternal(botId: String) {
+        if (mutableState.value.bot?.botId != botId) return
+        val generation = botGeneration
         botOperations.loadBotDetail(botId)
             .onSuccess { detail ->
+                if (generation != botGeneration) return@onSuccess
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.DetailLoaded(
@@ -654,6 +714,7 @@ class BotLiveViewModel @Inject constructor(
                 ).state
             }
             .onFailure { error ->
+                if (generation != botGeneration) return@onFailure
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.DetailFailed(error.message ?: "봇 상세 정보를 불러오지 못했습니다"),
@@ -808,6 +869,8 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.deleteBot(botId)
                 .onSuccess {
+                    botGeneration++
+                    replyRefreshJob?.cancel()
                     historyJob?.cancel()
                     streamJob?.cancel()
                     realtimeJob?.cancel()

@@ -23,10 +23,8 @@ import javax.inject.Singleton
 @Singleton
 class ApprovalNotifier @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val status: OngoingStatusNotifier,
 ) {
-    fun post(item: BotApprovalItem) {
-        if (!status.canPost()) return
+    fun post(item: BotApprovalItem) = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
         ensureChannel()
         val open = PendingIntent.getActivity(
             context,
@@ -34,7 +32,7 @@ class ApprovalNotifier @Inject constructor(
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_agentflow)
             .setContentTitle(NotificationProjection.pushBody(item.botDisplayName, item.descriptor.actionClass.kindLabelKo))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -42,7 +40,6 @@ class ApprovalNotifier @Inject constructor(
             .setAutoCancel(true)
             .setContentIntent(open)
             .build()
-        NotificationManagerCompat.from(context).notify(item.approvalId.hashCode(), notification)
     }
 
     fun cancel(approvalId: String) {

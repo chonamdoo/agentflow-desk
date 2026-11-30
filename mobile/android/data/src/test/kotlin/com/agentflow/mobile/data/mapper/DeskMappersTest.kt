@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.AfWaitingDto
+import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import java.time.ZoneOffset
@@ -27,6 +28,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeskMappersTest {
+    @Test
+    fun activeBotIsAvailableUntilARunStarts() {
+        assertEquals(CardState.IDLE, DeskMappers.mapBot(BotDto("b", state = "active")).cardState)
+        assertEquals(CardState.WORKING, DeskMappers.mapBot(BotDto("b", state = "running")).cardState)
+    }
+
     private val now = 1_700_000_000_000L
 
     private val approval = BotApprovalItem(

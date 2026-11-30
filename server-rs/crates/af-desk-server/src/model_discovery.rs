@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +17,10 @@ use tokio::process::{ChildStdout, Command};
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
-use crate::session_runner::{build_enriched_path, probe_installed_provider_binary};
+use crate::session_runner::{
+    build_enriched_path, isolated_subscription_env_removals, probe_installed_provider_binary,
+    resolve_isolated_profile_env,
+};
 
 const CACHE_FILE_NAME: &str = "provider-models-cache.json";
 const CACHE_SCHEMA_VERSION: u32 = 2;
@@ -51,6 +55,17 @@ pub struct CachedProviderModels {
     pub fetched_at: Option<String>,
     #[serde(default)]
     pub models: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubscriptionModel {
+    #[serde(skip)]
+    pub host_default: bool,
+    pub account_id: String,
+    pub provider: String,
+    pub model: String,
+    pub label: String,
 }
 
 /// Result returned by `POST /api/providers/:id/refresh-models`.
@@ -127,6 +142,7 @@ pub type ProvidersUpdatedNotifier = Arc<
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
+    account_models: Mutex<HashMap<String, CachedProviderModels>>,
     in_flight: Mutex<HashSet<String>>,
     failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
     claude_lock: tokio::sync::Mutex<()>,
@@ -154,6 +170,7 @@ impl ModelDiscoveryCache {
             .unwrap_or_default();
         Self {
             entries: Mutex::new(initial),
+            account_models: Mutex::default(),
             in_flight: Mutex::new(HashSet::new()),
             failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
             claude_lock: tokio::sync::Mutex::new(()),
@@ -482,6 +499,136 @@ impl ModelDiscoveryCache {
         result
     }
 
+    pub(crate) async fn subscription_models(
+        &self,
+        data_dir: &Path,
+        accounts: &[Value],
+        requested_id: Option<&str>,
+    ) -> Vec<SubscriptionModel> {
+        let disabled = read_disabled_providers(data_dir);
+        let mut profiles = Vec::new();
+        for provider in ["claude", "codex"] {
+            if is_provider_disabled(provider, &disabled) {
+                continue;
+            }
+            let configured: Vec<_> = accounts
+                .iter()
+                .filter(|account| {
+                    account["providerKind"]
+                        .as_str()
+                        .is_some_and(|p| normalize_discovery_provider(p) == provider)
+                })
+                .collect();
+            let has_host_subscription = configured.iter().any(|account| {
+                account["authMode"] == "subscription_cli" && account["profileIsolation"] == "host_default"
+            });
+            if !has_host_subscription {
+                let id = format!("host:{provider}");
+                if accounts.iter().all(|a| a["id"] != id) {
+                    profiles.push((provider, id, None));
+                }
+            }
+            for account in configured {
+                if account["authMode"] == "subscription_cli"
+                    && account["enabled"] == true
+                    && account["archivedAt"].is_null()
+                    && let Some(id) = account["id"].as_str()
+                {
+                    profiles.push((provider, id.to_owned(), Some(account)));
+                }
+            }
+        }
+        let requests = profiles
+            .into_iter()
+            .filter(|(_, id, _)| requested_id.is_none_or(|requested| id == requested))
+            .map(|(provider, id, account)| async move {
+                self.account_model_options(data_dir, account, &id, provider, requested_id.is_some())
+                    .await
+            });
+        join_all(requests).await.into_iter().flatten().collect()
+    }
+
+    async fn account_model_options(
+        &self,
+        data_dir: &Path,
+        account: Option<&Value>,
+        account_id: &str,
+        provider: &str,
+        revalidate: bool,
+    ) -> Vec<SubscriptionModel> {
+        let Some(lock) = self.provider_lock(provider) else {
+            return Vec::new();
+        };
+        let _guard = lock.lock().await;
+        let (home, path) = self.effective_env(data_dir);
+        let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
+            return Vec::new();
+        };
+        let mut child_env = build_child_discovery_env(&home, path.as_deref());
+        let isolated = account.is_some_and(|a| a["profileIsolation"] == "isolated_dir");
+        let profile = account
+            .and_then(|a| a["profileDir"].as_str())
+            .filter(|_| isolated);
+        if isolated && profile.is_none_or(|path| path.trim().is_empty()) {
+            return Vec::new();
+        }
+        child_env.extra = resolve_isolated_profile_env(data_dir, provider, profile);
+        child_env.subscription_only = true;
+        child_env.remove = subscription_env_removals(provider, isolated);
+        let Some(fingerprint) =
+            compute_fingerprint(&binary, child_env.extra.values().next().cloned())
+        else {
+            return Vec::new();
+        };
+        let cached = self
+            .account_models
+            .lock()
+            .ok()
+            .and_then(|entries| entries.get(account_id).cloned())
+            .filter(|entry| {
+                !revalidate
+                    && entry.provider == provider
+                    && entry.fingerprint == fingerprint
+                    && !is_entry_stale(
+                        entry,
+                        chrono::Utc::now(),
+                        MODEL_CACHE_TTL,
+                        FAILED_RETRY_COOLDOWN,
+                    )
+            });
+        let entry = if let Some(entry) = cached {
+            entry
+        } else {
+            let entry =
+                run_discovery_and_build_entry(provider, &binary, fingerprint, &child_env, None)
+                    .await;
+            if let Ok(mut entries) = self.account_models.lock() {
+                entries.insert(account_id.to_owned(), entry.clone());
+            }
+            entry
+        };
+        let account_label = account.and_then(|a| a["label"].as_str()).unwrap_or(provider);
+        let mut seen = HashSet::new();
+        entry
+            .models
+            .iter()
+            .filter_map(|m| {
+                let model = m["resolvedId"].as_str().or_else(|| m["id"].as_str())?;
+                if !seen.insert(model) {
+                    return None;
+                }
+                let name = m["label"].as_str().unwrap_or(model);
+                Some(SubscriptionModel {
+                    host_default: account.is_none(),
+                    account_id: account_id.to_owned(),
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    label: format!("{account_label} · {name}"),
+                })
+            })
+            .collect()
+    }
+
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
     pub fn snapshot_providers(&self, data_dir: &Path, accounts: &[Value]) -> Vec<Value> {
         let disabled = read_disabled_providers(data_dir);
@@ -589,6 +736,9 @@ struct ChildDiscoveryEnv {
     path: String,
     home: PathBuf,
     user: Option<String>,
+    extra: BTreeMap<String, String>,
+    remove: Vec<String>,
+    subscription_only: bool,
 }
 
 fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
@@ -609,10 +759,24 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
         path: enriched_path,
         home: home_dir.to_path_buf(),
         user,
+        extra: BTreeMap::new(),
+        remove: Vec::new(),
+        subscription_only: false,
     }
 }
 
+pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<String> {
+    isolated_subscription_env_removals(provider)
+        .into_iter()
+        .filter(|key| isolated || key != "CLAUDE_CODE_OAUTH_TOKEN")
+        .collect()
+}
+
 fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
+    cmd.envs(&env.extra);
+    for key in &env.remove {
+        cmd.env_remove(key);
+    }
     cmd.env("PATH", &env.path).env("HOME", &env.home);
     if let Some(ref user) = env.user {
         cmd.env("USER", user);
@@ -822,6 +986,29 @@ async fn discover_claude_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
 ) -> Result<Vec<Value>, String> {
+    if child_env.subscription_only {
+        let mut status = Command::new(bin_path);
+        status
+            .args(["auth", "status"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        apply_child_discovery_env(&mut status, child_env);
+        let output = tokio::time::timeout(DISCOVERY_TIMEOUT, status.output())
+            .await
+            .map_err(|_| "Subscription status timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        let auth: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        if !output.status.success()
+            || auth["loggedIn"] != true
+            || auth["authMethod"] != "claude.ai"
+            || !matches!(
+                auth["subscriptionType"].as_str(),
+                Some("pro" | "max" | "team" | "enterprise")
+            )
+        {
+            return Err("No active Claude subscription login".to_string());
+        }
+    }
     let mut cmd = Command::new(bin_path);
     cmd.args([
         "--print",
@@ -1015,6 +1202,21 @@ async fn discover_codex_models(
             .await
             .map_err(|err| format!("Failed flushing codex initialized notification: {err}"))?;
 
+        if child_env.subscription_only {
+            let account_req = r#"{"jsonrpc":"2.0","id":42,"method":"account/read","params":{"refreshToken":false}}"#;
+            stdin
+                .write_all(format!("{account_req}\n").as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            let response = read_json_line_matching(&mut lines, |v| v["id"] == 42).await?;
+            let account = &response["result"]["account"];
+            let paid = non_empty_str(account.get("planType"))
+                .is_some_and(|plan| !matches!(plan, "free" | "unknown"));
+            if account["type"] != "chatgpt" || !paid {
+                return Err("No active ChatGPT subscription login".to_string());
+            }
+        }
         let mut all_models = Vec::new();
         let mut cursor: Option<String> = None;
         for page in 0..CODEX_MAX_PAGES {
