@@ -43,7 +43,6 @@ pub fn af_provider_display_name(provider_id: &str, providers: &[PickerProvider])
         "claude" => "Claude".to_string(),
         "codex" => "Codex".to_string(),
         "agy" => "Antigravity".to_string(),
-        "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
         "gemini" => "Gemini".to_string(),
         other => other.to_string(),

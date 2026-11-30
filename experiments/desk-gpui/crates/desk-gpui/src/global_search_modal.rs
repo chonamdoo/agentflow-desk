@@ -103,7 +103,6 @@ pub fn provider_display_name(provider: &str) -> &'static str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "opencode" => "OpenCode",
         "cursor" => "Cursor",
         "agy" => "Antigravity",
         _ => "기타",

@@ -110,12 +110,13 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     let (st, list) = http_req(base, token, Method::GET, "/api/providers", None).await;
     assert_eq!(st, StatusCode::OK);
     let providers = list["providers"].as_array().expect("providers array");
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 5);
     assert!(
         providers
             .iter()
             .all(|p| p["enabled"] == true && p["disabled"] == false)
     );
+    assert!(!providers.iter().any(|p| p["id"] == "opencode"));
 
     let (st, single) = http_req(base, token, Method::GET, "/api/providers/claude", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -127,6 +128,10 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     let (st, bad_get) = http_req(base, token, Method::GET, "/api/providers/unknown", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_get["error"]["code"], "unknown_provider");
+
+    let (st, oc_get) = http_req(base, token, Method::GET, "/api/providers/opencode", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(oc_get["error"]["code"], "unknown_provider");
 
     let (st, bad_patch) = http_req(
         base,
@@ -300,7 +305,7 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         "/api/settings",
         Some(json!({
             "providers": {
-                "disabled": ["claude", "codex", "agy", "opencode", "cursor", "gemini"]
+                "disabled": ["claude", "codex", "agy", "cursor", "gemini"]
             }
         })),
     )
@@ -308,7 +313,7 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         all_off["providers"]["disabled"],
-        json!(["claude", "codex", "agy", "opencode", "cursor", "gemini"])
+        json!(["claude", "codex", "agy", "cursor", "gemini"])
     );
 
     let (st, all_blocked) = http_req(

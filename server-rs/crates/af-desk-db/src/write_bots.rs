@@ -6440,7 +6440,10 @@ mod bot_name_dedup_tests {
             json!({ "subagentConfig": { "mode": "auto", "maxConcurrency": "two" } }),
             json!({ "subagentConfig": { "mode": "auto", "failoverOnLimit": "yes" } }),
             json!({ "subagentConfig": { "mode": "manual", "subAgents": [
-                { "harness": "codex" }, { "harness": "claude" }, { "harness": "agy" }, { "harness": "opencode" }
+                { "harness": "codex" }, { "harness": "claude" }, { "harness": "agy" }, { "harness": "cursor" }
+            ] } }),
+            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
+                { "harness": "opencode" }
             ] } }),
             json!({ "subagentConfig": { "mode": "manual", "subAgents": [
                 { "harness": "unknown-provider" }

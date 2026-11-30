@@ -11566,8 +11566,8 @@ fn default_bots_pane_provider_catalog() -> Vec<PickerProvider> {
             models: vec![make_model("gemini-2.5-pro", "Gemini 2.5 Pro")],
         },
         PickerProvider {
-            id: "opencode".to_string(),
-            display_name: "OpenCode".to_string(),
+            id: "cursor".to_string(),
+            display_name: "Cursor".to_string(),
             supports_effort: false,
             discovery_status: None,
             discovery_error: None,
@@ -11602,7 +11602,7 @@ fn normalize_subagent_summary(raw: Option<&str>) -> String {
 fn is_known_provider_token(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "claude" | "codex" | "gemini" | "opencode" | "agy" | "antigravity"
+        "claude" | "codex" | "gemini" | "cursor" | "agy" | "antigravity"
     )
 }
 

@@ -76,7 +76,7 @@ struct StartFreshRoleBody<'a> {
     session_id: &'a str,
 }
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "opencode", "cursor", "gemini", "agy"];
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "cursor", "gemini", "agy"];
 
 fn validate_known_provider_id(provider_id: &str) -> Result<&str, DeskError> {
     let clean_id = provider_id.trim();

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "opencode", "cursor", "gemini"];
+pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
 
 pub fn normalize_provider_id(id: &str) -> &str {
     let trimmed = id.trim();
@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn resolve_enabled_provider_handles_explicit_auto_all_disabled_and_alias() {
         let disabled = vec!["claude".to_string()];
-        let order = ["claude", "codex", "opencode"];
+        let order = ["claude", "codex", "cursor"];
 
         let explicit_disabled = resolve_enabled_provider(Some("claude"), &disabled, &order)
             .expect_err("explicit disabled must fail");

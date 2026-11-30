@@ -174,7 +174,6 @@ fn canonical_provider_bin_name(provider: &str) -> Option<&'static str> {
         "claude" | "claude-code" => Some("claude"),
         "codex" => Some("codex"),
         "agy" | "antigravity" => Some("agy"),
-        "opencode" => Some("opencode"),
         "cursor" => Some("cursor"),
         "gemini" => Some("gemini"),
         _ => None,
@@ -766,34 +765,6 @@ fn append_cursor_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile)
     }
 }
 
-fn append_opencode_tool_profile_args(
-    args: &mut Vec<String>,
-    env: &mut BTreeMap<String, String>,
-    profile: ToolProfile,
-) {
-    match profile {
-        ToolProfile::NoTools => {
-            args.push("--agent".to_string());
-            args.push("af-notools".to_string());
-            env.insert(
-                "OPENCODE_CONFIG_CONTENT".to_string(),
-                r#"{"permission":{"*":"deny"},"agent":{"af-notools":{"permission":{"*":"deny"}}}}"#
-                    .to_string(),
-            );
-        }
-        ToolProfile::ReadOnlyExplorer => {
-            args.push("--agent".to_string());
-            args.push("af-readonly".to_string());
-            env.insert(
-                "OPENCODE_CONFIG_CONTENT".to_string(),
-                r#"{"permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"},"glob":"allow","grep":"allow","list":"allow"},"agent":{"af-readonly":{"permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"},"glob":"allow","grep":"allow","list":"allow"}}}}"#
-                    .to_string(),
-            );
-        }
-        ToolProfile::WriteWorker => {}
-    }
-}
-
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     let mut args = Vec::new();
@@ -943,26 +914,6 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 args.push(m.to_string());
             }
             append_cursor_tool_profile_args(&mut args, input.tool_profile);
-        }
-        "opencode" => {
-            args.push("run".to_string());
-            args.push("--format".to_string());
-            args.push("json".to_string());
-            if let Some(tok) = clean_resume {
-                args.push("--session".to_string());
-                args.push(tok.to_string());
-            }
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            append_opencode_tool_profile_args(&mut args, &mut env, input.tool_profile);
-            args.push("--".to_string());
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
         }
         _ => {
             args.push("-p".to_string());
@@ -1589,52 +1540,6 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
             ParsedCliOutput {
                 text: trimmed.to_string(),
                 resume_token: None,
-                tool_events,
-            }
-        }
-        "opencode" => {
-            let values = parse_json_values_fwd(stdout);
-            let mut tool_events = Vec::new();
-            let mut resume_token = None;
-            let mut text_parts = Vec::new();
-            let mut direct_text = None;
-            for val in &values {
-                extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
-                if let Some(sid) = non_empty_trimmed(val.get("sessionID"))
-                    .or_else(|| non_empty_trimmed(val.get("session_id")))
-                    .or_else(|| {
-                        val.get("part")
-                            .and_then(|p| non_empty_trimmed(p.get("sessionID")))
-                    })
-                {
-                    resume_token = Some(sid);
-                }
-                if val.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(part_text) = val
-                        .get("part")
-                        .and_then(|p| p.get("text"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                {
-                    text_parts.push(part_text.to_string());
-                }
-                if let Some(txt) = non_empty_trimmed(val.get("result"))
-                    .or_else(|| non_empty_trimmed(val.get("response")))
-                    .or_else(|| non_empty_trimmed(val.get("text")))
-                {
-                    direct_text = Some(txt);
-                }
-            }
-            let joined_parts = text_parts.join("");
-            let trimmed_parts = joined_parts.trim();
-            let text = if !trimmed_parts.is_empty() {
-                trimmed_parts.to_string()
-            } else {
-                direct_text.unwrap_or_else(|| trimmed.to_string())
-            };
-            ParsedCliOutput {
-                text,
-                resume_token,
                 tool_events,
             }
         }
@@ -2784,7 +2689,6 @@ fn provider_display_label(provider: &str) -> &str {
         "codex" => "Codex",
         "agy" | "antigravity" => "AGY",
         "gemini" => "Gemini",
-        "opencode" => "OpenCode",
         "cursor" => "Cursor",
         other if !other.is_empty() => provider.trim(),
         _ => "CLI",
@@ -2806,7 +2710,6 @@ fn provider_login_hint(provider: &str) -> &'static str {
         "codex" => "codex login",
         "agy" | "antigravity" => "agy acp --login",
         "gemini" => "gemini",
-        "opencode" => "opencode",
         "cursor" => "cursor agent login",
         _ => "CLI 로그인",
     }
@@ -5794,7 +5697,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
     }
 
     #[test]
-    fn gemini_cursor_and_opencode_preserve_role_prompt_and_readonly_flags() {
+    fn gemini_and_cursor_preserve_role_prompt_and_readonly_flags() {
         let role = "Identity\n\nExecution boundary: return <subagent_handback>{\"reason\":\"...\"}</subagent_handback>";
         let gemini = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "gemini",
@@ -5827,51 +5730,13 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert!(cursor.args.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(cursor.args.iter().any(|a| a.contains("<subagent_handback>") && a.contains("inspect repo")));
 
-        let opencode = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "opencode",
-            prompt: "audit config",
-            resume_token: None,
-            model: Some("anthropic/claude-sonnet-5-5"),
-            effort: None,
-            agy_env: None,
-            role_prompt: Some(role),
-            handoff_context: None,
-            tool_profile: ToolProfile::NoTools,
-        });
-        assert_eq!(opencode.args[0], "run");
-        assert!(opencode.args.windows(2).any(|w| w == ["--format", "json"]));
-        assert!(opencode.args.windows(2).any(|w| w == ["--agent", "af-notools"]));
-        assert!(opencode.args.last().is_some_and(|a| a.contains("<subagent_handback>") && a.contains("audit config")));
-        let oc_cfg: serde_json::Value = serde_json::from_str(
-            opencode
-                .env
-                .get("OPENCODE_CONFIG_CONTENT")
-                .expect("OPENCODE_CONFIG_CONTENT"),
-        )
-        .expect("valid OPENCODE_CONFIG_CONTENT JSON");
-        assert_eq!(oc_cfg["permission"]["*"].as_str(), Some("deny"));
-        assert_eq!(
-            oc_cfg["agent"]["af-notools"]["permission"]["*"].as_str(),
-            Some("deny")
-        );
-
         let parsed_gemini = super::parse_cli_output(
             "gemini",
             r#"{"session_id":"gem-1","response":"Gemini ok"}"#,
         );
         assert_eq!(parsed_gemini.text, "Gemini ok");
         assert_eq!(parsed_gemini.resume_token.as_deref(), Some("gem-1"));
-
-        let parsed_opencode = super::parse_cli_output(
-            "opencode",
-            concat!(
-                r#"{"type":"text","sessionID":"oc-1","part":{"text":"OpenCode "}}"#,
-                "\n",
-                r#"{"type":"text","sessionID":"oc-1","part":{"text":"ok"}}"#
-            ),
-        );
-        assert_eq!(parsed_opencode.text, "OpenCode ok");
-        assert_eq!(parsed_opencode.resume_token.as_deref(), Some("oc-1"));
+        assert!(super::canonical_provider_bin_name("opencode").is_none());
     }
 
     #[test]
@@ -5898,62 +5763,9 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
     }
 
     #[test]
-    fn opencode_readonly_explorer_denies_wildcard_and_allows_only_readonly_builtins() {
-        let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "opencode",
-            prompt: "audit mcp",
-            resume_token: None,
-            model: None,
-            effort: None,
-            agy_env: None,
-            role_prompt: None,
-            handoff_context: None,
-            tool_profile: ToolProfile::ReadOnlyExplorer,
-        });
-        assert!(inv.args.windows(2).any(|w| w == ["--agent", "af-readonly"]));
-        let raw_cfg = inv
-            .env
-            .get("OPENCODE_CONFIG_CONTENT")
-            .expect("OPENCODE_CONFIG_CONTENT must be set");
-        let parsed: serde_json::Value =
-            serde_json::from_str(raw_cfg).expect("valid OPENCODE_CONFIG_CONTENT JSON");
-        for perms in [
-            parsed["permission"].as_object().expect("top permission object"),
-            parsed["agent"]["af-readonly"]["permission"]
-                .as_object()
-                .expect("agent af-readonly permission object"),
-        ] {
-            assert_eq!(perms.get("*").and_then(serde_json::Value::as_str), Some("deny"));
-            let read_rules = perms
-                .get("read")
-                .and_then(serde_json::Value::as_object)
-                .expect("read permission map");
-            assert_eq!(
-                read_rules.get("*").and_then(serde_json::Value::as_str),
-                Some("allow")
-            );
-            assert_eq!(
-                read_rules.get("*.env").and_then(serde_json::Value::as_str),
-                Some("deny")
-            );
-            assert_eq!(
-                read_rules.get("*.env.*").and_then(serde_json::Value::as_str),
-                Some("deny")
-            );
-            assert_eq!(
-                read_rules
-                    .get("*.env.example")
-                    .and_then(serde_json::Value::as_str),
-                Some("allow")
-            );
-            assert_eq!(perms.get("glob").and_then(serde_json::Value::as_str), Some("allow"));
-            assert_eq!(perms.get("grep").and_then(serde_json::Value::as_str), Some("allow"));
-            assert_eq!(perms.get("list").and_then(serde_json::Value::as_str), Some("allow"));
-            assert_eq!(perms.len(), 5, "unexpected extra permissions allowed: {perms:?}");
-            assert!(!perms.contains_key("write"));
-            assert!(!perms.contains_key("edit"));
-            assert!(!perms.contains_key("bash"));
-        }
+    fn opencode_is_not_resolved_as_provider_binary() {
+        assert!(super::canonical_provider_bin_name("opencode").is_none());
+        assert_eq!(super::canonical_provider_bin_name("cursor"), Some("cursor"));
     }
 
     #[test]

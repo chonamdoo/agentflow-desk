@@ -799,18 +799,6 @@ fn resolve_account_extra_env(
         "claude" => {
             env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
         }
-        "opencode" => {
-            env.insert(
-                "XDG_DATA_HOME".to_string(),
-                resolved.join("data").display().to_string(),
-            );
-            let cfg = resolved.join("config");
-            env.insert("XDG_CONFIG_HOME".to_string(), cfg.display().to_string());
-            env.insert(
-                "OPENCODE_CONFIG_DIR".to_string(),
-                cfg.join("opencode").display().to_string(),
-            );
-        }
         "gemini" => {
             env.insert("GEMINI_CLI_HOME".to_string(), val);
             env.insert(
@@ -891,30 +879,6 @@ fn bind_api_key_env(
             }
             Ok(())
         }
-        "opencode" => {
-            let is_anthropic = api_key.starts_with("sk-ant-");
-            let var_name = if is_anthropic {
-                "ANTHROPIC_API_KEY"
-            } else {
-                "OPENAI_API_KEY"
-            };
-            env.insert(var_name.to_string(), api_key.to_string());
-            if let Some(ep) = clean_endpoint {
-                if is_anthropic {
-                    env.insert("ANTHROPIC_BASE_URL".to_string(), ep.to_string());
-                    env_remove.push("OPENAI_BASE_URL".to_string());
-                } else {
-                    env.insert("OPENAI_BASE_URL".to_string(), ep.to_string());
-                    env_remove.push("ANTHROPIC_BASE_URL".to_string());
-                }
-                env_remove.push("OPENAI_API_BASE".to_string());
-            } else {
-                env_remove.push("ANTHROPIC_BASE_URL".to_string());
-                env_remove.push("OPENAI_BASE_URL".to_string());
-                env_remove.push("OPENAI_API_BASE".to_string());
-            }
-            Ok(())
-        }
         "cursor" => {
             env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
             Ok(())
@@ -929,7 +893,7 @@ fn bind_api_key_env(
 fn is_supported_isolated_provider(norm_provider: &str) -> bool {
     matches!(
         norm_provider,
-        "claude" | "codex" | "agy" | "gemini" | "opencode" | "cursor"
+        "claude" | "codex" | "agy" | "gemini" | "cursor"
     )
 }
 
@@ -1745,7 +1709,7 @@ struct SubagentTaskCall {
 fn is_bot_cli_provider(provider: &str) -> bool {
     matches!(
         provider,
-        "claude" | "codex" | "agy" | "opencode" | "cursor" | "gemini"
+        "claude" | "codex" | "agy" | "cursor" | "gemini"
     )
 }
 
@@ -4809,8 +4773,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
-    fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_gemini_agy_opencode() {
-        for harness in ["gemini", "agy", "opencode", "cursor", "codex", "claude"] {
+    fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
+        for harness in ["gemini", "agy", "cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(
                 harness,
                 "check logs",
@@ -4838,18 +4802,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
                     assert!(inv.args.iter().any(|a| a == "--sandbox"));
                 }
-                "opencode" => {
-                    assert!(inv.args.windows(2).any(|w| w == ["--agent", "af-notools"]));
-                    let raw_cfg = inv
-                        .env
-                        .get("OPENCODE_CONFIG_CONTENT")
-                        .expect("OPENCODE_CONFIG_CONTENT");
-                    let parsed: Value = serde_json::from_str(raw_cfg).expect("valid config json");
-                    assert_eq!(
-                        parsed["agent"]["af-notools"]["permission"]["*"].as_str(),
-                        Some("deny")
-                    );
-                }
                 "cursor" => {
                     assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
                 }
@@ -4862,5 +4814,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 _ => {}
             }
         }
+        assert!(!is_bot_cli_provider("opencode"));
+        assert!(!is_supported_isolated_provider("opencode"));
     }
 }

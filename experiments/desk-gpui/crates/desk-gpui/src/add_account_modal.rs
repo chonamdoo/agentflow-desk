@@ -18,11 +18,10 @@ use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_s
 
 actions!(desk_add_account, [AddAccountPaste]);
 
-const PROVIDER_KINDS: [&str; 9] = [
+const PROVIDER_KINDS: [&str; 8] = [
     "claude",
     "codex",
     "agy",
-    "opencode",
     "cursor",
     "gemini",
     "ollama",

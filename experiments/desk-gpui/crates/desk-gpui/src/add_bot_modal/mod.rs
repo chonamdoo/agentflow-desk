@@ -207,14 +207,6 @@ pub fn default_subagent_provider_catalog() -> Vec<PickerProvider> {
             ],
         },
         PickerProvider {
-            id: "opencode".to_string(),
-            display_name: "OpenCode".to_string(),
-            supports_effort: false,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![make_model("default", "기본 모델", true, &[])],
-        },
-        PickerProvider {
             id: "agy".to_string(),
             display_name: "AGY".to_string(),
             supports_effort: true,
@@ -8410,7 +8402,7 @@ mod tests {
         assert!(state.providers.iter().any(|p| p.id == "claude"));
         assert!(state.providers.iter().any(|p| p.id == "codex"));
         assert!(state.providers.iter().any(|p| p.id == "gemini"));
-        assert!(state.providers.iter().any(|p| p.id == "opencode"));
+        assert!(!state.providers.iter().any(|p| p.id == "opencode"));
 
         state.sync_accounts(vec![
             sample_provider_account("acct-codex-pro", "codex", "Codex Pro", true),
