@@ -62,6 +62,77 @@ pub enum DiffScopeChoice {
     Turn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffViewMode {
+    #[default]
+    Unified,
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitCellKind {
+    Empty,
+    Context,
+    Deletion,
+    Addition,
+    NoNewlineMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitSideCell {
+    pub line_number: Option<u64>,
+    pub content: String,
+    pub kind: SplitCellKind,
+}
+
+impl SplitSideCell {
+    fn empty() -> Self {
+        Self {
+            line_number: None,
+            content: String::new(),
+            kind: SplitCellKind::Empty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitDiffRow {
+    FileHeader {
+        file_index: usize,
+        path: String,
+        previous_path: Option<String>,
+        change: DiffChange,
+        additions: u64,
+        deletions: u64,
+        binary: bool,
+    },
+    BinaryNotice {
+        file_index: usize,
+        path: String,
+    },
+    HunkHeader {
+        file_index: usize,
+        hunk_index: usize,
+        header: String,
+    },
+    Pair {
+        left: SplitSideCell,
+        right: SplitSideCell,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitStatusStripSummary {
+    pub has_branch: bool,
+    pub ahead: u64,
+    pub behind: u64,
+    pub staged_count: usize,
+    pub unstaged_count: usize,
+    pub diff_file_count: usize,
+    pub total_additions: u64,
+    pub total_deletions: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFileEntry {
     pub path: String,
@@ -114,10 +185,14 @@ pub struct DiffPane {
     pub session_branch: Option<String>,
     pub worktree_path: Option<String>,
     pub scope: DiffScopeChoice,
+    pub diff_view_mode: DiffViewMode,
+    pub file_picker_open: bool,
     pub selected_turn_id: Option<String>,
     pub turns: Vec<DiffTurn>,
     pub files: Vec<DiffFileEntry>,
     pub rows: Vec<VirtualDiffRow>,
+    split_rows: Vec<SplitDiffRow>,
+    split_first_row_by_file: Vec<usize>,
     pub line_count: usize,
     pub loading: bool,
     pub error_message: Option<String>,
@@ -140,6 +215,7 @@ pub struct DiffPane {
     highlighted_changed_paths: HashSet<String>,
     changed_baseline_initialized: bool,
     filter_composer: ComposerBuffer,
+    changes_filter_composer: ComposerBuffer,
     filter_focused: bool,
     cursor_blink: CursorBlink,
     filter_bounds: Option<Bounds<Pixels>>,
@@ -189,10 +265,14 @@ impl DiffPane {
             session_branch: None,
             worktree_path: None,
             scope: initial_scope,
+            diff_view_mode: DiffViewMode::Unified,
+            file_picker_open: false,
             selected_turn_id: None,
             turns: Vec::new(),
             files: Vec::new(),
             rows: Vec::new(),
+            split_rows: Vec::new(),
+            split_first_row_by_file: Vec::new(),
             line_count: 0,
             loading: false,
             error_message: None,
@@ -215,6 +295,7 @@ impl DiffPane {
             highlighted_changed_paths: HashSet::new(),
             changed_baseline_initialized: false,
             filter_composer: ComposerBuffer::new(),
+            changes_filter_composer: ComposerBuffer::new(),
             filter_focused: false,
             cursor_blink: CursorBlink::default(),
             filter_bounds: None,
@@ -241,10 +322,14 @@ impl DiffPane {
             self.displayed_session_id = None;
             self.files.clear();
             self.rows.clear();
+            self.split_rows.clear();
+            self.split_first_row_by_file.clear();
             self.turns.clear();
             self.line_count = 0;
             self.selected_file_index = 0;
             self.selected_turn_id = None;
+            self.file_picker_open = false;
+            self.changes_filter_composer = ComposerBuffer::new();
             self.file_list = None;
             self.files_error = None;
             self.git_status = None;
@@ -274,10 +359,14 @@ impl DiffPane {
         self.worktree_path = None;
         self.files.clear();
         self.rows.clear();
+        self.split_rows.clear();
+        self.split_first_row_by_file.clear();
         self.turns.clear();
         self.line_count = 0;
         self.selected_file_index = 0;
         self.selected_turn_id = None;
+        self.file_picker_open = false;
+        self.changes_filter_composer = ComposerBuffer::new();
         self.loading = false;
         self.error_message = None;
         self.file_list = None;
@@ -357,8 +446,9 @@ impl DiffPane {
     }
 
     pub fn apply_result(&mut self, sid: String, result: DiffResult) {
+        let file_count = result.files.len();
         let rows = flatten_diff(&result);
-        let mut first_row_by_file = vec![0usize; result.files.len()];
+        let mut first_row_by_file = vec![0usize; file_count];
         let mut diff_lines = 0usize;
         for (row_ix, row) in rows.iter().enumerate() {
             match row {
@@ -373,6 +463,7 @@ impl DiffPane {
                 _ => {}
             }
         }
+        let (split_rows, split_first_row_by_file) = build_split_rows(&rows, file_count);
 
         self.files = result
             .files
@@ -390,6 +481,8 @@ impl DiffPane {
             .collect();
         self.turns = result.turns;
         self.rows = rows;
+        self.split_rows = split_rows;
+        self.split_first_row_by_file = split_first_row_by_file;
         self.line_count = diff_lines;
         self.displayed_session_id = Some(sid);
         self.selected_file_index = 0;
@@ -423,11 +516,35 @@ impl DiffPane {
         )
     }
 
+    fn scroll_to_selected_file(&self, file_ix: usize) {
+        let target_row = match self.diff_view_mode {
+            DiffViewMode::Unified => self.files.get(file_ix).map(|f| f.first_row_index),
+            DiffViewMode::Split => self.split_first_row_by_file.get(file_ix).copied(),
+        };
+        if let Some(row_ix) = target_row {
+            self.lines_scroll
+                .scroll_to_item_strict(row_ix, ScrollStrategy::Top);
+        }
+    }
+
     pub fn select_file(&mut self, file_ix: usize, cx: &mut Context<Self>) {
         self.selected_file_index = file_ix;
-        if let Some(file) = self.files.get(file_ix) {
-            self.lines_scroll
-                .scroll_to_item_strict(file.first_row_index, ScrollStrategy::Top);
+        self.scroll_to_selected_file(file_ix);
+        cx.notify();
+    }
+
+    pub fn set_diff_view_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        if self.diff_view_mode != mode {
+            self.diff_view_mode = mode;
+            self.scroll_to_selected_file(self.selected_file_index);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_file_picker(&mut self, cx: &mut Context<Self>) {
+        self.file_picker_open = !self.file_picker_open;
+        if !self.file_picker_open {
+            self.filter_focused = false;
         }
         cx.notify();
     }
@@ -472,6 +589,7 @@ impl DiffPane {
 
     pub fn set_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.filter_focused = false;
         self.sync_browser(cx);
         self.sync_workbench_git(cx);
         cx.notify();
@@ -618,6 +736,22 @@ impl DiffPane {
         cx.notify();
     }
 
+    fn active_filter_composer(&self) -> &ComposerBuffer {
+        if self.active_tab == InspectorTab::Changes {
+            &self.changes_filter_composer
+        } else {
+            &self.filter_composer
+        }
+    }
+
+    fn active_filter_composer_mut(&mut self) -> &mut ComposerBuffer {
+        if self.active_tab == InspectorTab::Changes {
+            &mut self.changes_filter_composer
+        } else {
+            &mut self.filter_composer
+        }
+    }
+
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focused = true;
         self.focus_handle.focus(window);
@@ -626,7 +760,7 @@ impl DiffPane {
     }
 
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
-        self.filter_composer = ComposerBuffer::new();
+        *self.active_filter_composer_mut() = ComposerBuffer::new();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -638,12 +772,12 @@ impl DiffPane {
         }
         match ks.key.as_str() {
             "escape" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                self.filter_composer.unmark_text();
-                if !self.filter_composer.text().is_empty() {
-                    self.filter_composer = ComposerBuffer::new();
+                self.active_filter_composer_mut().unmark_text();
+                if !self.active_filter_composer().text().is_empty() {
+                    *self.active_filter_composer_mut() = ComposerBuffer::new();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.filter_focused = false;
@@ -652,57 +786,57 @@ impl DiffPane {
                 cx.notify();
             }
             "backspace" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                if self.filter_composer.backspace() {
+                if self.active_filter_composer_mut().backspace() {
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "delete" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                if self.filter_composer.delete() {
+                if self.active_filter_composer_mut().delete() {
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "left" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                self.filter_composer.move_left();
+                self.active_filter_composer_mut().move_left();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "right" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                self.filter_composer.move_right();
+                self.active_filter_composer_mut().move_right();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "home" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                self.filter_composer.move_home();
+                self.active_filter_composer_mut().move_home();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "end" => {
-                if self.filter_composer.is_composing() {
+                if self.active_filter_composer().is_composing() {
                     return;
                 }
-                self.filter_composer.move_end();
+                self.active_filter_composer_mut().move_end();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -715,7 +849,7 @@ impl DiffPane {
         if self.filter_focused
             && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
         {
-            self.filter_composer
+            self.active_filter_composer_mut()
                 .replace_text_in_range(None, &text.replace('\n', " "));
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
@@ -755,19 +889,11 @@ impl DiffPane {
             })
     }
 
-    fn resolved_subtitle(&self, branch: Option<&str>) -> String {
-        if let Some(wt) = self
-            .worktree_path
+    fn has_worktree(&self) -> bool {
+        self.worktree_path
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let label = branch
-                .or_else(|| path_basename(wt))
-                .unwrap_or("worktree");
-            return format!("worktree · {label}");
-        }
-        "worktree 없이 저장소에서 바로 작업 중".to_string()
+            .is_some_and(|s| !s.is_empty())
     }
 }
 
@@ -785,7 +911,7 @@ impl EntityInputHandler for DiffPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.filter_composer
+        self.active_filter_composer_mut()
             .text_for_range(range_utf16, adjusted_range)
     }
 
@@ -796,7 +922,9 @@ impl EntityInputHandler for DiffPane {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.filter_composer.selected_text_range_utf16(),
+            range: self
+                .active_filter_composer_mut()
+                .selected_text_range_utf16(),
             reversed: false,
         })
     }
@@ -806,11 +934,11 @@ impl EntityInputHandler for DiffPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.filter_composer.marked_text_range_utf16()
+        self.active_filter_composer().marked_text_range_utf16()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.filter_composer.unmark_text();
+        self.active_filter_composer_mut().unmark_text();
         if self.filter_focused {
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
@@ -827,7 +955,7 @@ impl EntityInputHandler for DiffPane {
         if !self.filter_focused {
             return;
         }
-        self.filter_composer
+        self.active_filter_composer_mut()
             .replace_text_in_range(range_utf16, &text.replace('\n', " "));
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
@@ -844,11 +972,12 @@ impl EntityInputHandler for DiffPane {
         if !self.filter_focused {
             return;
         }
-        self.filter_composer.replace_and_mark_text_in_range(
-            range_utf16,
-            &new_text.replace('\n', " "),
-            new_selected_range,
-        );
+        self.active_filter_composer_mut()
+            .replace_and_mark_text_in_range(
+                range_utf16,
+                &new_text.replace('\n', " "),
+                new_selected_range,
+            );
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -881,6 +1010,7 @@ impl EntityInputHandler for DiffPane {
 struct FileFilterHook {
     pane: Entity<DiffPane>,
     palette: &'static ThemePalette,
+    placeholder: &'static str,
     text: String,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
@@ -917,7 +1047,7 @@ impl gpui::Element for FileFilterHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(24.0).into();
+        style.size.height = px(22.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -931,7 +1061,7 @@ impl gpui::Element for FileFilterHook {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let display: SharedString = if self.text.is_empty() {
-            "파일 찾기".into()
+            self.placeholder.into()
         } else {
             self.text.clone().into()
         };
@@ -1132,6 +1262,189 @@ pub fn merge_changed_files(
         });
     }
     out
+}
+
+pub fn filter_diff_files<'a>(
+    files: &'a [DiffFileEntry],
+    query: &str,
+) -> Vec<(usize, &'a DiffFileEntry)> {
+    let q = query.trim().to_ascii_lowercase();
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            if q.is_empty() {
+                return true;
+            }
+            f.path.to_ascii_lowercase().contains(&q)
+                || f.previous_path
+                    .as_deref()
+                    .is_some_and(|prev| prev.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+pub fn summarize_git_status(
+    git_status: Option<&SessionGitStatusResponse>,
+    files: &[DiffFileEntry],
+) -> GitStatusStripSummary {
+    let mut summary = GitStatusStripSummary {
+        diff_file_count: files.len(),
+        total_additions: files.iter().map(|f| f.additions).sum(),
+        total_deletions: files.iter().map(|f| f.deletions).sum(),
+        ..Default::default()
+    };
+    if let Some(status) = git_status {
+        summary.has_branch =
+            status.branch.is_some() || status.ahead > 0 || status.behind > 0;
+        summary.ahead = status.ahead;
+        summary.behind = status.behind;
+        for gf in &status.files {
+            let trimmed = gf.status.trim();
+            if trimmed == "??" {
+                summary.unstaged_count += 1;
+                continue;
+            }
+            let bytes = gf.status.as_bytes();
+            if bytes.len() >= 2 {
+                if bytes[0] != b' ' && bytes[0] != b'?' {
+                    summary.staged_count += 1;
+                }
+                if bytes[1] != b' ' {
+                    summary.unstaged_count += 1;
+                }
+            } else if !trimmed.is_empty() {
+                summary.unstaged_count += 1;
+            }
+        }
+    }
+    summary
+}
+
+pub fn build_split_rows(
+    rows: &[VirtualDiffRow],
+    file_count: usize,
+) -> (Vec<SplitDiffRow>, Vec<usize>) {
+    let mut out = Vec::new();
+    let mut first_row_by_file = vec![0usize; file_count];
+    let mut pending_del: Vec<(Option<u64>, &str)> = Vec::new();
+    let mut pending_add: Vec<(Option<u64>, &str)> = Vec::new();
+
+    let flush_pending = |del: &mut Vec<(Option<u64>, &str)>,
+                         add: &mut Vec<(Option<u64>, &str)>,
+                         out: &mut Vec<SplitDiffRow>| {
+        let count = del.len().max(add.len());
+        for i in 0..count {
+            let left = del
+                .get(i)
+                .map(|(line_no, text)| SplitSideCell {
+                    line_number: *line_no,
+                    content: (*text).to_string(),
+                    kind: SplitCellKind::Deletion,
+                })
+                .unwrap_or_else(SplitSideCell::empty);
+            let right = add
+                .get(i)
+                .map(|(line_no, text)| SplitSideCell {
+                    line_number: *line_no,
+                    content: (*text).to_string(),
+                    kind: SplitCellKind::Addition,
+                })
+                .unwrap_or_else(SplitSideCell::empty);
+            out.push(SplitDiffRow::Pair { left, right });
+        }
+        del.clear();
+        add.clear();
+    };
+
+    for row in rows {
+        match row {
+            VirtualDiffRow::FileHeader {
+                file_index,
+                path,
+                previous_path,
+                change,
+                additions,
+                deletions,
+                binary,
+            } => {
+                flush_pending(&mut pending_del, &mut pending_add, &mut out);
+                if let Some(slot) = first_row_by_file.get_mut(*file_index) {
+                    *slot = out.len();
+                }
+                out.push(SplitDiffRow::FileHeader {
+                    file_index: *file_index,
+                    path: path.clone(),
+                    previous_path: previous_path.clone(),
+                    change: *change,
+                    additions: *additions,
+                    deletions: *deletions,
+                    binary: *binary,
+                });
+            }
+            VirtualDiffRow::BinaryNotice { file_index, path } => {
+                flush_pending(&mut pending_del, &mut pending_add, &mut out);
+                out.push(SplitDiffRow::BinaryNotice {
+                    file_index: *file_index,
+                    path: path.clone(),
+                });
+            }
+            VirtualDiffRow::HunkHeader {
+                file_index,
+                hunk_index,
+                header,
+            } => {
+                flush_pending(&mut pending_del, &mut pending_add, &mut out);
+                out.push(SplitDiffRow::HunkHeader {
+                    file_index: *file_index,
+                    hunk_index: *hunk_index,
+                    header: header.clone(),
+                });
+            }
+            VirtualDiffRow::Line {
+                kind,
+                old_line,
+                new_line,
+                content,
+                ..
+            } => match kind {
+                ProtoLineKind::Deletion => pending_del.push((*old_line, content.as_str())),
+                ProtoLineKind::Addition => pending_add.push((*new_line, content.as_str())),
+                ProtoLineKind::Context => {
+                    flush_pending(&mut pending_del, &mut pending_add, &mut out);
+                    out.push(SplitDiffRow::Pair {
+                        left: SplitSideCell {
+                            line_number: *old_line,
+                            content: content.clone(),
+                            kind: SplitCellKind::Context,
+                        },
+                        right: SplitSideCell {
+                            line_number: *new_line,
+                            content: content.clone(),
+                            kind: SplitCellKind::Context,
+                        },
+                    });
+                }
+                ProtoLineKind::NoNewlineMeta => {
+                    flush_pending(&mut pending_del, &mut pending_add, &mut out);
+                    out.push(SplitDiffRow::Pair {
+                        left: SplitSideCell {
+                            line_number: None,
+                            content: content.clone(),
+                            kind: SplitCellKind::NoNewlineMeta,
+                        },
+                        right: SplitSideCell {
+                            line_number: None,
+                            content: content.clone(),
+                            kind: SplitCellKind::NoNewlineMeta,
+                        },
+                    });
+                }
+            },
+        }
+    }
+    flush_pending(&mut pending_del, &mut pending_add, &mut out);
+    (out, first_row_by_file)
 }
 
 #[derive(Clone)]
@@ -1506,8 +1819,8 @@ impl Render for DiffPane {
                         .w_full()
                         .min_w_0()
                         .flex_shrink_0()
-                        .px_2()
-                        .py_1p5()
+                        .px_2p5()
+                        .py_1()
                         .bg(rgb(palette.s1))
                         .child(self.render_primary_tabs(0, palette, cx)),
                 )
@@ -1518,141 +1831,125 @@ impl Render for DiffPane {
         let (total_add, total_del) = self.total_stats();
         let file_count = self.files.len();
         let row_count = self.rows.len();
+        let split_row_count = self.split_rows.len();
         let (active_bg, active_fg) = primary_action_style(palette, true);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let visible_error = self
             .error_message
             .as_deref()
-            .filter(|err| !is_benign_empty_diff_error(err));
+            .filter(|err| !is_benign_empty_diff_error(err))
+            .map(str::to_string);
 
-        let repo_label = self.resolved_repo_label();
-        let branch = self.resolved_branch();
-        let subtitle = self.resolved_subtitle(branch.as_deref());
-        let git_counts = self
-            .git_status
-            .as_ref()
-            .filter(|g| g.branch.is_some() || g.ahead > 0 || g.behind > 0)
-            .map(|g| (g.ahead, g.behind));
-
-        let header_top = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(repo_label),
-                    )
-                    .when_some(branch, |d, b| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.5))
-                                .rounded(px(radius::PILL))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS3))
-                                .text_color(rgb(palette.fg2))
-                                .whitespace_nowrap()
-                                .child(b),
-                        )
-                    })
-                    .when_some(git_counts, |d, (ahead, behind)| {
-                        let has_drift = ahead > 0 || behind > 0;
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.5))
-                                .rounded(px(radius::PILL))
-                                .bg(if has_drift {
-                                    palette.tint_bg(palette.needs)
-                                } else {
-                                    rgb(palette.s2)
-                                })
-                                .border_1()
-                                .border_color(if has_drift {
-                                    palette.tint_border(palette.needs)
-                                } else {
-                                    rgba(palette.line)
-                                })
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(type_scale::XS3))
-                                .text_color(if has_drift {
-                                    rgb(palette.needs)
-                                } else {
-                                    rgb(palette.fg3)
-                                })
-                                .whitespace_nowrap()
-                                .child(format!("↑{ahead} ↓{behind}")),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("workspace-refresh-btn")
-                    .size(px(24.0))
-                    .flex_shrink_0()
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_refresh_all(cx);
-                    }))
-                    .child(icon_svg(
-                        IconName::Refresh,
-                        12.0,
-                        Hsla::from(rgb(if self.loading || self.files_loading {
-                            palette.needs
-                        } else {
-                            palette.fg2
-                        })),
-                    )),
-            );
-
+        let git_summary = summarize_git_status(self.git_status.as_ref(), &self.files);
+        let pr_header = self.render_pr_header(
+            palette,
+            total_add,
+            total_del,
+            file_count,
+            changed_count,
+            &git_summary,
+            cx,
+        );
         let primary_tabs = self.render_primary_tabs(changed_count, palette, cx);
 
         let header = div()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("diff-pr-header", b);
+                        }
+                        if let Some(b) = children.last().copied() {
+                            map.insert("diff-primary-tabs", b);
+                        }
+                    }
+                })
+            })
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .px_3()
-            .py_2p5()
+            .gap_1()
+            .px_2p5()
+            .py_1()
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
-            .child(header_top)
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .truncate()
-                    .child(subtitle),
-            )
+            .child(pr_header)
             .child(primary_tabs);
 
-        let mut root = div()
+        let mut workspace_body = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        if let Some(err) = visible_error {
+            workspace_body = workspace_body.child(
+                div()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err),
+            );
+        }
+
+        let show_status_strip = matches!(self.active_tab, InspectorTab::Files | InspectorTab::Changes);
+        let tree_count = if self.active_tab == InspectorTab::Files {
+            self.tree_rows().len()
+        } else {
+            0
+        };
+
+        workspace_body = match self.active_tab {
+            InspectorTab::Files => {
+                if self.selected_file_path.is_some() {
+                    workspace_body.child(self.render_file_viewer(palette, cx))
+                } else {
+                    workspace_body.child(self.render_files_explorer(window, palette, &changed_files, cx))
+                }
+            }
+            InspectorTab::Browser => workspace_body.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.browser.clone()),
+            ),
+            InspectorTab::Workbench => workspace_body.child(self.workbench_git.clone()),
+            InspectorTab::Changes => {
+                workspace_body.child(self.render_changes_tab(
+                    window,
+                    palette,
+                    active_bg,
+                    active_fg,
+                    file_count,
+                    row_count,
+                    split_row_count,
+                    cx,
+                ))
+            }
+        };
+
+        if show_status_strip {
+            let strip = self.render_bottom_status_strip(palette, &git_summary, tree_count);
+            workspace_body = workspace_body.child(strip);
+        }
+
+        div()
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
@@ -1681,62 +1978,344 @@ impl Render for DiffPane {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(panel_border(palette, is_focused))
-            .child(header);
-
-        if let Some(err) = visible_error {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_xs()
-                    .text_color(danger_fg)
-                    .child(err.to_string()),
-            );
-        }
-
-        match self.active_tab {
-            InspectorTab::Files => {
-                if self.selected_file_path.is_some() {
-                    root.child(self.render_file_viewer(palette, cx))
-                } else {
-                    root.child(self.render_files_explorer(window, palette, &changed_files, cx))
-                }
-            }
-            InspectorTab::Browser => root.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(self.browser.clone()),
-            ),
-            InspectorTab::Workbench => root.child(self.workbench_git.clone()),
-            InspectorTab::Changes => {
-                root.child(self.render_changes_tab(
-                    palette,
-                    active_bg,
-                    active_fg,
-                    total_add,
-                    total_del,
-                    file_count,
-                    row_count,
-                    cx,
-                ))
-            }
-        }
+            .child(header)
+            .child(workspace_body)
     }
 }
 
 impl DiffPane {
+    fn select_file_from_picker(&mut self, file_ix: usize, cx: &mut Context<Self>) {
+        self.file_picker_open = false;
+        self.filter_focused = false;
+        self.select_file(file_ix, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pr_header(
+        &self,
+        palette: &'static ThemePalette,
+        total_add: u64,
+        total_del: u64,
+        file_count: usize,
+        changed_count: usize,
+        git_summary: &GitStatusStripSummary,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let repo_label = self.resolved_repo_label();
+        let branch = self.resolved_branch();
+        let has_worktree = self.has_worktree();
+        let has_drift = git_summary.ahead > 0 || git_summary.behind > 0;
+        let has_changes = changed_count > 0 || file_count > 0 || total_add > 0 || total_del > 0;
+        let status_dot_hex = if self.loading || self.files_loading {
+            palette.running
+        } else if has_changes || has_drift {
+            palette.needs
+        } else {
+            palette.done
+        };
+        let branch_or_repo = branch.clone().unwrap_or(repo_label);
+        let status_tag = if has_worktree {
+            Some(("WT", palette.human))
+        } else if branch.is_some() && has_changes {
+            Some(("PR", palette.running))
+        } else {
+            None
+        };
+        let show_diff_stats = file_count > 0 || total_add > 0 || total_del > 0;
+        let quick_target = if self.active_tab == InspectorTab::Workbench {
+            InspectorTab::Changes
+        } else {
+            InspectorTab::Workbench
+        };
+        let quick_label = if self.active_tab == InspectorTab::Workbench {
+            "Diff"
+        } else {
+            "Git · PR"
+        };
+
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .min_w(px(48.0))
+                    .flex_shrink()
+                    .h(px(22.0))
+                    .px_1p5()
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(status_dot_hex)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(32.0))
+                            .flex_1()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(branch_or_repo),
+                    ),
+            )
+            .when_some(status_tag, |d, (tag, tone)| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(radius::XS))
+                        .bg(palette.tint_bg(tone))
+                        .border_1()
+                        .border_color(palette.tint_border(tone))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(tone))
+                        .child(tag),
+                )
+            })
+            .when(show_diff_stats, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded(px(radius::XS))
+                                .bg(rgba(palette.diff_add_bg))
+                                .text_color(rgb(palette.diff_add))
+                                .child(format!("+{total_add}")),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded(px(radius::XS))
+                                .bg(rgba(palette.diff_del_bg))
+                                .text_color(rgb(palette.diff_del))
+                                .child(format!("−{total_del}")),
+                        ),
+                )
+            });
+
+        let right = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("pr-header-action-btn")
+                    .h(px(22.0))
+                    .px_1p5()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_tab(quick_target, cx);
+                    }))
+                    .child(quick_label),
+            )
+            .child(
+                div()
+                    .id("workspace-refresh-btn")
+                    .size(px(22.0))
+                    .flex_shrink_0()
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_refresh_all(cx);
+                    }))
+                    .child(icon_svg(
+                        IconName::Refresh,
+                        12.0,
+                        Hsla::from(rgb(if self.loading || self.files_loading {
+                            palette.needs
+                        } else {
+                            palette.fg2
+                        })),
+                    )),
+            );
+
+        build_pr_header_bar().child(left).child(right)
+    }
+
+    fn render_bottom_status_strip(
+        &self,
+        palette: &'static ThemePalette,
+        summary: &GitStatusStripSummary,
+        tree_count: usize,
+    ) -> gpui::Div {
+        let mut left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .overflow_hidden();
+
+        if summary.has_branch {
+            let has_drift = summary.ahead > 0 || summary.behind > 0;
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_1()
+                    .rounded(px(radius::XS))
+                    .bg(if has_drift {
+                        palette.tint_bg(palette.needs)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if has_drift {
+                        palette.tint_border(palette.needs)
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(if has_drift {
+                        rgb(palette.needs)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .child(format!("↑{} ↓{}", summary.ahead, summary.behind)),
+            );
+        }
+
+        if summary.staged_count > 0 {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.done))
+                    .child(format!("스테이지 {}", summary.staged_count)),
+            );
+        }
+        if summary.unstaged_count > 0 {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.needs))
+                    .child(format!("미스테이지 {}", summary.unstaged_count)),
+            );
+        }
+        if summary.diff_file_count > 0 {
+            left = left.child(
+                div()
+                    .min_w(px(40.0))
+                    .truncate()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg2))
+                    .child(format!("Diff {}개", summary.diff_file_count)),
+            );
+        } else if summary.staged_count == 0 && summary.unstaged_count == 0 {
+            left = left.child(
+                div()
+                    .min_w(px(40.0))
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child("변경 없음"),
+            );
+        }
+
+        let right_label = match self.active_tab {
+            InspectorTab::Changes => {
+                let mode_label = match self.diff_view_mode {
+                    DiffViewMode::Unified => "통합",
+                    DiffViewMode::Split => "분할",
+                };
+                format!("{}줄 · {mode_label}", self.line_count)
+            }
+            InspectorTab::Files => format!("{tree_count}항목"),
+            _ => String::new(),
+        };
+
+        let right = div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS3))
+            .text_color(rgb(palette.fg3))
+            .child(right_label);
+
+        build_bottom_status_strip_bar(palette)
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("diff-status-left", b);
+                        }
+                        if let Some(b) = children.last().copied() {
+                            map.insert("diff-status-right", b);
+                        }
+                    }
+                })
+            })
+            .child(left)
+            .child(right)
+    }
+
     fn render_primary_tabs(
         &self,
         changed_count: usize,
@@ -1753,7 +2332,7 @@ impl DiffPane {
             div().id(id)
                 .flex_1()
                 .min_w_0()
-                .h(px(26.0))
+                .h(px(22.0))
                 .px_1()
                 .rounded(px(radius::SM))
                 .overflow_hidden()
@@ -1764,7 +2343,6 @@ impl DiffPane {
                 .gap_1()
                 .cursor_pointer()
                 .text_size(px(type_scale::XS2))
-                .whitespace_nowrap()
                 .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .bg(if selected { rgb(palette.s2) } else { crate::theme::transparent() })
                 .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
@@ -1774,7 +2352,8 @@ impl DiffPane {
                 .when(tab == InspectorTab::Changes && changed_count > 0, |button| {
                     button.child(
                         div()
-                            .px_1p5()
+                            .flex_shrink_0()
+                            .px_1()
                             .py(px(0.5))
                             .rounded_full()
                             .bg(palette.tint_bg(palette.needs))
@@ -1806,7 +2385,7 @@ impl DiffPane {
         let query = self.filter_composer.text().to_string();
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
-        let filter_active = is_focused && self.filter_focused;
+        let filter_active = is_focused && self.filter_focused && self.active_tab == InspectorTab::Files;
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -1816,14 +2395,15 @@ impl DiffPane {
 
         let search_box = div()
             .id("workspace-file-filter-box")
-            .h(px(30.0))
-            .w_full()
+            .h(px(26.0))
+            .flex_1()
+            .min_w(px(80.0))
             .flex()
             .items_center()
             .gap_1p5()
-            .px_2p5()
+            .px_2()
             .rounded(px(radius::MD))
-            .bg(rgb(palette.s1))
+            .bg(rgb(palette.sunk))
             .border_1()
             .border_color(if filter_active {
                 palette.active_border()
@@ -1840,12 +2420,13 @@ impl DiffPane {
             )
             .child(icon_svg(
                 IconName::Search,
-                13.0,
+                12.0,
                 Hsla::from(rgb(palette.fg4)),
             ))
             .child(div().flex_1().min_w_0().overflow_hidden().child(FileFilterHook {
                 pane: cx.entity().clone(),
                 palette,
+                placeholder: "파일 찾기",
                 text: query,
                 selected: self.filter_composer.selected_range(),
                 marked: self.filter_composer.marked_range(),
@@ -1881,94 +2462,87 @@ impl DiffPane {
         let only_changed_active = self.only_changed;
         let follow_active = self.follow_changes;
 
-        let toolbar_pills = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id("workspace-only-changed-pill")
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(px(radius::PILL))
-                            .cursor_pointer()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if only_changed_active {
-                                palette.tint_bg(palette.needs)
-                            } else {
-                                rgb(palette.s1)
-                            })
-                            .border_1()
-                            .border_color(if only_changed_active {
-                                palette.tint_border(palette.needs)
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_color(if only_changed_active {
-                                rgb(palette.needs)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.only_changed = !this.only_changed;
-                                cx.notify();
-                            }))
-                            .child("변경만"),
-                    )
-                    .child(
-                        div()
-                            .id("workspace-follow-changes-pill")
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(px(radius::PILL))
-                            .cursor_pointer()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if follow_active {
-                                palette.tint_bg(palette.done)
-                            } else {
-                                rgb(palette.s1)
-                            })
-                            .border_1()
-                            .border_color(if follow_active {
-                                palette.tint_border(palette.done)
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_color(if follow_active {
-                                rgb(palette.done)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.follow_changes = !this.follow_changes;
-                                cx.notify();
-                            }))
-                            .child("따라가기"),
-                    ),
-            );
-
         let toolbar = div()
             .flex_shrink_0()
+            .w_full()
+            .min_w_0()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_1p5()
-            .px_3()
-            .py_2()
+            .px_2p5()
+            .py_1()
             .border_b_1()
             .border_color(rgba(palette.line))
             .bg(rgb(palette.s1))
             .child(search_box)
-            .child(toolbar_pills);
+            .child(
+                div()
+                    .id("workspace-only-changed-pill")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(radius::PILL))
+                    .cursor_pointer()
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if only_changed_active {
+                        palette.tint_bg(palette.needs)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if only_changed_active {
+                        palette.tint_border(palette.needs)
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_color(if only_changed_active {
+                        rgb(palette.needs)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.only_changed = !this.only_changed;
+                        cx.notify();
+                    }))
+                    .child("변경만"),
+            )
+            .child(
+                div()
+                    .id("workspace-follow-changes-pill")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(radius::PILL))
+                    .cursor_pointer()
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if follow_active {
+                        palette.tint_bg(palette.done)
+                    } else {
+                        rgb(palette.s1)
+                    })
+                    .border_1()
+                    .border_color(if follow_active {
+                        palette.tint_border(palette.done)
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_color(if follow_active {
+                        rgb(palette.done)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.follow_changes = !this.follow_changes;
+                        cx.notify();
+                    }))
+                    .child("따라가기"),
+            );
 
         let mut container = div()
             .flex_1()
@@ -2067,10 +2641,10 @@ impl DiffPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let total = changed_files.len();
-        let extra = total.saturating_sub(5);
+        let extra = total.saturating_sub(4);
         let mut list = div().flex().flex_col().gap(px(2.0));
 
-        for (ix, file) in changed_files.iter().take(5).enumerate() {
+        for (ix, file) in changed_files.iter().take(4).enumerate() {
             let tone_hex = change_tone_hex(file.change, palette);
             let (dir, name) = split_file_path(&file.path);
             let path_for_click = file.path.clone();
@@ -2080,8 +2654,8 @@ impl DiffPane {
                 div()
                     .id(("summary-changed-file", ix))
                     .w_full()
-                    .h(px(26.0))
-                    .px_2()
+                    .h(px(22.0))
+                    .px_1p5()
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
@@ -2098,7 +2672,7 @@ impl DiffPane {
                     }))
                     .child(
                         div()
-                            .size(px(16.0))
+                            .size(px(15.0))
                             .flex_shrink_0()
                             .rounded(px(radius::XS))
                             .bg(palette.tint_bg(tone_hex))
@@ -2150,16 +2724,16 @@ impl DiffPane {
         let mut card = div()
             .flex_shrink_0()
             .mx_2p5()
-            .mt_2()
+            .mt_1p5()
             .mb_1()
-            .p_2()
+            .p_1p5()
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_1()
             .child(
                 div()
                     .min_w_0()
@@ -2202,7 +2776,7 @@ impl DiffPane {
                     .id("summary-see-all-changes")
                     .w_full()
                     .px_2()
-                    .py_1()
+                    .py_0p5()
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -2474,36 +3048,54 @@ impl DiffPane {
 
     #[allow(clippy::too_many_arguments)]
     fn render_changes_tab(
-        &self,
+        &mut self,
+        window: &mut Window,
         palette: &'static ThemePalette,
         active_bg: Rgba,
         active_fg: Rgba,
-        total_add: u64,
-        total_del: u64,
         file_count: usize,
         row_count: usize,
+        split_row_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let selected_file = self.selected_file_index;
+        let query = self.changes_filter_composer.text().to_string();
+        let has_query = !query.trim().is_empty();
+        let is_focused = self.focus_handle.is_focused(window);
+        let filter_active =
+            is_focused && self.filter_focused && self.active_tab == InspectorTab::Changes;
+        let filter_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            filter_active && window.is_window_active(),
+            cx,
+        );
 
-        let scope_btn = |id: &'static str,
-                         label: &'static str,
-                         active: bool,
-                         target_scope: DiffScopeChoice,
-                         turn_id: Option<String>| {
+        let segment_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
-                .px_2p5()
-                .py_0p5()
-                .rounded_md()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_1p5()
+                .py(px(1.5))
+                .rounded(px(radius::XS))
                 .cursor_pointer()
+                .text_size(px(type_scale::XS3))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 })
-                .bg(if active { active_bg } else { crate::theme::transparent() })
-                .text_color(if active { active_fg } else { rgb(palette.fg3) })
+                .bg(if active {
+                    active_bg
+                } else {
+                    crate::theme::transparent()
+                })
+                .text_color(if active {
+                    active_fg
+                } else {
+                    rgb(palette.fg3)
+                })
                 .hover(|s| {
                     if active {
                         s
@@ -2511,119 +3103,228 @@ impl DiffPane {
                         s.bg(rgb(palette.s2)).text_color(rgb(palette.fg))
                     }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.switch_scope(target_scope, turn_id.clone(), cx);
-                }))
                 .child(label)
         };
 
-        let mut scope_header = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .px_3()
-            .py_2()
-            .bg(rgb(palette.s1))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
+        let picker_button = {
+            let selected_entry = self.files.get(selected_file).or_else(|| self.files.first());
+            let mut btn = div()
+                .id("diff-file-picker-btn")
+                .flex_1()
+                .min_w(px(72.0))
+                .h(px(22.0))
+                .px_1p5()
+                .rounded(px(radius::SM))
+                .bg(if self.file_picker_open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if self.file_picker_open {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_file_picker(cx);
+                }));
+
+            if let Some(file) = selected_entry {
+                let tone_hex = change_tone_hex(file.change, palette);
+                let (_, name) = split_file_path(&file.path);
+                let display_idx = selected_file.min(file_count.saturating_sub(1)) + 1;
+                btn = btn
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
-                            .when(file_count > 0, |d| {
-                                d.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_color(rgb(palette.fg3))
-                                        .whitespace_nowrap()
-                                        .child(format!("{file_count}개 파일")),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(rgba(palette.diff_add_bg))
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.diff_add))
-                                        .whitespace_nowrap()
-                                        .child(format!("+{total_add}")),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(rgba(palette.diff_del_bg))
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.diff_del))
-                                        .whitespace_nowrap()
-                                        .child(format!("−{total_del}")),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(radius::XS))
+                                    .bg(palette.tint_bg(tone_hex))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(tone_hex))
+                                    .child(change_badge(file.change)),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(36.0))
+                                    .flex_1()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(name.to_string()),
+                            ),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .flex()
                             .items_center()
-                            .gap_0p5()
-                            .p_0p5()
-                            .rounded_lg()
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .child(scope_btn(
-                                "scope-session",
-                                "세션",
-                                self.scope == DiffScopeChoice::Session,
-                                DiffScopeChoice::Session,
-                                None,
-                            ))
-                            .child(scope_btn(
-                                "scope-uncommitted",
-                                "미커밋",
-                                self.scope == DiffScopeChoice::Uncommitted,
-                                DiffScopeChoice::Uncommitted,
-                                None,
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("{display_idx}/{file_count}")),
+                            )
+                            .child(icon_svg(
+                                if self.file_picker_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                10.0,
+                                Hsla::from(rgb(palette.fg3)),
                             )),
-                    ),
+                    );
+            } else {
+                btn = btn
+                    .child(
+                        div()
+                            .min_w(px(36.0))
+                            .flex_1()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child("변경 파일 없음"),
+                    )
+                    .child(icon_svg(
+                        IconName::ChevronRight,
+                        10.0,
+                        Hsla::from(rgb(palette.fg4)),
+                    ));
+            }
+            btn
+        };
+
+        let scope_switch = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                segment_btn(
+                    "scope-session",
+                    "세션",
+                    self.scope == DiffScopeChoice::Session,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switch_scope(DiffScopeChoice::Session, None, cx);
+                })),
+            )
+            .child(
+                segment_btn(
+                    "scope-uncommitted",
+                    "미커밋",
+                    self.scope == DiffScopeChoice::Uncommitted,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switch_scope(DiffScopeChoice::Uncommitted, None, cx);
+                })),
             );
+
+        let mode_switch = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                segment_btn(
+                    "diff-mode-unified",
+                    "통합",
+                    self.diff_view_mode == DiffViewMode::Unified,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_diff_view_mode(DiffViewMode::Unified, cx);
+                })),
+            )
+            .child(
+                segment_btn(
+                    "diff-mode-split",
+                    "분할",
+                    self.diff_view_mode == DiffViewMode::Split,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_diff_view_mode(DiffViewMode::Split, cx);
+                })),
+            );
+
+        let files_toolbar = build_files_toolbar_bar(palette)
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("diff-toolbar-picker", b);
+                        }
+                        if let Some(b) = children.last().copied() {
+                            map.insert("diff-toolbar-mode", b);
+                        }
+                    }
+                })
+            })
+            .child(picker_button)
+            .child(scope_switch)
+            .child(mode_switch);
+
+        let mut root = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(files_toolbar);
 
         if !self.turns.is_empty() {
             let mut turn_bar = div()
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
+                .h(px(24.0))
+                .px_2p5()
+                .bg(rgb(palette.s1))
+                .border_b_1()
+                .border_color(rgba(palette.line))
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_1()
-                .overflow_hidden()
-                .text_xs();
+                .overflow_hidden();
             for turn in &self.turns {
                 let tid = turn.id.clone();
                 let active = self.scope == DiffScopeChoice::Turn
@@ -2633,10 +3334,11 @@ impl DiffPane {
                         .id(("diff-turn", turn.index as usize))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(radius::PILL))
                         .cursor_pointer()
+                        .text_size(px(type_scale::XS3))
                         .bg(if active { active_bg } else { rgb(palette.s2) })
                         .border_1()
                         .border_color(rgba(palette.line))
@@ -2647,17 +3349,8 @@ impl DiffPane {
                         .child(turn.label.clone()),
                 );
             }
-            scope_header = scope_header.child(turn_bar);
+            root = root.child(turn_bar);
         }
-
-        let mut root = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(scope_header);
 
         if self.loading && row_count == 0 {
             return root.child(
@@ -2683,81 +3376,197 @@ impl DiffPane {
             return root.child(render_empty_diff(palette));
         }
 
-        let files_panel_height = ((file_count.min(5) as f32) * 30.0).max(30.0);
+        if self.file_picker_open {
+            let filtered_indices: Vec<usize> = filter_diff_files(&self.files, &query)
+                .into_iter()
+                .map(|(ix, _)| ix)
+                .collect();
+            let filtered_count = filtered_indices.len();
+            let picker_list_height = ((filtered_count.min(6) as f32) * 26.0).max(26.0);
 
-        root = root.child(
-            div()
-                .flex_1()
-                .min_h_0()
+            let quick_filter_box = div()
+                .id("diff-changes-filter-box")
+                .h(px(24.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(if filter_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_filter(window, cx);
+                    }),
+                )
+                .child(icon_svg(
+                    IconName::Search,
+                    12.0,
+                    Hsla::from(rgb(palette.fg4)),
+                ))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(FileFilterHook {
+                    pane: cx.entity().clone(),
+                    palette,
+                    placeholder: "변경 파일 필터…",
+                    text: query,
+                    selected: self.changes_filter_composer.selected_range(),
+                    marked: self.changes_filter_composer.marked_range(),
+                    focused: filter_active,
+                    caret_visible: filter_caret_visible,
+                }))
+                .when(has_query, |d| {
+                    d.child(
+                        div()
+                            .id("diff-changes-filter-clear")
+                            .size(px(16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_filter(cx);
+                                }),
+                            )
+                            .child(icon_svg(
+                                IconName::Close,
+                                10.0,
+                                Hsla::from(rgb(palette.fg3)),
+                            )),
+                    )
+                });
+
+            let mut drawer = div()
+                .flex_shrink_0()
+                .w_full()
+                .bg(rgb(palette.s1))
+                .border_b_1()
+                .border_color(rgba(palette.line2))
                 .flex()
                 .flex_col()
-                .size_full()
-                .overflow_hidden()
                 .child(
                     div()
-                        .h(px(files_panel_height))
-                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
                         .border_b_1()
-                        .border_color(rgba(palette.line2))
-                        .bg(rgb(palette.s1))
-                        .child(
-                            uniform_list(
-                                "diff-files-list",
-                                file_count,
-                                cx.processor(
-                                    move |this: &mut Self,
-                                          range: Range<usize>,
-                                          _window,
-                                          cx| {
-                                        let mut items = Vec::with_capacity(range.len());
-                                        for ix in range {
-                                            let Some(file) = this.files.get(ix) else {
-                                                continue;
-                                            };
-                                            items.push(render_file_row(
-                                                ix,
-                                                file,
-                                                ix == selected_file,
-                                                palette,
-                                                cx,
-                                            ));
-                                        }
-                                        items
-                                    },
-                                ),
-                            )
-                            .track_scroll(self.files_scroll.clone())
-                            .size_full(),
-                        ),
-                )
-                .child(
-                    div().flex_1().min_h_0().size_full().child(
+                        .border_color(rgba(palette.line))
+                        .child(quick_filter_box),
+                );
+
+            if filtered_count == 0 {
+                drawer = drawer.child(
+                    div()
+                        .h(px(30.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("일치하는 변경 파일이 없습니다"),
+                );
+            } else {
+                drawer = drawer.child(
+                    div().h(px(picker_list_height)).w_full().child(
                         uniform_list(
-                            "diff-lines-list",
-                            row_count,
+                            "diff-files-list",
+                            filtered_count,
                             cx.processor(
                                 move |this: &mut Self,
                                       range: Range<usize>,
                                       _window,
-                                      _cx| {
+                                      cx| {
                                     let mut items = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(row) = this.rows.get(ix) else {
+                                    for row_ix in range {
+                                        let Some(&orig_ix) = filtered_indices.get(row_ix) else {
                                             continue;
                                         };
-                                        items.push(render_virtual_row(ix, row, palette));
+                                        let Some(file) = this.files.get(orig_ix) else {
+                                            continue;
+                                        };
+                                        items.push(render_file_row(
+                                            row_ix,
+                                            orig_ix,
+                                            file,
+                                            orig_ix == selected_file,
+                                            palette,
+                                            cx,
+                                        ));
                                     }
                                     items
                                 },
                             ),
                         )
-                        .track_scroll(self.lines_scroll.clone())
-                        .pb(px(36.0))
+                        .track_scroll(self.files_scroll.clone())
                         .size_full(),
                     ),
+                );
+            }
+
+            root = root.child(drawer);
+        }
+
+        let viewport = match self.diff_view_mode {
+            DiffViewMode::Unified => uniform_list(
+                "diff-lines-list",
+                row_count,
+                cx.processor(
+                    move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(row) = this.rows.get(ix) else {
+                                continue;
+                            };
+                            items.push(render_virtual_row(ix, row, palette));
+                        }
+                        items
+                    },
                 ),
-        );
-        root
+            )
+            .track_scroll(self.lines_scroll.clone())
+            .pb(px(28.0))
+            .size_full(),
+            DiffViewMode::Split => uniform_list(
+                "diff-split-lines-list",
+                split_row_count,
+                cx.processor(
+                    move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(row) = this.split_rows.get(ix) else {
+                                continue;
+                            };
+                            items.push(render_split_row(ix, row, palette));
+                        }
+                        items
+                    },
+                ),
+            )
+            .track_scroll(self.lines_scroll.clone())
+            .pb(px(28.0))
+            .size_full(),
+        };
+
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(viewport),
+        )
     }
 }
 
@@ -3103,8 +3912,54 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
         )
 }
 
+fn build_pr_header_bar() -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .overflow_hidden()
+}
+
+fn build_files_toolbar_bar(palette: &'static ThemePalette) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .h(px(30.0))
+        .px_2p5()
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .overflow_hidden()
+}
+
+fn build_bottom_status_strip_bar(palette: &'static ThemePalette) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .h(px(24.0))
+        .px_2p5()
+        .bg(rgb(palette.s1))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .overflow_hidden()
+}
+
 fn render_file_row(
-    ix: usize,
+    row_ix: usize,
+    orig_ix: usize,
     file: &DiffFileEntry,
     is_sel: bool,
     palette: &'static ThemePalette,
@@ -3114,15 +3969,15 @@ fn render_file_row(
     let (dir, name) = split_file_path(&file.path);
 
     div()
-        .h(px(30.0))
+        .h(px(26.0))
         .w_full()
         .px(px(4.0))
-        .py(px(1.5))
+        .py(px(1.0))
         .border_b_1()
         .border_color(rgba(palette.line))
         .child(
             div()
-                .id(("diff-file", ix))
+                .id(("diff-file", row_ix))
                 .h_full()
                 .w_full()
                 .rounded(px(radius::SM))
@@ -3141,7 +3996,7 @@ fn render_file_row(
                 .hover(|s| s.bg(rgb(palette.s2)))
                 .active(|s| s.bg(rgb(palette.s3)))
                 .on_click(cx.listener(move |pane, _, _, cx| {
-                    pane.select_file(ix, cx);
+                    pane.select_file_from_picker(orig_ix, cx);
                 }))
                 .child(
                     div()
@@ -3149,11 +4004,11 @@ fn render_file_row(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .overflow_hidden()
                         .child(
                             div()
-                                .size(px(18.0))
+                                .size(px(16.0))
                                 .flex_shrink_0()
                                 .rounded_sm()
                                 .bg(palette.tint_bg(tone_hex))
@@ -3163,6 +4018,7 @@ fn render_file_row(
                                 .items_center()
                                 .justify_center()
                                 .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS3))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(tone_hex))
                                 .child(change_badge(file.change)),
@@ -3178,7 +4034,7 @@ fn render_file_row(
                                 .whitespace_nowrap()
                                 .child(
                                     div()
-                                        .min_w(px(64.0))
+                                        .min_w(px(56.0))
                                         .max_w_full()
                                         .truncate()
                                         .font_weight(if is_sel {
@@ -3224,6 +4080,128 @@ fn render_file_row(
         )
 }
 
+struct DiffHeaderRowMeta<'a> {
+    id_prefix: &'static str,
+    ix: usize,
+    path: &'a str,
+    previous_path: Option<&'a str>,
+    change: DiffChange,
+    additions: u64,
+    deletions: u64,
+}
+
+fn render_diff_file_header_row(
+    meta: DiffHeaderRowMeta<'_>,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let tone_hex = change_tone_hex(meta.change, palette);
+    let display_path = match meta.previous_path {
+        Some(prev) => format!("{prev} → {}", meta.path),
+        None => meta.path.to_string(),
+    };
+    div()
+        .id((meta.id_prefix, meta.ix))
+        .h(px(22.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2p5()
+        .bg(rgb(palette.s1))
+        .border_t_1()
+        .border_b_1()
+        .border_color(rgba(palette.line2))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(MONO_FONT_FAMILY)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(tone_hex))
+                        .child(change_badge(meta.change)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_color(rgb(palette.fg))
+                        .child(display_path),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .flex()
+                .gap_1p5()
+                .font_family(MONO_FONT_FAMILY)
+                .child(
+                    div()
+                        .text_color(rgb(palette.diff_add))
+                        .child(format!("+{}", meta.additions)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(palette.diff_del))
+                        .child(format!("−{}", meta.deletions)),
+                ),
+        )
+}
+
+fn render_diff_binary_notice_row(
+    id_prefix: &'static str,
+    ix: usize,
+    path: &str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id((id_prefix, ix))
+        .h(px(22.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .px_3()
+        .bg(rgb(palette.s1))
+        .text_xs()
+        .text_color(rgb(palette.fg3))
+        .child(format!("바이너리 파일: {path}"))
+}
+
+fn render_diff_hunk_header_row(
+    id_prefix: &'static str,
+    ix: usize,
+    header: &str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id((id_prefix, ix))
+        .h(px(22.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .px_2p5()
+        .bg(rgba(palette.diff_hunk_bg))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .text_xs()
+        .font_family(MONO_FONT_FAMILY)
+        .text_color(rgb(palette.running))
+        .whitespace_nowrap()
+        .child(header.to_string())
+}
+
 fn render_virtual_row(
     ix: usize,
     row: &VirtualDiffRow,
@@ -3237,98 +4215,24 @@ fn render_virtual_row(
             additions,
             deletions,
             ..
-        } => {
-            let tone_hex = change_tone_hex(*change, palette);
-            let display_path = match previous_path {
-                Some(prev) => format!("{prev} → {path}"),
-                None => path.clone(),
-            };
-            div()
-                .id(("diff-row", ix))
-                .h(px(22.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2p5()
-                .bg(rgb(palette.s1))
-                .border_t_1()
-                .border_b_1()
-                .border_color(rgba(palette.line2))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(MONO_FONT_FAMILY)
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(tone_hex))
-                                .child(change_badge(*change)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_color(rgb(palette.fg))
-                                .child(display_path),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .flex()
-                        .gap_1p5()
-                        .font_family(MONO_FONT_FAMILY)
-                        .child(
-                            div()
-                                .text_color(rgb(palette.diff_add))
-                                .child(format!("+{additions}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(palette.diff_del))
-                                .child(format!("−{deletions}")),
-                        ),
-                )
+        } => render_diff_file_header_row(
+            DiffHeaderRowMeta {
+                id_prefix: "diff-row",
+                ix,
+                path,
+                previous_path: previous_path.as_deref(),
+                change: *change,
+                additions: *additions,
+                deletions: *deletions,
+            },
+            palette,
+        ),
+        VirtualDiffRow::BinaryNotice { path, .. } => {
+            render_diff_binary_notice_row("diff-row", ix, path, palette)
         }
-        VirtualDiffRow::BinaryNotice { path, .. } => div()
-            .id(("diff-row", ix))
-            .h(px(22.0))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .px_3()
-            .bg(rgb(palette.s1))
-            .text_xs()
-            .text_color(rgb(palette.fg3))
-            .child(format!("바이너리 파일: {path}")),
-        VirtualDiffRow::HunkHeader { header, .. } => div()
-            .id(("diff-row", ix))
-            .h(px(22.0))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .px_2p5()
-            .bg(rgba(palette.diff_hunk_bg))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .text_xs()
-            .font_family(MONO_FONT_FAMILY)
-            .text_color(rgb(palette.running))
-            .whitespace_nowrap()
-            .child(header.clone()),
+        VirtualDiffRow::HunkHeader { header, .. } => {
+            render_diff_hunk_header_row("diff-row", ix, header, palette)
+        }
         VirtualDiffRow::Line {
             kind,
             old_line,
@@ -3403,6 +4307,138 @@ fn render_virtual_row(
                         .child(content.clone()),
                 )
         }
+    }
+}
+
+fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gpui::Div {
+    let (bg, fg, sign_fg, prefix): (Rgba, Rgba, Rgba, &str) = match cell.kind {
+        SplitCellKind::Empty => (
+            rgb(palette.s1),
+            rgb(palette.fg4),
+            rgb(palette.fg4),
+            " ",
+        ),
+        SplitCellKind::Addition => (
+            rgba(palette.diff_add_bg),
+            rgb(palette.diff_add),
+            rgb(palette.diff_add),
+            "+",
+        ),
+        SplitCellKind::Deletion => (
+            rgba(palette.diff_del_bg),
+            rgb(palette.diff_del),
+            rgb(palette.diff_del),
+            "−",
+        ),
+        SplitCellKind::NoNewlineMeta => (
+            rgb(palette.s1),
+            rgb(palette.fg3),
+            rgb(palette.fg4),
+            "\\",
+        ),
+        SplitCellKind::Context => (
+            rgb(palette.sunk),
+            rgb(palette.fg2),
+            rgb(palette.fg4),
+            " ",
+        ),
+    };
+    let num_text = cell
+        .line_number
+        .map(|n| format!("{n:>3}"))
+        .unwrap_or_else(|| "   ".to_string());
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .bg(bg)
+        .child(
+            div()
+                .w(px(30.0))
+                .flex_shrink_0()
+                .h_full()
+                .px_1()
+                .flex()
+                .items_center()
+                .justify_end()
+                .border_r_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg4))
+                .child(num_text),
+        )
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(sign_fg)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_1p5()
+                .truncate()
+                .whitespace_nowrap()
+                .text_color(fg)
+                .child(cell.content.clone()),
+        )
+}
+
+fn render_split_row(
+    ix: usize,
+    row: &SplitDiffRow,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    match row {
+        SplitDiffRow::FileHeader {
+            path,
+            previous_path,
+            change,
+            additions,
+            deletions,
+            ..
+        } => render_diff_file_header_row(
+            DiffHeaderRowMeta {
+                id_prefix: "diff-split-row",
+                ix,
+                path,
+                previous_path: previous_path.as_deref(),
+                change: *change,
+                additions: *additions,
+                deletions: *deletions,
+            },
+            palette,
+        ),
+        SplitDiffRow::BinaryNotice { path, .. } => {
+            render_diff_binary_notice_row("diff-split-row", ix, path, palette)
+        }
+        SplitDiffRow::HunkHeader { header, .. } => {
+            render_diff_hunk_header_row("diff-split-row", ix, header, palette)
+        }
+        SplitDiffRow::Pair { left, right } => div()
+            .id(("diff-split-row", ix))
+            .h(px(22.0))
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .font_family(MONO_FONT_FAMILY)
+            .text_xs()
+            .child(
+                render_split_cell(left, palette)
+                    .border_r_1()
+                    .border_color(rgba(palette.line2)),
+            )
+            .child(render_split_cell(right, palette)),
     }
 }
 
@@ -3625,5 +4661,255 @@ mod tests {
         assert!(!has_no_workspace_state(false, false, true, false, false));
         assert!(!has_no_workspace_state(false, false, false, true, false));
         assert!(!has_no_workspace_state(false, false, false, false, true));
+    }
+
+    #[test]
+    fn build_split_rows_pairs_deletions_additions_and_tracks_file_offsets() {
+        let rows = vec![
+            VirtualDiffRow::FileHeader {
+                file_index: 0,
+                path: "src/a.rs".to_string(),
+                previous_path: None,
+                change: DiffChange::Modify,
+                additions: 2,
+                deletions: 1,
+                binary: false,
+            },
+            VirtualDiffRow::HunkHeader {
+                file_index: 0,
+                hunk_index: 0,
+                header: "@@ -1,2 +1,3 @@".to_string(),
+            },
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 0,
+                kind: ProtoLineKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                content: "fn main() {".to_string(),
+            },
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 1,
+                kind: ProtoLineKind::Deletion,
+                old_line: Some(2),
+                new_line: None,
+                content: "old_call();".to_string(),
+            },
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 2,
+                kind: ProtoLineKind::Addition,
+                old_line: None,
+                new_line: Some(2),
+                content: "new_call();".to_string(),
+            },
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 3,
+                kind: ProtoLineKind::Addition,
+                old_line: None,
+                new_line: Some(3),
+                content: "extra_call();".to_string(),
+            },
+            VirtualDiffRow::FileHeader {
+                file_index: 1,
+                path: "assets/logo.png".to_string(),
+                previous_path: None,
+                change: DiffChange::Add,
+                additions: 0,
+                deletions: 0,
+                binary: true,
+            },
+            VirtualDiffRow::BinaryNotice {
+                file_index: 1,
+                path: "assets/logo.png".to_string(),
+            },
+        ];
+
+        let (split, offsets) = build_split_rows(&rows, 2);
+        assert_eq!(offsets, vec![0, 5]);
+        assert_eq!(split.len(), 7);
+        assert!(matches!(split[0], SplitDiffRow::FileHeader { file_index: 0, .. }));
+        assert!(matches!(split[1], SplitDiffRow::HunkHeader { .. }));
+        match &split[2] {
+            SplitDiffRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitCellKind::Context);
+                assert_eq!(right.kind, SplitCellKind::Context);
+                assert_eq!(left.line_number, Some(1));
+                assert_eq!(right.line_number, Some(1));
+            }
+            other => panic!("expected context pair, got {other:?}"),
+        }
+        match &split[3] {
+            SplitDiffRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitCellKind::Deletion);
+                assert_eq!(left.content, "old_call();");
+                assert_eq!(right.kind, SplitCellKind::Addition);
+                assert_eq!(right.content, "new_call();");
+            }
+            other => panic!("expected del/add pair, got {other:?}"),
+        }
+        match &split[4] {
+            SplitDiffRow::Pair { left, right } => {
+                assert_eq!(left.kind, SplitCellKind::Empty);
+                assert_eq!(left.line_number, None);
+                assert_eq!(right.kind, SplitCellKind::Addition);
+                assert_eq!(right.content, "extra_call();");
+            }
+            other => panic!("expected empty/add pair, got {other:?}"),
+        }
+        assert!(matches!(split[5], SplitDiffRow::FileHeader { file_index: 1, .. }));
+        assert!(matches!(split[6], SplitDiffRow::BinaryNotice { file_index: 1, .. }));
+    }
+
+    #[test]
+    fn filter_diff_files_matches_path_and_previous_path_case_insensitively() {
+        let files = vec![
+            DiffFileEntry {
+                path: "crates/desk-gpui/src/diff_pane.rs".to_string(),
+                previous_path: None,
+                change: DiffChange::Modify,
+                additions: 40,
+                deletions: 12,
+                binary: false,
+                first_row_index: 0,
+            },
+            DiffFileEntry {
+                path: "crates/desk-gpui/src/new_name.rs".to_string(),
+                previous_path: Some("crates/desk-gpui/src/LegacyBar.rs".to_string()),
+                change: DiffChange::Rename,
+                additions: 1,
+                deletions: 1,
+                binary: false,
+                first_row_index: 20,
+            },
+        ];
+
+        assert_eq!(filter_diff_files(&files, "").len(), 2);
+        let by_path = filter_diff_files(&files, "DIFF_PANE");
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].0, 0);
+
+        let by_prev = filter_diff_files(&files, "legacybar");
+        assert_eq!(by_prev.len(), 1);
+        assert_eq!(by_prev[0].0, 1);
+
+        assert!(filter_diff_files(&files, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn summarize_git_status_counts_staged_unstaged_ahead_behind_and_totals() {
+        let git_status = SessionGitStatusResponse {
+            branch: Some("feat/compact-pr".to_string()),
+            base_branch: Some("main".to_string()),
+            ahead: 2,
+            behind: 1,
+            files: vec![
+                SessionGitStatusFile {
+                    path: "staged_only.rs".to_string(),
+                    status: "M ".to_string(),
+                },
+                SessionGitStatusFile {
+                    path: "both.rs".to_string(),
+                    status: "MM".to_string(),
+                },
+                SessionGitStatusFile {
+                    path: "unstaged_only.rs".to_string(),
+                    status: " M".to_string(),
+                },
+                SessionGitStatusFile {
+                    path: "untracked.rs".to_string(),
+                    status: "??".to_string(),
+                },
+            ],
+        };
+        let files = vec![
+            DiffFileEntry {
+                path: "staged_only.rs".to_string(),
+                previous_path: None,
+                change: DiffChange::Modify,
+                additions: 15,
+                deletions: 4,
+                binary: false,
+                first_row_index: 0,
+            },
+            DiffFileEntry {
+                path: "both.rs".to_string(),
+                previous_path: None,
+                change: DiffChange::Modify,
+                additions: 5,
+                deletions: 2,
+                binary: false,
+                first_row_index: 10,
+            },
+        ];
+
+        let summary = summarize_git_status(Some(&git_status), &files);
+        assert!(summary.has_branch);
+        assert_eq!(summary.ahead, 2);
+        assert_eq!(summary.behind, 1);
+        assert_eq!(summary.staged_count, 2);
+        assert_eq!(summary.unstaged_count, 3);
+        assert_eq!(summary.diff_file_count, 2);
+        assert_eq!(summary.total_additions, 20);
+        assert_eq!(summary.total_deletions, 6);
+
+        let empty_summary = summarize_git_status(None, &[]);
+        assert!(!empty_summary.has_branch);
+        assert_eq!(empty_summary.staged_count, 0);
+        assert_eq!(empty_summary.unstaged_count, 0);
+        assert_eq!(empty_summary.diff_file_count, 0);
+    }
+
+    #[test]
+    fn compact_pr_chrome_bars_enforce_single_row_heights_and_theme_tokens() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+
+            let mut pr_bar = build_pr_header_bar();
+            let pr_style = pr_bar.style();
+            assert_eq!(pr_style.size.height, Some(px(28.0).into()));
+            assert_eq!(pr_style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(pr_style.overflow.y, Some(gpui::Overflow::Hidden));
+
+            let mut toolbar = build_files_toolbar_bar(palette);
+            let toolbar_style = toolbar.style();
+            assert_eq!(toolbar_style.size.height, Some(px(30.0).into()));
+            assert_eq!(toolbar_style.flex_shrink, Some(0.0));
+            assert_eq!(toolbar_style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(toolbar_style.background, Some(rgb(palette.s1).into()));
+
+            let mut strip = build_bottom_status_strip_bar(palette);
+            let strip_style = strip.style();
+            assert_eq!(strip_style.size.height, Some(px(24.0).into()));
+            assert_eq!(strip_style.flex_shrink, Some(0.0));
+            assert_eq!(strip_style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(strip_style.background, Some(rgb(palette.s1).into()));
+
+            let mut split_pair = render_split_row(
+                0,
+                &SplitDiffRow::Pair {
+                    left: SplitSideCell {
+                        line_number: Some(12),
+                        content: "let x = 1;".to_string(),
+                        kind: SplitCellKind::Deletion,
+                    },
+                    right: SplitSideCell {
+                        line_number: Some(12),
+                        content: "let x = 2;".to_string(),
+                        kind: SplitCellKind::Addition,
+                    },
+                },
+                palette,
+            );
+            let pair_style = split_pair.style();
+            assert_eq!(pair_style.size.height, Some(px(22.0).into()));
+            assert_eq!(pair_style.overflow.x, Some(gpui::Overflow::Hidden));
+        }
     }
 }
