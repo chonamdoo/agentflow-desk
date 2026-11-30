@@ -41,7 +41,7 @@ use crate::composer::{
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
-    parse_inline_a2ui_block, render_genui_block, render_genui_block_default,
+    parse_inline_a2ui_block, render_genui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -5639,15 +5639,12 @@ impl BotsPane {
                 on_toggle: None,
             };
             let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
+            genui_ctx.scope_key = Some(&bot.bot_id);
             genui_ctx.on_submit_typed = on_submit_typed;
             genui_ctx.accent_hex = accent_hex;
 
             for block in &visible_genui {
-                let block_el = if accent_hex == palette.agents[1] {
-                    render_genui_block_default(block, bot_title, palette, &genui_callbacks)
-                } else {
-                    render_genui_block(block, &genui_ctx)
-                };
+                let block_el = render_genui_block(block, &genui_ctx);
                 feed_inner = feed_inner.child(div().w_full().flex_shrink_0().child(block_el));
             }
         }
@@ -8613,9 +8610,7 @@ impl BotsPane {
                             let next_m = first_model.clone();
                             this.mutate_bot_subagent_config(&bid, cx, |cfg, _| {
                                 if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
-                                    slot.harness = next_h;
-                                    slot.model = next_m;
-                                    slot.effort = None;
+                                    switch_subagent_slot_harness(slot, next_h, next_m);
                                 }
                             });
                         }))
@@ -11389,6 +11384,7 @@ fn render_bot_assistant_markdown_blocks(
                             GenUiCallbacks::default()
                         };
                         let mut ctx = GenUiRenderContext::new(bot_title, palette, &callbacks);
+                        ctx.scope_key = Some(bot_id);
                         ctx.banner_override =
                             Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
                         ctx.toggle_overrides = toggle_overrides.get(&block_id);
@@ -11469,13 +11465,24 @@ fn render_bot_assistant_markdown_blocks(
     container
 }
 
+fn switch_subagent_slot_harness(
+    slot: &mut BotSubagentSpec,
+    harness: String,
+    model: Option<String>,
+) {
+    if !slot.harness.eq_ignore_ascii_case(&harness) {
+        slot.account_id = None;
+    }
+    slot.harness = harness;
+    slot.model = model;
+    slot.effort = None;
+}
+
 pub fn format_bot_subagent_badge(config: &BotSubagentConfig) -> Option<(String, StatusTone)> {
     let mode = config.mode.trim().to_ascii_lowercase();
     let count = config.sub_agents.len();
     match mode.as_str() {
-        "off" => config
-            .failover_on_limit
-            .then(|| ("한도 자동 전환".to_string(), StatusTone::Idle)),
+        "off" => None,
         "manual" => {
             let label = match (count > 0, config.failover_on_limit) {
                 (true, true) => format!("서브 {count}개 · 한도 자동 전환"),
@@ -15487,6 +15494,27 @@ mod tests {
             sub_agents: Vec::new(),
         };
         assert_eq!(format_bot_subagent_badge(&off_no_failover), None);
+
+        let off_with_failover = BotSubagentConfig {
+            mode: "off".to_string(),
+            max_concurrency: 1,
+            failover_on_limit: true,
+            sub_agents: Vec::new(),
+        };
+        assert_eq!(format_bot_subagent_badge(&off_with_failover), None);
+
+        let mut slot = BotSubagentSpec {
+            harness: "claude".to_string(),
+            model: Some("sonnet".to_string()),
+            effort: Some("high".to_string()),
+            account_id: Some("acct-claude-1".to_string()),
+            role: Some("검증".to_string()),
+        };
+        switch_subagent_slot_harness(&mut slot, "codex".to_string(), Some("gpt-5.4".to_string()));
+        assert_eq!(slot.harness, "codex");
+        assert_eq!(slot.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(slot.effort, None);
+        assert_eq!(slot.account_id, None);
 
         let done_payload: BotChatToolEventPayload = serde_json::from_str(
             r#"{"kind":"subagent","name":"코드 구현","detail":"codex · gpt-5.4","status":"done","summary":"0단계"}"#,

@@ -75,8 +75,8 @@ use desk_protocol::{
     AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, BotSummary, ConnectionState,
     ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
     HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
-    ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageSessionSummary,
-    WalkthroughGraph,
+    ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageReportResponse,
+    UsageSessionSummary, WalkthroughGraph,
 };
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
@@ -469,7 +469,7 @@ impl BoundedSessionUsageCache {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SecondaryHydrationTracker {
-    qa_hydrated: bool,
+    qa_hydrated_scope: Option<(Option<String>, Option<String>)>,
     qa_dirty: bool,
     connections_hydrated: bool,
     mcp_marketplace_hydrated: bool,
@@ -478,6 +478,21 @@ struct SecondaryHydrationTracker {
 }
 
 impl SecondaryHydrationTracker {
+    fn needs_qa_hydration(
+        &self,
+        project_id: &Option<String>,
+        af_run: &Option<String>,
+    ) -> bool {
+        self.qa_dirty
+            || af_run.is_some()
+            || self.qa_hydrated_scope.as_ref() != Some(&(project_id.clone(), af_run.clone()))
+    }
+
+    fn mark_qa_hydrated(&mut self, project_id: Option<String>, af_run: Option<String>) {
+        self.qa_hydrated_scope = Some((project_id, af_run));
+        self.qa_dirty = false;
+    }
+
     fn should_hydrate_qa_now(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
         center_mode == CenterMode::Bots
             || (center_mode == CenterMode::Project && project_tab == ProjectTab::Qa)
@@ -536,6 +551,24 @@ fn cap_af_compositions_cache(
             break;
         }
     }
+}
+
+fn should_update_status_bar_today_usage(
+    project_id: Option<&str>,
+    req_from: Option<&str>,
+    req_to: Option<&str>,
+    report: &UsageReportResponse,
+    today: &str,
+) -> bool {
+    project_id.is_none()
+        && req_from == Some(today)
+        && req_to == Some(today)
+        && report.from == today
+        && report.to == today
+}
+
+fn should_update_status_bar_session_usage(req_from: Option<&str>, req_to: Option<&str>) -> bool {
+    req_from.is_none() && req_to.is_none()
 }
 
 fn cap_qa_verdicts_cache(cache: &mut HashMap<String, OverallQaVerdict>) {
@@ -3059,8 +3092,8 @@ impl DeskApp {
                     on_save_settings: Arc::new(move |settings| {
                         backend_rep_save.save_usage_settings(settings);
                     }),
-                    on_load_session: Arc::new(move |sid, query| {
-                        backend_rep_sess.load_usage_session(sid, query);
+                    on_load_session: Arc::new(move |request_gen, sid, query| {
+                        backend_rep_sess.load_usage_session(request_gen, sid, query);
                     }),
                     on_load_project: Arc::new(move |pid| {
                         backend_rep_proj.load_usage_project(pid);
@@ -3998,9 +4031,9 @@ impl DeskApp {
     }
 
     fn ensure_qa_hydrated(&mut self, project_id: Option<String>, af_run: Option<String>) {
-        if !self.hydration.qa_hydrated || self.hydration.qa_dirty || af_run.is_some() {
-            self.hydration.qa_hydrated = true;
-            self.hydration.qa_dirty = false;
+        if self.hydration.needs_qa_hydration(&project_id, &af_run) {
+            self.hydration
+                .mark_qa_hydrated(project_id.clone(), af_run.clone());
             self.backend.refresh_qa_requests(project_id, af_run);
         }
     }
@@ -4020,17 +4053,11 @@ impl DeskApp {
     }
 
     fn hydrate_diff_if_needed(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = self
-            .hydration
-            .pending_diff_session_id
-            .take()
-            .or_else(|| self.active_session_id.clone())
-        else {
+        let _ = self.hydration.pending_diff_session_id.take();
+        let Some(sid) = self.active_session_id.clone() else {
             return;
         };
-        if self.active_session_id.as_deref() == Some(sid.as_str()) {
-            self.refresh_active_workspace_inspector(&sid, cx);
-        }
+        self.refresh_active_workspace_inspector(&sid, cx);
     }
 
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -4429,9 +4456,10 @@ impl DeskApp {
                     self.center_mode,
                     self.project_tab,
                 ) {
-                    self.hydration.qa_hydrated = true;
-                    self.hydration.qa_dirty = false;
-                    self.backend.refresh_qa_requests(target_pid, Some(af_run));
+                    let run_opt = Some(af_run);
+                    self.hydration
+                        .mark_qa_hydrated(target_pid.clone(), run_opt.clone());
+                    self.backend.refresh_qa_requests(target_pid, run_opt);
                 } else {
                     self.hydration.qa_dirty = true;
                 }
@@ -5477,9 +5505,13 @@ impl DeskApp {
             }
             BackendMsg::BotSettingsPatched {
                 bot_id,
+                patch_gen,
                 result,
                 subagent_config,
             } => {
+                if !self.backend.mark_bot_patch_handled(&bot_id, patch_gen) {
+                    return;
+                }
                 let editing = self.show_add_bot_modal
                     && self.add_bot_modal.read(cx).state.editing_bot_id.as_deref() == Some(&bot_id);
                 if editing {
@@ -5628,6 +5660,9 @@ impl DeskApp {
             BackendMsg::ToggleDiffPane => {
                 let next = self.right_panel.toggle_diff_pane();
                 self.diff_manual_override = Some(next);
+                if next {
+                    self.hydrate_diff_if_needed(cx);
+                }
                 cx.notify();
             }
             BackendMsg::SessionStarted(result) => match result {
@@ -6246,7 +6281,9 @@ impl DeskApp {
                     pane.set_bots(views, next_selected, cx);
                     pane.seed_bot_model_preferences(model_prefs, cx);
                     for (bot_id, cfg) in subagent_configs {
-                        pane.set_bot_subagent_config(&bot_id, cfg, cx);
+                        if !self.backend.has_in_flight_bot_patch(&bot_id) {
+                            pane.set_bot_subagent_config(&bot_id, cfg, cx);
+                        }
                     }
                     pane.set_mention_candidates(mention_candidates.clone(), cx);
                     pane.set_error(None, cx);
@@ -6273,6 +6310,7 @@ impl DeskApp {
             }
             BackendMsg::BotDeleted { bot_id, result } => match result {
                 Ok(()) => {
+                    self.backend.clear_bot_patch_state(&bot_id);
                     let matched_active_bot_id =
                         self.active_bot_id.as_deref() == Some(bot_id.as_str());
                     if matched_active_bot_id {
@@ -6358,7 +6396,7 @@ impl DeskApp {
                     if let Some(settings) = settings {
                         pane.set_bot_settings(&bot_id, requested_at, settings, cx);
                     }
-                    if detail_loaded {
+                    if detail_loaded && !self.backend.has_in_flight_bot_patch(&bot_id) {
                         pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                     }
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
@@ -7692,11 +7730,20 @@ impl DeskApp {
             }
             BackendMsg::UsageReportLoaded {
                 request_gen,
+                project_id,
+                from,
+                to,
                 result,
             } => {
                 if let Ok(report) = &result {
                     let today = format_ymd(local_today_civil());
-                    if report.from == today && report.to == today {
+                    if should_update_status_bar_today_usage(
+                        project_id.as_deref(),
+                        from.as_deref(),
+                        to.as_deref(),
+                        report,
+                        &today,
+                    ) {
                         self.status_bar_today_usage = Some((today, report.totals.clone()));
                     }
                 }
@@ -7727,13 +7774,28 @@ impl DeskApp {
                     pane.apply_settings_result(result, saved, cx);
                 });
             }
-            BackendMsg::UsageSessionLoaded { session_id, result } => {
-                if let Ok(summary) = &result {
+            BackendMsg::UsageSessionLoaded {
+                session_id,
+                request_gen,
+                from,
+                to,
+                result,
+            } => {
+                if should_update_status_bar_session_usage(from.as_deref(), to.as_deref())
+                    && let Ok(summary) = &result
+                {
                     self.status_bar_session_usage_cache
                         .insert(session_id.clone(), summary.clone());
                 }
                 self.reports_pane.update(cx, |pane, cx| {
-                    pane.apply_session_usage_result(&session_id, result, cx);
+                    pane.apply_session_usage_result(
+                        &session_id,
+                        request_gen,
+                        from.as_deref(),
+                        to.as_deref(),
+                        result,
+                        cx,
+                    );
                 });
             }
             BackendMsg::UsageProjectLoaded(result) => {
@@ -15145,5 +15207,50 @@ mod tests {
         ));
         assert!(!search_state.is_active());
         assert!(search_state.search_query.is_empty());
+    }
+
+    #[test]
+    fn qa_hydration_scope_and_statusbar_usage_scope_guards_hold() {
+        let mut tracker = SecondaryHydrationTracker::default();
+        assert!(tracker.needs_qa_hydration(&None, &None));
+
+        tracker.mark_qa_hydrated(Some("proj-1".to_string()), Some("run-1".to_string()));
+        assert!(tracker.needs_qa_hydration(&None, &None));
+
+        tracker.mark_qa_hydrated(None, None);
+        assert!(!tracker.needs_qa_hydration(&None, &None));
+        assert!(tracker.needs_qa_hydration(&Some("proj-1".to_string()), &None));
+
+        tracker.qa_dirty = true;
+        assert!(tracker.needs_qa_hydration(&None, &None));
+
+        let today_report = UsageReportResponse {
+            from: "2026-11-30".to_string(),
+            to: "2026-11-30".to_string(),
+            totals: Default::default(),
+            by_day: Vec::new(),
+            by_provider: Vec::new(),
+            by_model: Vec::new(),
+            by_project: Vec::new(),
+        };
+        assert!(!should_update_status_bar_today_usage(
+            Some("proj-1"),
+            Some("2026-11-30"),
+            Some("2026-11-30"),
+            &today_report,
+            "2026-11-30",
+        ));
+        assert!(should_update_status_bar_today_usage(
+            None,
+            Some("2026-11-30"),
+            Some("2026-11-30"),
+            &today_report,
+            "2026-11-30",
+        ));
+        assert!(!should_update_status_bar_session_usage(
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+        ));
+        assert!(should_update_status_bar_session_usage(None, None));
     }
 }

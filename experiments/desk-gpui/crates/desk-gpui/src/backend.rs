@@ -249,6 +249,7 @@ pub enum BackendMsg {
     },
     BotSettingsPatched {
         bot_id: String,
+        patch_gen: u64,
         result: Result<BotChatSettings, String>,
         subagent_config: Option<BotSubagentConfig>,
     },
@@ -519,6 +520,9 @@ pub enum BackendMsg {
     },
     UsageReportLoaded {
         request_gen: u64,
+        project_id: Option<String>,
+        from: Option<String>,
+        to: Option<String>,
         result: Result<UsageReportResponse, String>,
     },
     UsageBreakdownLoaded {
@@ -533,6 +537,9 @@ pub enum BackendMsg {
     },
     UsageSessionLoaded {
         session_id: String,
+        request_gen: u64,
+        from: Option<String>,
+        to: Option<String>,
         result: Result<UsageSessionSummary, String>,
     },
     UsageProjectLoaded(Result<UsageProjectSummary, String>),
@@ -555,6 +562,13 @@ pub struct BotChatSettings {
     pub instructions_md: Option<String>,
 }
 
+#[derive(Default)]
+struct BotPatchQueueEntry {
+    latest_issued_gen: u64,
+    latest_handled_gen: u64,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatchRequest)>>,
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -566,6 +580,7 @@ pub struct BackendController {
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
+    bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
 }
 
 fn map_import_preview_response(
@@ -741,6 +756,7 @@ impl BackendController {
         let managed_server_slot = Arc::new(Mutex::new(None));
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
+        let bot_patch_queues = Arc::new(Mutex::new(HashMap::new()));
 
         Self {
             runtime,
@@ -753,6 +769,7 @@ impl BackendController {
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
+            bot_patch_queues,
         }
     }
 
@@ -2451,36 +2468,103 @@ impl BackendController {
         });
     }
 
-    pub fn patch_bot_settings(&self, bot_id: String, patch: BotPatchRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+    pub fn mark_bot_patch_handled(&self, bot_id: &str, patch_gen: u64) -> bool {
+        let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
+        let Some(entry) = queues.get_mut(bot_id) else {
+            return true;
+        };
+        entry.latest_handled_gen = entry.latest_handled_gen.max(patch_gen);
+        patch_gen == entry.latest_issued_gen
+    }
+
+    pub fn has_in_flight_bot_patch(&self, bot_id: &str) -> bool {
+        let queues = self.bot_patch_queues.lock().expect("bot patch queues");
+        queues
+            .get(bot_id)
+            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen)
+    }
+
+    pub fn clear_bot_patch_state(&self, bot_id: &str) {
+        self.bot_patch_queues
+            .lock()
+            .expect("bot patch queues")
+            .remove(bot_id);
+    }
+
+    pub fn patch_bot_settings(&self, bot_id: String, patch: BotPatchRequest) -> u64 {
+        let client_opt = self.client_slot.lock().expect("client").clone();
+        let (patch_gen, tx_to_send) = {
+            let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
+            let entry = queues.entry(bot_id.clone()).or_default();
+            entry.latest_issued_gen = entry.latest_issued_gen.wrapping_add(1).max(1);
+            let patch_gen = entry.latest_issued_gen;
+            let sender = if client_opt.is_some() {
+                let needs_worker = entry.tx.as_ref().is_none_or(|tx| tx.is_closed());
+                if needs_worker {
+                    let (q_tx, mut q_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                        u64,
+                        DeskClient,
+                        BotPatchRequest,
+                    )>();
+                    let bot_id_worker = bot_id.clone();
+                    let ui_tx = self.ui_tx.clone();
+                    self.runtime.spawn(async move {
+                        while let Some((queued_gen, client, queued_patch)) = q_rx.recv().await {
+                            let mut saved_subagent = None;
+                            let result = match client.patch_bot(&bot_id_worker, &queued_patch).await
+                            {
+                                Ok(bot) => {
+                                    saved_subagent =
+                                        bot.subagent_config.or(queued_patch.subagent_config);
+                                    Ok(BotChatSettings {
+                                        execution_mode: bot.execution_mode,
+                                        instructions_md: queued_patch.instructions_md,
+                                    })
+                                }
+                                Err(err) => Err(err.to_string()),
+                            };
+                            let _ = ui_tx
+                                .send(BackendMsg::BotSettingsPatched {
+                                    bot_id: bot_id_worker.clone(),
+                                    patch_gen: queued_gen,
+                                    result,
+                                    subagent_config: saved_subagent,
+                                })
+                                .await;
+                        }
+                    });
+                    entry.tx = Some(q_tx.clone());
+                    Some(q_tx)
+                } else {
+                    entry.tx.clone()
+                }
+            } else {
+                None
+            };
+            (patch_gen, sender)
+        };
+
+        let Some(client) = client_opt else {
             let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
+                patch_gen,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
                 subagent_config: None,
             });
-            return;
+            return patch_gen;
         };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let mut saved_subagent = None;
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(bot) => {
-                    saved_subagent = bot.subagent_config.or(patch.subagent_config);
-                    Ok(BotChatSettings {
-                        execution_mode: bot.execution_mode,
-                        instructions_md: patch.instructions_md,
-                    })
-                }
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx
-                .send(BackendMsg::BotSettingsPatched {
-                    bot_id,
-                    result,
-                    subagent_config: saved_subagent,
-                })
-                .await;
-        });
+
+        if let Some(q_tx) = tx_to_send
+            && let Err(err) = q_tx.send((patch_gen, client, patch))
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+                bot_id,
+                patch_gen,
+                result: Err(err.to_string()),
+                subagent_config: None,
+            });
+        }
+        patch_gen
     }
 
     pub fn patch_bot_subagent_config(&self, bot_id: String, subagent_config: BotSubagentConfig) {
@@ -3246,9 +3330,15 @@ impl BackendController {
 
     /// Queries `GET /api/usage/report` and posts [`BackendMsg::UsageReportLoaded`].
     pub fn load_usage_report(&self, request_gen: u64, query: UsageReportQuery) {
+        let project_id = query.project_id.clone();
+        let from = query.from.clone();
+        let to = query.to.clone();
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageReportLoaded {
                 request_gen,
+                project_id,
+                from,
+                to,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -3262,6 +3352,9 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::UsageReportLoaded {
                     request_gen,
+                    project_id,
+                    from,
+                    to,
                     result: res,
                 })
                 .await;
@@ -3373,10 +3466,15 @@ impl BackendController {
     }
 
     /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
-    pub fn load_usage_session(&self, session_id: String, query: UsageReportQuery) {
+    pub fn load_usage_session(&self, request_gen: u64, session_id: String, query: UsageReportQuery) {
+        let from = query.from.clone();
+        let to = query.to.clone();
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageSessionLoaded {
                 session_id,
+                request_gen,
+                from,
+                to,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -3390,6 +3488,9 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::UsageSessionLoaded {
                     session_id,
+                    request_gen,
+                    from,
+                    to,
                     result: res,
                 })
                 .await;
@@ -7518,5 +7619,53 @@ Idle: 2
         assert!(cap_screenshot_bytes(Vec::new()).is_none());
         assert!(cap_screenshot_bytes(vec![1u8; MAX_SCREENSHOT_BYTES + 1]).is_none());
         assert!(cap_screenshot_bytes(vec![1u8; 1024]).is_some());
+    }
+
+    #[test]
+    fn bot_patch_settings_tracks_per_bot_generation_and_in_flight_state() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx);
+
+        assert!(!backend.has_in_flight_bot_patch("bot-1"));
+        let g1 = backend.patch_bot_settings("bot-1".to_string(), BotPatchRequest::default());
+        let g2 = backend.patch_bot_settings("bot-1".to_string(), BotPatchRequest::default());
+        let g_other = backend.patch_bot_settings("bot-2".to_string(), BotPatchRequest::default());
+        assert_eq!(g1, 1);
+        assert_eq!(g2, 2);
+        assert_eq!(g_other, 1);
+        assert!(backend.has_in_flight_bot_patch("bot-1"));
+        assert!(backend.has_in_flight_bot_patch("bot-2"));
+
+        assert!(!backend.mark_bot_patch_handled("bot-1", g1));
+        assert!(backend.has_in_flight_bot_patch("bot-1"));
+        assert!(backend.mark_bot_patch_handled("bot-1", g2));
+        assert!(!backend.has_in_flight_bot_patch("bot-1"));
+
+        backend.clear_bot_patch_state("bot-2");
+        assert!(!backend.has_in_flight_bot_patch("bot-2"));
+
+        let mut received_gens = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let BackendMsg::BotSettingsPatched {
+                bot_id, patch_gen, ..
+            } = msg
+            {
+                received_gens.push((bot_id, patch_gen));
+            }
+        }
+        assert_eq!(
+            received_gens,
+            vec![
+                ("bot-1".to_string(), 1),
+                ("bot-1".to_string(), 2),
+                ("bot-2".to_string(), 1),
+            ]
+        );
     }
 }
