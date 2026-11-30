@@ -1,0 +1,4318 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::{
+    AfState, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
+    NetworkPutRequest, NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch,
+    ProviderInfo, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
+    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
+    validate_network_password, validate_secret_key,
+};
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
+    div, prelude::*, px, rgb, rgba, size,
+};
+use serde_json::{Value, json};
+
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::icons::{IconName, icon_svg};
+use crate::model_picker::{PickerProvider, parse_picker_providers};
+use crate::theme::{
+    ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
+    ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, neutral_chip,
+    primary_action_style, radius, status_pill,
+};
+
+actions!(desk_settings_pane, [SettingsPanePaste]);
+
+/// Available native sections inside `SettingsPane`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Models,
+    Environment,
+    Media,
+    UpdatesNetwork,
+    Shortcuts,
+}
+
+impl SettingsTab {
+    /// Ordered tabs rendered in the Settings navigation bar.
+    pub const ALL: [SettingsTab; 6] = [
+        SettingsTab::General,
+        SettingsTab::Models,
+        SettingsTab::Environment,
+        SettingsTab::Media,
+        SettingsTab::UpdatesNetwork,
+        SettingsTab::Shortcuts,
+    ];
+
+    /// Korean label displayed on each tab button.
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::General => "일반",
+            Self::Models => "모델 · 프로바이더",
+            Self::Environment => "시크릿 · 환경",
+            Self::Media => "미디어 · 음성",
+            Self::UpdatesNetwork => "업데이트 · 네트워크",
+            Self::Shortcuts => "단축키",
+        }
+    }
+}
+
+/// Active text input fields inside `SettingsPane`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTextField {
+    CustomModelId,
+    CustomModelLabel,
+    HttpEndpointHost,
+    SecretKey,
+    SecretValue,
+    NetworkPassword,
+}
+
+#[derive(Clone, Copy)]
+struct SettingsInputSpec {
+    id: &'static str,
+    field: SettingsTextField,
+    placeholder: &'static str,
+    masked: bool,
+}
+
+/// Callbacks bridging `SettingsPane` user actions to `BackendController`.
+#[derive(Clone)]
+pub struct SettingsPaneCallbacks {
+    pub on_toggle_theme: Arc<dyn Fn() + Send + Sync>,
+    pub on_patch_settings: Arc<dyn Fn(Value) + Send + Sync>,
+    pub on_patch_project: Arc<dyn Fn(String, ProjectSettingsPatch) + Send + Sync>,
+    pub on_refresh_provider_models: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_refresh_secrets: Arc<dyn Fn() + Send + Sync>,
+    pub on_put_secret: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_delete_secret: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_set_kill_switch: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_refresh_af_state: Arc<dyn Fn() + Send + Sync>,
+    pub on_refresh_updates: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_fetch_update_notes: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    pub on_install_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_restart_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_rollback_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_refresh_image_engines: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    pub on_test_image_generation: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    pub on_refresh_voice: Arc<dyn Fn() + Send + Sync>,
+    pub on_refresh_github: Arc<dyn Fn() + Send + Sync>,
+    pub on_set_network_password: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_update_network: Arc<dyn Fn(NetworkPutRequest) + Send + Sync>,
+    pub on_open_af_workflow: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl Default for SettingsPaneCallbacks {
+    fn default() -> Self {
+        Self {
+            on_toggle_theme: Arc::new(|| {}),
+            on_patch_settings: Arc::new(|_| {}),
+            on_patch_project: Arc::new(|_, _| {}),
+            on_refresh_provider_models: Arc::new(|_| {}),
+            on_refresh_secrets: Arc::new(|| {}),
+            on_put_secret: Arc::new(|_, _| {}),
+            on_delete_secret: Arc::new(|_| {}),
+            on_set_kill_switch: Arc::new(|_| {}),
+            on_refresh_af_state: Arc::new(|| {}),
+            on_refresh_updates: Arc::new(|_| {}),
+            on_fetch_update_notes: Arc::new(|_| {}),
+            on_install_update: Arc::new(|| {}),
+            on_restart_update: Arc::new(|| {}),
+            on_rollback_update: Arc::new(|| {}),
+            on_refresh_image_engines: Arc::new(|_| {}),
+            on_test_image_generation: Arc::new(|_| {}),
+            on_refresh_voice: Arc::new(|| {}),
+            on_refresh_github: Arc::new(|| {}),
+            on_set_network_password: Arc::new(|_| {}),
+            on_update_network: Arc::new(|_| {}),
+            on_open_af_workflow: Arc::new(|_| {}),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutGroup {
+    General,
+    Navigation,
+    Panels,
+    Composer,
+}
+
+impl ShortcutGroup {
+    const ALL: [ShortcutGroup; 4] = [
+        ShortcutGroup::General,
+        ShortcutGroup::Navigation,
+        ShortcutGroup::Panels,
+        ShortcutGroup::Composer,
+    ];
+
+    fn title_ko(self) -> &'static str {
+        match self {
+            Self::General => "일반",
+            Self::Navigation => "탐색",
+            Self::Panels => "패널",
+            Self::Composer => "작성기",
+        }
+    }
+}
+
+struct ShortcutCheatsheetEntry {
+    group: ShortcutGroup,
+    label_ko: &'static str,
+    mods: ShortcutMods,
+    key: &'static str,
+}
+
+const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "검색 · 명령 팔레트",
+        mods: ShortcutMods::PRIMARY,
+        key: "K",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "단축키 도움말",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+        key: "?",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "라이트 · 다크 테마 전환",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "T",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "설정 열기",
+        mods: ShortcutMods::PRIMARY,
+        key: ",",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::General,
+        label_ko: "새 작업 시작",
+        mods: ShortcutMods::PRIMARY,
+        key: "N",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "총괄(Orchestrator)로 이동",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: true,
+            shift: false,
+        },
+        key: "O",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "수신함으로 이동",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: true,
+            shift: false,
+        },
+        key: "I",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "패널 번호 전환",
+        mods: ShortcutMods::PRIMARY,
+        key: "1–6",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Panels,
+        label_ko: "사이드바 토글",
+        mods: ShortcutMods::PRIMARY,
+        key: "\\",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Panels,
+        label_ko: "우측 변경사항 패널 토글",
+        mods: ShortcutMods::PRIMARY,
+        key: "B",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Panels,
+        label_ko: "웹 콘솔 열기",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "W",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Panels,
+        label_ko: "대화 내 찾기",
+        mods: ShortcutMods::PRIMARY,
+        key: "F",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "작성기에 포커스",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        key: "/",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "메시지 전송 (실행 중 대기열)",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        key: "Enter",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "줄바꿈",
+        mods: ShortcutMods {
+            primary: false,
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+        key: "Shift+Enter",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "실행 중인 턴 중지",
+        mods: ShortcutMods::PRIMARY,
+        key: ".",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "음성 받아쓰기 시작 · 중지",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "M",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "파일 첨부",
+        mods: ShortcutMods::PRIMARY,
+        key: "U",
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Composer,
+        label_ko: "전체 긴급 중지",
+        mods: ShortcutMods::HALT,
+        key: ".",
+    },
+];
+
+const BUILTIN_SECRET_KEYS: &[(&str, &str)] = &[
+    ("openai.apiKey", "OpenAI API 키 (이미지 생성 · 음성 받아쓰기)"),
+    ("gemini.apiKey", "Gemini API 키 (이미지 생성)"),
+    ("elevenlabs.apiKey", "ElevenLabs API 키 (음성 합성 · 받아쓰기)"),
+];
+
+const AUTONOMY_LEVEL_CARDS: &[(&str, &str, &str)] = &[
+    ("read_only", "읽기 전용", "파일을 읽고 점검만 수행하며 수정·커밋·푸시는 하지 않습니다."),
+    ("supervised", "승인 필요", "모든 파일 수정과 명령 실행 전에 사용자 승인을 요청합니다."),
+    ("auto", "자동 (권장)", "작업트리 내 편집과 일반 명령은 자동 실행하고 위험 작업만 묻습니다."),
+    ("full", "전체 허용", "작업트리 내부에서는 추가 승인 요청 없이 실행합니다."),
+];
+
+const DICTATION_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "자동 감지"),
+    ("ko-KR", "한국어 (ko-KR)"),
+    ("en-US", "English (en-US)"),
+    ("en-GB", "English (en-GB)"),
+    ("ja-JP", "日本語 (ja-JP)"),
+    ("de-DE", "Deutsch (de-DE)"),
+    ("fr-FR", "Français (fr-FR)"),
+    ("es-ES", "Español (es-ES)"),
+];
+
+const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small", "small.en"];
+
+/// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
+pub struct SettingsPane {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub active_tab: SettingsTab,
+    pub settings: SettingsDocument,
+    pub server_version: String,
+    pub raw_providers: Vec<PickerProvider>,
+    pub projects: Vec<Project>,
+    pub project_ci_env: HashMap<String, bool>,
+    pub selected_project_id: Option<String>,
+    pub selected_custom_provider_id: Option<String>,
+    pub af_state: Option<AfState>,
+    pub secrets: SecretsListResponse,
+    pub updates: Option<UpdateStatusResponse>,
+    pub update_notes: Option<UpdateNotesResponse>,
+    pub image_engines: Option<ImageEnginesResponse>,
+    pub image_test_result: Option<ImageTestResponse>,
+    pub image_test_busy: bool,
+    pub local_voice: Option<VoiceInventoryResponse>,
+    pub voices: Option<VoiceInventoryResponse>,
+    pub github_connection: Option<GitHubConnectionResponse>,
+    pub network_status: Option<NetworkSettingsResponse>,
+    pub shortcuts_preview_mac: bool,
+    pub busy: bool,
+    pub notice: Option<(String, bool)>,
+    pub active_field: Option<SettingsTextField>,
+    pub custom_model_id: ComposerBuffer,
+    pub custom_model_label: ComposerBuffer,
+    pub http_host_input: ComposerBuffer,
+    pub secret_key_input: ComposerBuffer,
+    pub secret_value_input: ComposerBuffer,
+    pub network_password_input: ComposerBuffer,
+    pub field_bounds: HashMap<SettingsTextField, Bounds<Pixels>>,
+    pub field_caret_x: HashMap<SettingsTextField, Pixels>,
+    cursor_blink: CursorBlink,
+    callbacks: SettingsPaneCallbacks,
+}
+
+impl Focusable for SettingsPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SettingsPane {
+    /// Creates a new `SettingsPane` bound to backend callbacks.
+    pub fn new(cx: &mut Context<Self>, callbacks: SettingsPaneCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            active_tab: SettingsTab::General,
+            settings: SettingsDocument::default(),
+            server_version: String::new(),
+            raw_providers: Vec::new(),
+            projects: Vec::new(),
+            project_ci_env: HashMap::new(),
+            selected_project_id: None,
+            selected_custom_provider_id: None,
+            af_state: None,
+            secrets: SecretsListResponse::default(),
+            updates: None,
+            update_notes: None,
+            image_engines: None,
+            image_test_result: None,
+            image_test_busy: false,
+            local_voice: None,
+            voices: None,
+            github_connection: None,
+            network_status: None,
+            shortcuts_preview_mac: IS_MACOS,
+            busy: false,
+            notice: None,
+            active_field: None,
+            custom_model_id: ComposerBuffer::default(),
+            custom_model_label: ComposerBuffer::default(),
+            http_host_input: ComposerBuffer::default(),
+            secret_key_input: ComposerBuffer::default(),
+            secret_value_input: ComposerBuffer::default(),
+            network_password_input: ComposerBuffer::default(),
+            field_bounds: HashMap::new(),
+            field_caret_x: HashMap::new(),
+            cursor_blink: CursorBlink::default(),
+            callbacks,
+        }
+    }
+
+    /// Synchronizes snapshot settings, providers, projects, and `af` state into the pane.
+    pub fn sync_from_snapshot(
+        &mut self,
+        settings_val: &Value,
+        raw_providers: &[ProviderInfo],
+        projects: &[Project],
+        af: Option<&AfState>,
+        server_version: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = SettingsDocument::from_snapshot_value(settings_val);
+        self.raw_providers = parse_picker_providers(raw_providers);
+        self.projects = projects.iter().filter(|p| p.archived_at.is_none()).cloned().collect();
+        for p in &self.projects {
+            self.project_ci_env.entry(p.id.clone()).or_insert(true);
+        }
+        if self
+            .selected_project_id
+            .as_ref()
+            .is_none_or(|pid| !self.projects.iter().any(|p| &p.id == pid))
+        {
+            self.selected_project_id = self.projects.first().map(|p| p.id.clone());
+        }
+        if self
+            .selected_custom_provider_id
+            .as_ref()
+            .is_none_or(|pid| !self.enabled_raw_providers().iter().any(|p| &p.id == pid))
+        {
+            self.selected_custom_provider_id =
+                self.enabled_raw_providers().first().map(|p| p.id.clone());
+        }
+        if let Some(af_state) = af {
+            self.af_state = Some(af_state.clone());
+        }
+        if !server_version.trim().is_empty() {
+            self.server_version = server_version.trim().to_string();
+        }
+        cx.notify();
+    }
+
+    /// Updates cached `SettingsDocument` after a `GET`/`PATCH /api/settings` response.
+    pub fn apply_settings_document(&mut self, doc: SettingsDocument, cx: &mut Context<Self>) {
+        self.settings = doc;
+        self.busy = false;
+        cx.notify();
+    }
+
+    /// Applies an updated project patch result (`agentCiEnv` and defaults).
+    pub fn apply_project_patch_result(&mut self, res: ProjectPatchResult, cx: &mut Context<Self>) {
+        if let Some(ci) = res.agent_ci_env {
+            self.project_ci_env.insert(res.id.clone(), ci);
+        }
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == res.id) {
+            proj.default_provider = res.default_provider;
+            proj.default_model = res.default_model;
+            proj.default_effort = res.default_effort;
+            proj.autonomy = res.autonomy;
+            proj.autonomy_mode = res.autonomy_mode;
+        }
+        self.notice = Some(("프로젝트 환경 설정이 저장되었습니다.".to_string(), false));
+        cx.notify();
+    }
+
+    /// Triggers initial data fetches relevant to the active tab.
+    pub fn refresh_active_tab_data(&self) {
+        match self.active_tab {
+            SettingsTab::General => {
+                (self.callbacks.on_refresh_af_state)();
+            }
+            SettingsTab::Models => {}
+            SettingsTab::Environment => {
+                (self.callbacks.on_refresh_secrets)();
+                (self.callbacks.on_refresh_github)();
+            }
+            SettingsTab::Media => {
+                (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
+                (self.callbacks.on_refresh_voice)();
+                (self.callbacks.on_refresh_secrets)();
+            }
+            SettingsTab::UpdatesNetwork => {
+                (self.callbacks.on_refresh_updates)(false);
+            }
+            SettingsTab::Shortcuts => {}
+        }
+    }
+
+    fn enabled_raw_providers(&self) -> Vec<&PickerProvider> {
+        self.raw_providers
+            .iter()
+            .filter(|p| !self.settings.providers.disabled.iter().any(|d| d == &p.id))
+            .collect()
+    }
+
+    fn active_composer(&self) -> Option<&ComposerBuffer> {
+        match self.active_field? {
+            SettingsTextField::CustomModelId => Some(&self.custom_model_id),
+            SettingsTextField::CustomModelLabel => Some(&self.custom_model_label),
+            SettingsTextField::HttpEndpointHost => Some(&self.http_host_input),
+            SettingsTextField::SecretKey => Some(&self.secret_key_input),
+            SettingsTextField::SecretValue => Some(&self.secret_value_input),
+            SettingsTextField::NetworkPassword => Some(&self.network_password_input),
+        }
+    }
+
+    fn active_composer_mut(&mut self) -> Option<&mut ComposerBuffer> {
+        match self.active_field? {
+            SettingsTextField::CustomModelId => Some(&mut self.custom_model_id),
+            SettingsTextField::CustomModelLabel => Some(&mut self.custom_model_label),
+            SettingsTextField::HttpEndpointHost => Some(&mut self.http_host_input),
+            SettingsTextField::SecretKey => Some(&mut self.secret_key_input),
+            SettingsTextField::SecretValue => Some(&mut self.secret_value_input),
+            SettingsTextField::NetworkPassword => Some(&mut self.network_password_input),
+        }
+    }
+
+    fn clear_active_ime(&mut self) {
+        if let Some(buf) = self.active_composer_mut() {
+            buf.unmark_text();
+        }
+    }
+
+    fn focus_field(
+        &mut self,
+        field: SettingsTextField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_field != Some(field) {
+            self.clear_active_ime();
+            self.active_field = Some(field);
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_paste(
+        &mut self,
+        _: &SettingsPanePaste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        let single_line = text.replace(['\r', '\n'], "");
+        if let Some(buf) = self.active_composer_mut() {
+            buf.replace_text_in_range(None, &single_line);
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+
+        if primary && key.eq_ignore_ascii_case("v") {
+            self.on_paste(&SettingsPanePaste, _window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("a") {
+            if let Some(buf) = self.active_composer_mut() {
+                buf.select_all();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("c") {
+            if let Some(buf) = self.active_composer() {
+                let text = buf.text().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some(buf) = self.active_composer()
+            && buf.is_composing()
+        {
+            return;
+        }
+
+        match key {
+            "backspace" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.backspace();
+                    self.notice = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.delete();
+                    self.notice = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.move_left();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "right" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.move_right();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "home" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.move_home();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "end" => {
+                if let Some(buf) = self.active_composer_mut() {
+                    buf.move_end();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "enter" => {
+                match field {
+                    SettingsTextField::CustomModelId | SettingsTextField::CustomModelLabel => {
+                        self.submit_custom_model(cx);
+                    }
+                    SettingsTextField::HttpEndpointHost => {
+                        self.submit_http_endpoint_host(cx);
+                    }
+                    SettingsTextField::SecretKey | SettingsTextField::SecretValue => {
+                        self.submit_secret_form(cx);
+                    }
+                    SettingsTextField::NetworkPassword => {
+                        self.submit_network_password(cx);
+                    }
+                }
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.active_field = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && !ch.chars().all(|c| c.is_control())
+                {
+                    let clean = ch.replace(['\r', '\n'], "");
+                    if let Some(buf) = self.active_composer_mut() {
+                        buf.replace_text_in_range(None, &clean);
+                        self.notice = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    fn submit_custom_model(&mut self, cx: &mut Context<Self>) {
+        let Some(provider_id) = self.selected_custom_provider_id.clone() else {
+            self.notice = Some(("먼저 활성 프로바이더를 선택해 주세요.".to_string(), true));
+            cx.notify();
+            return;
+        };
+        let model_id = self.custom_model_id.text().trim().to_string();
+        if model_id.is_empty() || model_id.len() > 200 {
+            self.notice = Some((
+                "사용자 지정 모델 ID는 1~200자여야 합니다.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let label_raw = self.custom_model_label.text().trim().to_string();
+        let label = (!label_raw.is_empty()).then(|| label_raw.chars().take(100).collect());
+
+        let listed_collision = self
+            .raw_providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .is_some_and(|p| p.models.iter().any(|m| m.id == model_id));
+        if listed_collision {
+            self.notice = Some((
+                "이미 기본 목록에 포함된 모델 ID입니다.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+
+        let mut list = self
+            .settings
+            .models
+            .custom
+            .get(&provider_id)
+            .cloned()
+            .unwrap_or_default();
+        if list.iter().any(|m| m.id == model_id) {
+            self.notice = Some(("이미 추가된 사용자 지정 모델 ID입니다.".to_string(), true));
+            cx.notify();
+            return;
+        }
+        list.push(CustomModelEntry {
+            id: model_id,
+            label,
+        });
+        self.settings.models.custom.insert(provider_id.clone(), list.clone());
+        self.custom_model_id.clear();
+        self.custom_model_label.clear();
+        self.notice = Some(("사용자 지정 모델을 추가했습니다.".to_string(), false));
+        (self.callbacks.on_patch_settings)(json!({
+            "models": {
+                "custom": {
+                    provider_id: list
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn remove_custom_model(&mut self, provider_id: &str, model_id: &str, cx: &mut Context<Self>) {
+        let mut list = self
+            .settings
+            .models
+            .custom
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|m| m.id != model_id);
+        self.settings
+            .models
+            .custom
+            .insert(provider_id.to_string(), list.clone());
+        (self.callbacks.on_patch_settings)(json!({
+            "models": {
+                "custom": {
+                    provider_id: list
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn toggle_hidden_model(&mut self, provider_id: &str, model_id: &str, cx: &mut Context<Self>) {
+        let mut list = self
+            .settings
+            .models
+            .hidden
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(pos) = list.iter().position(|id| id == model_id) {
+            list.remove(pos);
+        } else {
+            list.push(model_id.to_string());
+        }
+        self.settings
+            .models
+            .hidden
+            .insert(provider_id.to_string(), list.clone());
+        (self.callbacks.on_patch_settings)(json!({
+            "models": {
+                "hidden": {
+                    provider_id: list
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn submit_http_endpoint_host(&mut self, cx: &mut Context<Self>) {
+        let host = self.http_host_input.text().trim().to_string();
+        if !is_valid_http_endpoint_host(&host) {
+            self.notice = Some((
+                "스킴·포트·로컬(.local/.ts.net 등)을 제외한 소문자 공개 DNS 호스트명을 입력해 주세요."
+                    .to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.settings.providers.http_endpoint_hosts.contains(&host) {
+            self.notice = Some((format!("이미 등록된 호스트입니다: {host}"), true));
+            cx.notify();
+            return;
+        }
+        self.settings.providers.http_endpoint_hosts.push(host);
+        let hosts = self.settings.providers.http_endpoint_hosts.clone();
+        self.http_host_input.clear();
+        self.notice = Some(("HTTP 엔드포인트 호스트를 추가했습니다.".to_string(), false));
+        (self.callbacks.on_patch_settings)(json!({
+            "providers": {
+                "httpEndpointHosts": hosts
+            }
+        }));
+        cx.notify();
+    }
+
+    fn remove_http_endpoint_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.settings
+            .providers
+            .http_endpoint_hosts
+            .retain(|entry| entry != host);
+        let hosts = self.settings.providers.http_endpoint_hosts.clone();
+        (self.callbacks.on_patch_settings)(json!({
+            "providers": {
+                "httpEndpointHosts": hosts
+            }
+        }));
+        cx.notify();
+    }
+
+    fn submit_secret_form(&mut self, cx: &mut Context<Self>) {
+        let raw_key = self.secret_key_input.text().trim().to_string();
+        let value = self.secret_value_input.text().trim().to_string();
+        if validate_secret_key(&raw_key).is_err() {
+            self.notice = Some((
+                "시크릿 키는 영문자, 숫자, '.', '_', '-'만 사용할 수 있습니다.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if value.is_empty() {
+            self.notice = Some(("저장할 시크릿 값을 입력해 주세요.".to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.secret_value_input.clear();
+        self.notice = Some((format!("시크릿 '{raw_key}' 저장 요청 중..."), false));
+        (self.callbacks.on_put_secret)(raw_key, value);
+        cx.notify();
+    }
+
+    fn submit_network_password(&mut self, cx: &mut Context<Self>) {
+        let pw = self.network_password_input.text().to_string();
+        if let Err(err) = validate_network_password(&pw) {
+            self.notice = Some((err.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.network_password_input.clear();
+        self.notice = Some(("네트워크 비밀번호를 저장하고 있습니다...".to_string(), false));
+        (self.callbacks.on_set_network_password)(pw);
+        cx.notify();
+    }
+
+    fn cycle_role_provider(&mut self, role: &str, cx: &mut Context<Self>) {
+        let enabled: Vec<String> = self
+            .enabled_raw_providers()
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let current = self.settings.providers.role_defaults(role).provider;
+        let mut choices = vec!["auto".to_string()];
+        choices.extend(enabled);
+        let next_idx = choices
+            .iter()
+            .position(|c| c == &current)
+            .map(|ix| (ix + 1) % choices.len())
+            .unwrap_or(0);
+        let next_provider = choices[next_idx].clone();
+        let next_model = if next_provider == "auto" {
+            None
+        } else {
+            self.raw_providers
+                .iter()
+                .find(|p| p.id == next_provider)
+                .and_then(|p| p.models.iter().find(|m| m.is_default).or(p.models.first()))
+                .map(|m| m.id.clone())
+        };
+        let next_effort = next_model.as_deref().and_then(|mid| {
+            self.raw_providers
+                .iter()
+                .find(|p| p.id == next_provider)
+                .and_then(|p| p.models.iter().find(|m| m.id == mid))
+                .and_then(|m| m.default_effort.clone().or_else(|| m.efforts.first().cloned()))
+        });
+        let defaults = desk_protocol::RoleDefaults {
+            provider: next_provider,
+            model: next_model,
+            effort: next_effort,
+        };
+        match role {
+            "orchestrator" => self.settings.providers.orchestrator = defaults.clone(),
+            "pm" => self.settings.providers.pm = defaults.clone(),
+            _ => self.settings.providers.agent = defaults.clone(),
+        }
+        (self.callbacks.on_patch_settings)(json!({
+            "providers": {
+                role: defaults
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cycle_role_model(&mut self, role: &str, cx: &mut Context<Self>) {
+        let current = self.settings.providers.role_defaults(role);
+        if current.provider == "auto" {
+            return;
+        }
+        let Some(provider) = self
+            .raw_providers
+            .iter()
+            .find(|p| p.id == current.provider)
+        else {
+            return;
+        };
+        if provider.models.is_empty() {
+            return;
+        }
+        let next_idx = current
+            .model
+            .as_deref()
+            .and_then(|mid| provider.models.iter().position(|m| m.id == mid))
+            .map(|ix| (ix + 1) % provider.models.len())
+            .unwrap_or(0);
+        let next_model = &provider.models[next_idx];
+        let next_effort = if provider.supports_effort {
+            next_model
+                .default_effort
+                .clone()
+                .or_else(|| next_model.efforts.first().cloned())
+        } else {
+            None
+        };
+        let defaults = desk_protocol::RoleDefaults {
+            provider: current.provider,
+            model: Some(next_model.id.clone()),
+            effort: next_effort,
+        };
+        match role {
+            "orchestrator" => self.settings.providers.orchestrator = defaults.clone(),
+            "pm" => self.settings.providers.pm = defaults.clone(),
+            _ => self.settings.providers.agent = defaults.clone(),
+        }
+        (self.callbacks.on_patch_settings)(json!({
+            "providers": {
+                role: defaults
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
+        let enabled: Vec<String> = self
+            .enabled_raw_providers()
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let mut choices = vec!["auto".to_string()];
+        choices.extend(enabled);
+        let next_idx = choices
+            .iter()
+            .position(|c| c == &self.settings.utility_model.provider)
+            .map(|ix| (ix + 1) % choices.len())
+            .unwrap_or(0);
+        let next_provider = choices[next_idx].clone();
+        let next_model = if next_provider == "auto" {
+            None
+        } else {
+            self.raw_providers
+                .iter()
+                .find(|p| p.id == next_provider)
+                .and_then(|p| p.models.last())
+                .map(|m| m.id.clone())
+        };
+        self.settings.utility_model.provider = next_provider.clone();
+        self.settings.utility_model.model = next_model.clone();
+        (self.callbacks.on_patch_settings)(json!({
+            "utilityModel": {
+                "provider": next_provider,
+                "model": next_model
+            }
+        }));
+        cx.notify();
+    }
+
+    fn render_section_card(
+        palette: &'static ThemePalette,
+        title: &'static str,
+        description: Option<&str>,
+    ) -> gpui::Div {
+        let mut card = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child(title),
+                    )
+                    .when_some(description.map(ToOwned::to_owned), |d, desc| {
+                        d.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child(desc),
+                        )
+                    }),
+            );
+        card = card.child(div().w_full().h(px(1.0)).bg(rgba(palette.line)));
+        card
+    }
+
+    fn render_setting_row(
+        palette: &'static ThemePalette,
+        label: impl Into<SharedString>,
+        help: Option<String>,
+        control: impl IntoElement,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
+                            .child(label.into()),
+                    )
+                    .when_some(help, |d, h| {
+                        d.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child(h),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(control),
+            )
+    }
+
+    fn render_toggle_button(
+        id: impl Into<SharedString>,
+        checked: bool,
+        on_label: &'static str,
+        off_label: &'static str,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id_shared: SharedString = id.into();
+        div()
+            .id(id_shared)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(radius::MD))
+            .bg(if checked {
+                palette.tint_bg(palette.done)
+            } else {
+                rgb(palette.s2)
+            })
+            .border_1()
+            .border_color(if checked {
+                palette.tint_border(palette.done)
+            } else {
+                rgba(palette.line2)
+            })
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if checked {
+                rgb(palette.done)
+            } else {
+                rgb(palette.fg2)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+            .child(if checked { on_label } else { off_label })
+    }
+
+    fn render_pill_button(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        active: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id_shared: SharedString = id.into();
+        div()
+            .id(id_shared)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(10.0))
+            .py(px(4.5))
+            .rounded(px(radius::MD))
+            .bg(if active {
+                palette.tint_bg(palette.ember)
+            } else {
+                rgb(palette.s2)
+            })
+            .border_1()
+            .border_color(if active {
+                palette.tint_border(palette.ember)
+            } else {
+                rgba(palette.line)
+            })
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                rgb(palette.ember)
+            } else {
+                rgb(palette.fg2)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+            .child(label.into())
+    }
+
+    fn render_action_button(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id_shared: SharedString = id.into();
+        let (p_bg, p_fg) = primary_action_style(palette, true);
+        div()
+            .id(id_shared)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(11.0))
+            .py(px(5.5))
+            .rounded(px(radius::MD))
+            .bg(if primary {
+                p_bg
+            } else {
+                rgb(palette.surface_elevated)
+            })
+            .border_1()
+            .border_color(rgba(palette.border_strong))
+            .hover(|s| s.shadow(palette.lift_2()))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if primary {
+                p_fg
+            } else {
+                rgb(palette.text_primary)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+            .child(label.into())
+    }
+
+    fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
+        match field {
+            SettingsTextField::CustomModelId => &self.custom_model_id,
+            SettingsTextField::CustomModelLabel => &self.custom_model_label,
+            SettingsTextField::HttpEndpointHost => &self.http_host_input,
+            SettingsTextField::SecretKey => &self.secret_key_input,
+            SettingsTextField::SecretValue => &self.secret_value_input,
+            SettingsTextField::NetworkPassword => &self.network_password_input,
+        }
+    }
+
+    fn render_input_box(
+        &self,
+        spec: SettingsInputSpec,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let field = spec.field;
+        let buf = self.composer_for_field(field);
+        let is_active = self.active_field == Some(field);
+        let entity = cx.entity();
+        div()
+            .id(spec.id)
+            .w_full()
+            .min_w(px(140.0))
+            .h(px(34.0))
+            .overflow_hidden()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(if is_active && is_focused {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.focus_field(field, window, cx);
+                }),
+            )
+            .child(SettingsTextInputHook {
+                pane: entity,
+                field,
+                palette,
+                placeholder: spec.placeholder,
+                text: buf.text().to_string(),
+                masked: spec.masked,
+                selected: buf.selected_range(),
+                marked: buf.marked_range(),
+                is_active,
+                pane_focused: is_focused && caret_visible,
+            })
+    }
+
+    fn render_general_tab(
+        &mut self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let theme_label = match self.theme_mode {
+            ThemeMode::Dark => "다크",
+            ThemeMode::Light => "라이트",
+        };
+        let lang = self.settings.effective_language().to_string();
+        let mut appearance = Self::render_section_card(
+            palette,
+            "외관 · 언어",
+            Some("화면 테마와 인터페이스 언어를 설정합니다."),
+        );
+        appearance = appearance
+            .child(Self::render_setting_row(
+                palette,
+                "화면 테마",
+                Some(format!("현재 테마: {theme_label}")),
+                Self::render_action_button(
+                    "settings-general-theme-toggle",
+                    "테마 전환",
+                    false,
+                    palette,
+                    |this, _, _| (this.callbacks.on_toggle_theme)(),
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "표시 언어",
+                Some("웹 콘솔 및 서버 기본 언어 설정과 동기화됩니다.".to_string()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::render_pill_button(
+                        "settings-lang-ko",
+                        "한국어",
+                        lang == "ko",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.appearance.language = "ko".to_string();
+                            this.settings.locale = Some("ko".to_string());
+                            (this.callbacks.on_patch_settings)(json!({
+                                "appearance": { "language": "ko" },
+                                "locale": "ko"
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-lang-en",
+                        "English",
+                        lang == "en",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.appearance.language = "en".to_string();
+                            this.settings.locale = Some("en".to_string());
+                            (this.callbacks.on_patch_settings)(json!({
+                                "appearance": { "language": "en" },
+                                "locale": "en"
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ));
+        col = col.child(appearance);
+
+        let followups_enabled = self.settings.followups.enabled;
+        let followups_send = self.settings.followups.send_on_click;
+        let pr_feedback = self.settings.sessions.pr_feedback;
+        let auto_retry = self.settings.sessions.auto_retry;
+        let mut behavior = Self::render_section_card(
+            palette,
+            "후속 제안 · 세션 동작",
+            Some("대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다."),
+        );
+        behavior = behavior
+            .child(Self::render_setting_row(
+                palette,
+                "후속 제안 표시",
+                None,
+                Self::render_toggle_button(
+                    "settings-followups-enabled",
+                    followups_enabled,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.followups.enabled;
+                        this.settings.followups.enabled = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "followups": { "enabled": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "후속 제안 클릭 시 즉시 전송",
+                Some("꺼져 있으면 입력창에 채워 넣기만 합니다.".to_string()),
+                Self::render_toggle_button(
+                    "settings-followups-send",
+                    followups_send,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.followups.send_on_click;
+                        this.settings.followups.send_on_click = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "followups": { "sendOnClick": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "PR 검사 실패 · 리뷰 자동 전달",
+                Some("세션이 연 PR의 CI 실패나 리뷰 요청을 자동으로 전달합니다.".to_string()),
+                Self::render_toggle_button(
+                    "settings-sessions-pr-feedback",
+                    pr_feedback,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.sessions.pr_feedback;
+                        this.settings.sessions.pr_feedback = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "sessions": { "prFeedback": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "일시적 오류 시 자동 재시도",
+                Some("API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.".to_string()),
+                Self::render_toggle_button(
+                    "settings-sessions-auto-retry",
+                    auto_retry,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.sessions.auto_retry;
+                        this.settings.sessions.auto_retry = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "sessions": { "autoRetry": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ));
+        col = col.child(behavior);
+
+        let ts_levels = [
+            (TokenSaverLevel::Off, "끄기"),
+            (TokenSaverLevel::Lite, "가볍게"),
+            (TokenSaverLevel::Full, "전체"),
+            (TokenSaverLevel::Ultra, "울트라"),
+        ];
+        let mut token_card = Self::render_section_card(
+            palette,
+            "토큰 절약 모드",
+            Some("새로 시작하거나 재개하는 세션의 시스템 프롬프트에 응답 압축 지침을 반영합니다."),
+        );
+        let mut default_pills = div().flex().flex_wrap().gap(px(4.0));
+        for (lvl, label) in ts_levels {
+            let active = self.settings.token_saver.default == lvl;
+            default_pills = default_pills.child(Self::render_pill_button(
+                format!("settings-ts-default-{}", lvl.as_str()),
+                label,
+                active,
+                palette,
+                move |this, _, cx| {
+                    this.settings.token_saver.default = lvl;
+                    (this.callbacks.on_patch_settings)(json!({
+                        "tokenSaver": { "default": lvl.as_str() }
+                    }));
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        token_card = token_card.child(Self::render_setting_row(
+            palette,
+            "전체 기본 수준",
+            None,
+            default_pills,
+        ));
+
+        for (role_key, role_label, current_lvl) in [
+            (
+                "orchestrator",
+                "총괄(Orchestrator)",
+                self.settings.token_saver.roles.orchestrator,
+            ),
+            ("pm", "프로젝트 매니저(PM)", self.settings.token_saver.roles.pm),
+            ("agent", "코딩 에이전트", self.settings.token_saver.roles.agent),
+        ] {
+            let mut row_pills = div().flex().flex_wrap().gap(px(4.0));
+            row_pills = row_pills.child(Self::render_pill_button(
+                format!("settings-ts-{role_key}-inherit"),
+                "기본값 따름",
+                current_lvl.is_none(),
+                palette,
+                move |this, _, cx| {
+                    match role_key {
+                        "orchestrator" => this.settings.token_saver.roles.orchestrator = None,
+                        "pm" => this.settings.token_saver.roles.pm = None,
+                        _ => this.settings.token_saver.roles.agent = None,
+                    }
+                    (this.callbacks.on_patch_settings)(json!({
+                        "tokenSaver": { "roles": { role_key: Value::Null } }
+                    }));
+                    cx.notify();
+                },
+                cx,
+            ));
+            for (lvl, label) in ts_levels {
+                let active = current_lvl == Some(lvl);
+                row_pills = row_pills.child(Self::render_pill_button(
+                    format!("settings-ts-{role_key}-{}", lvl.as_str()),
+                    label,
+                    active,
+                    palette,
+                    move |this, _, cx| {
+                        match role_key {
+                            "orchestrator" => {
+                                this.settings.token_saver.roles.orchestrator = Some(lvl)
+                            }
+                            "pm" => this.settings.token_saver.roles.pm = Some(lvl),
+                            _ => this.settings.token_saver.roles.agent = Some(lvl),
+                        }
+                        (this.callbacks.on_patch_settings)(json!({
+                            "tokenSaver": { "roles": { role_key: lvl.as_str() } }
+                        }));
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            token_card = token_card.child(Self::render_setting_row(
+                palette,
+                role_label,
+                None,
+                row_pills,
+            ));
+        }
+        col = col.child(token_card);
+
+        let cleanup = self.settings.worktrees.cleanup;
+        let after_days = self.settings.worktrees.after_days;
+        let automations_on = self.settings.automations.enabled;
+        let kill_switch_on = self.settings.factory.kill_switch;
+        let update_mode = self.settings.updates.effective_mode();
+        let mut ops_card = Self::render_section_card(
+            palette,
+            "백그라운드 · 작업트리 · 업데이트",
+            Some("자동화 마스터 스위치, 글로벌 킬 스위치, 작업트리 정리 및 업데이트 정책입니다."),
+        );
+        ops_card = ops_card
+            .child(Self::render_setting_row(
+                palette,
+                "자동화 전체 허용",
+                None,
+                Self::render_toggle_button(
+                    "settings-automations-enabled",
+                    automations_on,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.automations.enabled;
+                        this.settings.automations.enabled = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "automations": { "enabled": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "팩토리 글로벌 킬 스위치",
+                Some("모든 프로젝트의 자동 팩토리 루프와 세션을 즉시 중단합니다.".to_string()),
+                Self::render_toggle_button(
+                    "settings-factory-kill-switch",
+                    kill_switch_on,
+                    "긴급 정지 켜짐",
+                    "정상 동작",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.factory.kill_switch;
+                        this.settings.factory.kill_switch = next;
+                        (this.callbacks.on_set_kill_switch)(next);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "비활성 작업트리 자동 정리",
+                Some(format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::render_toggle_button(
+                        "settings-worktree-cleanup",
+                        cleanup,
+                        "켜짐",
+                        "꺼짐",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.worktrees.cleanup;
+                            this.settings.worktrees.cleanup = next;
+                            (this.callbacks.on_patch_settings)(
+                                json!({ "worktrees": { "cleanup": next } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-worktree-days-dec",
+                        "-",
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
+                            this.settings.worktrees.after_days = next;
+                            (this.callbacks.on_patch_settings)(
+                                json!({ "worktrees": { "afterDays": next } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .text_size(px(12.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{after_days}일")),
+                    )
+                    .child(Self::render_action_button(
+                        "settings-worktree-days-inc",
+                        "+",
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let next = (this.settings.worktrees.after_days + 1).min(365);
+                            this.settings.worktrees.after_days = next;
+                            (this.callbacks.on_patch_settings)(
+                                json!({ "worktrees": { "afterDays": next } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "업데이트 확인 방식",
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-off",
+                        "끄기",
+                        update_mode == UpdateMode::Off,
+                        palette,
+                        |this, _, cx| {
+                            this.settings.updates.mode = UpdateMode::Off;
+                            this.settings.updates.check = None;
+                            (this.callbacks.on_patch_settings)(json!({ "updates": { "mode": "off" } }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-notify",
+                        "알림",
+                        update_mode == UpdateMode::Notify,
+                        palette,
+                        |this, _, cx| {
+                            this.settings.updates.mode = UpdateMode::Notify;
+                            this.settings.updates.check = None;
+                            (this.callbacks.on_patch_settings)(
+                                json!({ "updates": { "mode": "notify" } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-auto",
+                        "자동 설치",
+                        update_mode == UpdateMode::Auto,
+                        palette,
+                        |this, _, cx| {
+                            this.settings.updates.mode = UpdateMode::Auto;
+                            this.settings.updates.check = None;
+                            (this.callbacks.on_patch_settings)(
+                                json!({ "updates": { "mode": "auto" } }),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ));
+        col = col.child(ops_card);
+
+        let root_path = self
+            .af_state
+            .as_ref()
+            .and_then(|s| s.state_root.as_deref().or(s.host_state_root.as_deref()))
+            .unwrap_or("설정되지 않음")
+            .to_string();
+        let mismatch = self
+            .af_state
+            .as_ref()
+            .and_then(|s| s.state_root_mismatch)
+            .unwrap_or(false);
+        let mismatch_msg = self
+            .af_state
+            .as_ref()
+            .and_then(|s| s.state_root_warning.clone())
+            .unwrap_or_else(|| "호스트 상태 뿌리와 af 상태 뿌리가 일치하지 않습니다.".to_string());
+        let mut af_card = Self::render_section_card(
+            palette,
+            "AgentFlow 상태 뿌리",
+            Some("작업 원장 및 상태가 저장되는 루트 디렉터리입니다 (읽기 전용)."),
+        );
+        if mismatch {
+            let (warn_fg, warn_bg, warn_border) = danger_pill_colors(palette);
+            af_card = af_card.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(warn_bg)
+                    .border_1()
+                    .border_color(warn_border)
+                    .text_size(px(11.5))
+                    .text_color(warn_fg)
+                    .child(mismatch_msg),
+            );
+        }
+        af_card = af_card.child(Self::render_setting_row(
+            palette,
+            "상태 뿌리 경로",
+            Some(root_path),
+            Self::render_action_button(
+                "settings-af-state-refresh",
+                "새로고침",
+                false,
+                palette,
+                |this, _, _| (this.callbacks.on_refresh_af_state)(),
+                cx,
+            ),
+        ));
+        col = col.child(af_card);
+
+        col
+    }
+
+    fn render_models_tab(
+        &mut self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let mut roles_card = Self::render_section_card(
+            palette,
+            "역할별 기본 프로바이더 · 모델",
+            Some("각 역할의 기본 모델과 한도 도달 시 자동 전환 정책을 설정합니다."),
+        );
+        for (role, label, help) in [
+            ("orchestrator", "총괄(Orchestrator)", "프로젝트 전체를 조율하는 진입 창구"),
+            ("pm", "프로젝트 매니저(PM)", "프로젝트별 분류, 계획 및 후속 처리"),
+            ("agent", "코딩 에이전트", "새 코딩 세션의 기본값"),
+        ] {
+            let def = self.settings.providers.role_defaults(role);
+            let prov_label = if def.provider == "auto" {
+                "자동".to_string()
+            } else {
+                def.provider.clone()
+            };
+            let model_label = def
+                .model
+                .clone()
+                .unwrap_or_else(|| "기본 모델".to_string());
+            roles_card = roles_card.child(Self::render_setting_row(
+                palette,
+                label,
+                Some(help.to_string()),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::render_action_button(
+                        format!("settings-role-prov-{role}"),
+                        format!("프로바이더: {prov_label}"),
+                        false,
+                        palette,
+                        move |this, _, cx| this.cycle_role_provider(role, cx),
+                        cx,
+                    ))
+                    .when(def.provider != "auto", |d| {
+                        d.child(Self::render_action_button(
+                            format!("settings-role-model-{role}"),
+                            format!("모델: {model_label}"),
+                            false,
+                            palette,
+                            move |this, _, cx| this.cycle_role_model(role, cx),
+                            cx,
+                        ))
+                    }),
+            ));
+        }
+        let auto_switch = self.settings.providers.auto_switch_on_limit;
+        roles_card = roles_card.child(Self::render_setting_row(
+            palette,
+            "사용 한도 도달 시 자동 전환",
+            Some("총괄·PM의 프로바이더가 한도에 도달하면 준비된 다른 프로바이더로 전환합니다.".to_string()),
+            Self::render_toggle_button(
+                "settings-auto-switch-limit",
+                auto_switch,
+                "켜짐",
+                "꺼짐",
+                palette,
+                |this, _, cx| {
+                    let next = !this.settings.providers.auto_switch_on_limit;
+                    this.settings.providers.auto_switch_on_limit = next;
+                    (this.callbacks.on_patch_settings)(json!({
+                        "providers": { "autoSwitchOnLimit": next }
+                    }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ));
+        col = col.child(roles_card);
+
+        let util_prov = self.settings.utility_model.provider.clone();
+        let util_model = self
+            .settings
+            .utility_model
+            .model
+            .clone()
+            .unwrap_or_else(|| "가장 작은 모델 자동 선택".to_string());
+        let mut util_card = Self::render_section_card(
+            palette,
+            "보조(Utility) 모델",
+            Some("제목 생성, 요약 등 보조 작업에 사용하는 가벼운 모델입니다."),
+        );
+        util_card = util_card.child(Self::render_setting_row(
+            palette,
+            "보조 모델 선택",
+            Some(format!("현재: {util_prov} · {util_model}")),
+            Self::render_action_button(
+                "settings-utility-provider-cycle",
+                format!("전환: {util_prov}"),
+                false,
+                palette,
+                |this, _, cx| this.cycle_utility_provider(cx),
+                cx,
+            ),
+        ));
+        let jobs = self.settings.utility_model.jobs.clone();
+        for (job_key, job_label, checked) in [
+            ("followups", "후속 제안 생성", jobs.followups),
+            ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
+            ("noticeSummaries", "PM 알림 한 줄 요약", jobs.notice_summaries),
+            ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
+        ] {
+            util_card = util_card.child(Self::render_setting_row(
+                palette,
+                job_label,
+                None,
+                Self::render_toggle_button(
+                    format!("settings-util-job-{job_key}"),
+                    checked,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    move |this, _, cx| {
+                        let next = !checked;
+                        match job_key {
+                            "followups" => this.settings.utility_model.jobs.followups = next,
+                            "sessionTitles" => {
+                                this.settings.utility_model.jobs.session_titles = next
+                            }
+                            "noticeSummaries" => {
+                                this.settings.utility_model.jobs.notice_summaries = next
+                            }
+                            _ => this.settings.utility_model.jobs.handoff_summaries = next,
+                        }
+                        (this.callbacks.on_patch_settings)(json!({
+                            "utilityModel": { "jobs": { job_key: next } }
+                        }));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ));
+        }
+        col = col.child(util_card);
+
+        let mut visibility_card = Self::render_section_card(
+            palette,
+            "모델 표시 · 숨김 및 새로고침",
+            Some("피커에서 숨길 모델을 토글하거나 프로바이더별 최신 모델 목록을 다시 불러옵니다."),
+        );
+        let enabled_providers: Vec<PickerProvider> = self
+            .enabled_raw_providers()
+            .into_iter()
+            .cloned()
+            .collect();
+        if enabled_providers.is_empty() {
+            visibility_card = visibility_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("활성화된 프로바이더가 연결되면 모델 목록이 표시됩니다."),
+            );
+        } else {
+            for p in &enabled_providers {
+                let hidden_list = self
+                    .settings
+                    .models
+                    .hidden
+                    .get(&p.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let hidden_count = p
+                    .models
+                    .iter()
+                    .filter(|m| hidden_list.iter().any(|h| h == &m.id))
+                    .count();
+                let pid = p.id.clone();
+                let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+                for (mx, m) in p.models.iter().enumerate() {
+                    let is_shown = !hidden_list.iter().any(|h| h == &m.id);
+                    let pid_click = p.id.clone();
+                    let mid_click = m.id.clone();
+                    chips = chips.child(Self::render_pill_button(
+                        format!("settings-vis-{}-{mx}", p.id),
+                        if is_shown {
+                            m.label.clone()
+                        } else {
+                            format!("숨김 · {}", m.label)
+                        },
+                        is_shown,
+                        palette,
+                        move |this, _, cx| {
+                            this.toggle_hidden_model(&pid_click, &mid_click, cx);
+                        },
+                        cx,
+                    ));
+                }
+                visibility_card = visibility_card
+                    .child(Self::render_setting_row(
+                        palette,
+                        p.display_name.clone(),
+                        Some(format!(
+                            "{} / {}개 표시됨",
+                            p.models.len().saturating_sub(hidden_count),
+                            p.models.len()
+                        )),
+                        Self::render_action_button(
+                            format!("settings-refresh-models-{}", p.id),
+                            "모델 새로고침",
+                            false,
+                            palette,
+                            move |this, _, _| {
+                                (this.callbacks.on_refresh_provider_models)(pid.clone());
+                            },
+                            cx,
+                        ),
+                    ))
+                    .child(chips);
+            }
+        }
+        col = col.child(visibility_card);
+
+        let mut custom_card = Self::render_section_card(
+            palette,
+            "사용자 지정 모델",
+            Some("프로바이더 목록에 없는 신규 또는 사설 모델 ID를 추가합니다."),
+        );
+        if !enabled_providers.is_empty() {
+            let mut prov_pills = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for p in &enabled_providers {
+                let active = self.selected_custom_provider_id.as_deref() == Some(p.id.as_str());
+                let pid = p.id.clone();
+                prov_pills = prov_pills.child(Self::render_pill_button(
+                    format!("settings-custom-prov-{}", p.id),
+                    p.display_name.clone(),
+                    active,
+                    palette,
+                    move |this, _, cx| {
+                        this.selected_custom_provider_id = Some(pid.clone());
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            custom_card = custom_card.child(prov_pills);
+        }
+        if let Some(pid) = self.selected_custom_provider_id.clone() {
+            let list = self
+                .settings
+                .models
+                .custom
+                .get(&pid)
+                .cloned()
+                .unwrap_or_default();
+            if !list.is_empty() {
+                let mut existing = div().w_full().flex().flex_wrap().gap(px(6.0));
+                for (ix, cm) in list.iter().enumerate() {
+                    let pid_rm = pid.clone();
+                    let mid_rm = cm.id.clone();
+                    let txt = cm
+                        .label
+                        .as_deref()
+                        .map(|l| format!("{l} ({}) ✕", cm.id))
+                        .unwrap_or_else(|| format!("{} ✕", cm.id));
+                    existing = existing.child(Self::render_action_button(
+                        format!("settings-custom-rm-{pid}-{ix}"),
+                        txt,
+                        false,
+                        palette,
+                        move |this, _, cx| {
+                            this.remove_custom_model(&pid_rm, &mid_rm, cx);
+                        },
+                        cx,
+                    ));
+                }
+                custom_card = custom_card.child(existing);
+            }
+        }
+        custom_card = custom_card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-custom-model-id",
+                            field: SettingsTextField::CustomModelId,
+                            placeholder: "모델 ID (예: claude-custom-1)",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(
+                    div().flex_1().min_w(px(140.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-custom-model-label",
+                            field: SettingsTextField::CustomModelLabel,
+                            placeholder: "표시 이름 (선택)",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(Self::render_action_button(
+                    "settings-custom-model-add",
+                    "추가",
+                    true,
+                    palette,
+                    |this, _, cx| this.submit_custom_model(cx),
+                    cx,
+                )),
+        );
+        col = col.child(custom_card);
+
+        let mut hosts_card = Self::render_section_card(
+            palette,
+            "원격 HTTPS 엔드포인트 허용 호스트",
+            Some("원격 모델 프로바이더에 허용할 공개 DNS 호스트명을 관리합니다."),
+        );
+        if !self.settings.providers.http_endpoint_hosts.is_empty() {
+            let mut host_chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for (ix, host) in self
+                .settings
+                .providers
+                .http_endpoint_hosts
+                .clone()
+                .into_iter()
+                .enumerate()
+            {
+                let host_rm = host.clone();
+                host_chips = host_chips.child(Self::render_action_button(
+                    format!("settings-http-host-rm-{ix}"),
+                    format!("{host} ✕"),
+                    false,
+                    palette,
+                    move |this, _, cx| this.remove_http_endpoint_host(&host_rm, cx),
+                    cx,
+                ));
+            }
+            hosts_card = hosts_card.child(host_chips);
+        }
+        hosts_card = hosts_card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-http-host-input",
+                            field: SettingsTextField::HttpEndpointHost,
+                            placeholder: "예: api.example.com",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(Self::render_action_button(
+                    "settings-http-host-add",
+                    "호스트 추가",
+                    true,
+                    palette,
+                    |this, _, cx| this.submit_http_endpoint_host(cx),
+                    cx,
+                )),
+        );
+        col = col.child(hosts_card);
+
+        col
+    }
+
+    fn render_environment_tab(
+        &mut self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let mut autonomy_card = Self::render_section_card(
+            palette,
+            "기본 실행 권한 (Autonomy)",
+            Some("프로젝트·세션별 재정의가 없을 때 적용되는 기본 권한 수준입니다."),
+        );
+        let mut level_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+        for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
+            let active = self.settings.autonomy.default == *lvl;
+            let lvl_owned = (*lvl).to_string();
+            level_grid = level_grid.child(
+                div()
+                    .id(SharedString::from(format!("settings-autonomy-{lvl}")))
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .p(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(if active {
+                        palette.tint_bg(palette.ember)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.tint_border(palette.ember)
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.autonomy.default = lvl_owned.clone();
+                        (this.callbacks.on_patch_settings)(json!({
+                            "autonomy": { "default": lvl_owned }
+                        }));
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        rgb(palette.ember)
+                                    } else {
+                                        rgb(palette.fg)
+                                    })
+                                    .child(*title),
+                            )
+                            .child(neutral_chip(palette, *lvl)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(*desc),
+                    ),
+            );
+        }
+        autonomy_card = autonomy_card.child(level_grid);
+        col = col.child(autonomy_card);
+
+        let mut proj_card = Self::render_section_card(
+            palette,
+            "프로젝트별 에이전트 환경 · 기본 모델",
+            Some("프로젝트마다 `CI=true` 환경 변수, 기본 모델 및 권한 모드를 설정합니다."),
+        );
+        if self.projects.is_empty() {
+            proj_card = proj_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("등록된 프로젝트가 없습니다."),
+            );
+        } else {
+            let mut proj_pills = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for p in &self.projects {
+                let active = self.selected_project_id.as_deref() == Some(p.id.as_str());
+                let pid = p.id.clone();
+                proj_pills = proj_pills.child(Self::render_pill_button(
+                    format!("settings-env-proj-{}", p.id),
+                    p.name.clone(),
+                    active,
+                    palette,
+                    move |this, _, cx| {
+                        this.selected_project_id = Some(pid.clone());
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            proj_card = proj_card.child(proj_pills);
+
+            if let Some(proj) = self
+                .selected_project_id
+                .as_ref()
+                .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+                .cloned()
+            {
+                let ci_on = self.project_ci_env.get(&proj.id).copied().unwrap_or(true);
+                let pid_ci = proj.id.clone();
+                let pid_wf = proj.id.clone();
+                let current_autonomy = proj.autonomy_mode.clone();
+                let current_prov = proj
+                    .default_provider
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string());
+                let current_model = proj
+                    .default_model
+                    .clone()
+                    .unwrap_or_else(|| "기본값".to_string());
+
+                proj_card = proj_card
+                    .child(Self::render_setting_row(
+                        palette,
+                        "CI=true 환경으로 실행 (agentCiEnv)",
+                        Some("설치/테스트 도구가 대화형 프롬프트에서 멈추지 않도록 합니다.".to_string()),
+                        Self::render_toggle_button(
+                            "settings-proj-ci-env",
+                            ci_on,
+                            "CI=true 켜짐",
+                            "CI 끔",
+                            palette,
+                            move |this, _, cx| {
+                                let next = !ci_on;
+                                this.project_ci_env.insert(pid_ci.clone(), next);
+                                (this.callbacks.on_patch_project)(
+                                    pid_ci.clone(),
+                                    ProjectSettingsPatch {
+                                        agent_ci_env: Some(next),
+                                        ..Default::default()
+                                    },
+                                );
+                                cx.notify();
+                            },
+                            cx,
+                        ),
+                    ))
+                    .child(Self::render_setting_row(
+                        palette,
+                        "프로젝트 기본 권한 모드",
+                        Some(format!("현재: {current_autonomy}")),
+                        {
+                            let mut apills = div().flex().flex_wrap().gap(px(4.0));
+                            for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
+                                let pid_au = proj.id.clone();
+                                let lvl_s = (*lvl).to_string();
+                                apills = apills.child(Self::render_pill_button(
+                                    format!("settings-proj-autonomy-{lvl}"),
+                                    *title,
+                                    current_autonomy == *lvl,
+                                    palette,
+                                    move |this, _, cx| {
+                                        if let Some(p) =
+                                            this.projects.iter_mut().find(|x| x.id == pid_au)
+                                        {
+                                            p.autonomy_mode = lvl_s.clone();
+                                        }
+                                        (this.callbacks.on_patch_project)(
+                                            pid_au.clone(),
+                                            ProjectSettingsPatch {
+                                                autonomy_mode: Some(lvl_s.clone()),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ));
+                            }
+                            apills
+                        },
+                    ))
+                    .child(Self::render_setting_row(
+                        palette,
+                        "프로젝트 기본 프로바이더 · 모델",
+                        Some(format!("{current_prov} · {current_model}")),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(Self::render_action_button(
+                                "settings-proj-cycle-provider",
+                                "기본 프로바이더 전환",
+                                false,
+                                palette,
+                                move |this, _, cx| {
+                                    let pid_p = proj.id.clone();
+                                    let enabled: Vec<String> = this
+                                        .enabled_raw_providers()
+                                        .into_iter()
+                                        .map(|p| p.id.clone())
+                                        .collect();
+                                    let mut choices = vec![None];
+                                    for id in enabled {
+                                        choices.push(Some(id));
+                                    }
+                                    let next_idx = choices
+                                        .iter()
+                                        .position(|c| *c == proj.default_provider)
+                                        .map(|ix| (ix + 1) % choices.len())
+                                        .unwrap_or(0);
+                                    let next_prov = choices[next_idx].clone();
+                                    let next_model = next_prov.as_deref().and_then(|pid| {
+                                        this.raw_providers
+                                            .iter()
+                                            .find(|p| p.id == pid)
+                                            .and_then(|p| {
+                                                p.models
+                                                    .iter()
+                                                    .find(|m| m.is_default)
+                                                    .or(p.models.first())
+                                            })
+                                            .map(|m| m.id.clone())
+                                    });
+                                    if let Some(p) =
+                                        this.projects.iter_mut().find(|x| x.id == pid_p)
+                                    {
+                                        p.default_provider = next_prov.clone();
+                                        p.default_model = next_model.clone();
+                                    }
+                                    (this.callbacks.on_patch_project)(
+                                        pid_p,
+                                        ProjectSettingsPatch {
+                                            default_provider: Some(next_prov),
+                                            default_model: Some(next_model),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(Self::render_action_button(
+                                "settings-proj-open-wf",
+                                "작업 흐름 편집",
+                                false,
+                                palette,
+                                move |this, _, _| {
+                                    (this.callbacks.on_open_af_workflow)(pid_wf.clone());
+                                },
+                                cx,
+                            )),
+                    ));
+            }
+        }
+        col = col.child(proj_card);
+
+        let mut secrets_card = Self::render_section_card(
+            palette,
+            "API 시크릿 금고 (Keychain / Secrets)",
+            Some("민감한 API 키는 서버에만 저장되며 값은 화면에 다시 표시되지 않습니다."),
+        );
+        let entries = self.secrets.all_entries();
+        secrets_card = secrets_card.child(Self::render_setting_row(
+            palette,
+            "등록된 시크릿 키",
+            Some(format!("총 {}개 등록됨", entries.len())),
+            Self::render_action_button(
+                "settings-secrets-refresh",
+                "목록 새로고침",
+                false,
+                palette,
+                |this, _, _| (this.callbacks.on_refresh_secrets)(),
+                cx,
+            ),
+        ));
+
+        for (key, desc) in BUILTIN_SECRET_KEYS {
+            let configured = entries
+                .iter()
+                .any(|e| e.key == *key && e.is_configured());
+            let key_fill = (*key).to_string();
+            let key_del = (*key).to_string();
+            secrets_card = secrets_card.child(Self::render_setting_row(
+                palette,
+                *key,
+                Some((*desc).to_string()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(if configured {
+                        status_pill(palette, "●", "등록됨", StatusTone::Done)
+                    } else {
+                        status_pill(palette, "○", "미등록", StatusTone::Idle)
+                    })
+                    .child(Self::render_action_button(
+                        format!("settings-secret-pick-{key}"),
+                        "키 입력",
+                        false,
+                        palette,
+                        move |this, win, cx| {
+                            this.secret_key_input.clear();
+                            this.secret_key_input.replace_text_in_range(None, &key_fill);
+                            this.focus_field(SettingsTextField::SecretValue, win, cx);
+                        },
+                        cx,
+                    ))
+                    .when(configured, |d| {
+                        d.child(Self::render_action_button(
+                            format!("settings-secret-del-{key}"),
+                            "삭제",
+                            false,
+                            palette,
+                            move |this, _, _| {
+                                (this.callbacks.on_delete_secret)(key_del.clone());
+                            },
+                            cx,
+                        ))
+                    }),
+            ));
+        }
+
+        let custom_secrets: Vec<_> = entries
+            .iter()
+            .filter(|e| !BUILTIN_SECRET_KEYS.iter().any(|(bk, _)| *bk == e.key))
+            .cloned()
+            .collect();
+        if !custom_secrets.is_empty() {
+            let mut list_box = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for (ix, entry) in custom_secrets.iter().enumerate() {
+                let k_del = entry.key.clone();
+                list_box = list_box.child(Self::render_action_button(
+                    format!("settings-secret-custom-del-{ix}"),
+                    format!("{} ✕", entry.key),
+                    false,
+                    palette,
+                    move |this, _, _| (this.callbacks.on_delete_secret)(k_del.clone()),
+                    cx,
+                ));
+            }
+            secrets_card = secrets_card.child(list_box);
+        }
+
+        secrets_card = secrets_card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-secret-key-input",
+                            field: SettingsTextField::SecretKey,
+                            placeholder: "시크릿 키 (예: provider.my.apiKey)",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(
+                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-secret-value-input",
+                            field: SettingsTextField::SecretValue,
+                            placeholder: "API 키 값 입력",
+                            masked: true,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(Self::render_action_button(
+                    "settings-secret-save",
+                    "시크릿 저장",
+                    true,
+                    palette,
+                    |this, _, cx| this.submit_secret_form(cx),
+                    cx,
+                )),
+        );
+        col = col.child(secrets_card);
+
+        let gh_connected = self
+            .github_connection
+            .as_ref()
+            .is_some_and(|g| g.connected);
+        let gh_help = match &self.github_connection {
+            Some(gh) if gh.connected => format!(
+                "계정: {} ({})",
+                gh.effective_login().unwrap_or("로그인됨"),
+                gh.source.as_deref().unwrap_or("gh cli")
+            ),
+            Some(gh) => gh
+                .message
+                .clone()
+                .unwrap_or_else(|| "GitHub CLI(gh) 연결이 감지되지 않았습니다.".to_string()),
+            None => "GitHub 연결 상태를 확인하려면 새로고침하세요.".to_string(),
+        };
+        let mut gh_card = Self::render_section_card(
+            palette,
+            "GitHub 연동 상태",
+            Some("이슈·PR 동기화 및 작업 흐름에 사용하는 런타임 `gh` 로그인 상태입니다."),
+        );
+        gh_card = gh_card.child(Self::render_setting_row(
+            palette,
+            "GitHub CLI 연결",
+            Some(gh_help),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(if gh_connected {
+                    status_pill(palette, "●", "연결됨", StatusTone::Done)
+                } else {
+                    status_pill(palette, "○", "미연결", StatusTone::Needs)
+                })
+                .child(Self::render_action_button(
+                    "settings-github-refresh",
+                    "다시 확인",
+                    false,
+                    palette,
+                    |this, _, _| (this.callbacks.on_refresh_github)(),
+                    cx,
+                )),
+        ));
+        col = col.child(gh_card);
+
+        col
+    }
+
+    fn render_media_tab(
+        &mut self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let notif = self.settings.notifications.clone();
+        let mut notif_card = Self::render_section_card(
+            palette,
+            "알림 설정",
+            Some("토스트, 시스템 알림, 경고음 및 수신함 알림 카테고리를 제어합니다."),
+        );
+        notif_card = notif_card
+            .child(Self::render_setting_row(
+                palette,
+                "인앱 토스트 알림",
+                None,
+                Self::render_toggle_button(
+                    "settings-notif-toasts",
+                    notif.toasts,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.notifications.toasts;
+                        this.settings.notifications.toasts = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "notifications": { "toasts": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "시스템 알림 (창 비활성 시)",
+                None,
+                Self::render_toggle_button(
+                    "settings-notif-browser",
+                    notif.browser,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.notifications.browser;
+                        this.settings.notifications.browser = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "notifications": { "browser": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "알림음",
+                None,
+                Self::render_toggle_button(
+                    "settings-notif-sound",
+                    notif.sound,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.notifications.sound;
+                        this.settings.notifications.sound = next;
+                        (this.callbacks.on_patch_settings)(
+                            json!({ "notifications": { "sound": next } }),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ));
+        let mut cat_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (cat_id, cat_label, on) in [
+            ("needs_you", "승인 · 질문", notif.categories.needs_you),
+            ("failure", "실패 · 오류", notif.categories.failure),
+            ("factory", "팩토리 활동", notif.categories.factory),
+            ("automation", "자동화 실행", notif.categories.automation),
+        ] {
+            cat_row = cat_row.child(Self::render_toggle_button(
+                format!("settings-notif-cat-{cat_id}"),
+                on,
+                cat_label,
+                cat_label,
+                palette,
+                move |this, _, cx| {
+                    let next = !on;
+                    match cat_id {
+                        "needs_you" => this.settings.notifications.categories.needs_you = next,
+                        "failure" => this.settings.notifications.categories.failure = next,
+                        "factory" => this.settings.notifications.categories.factory = next,
+                        _ => this.settings.notifications.categories.automation = next,
+                    }
+                    (this.callbacks.on_patch_settings)(json!({
+                        "notifications": {
+                            "categories": this.settings.notifications.categories
+                        }
+                    }));
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        notif_card = notif_card.child(cat_row);
+        col = col.child(notif_card);
+
+        let ig = self.settings.image_generation.clone();
+        let mut img_card = Self::render_section_card(
+            palette,
+            "이미지 생성 엔진",
+            Some("에이전트가 사용할 이미지 생성 엔진, 기본 해상도, 품질 및 일일 상한을 설정합니다."),
+        );
+        if let Some(resp) = &self.image_engines
+            && !resp.engines.is_empty()
+        {
+            let mut engines_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+            for eng in &resp.engines {
+                let is_active = resp
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.engine.as_deref())
+                    == Some(eng.id.as_str());
+                engines_grid = engines_grid.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .p(px(10.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(eng.label.clone()),
+                                )
+                                .child(if is_active {
+                                    status_pill(palette, "●", "활성", StatusTone::Done)
+                                } else if eng.available {
+                                    status_pill(palette, "●", "사용 가능", StatusTone::Running)
+                                } else {
+                                    status_pill(palette, "○", "비활성", StatusTone::Idle)
+                                }),
+                        )
+                        .when_some(eng.default_model.clone(), |d, m| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_color(rgb(palette.fg3))
+                                    .child(m),
+                            )
+                        }),
+                );
+            }
+            img_card = img_card.child(engines_grid);
+        }
+        img_card = img_card
+            .child(Self::render_setting_row(
+                palette,
+                "기본 이미지 엔진",
+                None,
+                {
+                    let mut epills = div().flex().flex_wrap().gap(px(4.0));
+                    for (eid, elabel) in [
+                        ("auto", "자동"),
+                        ("codex", "Codex"),
+                        ("gemini", "Gemini"),
+                        ("openai", "OpenAI"),
+                        ("none", "끄기"),
+                    ] {
+                        let eid_s = eid.to_string();
+                        epills = epills.child(Self::render_pill_button(
+                            format!("settings-img-engine-{eid}"),
+                            elabel,
+                            ig.engine == eid,
+                            palette,
+                            move |this, _, cx| {
+                                this.settings.image_generation.engine = eid_s.clone();
+                                (this.callbacks.on_patch_settings)(json!({
+                                    "imageGeneration": { "engine": eid_s }
+                                }));
+                                cx.notify();
+                            },
+                            cx,
+                        ));
+                    }
+                    epills
+                },
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "기본 크기 · 품질",
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(Self::render_pill_button(
+                        "settings-img-size-sq",
+                        "1024×1024",
+                        ig.default_size == "1024x1024",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.image_generation.default_size = "1024x1024".to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "defaultSize": "1024x1024" }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-img-size-land",
+                        "1536×1024",
+                        ig.default_size == "1536x1024",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.image_generation.default_size = "1536x1024".to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "defaultSize": "1536x1024" }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-img-size-port",
+                        "1024×1536",
+                        ig.default_size == "1024x1536",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.image_generation.default_size = "1024x1536".to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "defaultSize": "1024x1536" }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-img-quality-cycle",
+                        format!("품질: {}", ig.quality),
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let next = match this.settings.image_generation.quality.as_str() {
+                                "auto" => "low",
+                                "low" => "medium",
+                                "medium" => "high",
+                                _ => "auto",
+                            };
+                            this.settings.image_generation.quality = next.to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "quality": next }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "일일 생성 한도 · 엔진 테스트",
+                Some(format!(
+                    "일일 상한: {}장{}",
+                    ig.daily_cap,
+                    self.image_engines
+                        .as_ref()
+                        .and_then(|r| r.usage.as_ref())
+                        .map(|u| format!(" (오늘 {}장 사용)", u.total))
+                        .unwrap_or_default()
+                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::render_action_button(
+                        "settings-img-cap-dec",
+                        "-5",
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let next = this.settings.image_generation.daily_cap.saturating_sub(5);
+                            this.settings.image_generation.daily_cap = next;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "dailyCap": next }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-img-cap-inc",
+                        "+5",
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let next = this.settings.image_generation.daily_cap.saturating_add(5);
+                            this.settings.image_generation.daily_cap = next;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "imageGeneration": { "dailyCap": next }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-img-test-run",
+                        if self.image_test_busy {
+                            "테스트 중..."
+                        } else {
+                            "이미지 테스트"
+                        },
+                        true,
+                        palette,
+                        |this, _, cx| {
+                            this.image_test_busy = true;
+                            (this.callbacks.on_test_image_generation)(
+                                this.selected_project_id.clone(),
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ));
+        if let Some(res) = &self.image_test_result {
+            let msg = if res.ok {
+                format!(
+                    "테스트 성공{}",
+                    res.engine
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default()
+                )
+            } else {
+                res.error
+                    .as_ref()
+                    .map(|e| format!("실패: {}", e.message))
+                    .unwrap_or_else(|| "이미지 테스트 실패".to_string())
+            };
+            img_card = img_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(if res.ok {
+                        rgb(palette.done)
+                    } else {
+                        rgb(palette.failed)
+                    })
+                    .child(msg),
+            );
+        }
+        col = col.child(img_card);
+
+        let voice = self.settings.voice.clone();
+        let mut voice_card = Self::render_section_card(
+            palette,
+            "음성 받아쓰기 · 읽어주기",
+            Some("받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다."),
+        );
+        let local_models_count = self
+            .local_voice
+            .as_ref()
+            .map(|v| v.models.len())
+            .unwrap_or(0);
+        let cloud_voices_count = self.voices.as_ref().map(|v| v.voices.len()).unwrap_or(0);
+        voice_card = voice_card
+            .child(Self::render_setting_row(
+                palette,
+                "받아쓰기 엔진",
+                Some(format!(
+                    "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지"
+                )),
+                {
+                    let mut vpills = div().flex().flex_wrap().gap(px(4.0));
+                    for (vid, vlabel) in [
+                        ("browser", "브라우저"),
+                        ("local", "로컬 Whisper"),
+                        ("elevenlabs", "ElevenLabs"),
+                        ("openai", "OpenAI"),
+                    ] {
+                        let vid_s = vid.to_string();
+                        vpills = vpills.child(Self::render_pill_button(
+                            format!("settings-voice-dict-eng-{vid}"),
+                            vlabel,
+                            voice.dictation.engine == vid,
+                            palette,
+                            move |this, _, cx| {
+                                this.settings.voice.dictation.engine = vid_s.clone();
+                                (this.callbacks.on_patch_settings)(json!({
+                                    "voice": { "dictation": { "engine": vid_s } }
+                                }));
+                                cx.notify();
+                            },
+                            cx,
+                        ));
+                    }
+                    vpills.child(Self::render_action_button(
+                        "settings-voice-refresh",
+                        "음성 목록 새로고침",
+                        false,
+                        palette,
+                        |this, _, _| (this.callbacks.on_refresh_voice)(),
+                        cx,
+                    ))
+                },
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "받아쓰기 언어 · 로컬 모델",
+                Some(format!(
+                    "언어: {} · 모델: {}",
+                    voice.dictation.language.as_deref().unwrap_or("auto"),
+                    voice.dictation.local.model
+                )),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(Self::render_action_button(
+                        "settings-voice-lang-cycle",
+                        format!(
+                            "언어: {}",
+                            voice.dictation.language.as_deref().unwrap_or("auto")
+                        ),
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let cur = this
+                                .settings
+                                .voice
+                                .dictation
+                                .language
+                                .as_deref()
+                                .unwrap_or("auto");
+                            let next_idx = DICTATION_LANGUAGES
+                                .iter()
+                                .position(|(code, _)| *code == cur)
+                                .map(|ix| (ix + 1) % DICTATION_LANGUAGES.len())
+                                .unwrap_or(0);
+                            let next_code = DICTATION_LANGUAGES[next_idx].0;
+                            let next_val = if next_code == "auto" {
+                                None
+                            } else {
+                                Some(next_code.to_string())
+                            };
+                            this.settings.voice.dictation.language = next_val.clone();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "dictation": { "language": next_val } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-voice-local-model-cycle",
+                        format!("로컬 모델: {}", voice.dictation.local.model),
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let cur = this.settings.voice.dictation.local.model.as_str();
+                            let next_idx = WHISPER_MODELS
+                                .iter()
+                                .position(|m| *m == cur)
+                                .map(|ix| (ix + 1) % WHISPER_MODELS.len())
+                                .unwrap_or(0);
+                            let next_model = WHISPER_MODELS[next_idx].to_string();
+                            this.settings.voice.dictation.local.model = next_model.clone();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "dictation": { "local": { "model": next_model } } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "응답 읽어주기 (Read Aloud)",
+                Some("턴 완료 시 요약(TL;DR) 또는 전체 본문을 음성으로 재생합니다.".to_string()),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(Self::render_toggle_button(
+                        "settings-voice-ra-enabled",
+                        voice.read_aloud.enabled,
+                        "읽어주기 켜짐",
+                        "읽어주기 꺼짐",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.voice.read_aloud.enabled;
+                            this.settings.voice.read_aloud.enabled = next;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "readAloud": { "enabled": next } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-voice-ra-summary",
+                        "요약 읽기",
+                        voice.read_aloud.content == "summary",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.voice.read_aloud.content = "summary".to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "readAloud": { "content": "summary" } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-voice-ra-full",
+                        "전체 읽기",
+                        voice.read_aloud.content == "full",
+                        palette,
+                        |this, _, cx| {
+                            this.settings.voice.read_aloud.content = "full".to_string();
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "readAloud": { "content": "full" } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_toggle_button(
+                        "settings-voice-ra-speaker",
+                        voice.read_aloud.announce_speaker,
+                        "화자 안내 켜짐",
+                        "화자 안내 꺼짐",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.voice.read_aloud.announce_speaker;
+                            this.settings.voice.read_aloud.announce_speaker = next;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "readAloud": { "announceSpeaker": next } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_toggle_button(
+                        "settings-voice-ra-unfocused",
+                        voice.read_aloud.only_when_unfocused,
+                        "비활성 시만",
+                        "항상 읽기",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.voice.read_aloud.only_when_unfocused;
+                            this.settings.voice.read_aloud.only_when_unfocused = next;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "voice": { "readAloud": { "onlyWhenUnfocused": next } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            ));
+        col = col.child(voice_card);
+
+        col
+    }
+
+    fn render_updates_network_tab(
+        &mut self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let current_ver = self
+            .updates
+            .as_ref()
+            .and_then(|u| u.effective_current_version())
+            .map(ToOwned::to_owned)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.server_version.is_empty() {
+                    "0.1.0".to_string()
+                } else {
+                    self.server_version.clone()
+                }
+            });
+        let avail = self
+            .updates
+            .as_ref()
+            .is_some_and(UpdateStatusResponse::is_update_available);
+        let can_rollback = self
+            .updates
+            .as_ref()
+            .and_then(|u| u.can_rollback)
+            .unwrap_or(false);
+        let can_restart = self
+            .updates
+            .as_ref()
+            .and_then(|u| u.can_restart)
+            .unwrap_or(false);
+
+        let mut upd_card = Self::render_section_card(
+            palette,
+            "AgentFlow Desk 업데이트 · 정보",
+            Some("실행 중인 서버 버전, 릴리스 노트 조회 및 업데이트·재시작·롤백을 관리합니다."),
+        );
+        upd_card = upd_card.child(Self::render_setting_row(
+            palette,
+            format!("현재 버전 v{current_ver}"),
+            Some(if avail {
+                format!(
+                    "새 버전({})을 설치할 수 있습니다.",
+                    self.updates
+                        .as_ref()
+                        .and_then(|u| u.latest.as_deref())
+                        .unwrap_or("최신")
+                )
+            } else {
+                "최신 상태입니다.".to_string()
+            }),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(Self::render_action_button(
+                    "settings-upd-check",
+                    "업데이트 확인",
+                    false,
+                    palette,
+                    |this, _, _| (this.callbacks.on_refresh_updates)(true),
+                    cx,
+                ))
+                .child(Self::render_action_button(
+                    "settings-upd-notes",
+                    "릴리스 노트",
+                    false,
+                    palette,
+                    |this, _, _| (this.callbacks.on_fetch_update_notes)(None),
+                    cx,
+                ))
+                .when(avail, |d| {
+                    d.child(Self::render_action_button(
+                        "settings-upd-install",
+                        "지금 업데이트",
+                        true,
+                        palette,
+                        |this, _, _| (this.callbacks.on_install_update)(),
+                        cx,
+                    ))
+                })
+                .when(can_restart, |d| {
+                    d.child(Self::render_action_button(
+                        "settings-upd-restart",
+                        "재시작",
+                        false,
+                        palette,
+                        |this, _, _| (this.callbacks.on_restart_update)(),
+                        cx,
+                    ))
+                })
+                .when(can_rollback, |d| {
+                    d.child(Self::render_action_button(
+                        "settings-upd-rollback",
+                        "이전 버전 롤백",
+                        false,
+                        palette,
+                        |this, _, _| (this.callbacks.on_rollback_update)(),
+                        cx,
+                    ))
+                }),
+        ));
+        if let Some(notes) = &self.update_notes {
+            let summary = notes
+                .body
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.chars().take(240).collect::<String>())
+                .unwrap_or_else(|| {
+                    if notes.notes.is_empty() {
+                        "표시할 릴리스 노트가 없습니다.".to_string()
+                    } else {
+                        format!("{}개의 릴리스 항목", notes.notes.len())
+                    }
+                });
+            upd_card = upd_card.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg2))
+                    .child(summary),
+            );
+        }
+        col = col.child(upd_card);
+
+        let net_enabled = self.network_status.as_ref().is_some_and(|n| n.enabled);
+        let net_port = self.network_status.as_ref().map(|n| n.port).unwrap_or(0);
+        let has_pw = self
+            .network_status
+            .as_ref()
+            .is_some_and(|n| n.has_password);
+
+        let mut net_card = Self::render_section_card(
+            palette,
+            "원격 접속 네트워크 · 비밀번호",
+            Some("원격 접속 허용 설정(`PUT /api/network`)과 접속 비밀번호(`POST /api/network/password`)를 관리합니다."),
+        );
+        net_card = net_card
+            .child(Self::render_setting_row(
+                palette,
+                "원격 HTTP 접속 허용",
+                Some(if net_port > 0 {
+                    format!("수신 포트: {net_port}")
+                } else {
+                    "로컬 서버 기본 포트 사용".to_string()
+                }),
+                Self::render_toggle_button(
+                    "settings-net-enabled",
+                    net_enabled,
+                    "켜짐",
+                    "꺼짐",
+                    palette,
+                    move |this, _, _| {
+                        (this.callbacks.on_update_network)(NetworkPutRequest {
+                            enabled: Some(!net_enabled),
+                            ..Default::default()
+                        });
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "접속 비밀번호 상태",
+                Some("최소 8자 이상이며, 변경 시 원격 기기 세션이 재인증됩니다.".to_string()),
+                if has_pw {
+                    status_pill(palette, "●", "설정됨", StatusTone::Done)
+                } else {
+                    status_pill(palette, "○", "미설정", StatusTone::Idle)
+                },
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-network-password-input",
+                                field: SettingsTextField::NetworkPassword,
+                                placeholder: "새 비밀번호 (8자 이상)",
+                                masked: true,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        )),
+                    )
+                    .child(Self::render_action_button(
+                        "settings-network-password-save",
+                        if has_pw {
+                            "비밀번호 변경"
+                        } else {
+                            "비밀번호 설정"
+                        },
+                        true,
+                        palette,
+                        |this, _, cx| this.submit_network_password(cx),
+                        cx,
+                    )),
+            );
+        col = col.child(net_card);
+
+        col
+    }
+
+    fn render_shortcuts_tab(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+
+        let header_card = div()
+            .w_full()
+            .min_w_0()
+            .p(px(12.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("현재 운영체제: {ACTIVE_OS_SHORTCUT_LABEL}")),
+                    )
+                    .when(self.shortcuts_preview_mac != IS_MACOS, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("다른 운영체제 표기법을 미리 보고 있습니다."),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(Self::render_pill_button(
+                        "settings-shortcuts-os-mac",
+                        "macOS",
+                        self.shortcuts_preview_mac,
+                        palette,
+                        |this, _, cx| {
+                            this.shortcuts_preview_mac = true;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-shortcuts-os-other",
+                        "Windows · Linux",
+                        !self.shortcuts_preview_mac,
+                        palette,
+                        |this, _, cx| {
+                            this.shortcuts_preview_mac = false;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+        col = col.child(header_card);
+
+        let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(12.0));
+        for group in ShortcutGroup::ALL {
+            let mut group_card = div()
+                .flex_1()
+                .min_w(px(260.0))
+                .p(px(14.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(group.title_ko()),
+                );
+            for entry in SHORTCUT_ENTRIES.iter().filter(|e| e.group == group) {
+                let formatted = if matches!(entry.key, "Enter" | "Shift+Enter" | "/" | "?") {
+                    entry.key.to_string()
+                } else {
+                    format_shortcut_for_os(self.shortcuts_preview_mac, entry.mods, entry.key)
+                };
+                group_card = group_card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_sunk))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_secondary))
+                                .child(entry.label_ko),
+                        )
+                        .child(kbd_chip(palette, formatted)),
+                );
+            }
+            grid = grid.child(group_card);
+        }
+        col = col.child(grid);
+
+        col
+    }
+
+    pub fn render_pane_content(
+        &mut self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut tabs_bar = div()
+            .w_full()
+            .min_w_0()
+            .p(px(6.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for tab in SettingsTab::ALL {
+            let active = self.active_tab == tab;
+            tabs_bar = tabs_bar.child(Self::render_pill_button(
+                format!("settings-tab-{tab:?}"),
+                tab.label_ko(),
+                active,
+                palette,
+                move |this, _, cx| {
+                    this.active_tab = tab;
+                    this.active_field = None;
+                    this.refresh_active_tab_data();
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+
+        let notice_banner = self.notice.as_ref().map(|(msg, is_err)| {
+            let (fg, bg, border) = if *is_err {
+                danger_pill_colors(palette)
+            } else {
+                (
+                    rgb(palette.done),
+                    palette.tint_bg(palette.done),
+                    palette.tint_border(palette.done),
+                )
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(11.5))
+                .text_color(fg)
+                .child(msg.clone())
+        });
+
+        let body = match self.active_tab {
+            SettingsTab::General => self.render_general_tab(palette, cx),
+            SettingsTab::Models => {
+                self.render_models_tab(palette, is_focused, caret_visible, cx)
+            }
+            SettingsTab::Environment => {
+                self.render_environment_tab(palette, is_focused, caret_visible, cx)
+            }
+            SettingsTab::Media => self.render_media_tab(palette, cx),
+            SettingsTab::UpdatesNetwork => {
+                self.render_updates_network_tab(palette, is_focused, caret_visible, cx)
+            }
+            SettingsTab::Shortcuts => self.render_shortcuts_tab(palette, cx),
+        };
+
+        div()
+            .id("settings-pane-root")
+            .key_context("SettingsPane")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .max_w(px(760.0))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon_svg(
+                                IconName::Settings,
+                                15.0,
+                                Hsla::from(rgb(palette.fg2)),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("환경 및 상세 설정"),
+                            ),
+                    ),
+            )
+            .child(tabs_bar)
+            .when_some(notice_banner, |d, b| d.child(b))
+            .child(body)
+    }
+}
+
+impl EntityInputHandler for SettingsPane {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.active_composer_mut()?
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let buf = self.active_composer()?;
+        Some(UTF16Selection {
+            range: buf.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.active_composer()?.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(buf) = self.active_composer_mut() {
+            buf.unmark_text();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        if let Some(buf) = self.active_composer_mut() {
+            buf.replace_text_in_range(range_utf16, &single);
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        if let Some(buf) = self.active_composer_mut() {
+            buf.replace_and_mark_text_in_range(range_utf16, &single, new_selected_range_utf16);
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let field = self.active_field?;
+        let bounds = self.field_bounds.get(&field).copied()?;
+        let caret_x = self
+            .field_caret_x
+            .get(&field)
+            .copied()
+            .unwrap_or_else(|| bounds.left() + px(10.0));
+        Some(Bounds::new(
+            Point::new(caret_x, bounds.top() + px(6.0)),
+            size(px(2.0), px(18.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct SettingsTextInputHook {
+    pane: Entity<SettingsPane>,
+    field: SettingsTextField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    masked: bool,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    pane_focused: bool,
+}
+
+impl IntoElement for SettingsTextInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for SettingsTextInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(34.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let shown_raw = if self.masked && !self.text.is_empty() {
+            "•".repeat(self.text.chars().count())
+        } else {
+            self.text.replace('\n', " ")
+        };
+        let display: SharedString = if shown_raw.is_empty() {
+            self.placeholder.into()
+        } else {
+            shown_raw.clone().into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(".SystemUIFont");
+        let runs = if !self.text.is_empty()
+            && !self.masked
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else if self.masked {
+            let prefix_chars = self.text[..self.selected.end.min(self.text.len())]
+                .chars()
+                .count();
+            "•".len() * prefix_chars
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let field = self.field;
+        self.pane.update(cx, |pane, _| {
+            pane.field_bounds.insert(field, bounds);
+            pane.field_caret_x.insert(field, caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.pane.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let origin = Point::new(bounds.left() + px(10.0), bounds.top() + px(8.0));
+                let _ = line.paint(origin, px(18.0), window, cx);
+                if self.is_active && self.pane_focused {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else if self.masked {
+                        let prefix_chars = self.text[..self.selected.end.min(self.text.len())]
+                            .chars()
+                            .count();
+                        "•".len() * prefix_chars
+                    } else {
+                        self.selected.end.min(line.len())
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(Point::new(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
+        }
+    }
+}
+
+impl Render for SettingsPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && self.active_field.is_some() && window.is_window_active(),
+            cx,
+        );
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        self.render_pane_content(palette, is_focused, caret_visible, cx)
+    }
+}
+
+/// Measured GPUI bounding box record for a rendered `SettingsPane` tab at a viewport size.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SettingsLayoutMeasurement {
+    pub theme: ThemeMode,
+    pub tab: SettingsTab,
+    pub window_width: f32,
+    pub window_height: f32,
+    pub container_width: f32,
+    pub outer_left: f32,
+    pub outer_right: f32,
+    pub root_left: f32,
+    pub root_right: f32,
+    pub root_width: f32,
+    pub root_height: f32,
+}
+
+/// Runs real GPUI + CoreText + Taffy prepaint layout measurement across all tabs and viewports.
+#[allow(dead_code)]
+pub fn measure_settings_pane_layout_in_window(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Vec<SettingsLayoutMeasurement>, String> {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use desk_protocol::{
+        ActiveImageEngine, ImageEngineInfo, ImageUsageSummary, SecretEntryStatus,
+    };
+    use gpui::{AvailableSpace, point};
+
+    let sample_providers = vec![
+        ProviderInfo {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![
+                json!({
+                    "id": "opus",
+                    "label": "Claude Opus 5.5",
+                    "efforts": ["low", "medium", "high"],
+                    "defaultEffort": "medium",
+                    "isDefault": true
+                }),
+                json!({
+                    "id": "sonnet",
+                    "label": "Claude Sonnet",
+                    "efforts": ["low", "medium", "high"],
+                    "defaultEffort": "medium"
+                }),
+            ],
+        },
+        ProviderInfo {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![json!({
+                "id": "gpt-6.2",
+                "label": "GPT-6.2",
+                "efforts": ["low", "medium", "high"],
+                "defaultEffort": "high",
+                "isDefault": true
+            })],
+        },
+    ];
+    let sample_projects = vec![Project {
+        id: "proj-1".to_string(),
+        name: "AgentFlow Desk".to_string(),
+        slug: "agentflow-desk".to_string(),
+        path: "/tmp/agentflow-desk".to_string(),
+        is_git_repo: true,
+        default_branch: Some("main".to_string()),
+        default_provider: Some("claude".to_string()),
+        default_model: Some("opus".to_string()),
+        default_effort: Some("medium".to_string()),
+        autonomy: None,
+        autonomy_mode: "auto".to_string(),
+        pinned: true,
+        sort_order: 0,
+        kind: "github".to_string(),
+        github: None,
+        created_at: "2026-11-30T00:00:00Z".to_string(),
+        updated_at: "2026-11-30T00:00:00Z".to_string(),
+        archived_at: None,
+    }];
+
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, SettingsPaneCallbacks::default());
+        p.sync_from_snapshot(
+            &json!({
+                "appearance": { "language": "ko" },
+                "providers": { "httpEndpointHosts": ["api.example.com", "models.internal.example.org"] },
+                "models": {
+                    "hidden": { "claude": ["sonnet"] },
+                    "custom": { "claude": [{ "id": "claude-custom-x", "label": "Custom X" }] }
+                }
+            }),
+            &sample_providers,
+            &sample_projects,
+            Some(&AfState {
+                state_root: Some("/tmp/af-state-root".to_string()),
+                host_state_root: None,
+                state_root_mismatch: Some(false),
+                state_root_warning: None,
+                projects: Vec::new(),
+                cards: Vec::new(),
+                runs: Vec::new(),
+                requests: Vec::new(),
+                hold: None,
+                scope: None,
+                recovery: None,
+                presets: None,
+                unregistered_scopes: Some(Vec::new()),
+            }),
+            "0.9.1",
+            cx,
+        );
+        p.secrets = SecretsListResponse {
+            secrets: vec![SecretEntryStatus {
+                key: "openai.apiKey".to_string(),
+                configured: Some(true),
+                set: None,
+            }],
+            ..Default::default()
+        };
+        p.image_engines = Some(ImageEnginesResponse {
+            engines: vec![
+                ImageEngineInfo {
+                    id: "openai".to_string(),
+                    label: "OpenAI Images".to_string(),
+                    available: true,
+                    reason: None,
+                    default_model: Some("gpt-image-1".to_string()),
+                },
+                ImageEngineInfo {
+                    id: "gemini".to_string(),
+                    label: "Gemini".to_string(),
+                    available: false,
+                    reason: Some("API 키 필요".to_string()),
+                    default_model: Some("imagen-3".to_string()),
+                },
+            ],
+            active: Some(ActiveImageEngine {
+                engine: Some("openai".to_string()),
+                reason: None,
+            }),
+            daily_cap: Some(50),
+            usage: Some(ImageUsageSummary {
+                total: 3,
+                by_project: BTreeMap::new(),
+            }),
+        });
+        p.updates = Some(UpdateStatusResponse {
+            current_version: Some("0.9.1".to_string()),
+            available: Some(true),
+            latest: Some("0.9.2".to_string()),
+            can_rollback: Some(true),
+            ..Default::default()
+        });
+        p.github_connection = Some(GitHubConnectionResponse {
+            connected: true,
+            login: Some("octocat".to_string()),
+            source: Some("cli".to_string()),
+            ..Default::default()
+        });
+        p
+    });
+
+    let viewports = [(900.0_f32, 640.0_f32), (1024.0, 700.0), (1280.0, 800.0)];
+    let themes = [ThemeMode::Dark, ThemeMode::Light];
+    let mut measurements = Vec::with_capacity(themes.len() * SettingsTab::ALL.len() * viewports.len());
+
+    for mode in themes {
+        for tab in SettingsTab::ALL {
+            pane.update(cx, |p, cx| {
+                p.theme_mode = mode;
+                p.active_tab = tab;
+                cx.notify();
+            });
+
+            for (win_w, win_h) in viewports {
+                let container_w = (win_w - 260.0).min(win_w);
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+
+                let outer_capture = Rc::clone(&outer_slot);
+                let inner_capture = Rc::clone(&children_slot);
+
+                let content = pane.update(cx, |p, cx| {
+                    p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+                });
+                let measured_content = div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .min_w_0()
+                    .on_children_prepainted(move |children, _, _| {
+                        inner_capture.borrow_mut().extend(children);
+                    })
+                    .child(content);
+                let mut root = div()
+                    .w(px(container_w))
+                    .px(px(24.0))
+                    .py(px(24.0))
+                    .flex()
+                    .justify_center()
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(first) = children.first().copied() {
+                            *outer_capture.borrow_mut() = Some(first);
+                        }
+                    })
+                    .child(measured_content)
+                    .into_any_element();
+
+                let available = size(
+                    AvailableSpace::Definite(px(container_w)),
+                    AvailableSpace::Definite(px(win_h)),
+                );
+                root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+
+                let root_bounds = outer_slot
+                    .borrow()
+                    .ok_or_else(|| format!("missing root bounds for {tab:?} at {win_w}x{win_h}"))?;
+                let inner_children = children_slot.borrow();
+                if inner_children.is_empty() {
+                    return Err(format!("missing inner children for {tab:?} at {win_w}x{win_h}"));
+                }
+
+                let outer_left = 24.0_f32;
+                let outer_right = container_w - 24.0_f32;
+                let root_left = f32::from(root_bounds.left());
+                let root_right = f32::from(root_bounds.right());
+                let root_width = f32::from(root_bounds.size.width);
+                let root_height = f32::from(root_bounds.size.height);
+
+                if root_width <= 0.0 || root_height <= 0.0 {
+                    return Err(format!(
+                        "zero-size settings pane on {tab:?} at {win_w}x{win_h} ({mode:?}): {root_width}x{root_height}"
+                    ));
+                }
+                if root_left < outer_left - 0.5 || root_right > outer_right + 0.5 {
+                    return Err(format!(
+                        "horizontal overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
+                    ));
+                }
+                for (c_ix, child_bounds) in inner_children.iter().enumerate() {
+                    let c_left = f32::from(child_bounds.left());
+                    let c_right = f32::from(child_bounds.right());
+                    let c_w = f32::from(child_bounds.size.width);
+                    let c_h = f32::from(child_bounds.size.height);
+                    if c_w <= 0.0 || c_h <= 0.0 {
+                        return Err(format!(
+                            "zero-size child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w}x{c_h}"
+                        ));
+                    }
+                    if c_left < root_left - 0.5 || c_right > root_right + 0.5 {
+                        return Err(format!(
+                            "child #{c_ix} overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): child=[{c_left}..{c_right}] root=[{root_left}..{root_right}]"
+                        ));
+                    }
+                }
+
+                measurements.push(SettingsLayoutMeasurement {
+                    theme: mode,
+                    tab,
+                    window_width: win_w,
+                    window_height: win_h,
+                    container_width: container_w,
+                    outer_left,
+                    outer_right,
+                    root_left,
+                    root_right,
+                    root_width,
+                    root_height,
+                });
+            }
+        }
+    }
+
+    Ok(measurements)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {
+        assert_eq!(SettingsTab::ALL.len(), 6);
+        for group in ShortcutGroup::ALL {
+            assert!(
+                SHORTCUT_ENTRIES.iter().any(|entry| entry.group == group),
+                "missing shortcuts for group {group:?}"
+            );
+        }
+        assert_eq!(
+            format_shortcut_for_os(true, ShortcutMods::HALT, "."),
+            "⌃⌥⌘."
+        );
+        assert_eq!(
+            format_shortcut_for_os(false, ShortcutMods::HALT, "."),
+            "Ctrl+Alt+."
+        );
+    }
+
+    #[test]
+    fn settings_pane_validators_and_korean_copy_invariants() {
+        assert!(is_valid_http_endpoint_host("api.example.com"));
+        assert!(!is_valid_http_endpoint_host("host.local"));
+        assert!(validate_secret_key("openai.apiKey").is_ok());
+        assert!(validate_secret_key("bad/key").is_err());
+        assert!(validate_network_password("short").is_err());
+        assert!(validate_network_password("long-enough-pw").is_ok());
+
+        let prod_src = include_str!("settings_pane.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let forbidden_noun = concat!("공급", "자");
+        let forbidden_brand = concat!("code", "den");
+        assert!(!prod_src.contains(forbidden_noun));
+        assert!(!prod_src.to_ascii_lowercase().contains(forbidden_brand));
+    }
+}

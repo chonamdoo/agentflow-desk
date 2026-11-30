@@ -45,6 +45,7 @@ mod routine_modal;
 mod schedule_pane;
 mod selectable_text;
 mod server_host;
+mod settings_pane;
 mod surface_state;
 mod task_pane;
 mod theme;
@@ -116,7 +117,7 @@ use crate::media_preview::{
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
-    ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers,
+    ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers_with_settings,
     resolve_selected_model,
 };
 use crate::new_session_modal::{
@@ -127,6 +128,7 @@ use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
+use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
@@ -737,6 +739,7 @@ struct DeskApp {
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
     schedule_pane: Entity<SchedulePane>,
+    settings_pane: Entity<SettingsPane>,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -2012,6 +2015,103 @@ impl DeskApp {
             )
         });
 
+        let settings_pane = {
+            let b_theme = backend.ui_tx.clone();
+            let b_patch = backend.clone();
+            let b_proj = backend.clone();
+            let b_refresh_models = backend.clone();
+            let b_refresh_secrets = backend.clone();
+            let b_put_secret = backend.clone();
+            let b_del_secret = backend.clone();
+            let b_kill = backend.clone();
+            let b_af_state = backend.clone();
+            let b_updates = backend.clone();
+            let b_upd_notes = backend.clone();
+            let b_upd_install = backend.clone();
+            let b_upd_restart = backend.clone();
+            let b_upd_rollback = backend.clone();
+            let b_img_engines = backend.clone();
+            let b_img_test = backend.clone();
+            let b_voice = backend.clone();
+            let b_github = backend.clone();
+            let b_net_pw = backend.clone();
+            let b_net_upd = backend.clone();
+            let b_wf = backend.ui_tx.clone();
+            cx.new(|cx| {
+                SettingsPane::new(
+                    cx,
+                    SettingsPaneCallbacks {
+                        on_toggle_theme: Arc::new(move || {
+                            let _ = b_theme.try_send(BackendMsg::ToggleTheme);
+                        }),
+                        on_patch_settings: Arc::new(move |patch| {
+                            b_patch.patch_settings_document(patch);
+                        }),
+                        on_patch_project: Arc::new(move |pid, patch| {
+                            b_proj.patch_project_settings(pid, patch);
+                        }),
+                        on_refresh_provider_models: Arc::new(move |pid| {
+                            b_refresh_models.refresh_provider_models_detail(pid);
+                        }),
+                        on_refresh_secrets: Arc::new(move || {
+                            b_refresh_secrets.refresh_secrets();
+                        }),
+                        on_put_secret: Arc::new(move |k, v| {
+                            b_put_secret.put_secret(k, v);
+                        }),
+                        on_delete_secret: Arc::new(move |k| {
+                            b_del_secret.delete_secret(k);
+                        }),
+                        on_set_kill_switch: Arc::new(move |active| {
+                            b_kill.set_global_kill_switch(active);
+                        }),
+                        on_refresh_af_state: Arc::new(move || {
+                            b_af_state.refresh_af_state();
+                        }),
+                        on_refresh_updates: Arc::new(move |refresh| {
+                            b_updates.refresh_updates(refresh);
+                        }),
+                        on_fetch_update_notes: Arc::new(move |ver| {
+                            b_upd_notes.fetch_update_notes(ver);
+                        }),
+                        on_install_update: Arc::new(move || {
+                            b_upd_install.install_update();
+                        }),
+                        on_restart_update: Arc::new(move || {
+                            b_upd_restart.restart_for_update();
+                        }),
+                        on_rollback_update: Arc::new(move || {
+                            b_upd_rollback.rollback_update();
+                        }),
+                        on_refresh_image_engines: Arc::new(move |pid| {
+                            b_img_engines.refresh_image_engines(pid);
+                        }),
+                        on_test_image_generation: Arc::new(move |pid| {
+                            b_img_test.test_image_generation(pid);
+                        }),
+                        on_refresh_voice: Arc::new(move || {
+                            b_voice.refresh_voice_inventory();
+                        }),
+                        on_refresh_github: Arc::new(move || {
+                            b_github.refresh_github_connection();
+                        }),
+                        on_set_network_password: Arc::new(move |pw| {
+                            b_net_pw.set_network_password(pw);
+                        }),
+                        on_update_network: Arc::new(move |req| {
+                            b_net_upd.update_network_settings(req);
+                        }),
+                        on_open_af_workflow: Arc::new(move |project_id| {
+                            let _ = b_wf.try_send(BackendMsg::OpenAfWorkflowModal {
+                                project_id,
+                                select_id: None,
+                            });
+                        }),
+                    },
+                )
+            })
+        };
+
         let center_mode = CenterMode::Home;
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -2097,6 +2197,7 @@ impl DeskApp {
             workflow_target_project_slot,
             schedule_default_bot_slot,
             schedule_pane,
+            settings_pane,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -3639,6 +3740,8 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.backend.refresh_settings_document();
+                self.settings_pane.read(cx).refresh_active_tab_data();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -6077,6 +6180,192 @@ impl DeskApp {
                 self.failover_toast = None;
                 cx.notify();
             }
+            BackendMsg::SettingsDocumentLoaded(res) => {
+                match res {
+                    Ok(doc) => {
+                        self.settings_pane.update(cx, |p, cx| {
+                            p.apply_settings_document(*doc, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.settings_pane.update(cx, |p, cx| {
+                            p.busy = false;
+                            p.notice = Some((err, true));
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            BackendMsg::ProjectSettingsPatched(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(proj) => p.apply_project_patch_result(proj, cx),
+                        Err(err) => {
+                            p.notice = Some((err, true));
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+            BackendMsg::SecretsLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(list) => p.secrets = list,
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::SecretActionDone(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(msg) => p.notice = Some((msg, false)),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::KillSwitchUpdated(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(ks) => {
+                            p.settings.factory.kill_switch = ks.kill_switch;
+                            p.notice = Some((
+                                if ks.kill_switch {
+                                    "글로벌 킬 스위치가 활성화되었습니다.".to_string()
+                                } else {
+                                    "글로벌 킬 스위치가 해제되었습니다.".to_string()
+                                },
+                                false,
+                            ));
+                        }
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::AfStateLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(state) => p.af_state = Some(state),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::UpdatesStatusLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(status) => p.updates = Some(status),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::UpdateNotesLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(notes) => p.update_notes = Some(notes),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::UpdateActionDone(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(msg) => p.notice = Some((msg, false)),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::ImageEnginesLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(engines) => p.image_engines = Some(engines),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::ImageTestDone(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    p.image_test_busy = false;
+                    match res {
+                        Ok(test_res) => p.image_test_result = Some(test_res),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::VoiceLocalLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    if let Ok(local) = res {
+                        p.local_voice = Some(local);
+                        cx.notify();
+                    }
+                });
+            }
+            BackendMsg::VoicesLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    if let Ok(voices) = res {
+                        p.voices = Some(voices);
+                        cx.notify();
+                    }
+                });
+            }
+            BackendMsg::GitHubConnectionLoaded(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(gh) => p.github_connection = Some(gh),
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::NetworkSettingsUpdated(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(net) => {
+                            p.network_status = Some(net);
+                            p.notice = Some(("네트워크 설정이 저장되었습니다.".to_string(), false));
+                        }
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::NetworkPasswordUpdated(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(pw_res) => {
+                            if let Some(net) = p.network_status.as_mut()
+                                && let Some(hp) = pw_res.has_password
+                            {
+                                net.has_password = hp;
+                            }
+                            p.notice = Some(("네트워크 비밀번호가 저장되었습니다.".to_string(), false));
+                        }
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::ProviderModelsRefreshed(res) => {
+                self.settings_pane.update(cx, |p, cx| {
+                    match res {
+                        Ok(info) => {
+                            p.notice = Some((
+                                format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status),
+                                info.status == "failed",
+                            ));
+                        }
+                        Err(err) => p.notice = Some((err, true)),
+                    }
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -6108,7 +6397,19 @@ impl DeskApp {
         let mut project_defaults = HashMap::new();
 
         if let Some(snap) = &state.snapshot {
-            self.picker_providers = parse_picker_providers(&snap.runner.providers);
+            let settings_doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+            self.picker_providers =
+                parse_picker_providers_with_settings(&snap.runner.providers, &settings_doc.models);
+            self.settings_pane.update(cx, |p, cx| {
+                p.sync_from_snapshot(
+                    &snap.settings,
+                    &snap.runner.providers,
+                    &snap.projects,
+                    snap.af.as_ref(),
+                    &snap.server_version,
+                    cx,
+                );
+            });
             self.settings_providers = snap
                 .settings
                 .get("providers")
@@ -6998,6 +7299,10 @@ impl DeskApp {
         });
         self.schedule_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
+        });
+        self.settings_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
         });
         self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -8846,108 +9151,6 @@ impl DeskApp {
             status_pill(palette, "●", "정상", StatusTone::Done)
         };
 
-        let web_sections: &[(&str, &str, &str)] = &[
-            ("일반", "앱 기본 환경과 작업 경로", "/settings"),
-            ("프로바이더", "AI 모델과 API 키 설정", "/settings/providers"),
-            (
-                "개발 환경",
-                "프로바이더별 도구와 권한 설정",
-                "/settings/developer",
-            ),
-            ("사용량", "세션별 사용량과 한도 확인", "/settings/usage"),
-        ];
-
-        let web_len = web_sections.len();
-        let mut web_links_box = div()
-            .relative()
-            .w_full()
-            .max_w(px(760.0))
-            .flex_shrink_0()
-            .p(px(5.0))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
-        for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
-            let suffix_owned = (*suffix).to_string();
-            let has_divider = ix + 1 < web_len;
-            web_links_box = web_links_box.child(
-                div()
-                    .id(("settings-web-link", ix))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(11.0))
-                    .rounded(px(radius::LG))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .active(|s| s.bg(rgb(palette.s3)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.open_web_ui(Some(&suffix_owned), cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .size(px(26.0))
-                                    .rounded_full()
-                                    .bg(palette.tint_bg(palette.done))
-                                    .border_1()
-                                    .border_color(palette.tint_border(palette.done))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon_svg(
-                                        IconName::Check,
-                                        12.5,
-                                        Hsla::from(rgb(palette.done)),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.text_primary))
-                                            .child(*title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(palette.text_tertiary))
-                                            .child(*desc),
-                                    ),
-                            ),
-                    )
-                    .child(icon_svg(
-                        IconName::ExternalLink,
-                        14.0,
-                        Hsla::from(rgb(palette.text_tertiary)),
-                    )),
-            );
-            if has_divider {
-                web_links_box = web_links_box.child(
-                    div().px(px(12.0)).w_full().child(
-                        div().w_full().h(px(1.0)).bg(rgba(palette.line)),
-                    ),
-                );
-            }
-        }
-
         let provider_accounts_section = {
             let backend = self.backend.clone();
             let ui_tx = self.backend.ui_tx.clone();
@@ -9196,9 +9399,12 @@ impl DeskApp {
                                 .text_color(rgb(palette.text_primary))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_web_ui(Some("/settings/shortcuts"), cx);
+                                    this.settings_pane.update(cx, |p, cx| {
+                                        p.active_tab = crate::settings_pane::SettingsTab::Shortcuts;
+                                        cx.notify();
+                                    });
                                 }))
-                                .child("전체 단축키 →"),
+                                .child("전체 단축키 보기"),
                         ),
                 )
                 .child(rows_col)
@@ -9539,24 +9745,7 @@ impl DeskApp {
                     ),
             )
             .child(self.render_self_improve_card(palette, cx))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child("세부 설정 (웹 콘솔)"),
-                    )
-                    .child(web_links_box),
-            );
+            .child(self.settings_pane.clone());
 
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
 
@@ -10709,6 +10898,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", AddAccountPaste, Some("AddAccountModal")),
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
         KeyBinding::new("secondary-v", DiffFilterPaste, Some("DiffPane")),
+        KeyBinding::new("secondary-v", SettingsPanePaste, Some("SettingsPane")),
     ];
 
     #[cfg(not(target_os = "macos"))]

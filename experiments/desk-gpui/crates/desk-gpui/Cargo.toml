@@ -37,3 +37,7 @@ harness = false
 [[test]]
 name = "mobile_pairing_layout"
 harness = false
+
+[[test]]
+name = "settings_pane_layout"
+harness = false
