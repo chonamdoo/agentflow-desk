@@ -117,6 +117,10 @@ impl<'a> Batch3Context<'a> {
         Batch2Context {
             db: self.db,
             state: self.b2,
+            server_state: None,
+            tailscale_serve: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
             data_dir: self.data_dir,
             host_state: self.host_state,
             model_discovery: None,

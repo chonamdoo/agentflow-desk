@@ -341,6 +341,24 @@ impl Batch2State {
         }
     }
 
+    pub fn mobile_session_count(&self) -> u32 {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return 0;
+        };
+        sessions.retain(|_, s| s.expires_at > now);
+        u32::try_from(sessions.len()).unwrap_or(u32::MAX)
+    }
+
+    pub fn active_pair_code_count(&self) -> usize {
+        let now = Instant::now();
+        let Ok(mut codes) = self.pair_codes.lock() else {
+            return 0;
+        };
+        codes.retain(|_, g| g.expires_at > now);
+        codes.len()
+    }
+
     pub fn load_mobile_sessions(&self, data_dir: &Path) {
         let path = data_dir.join("remote-access.json");
         let Ok(raw) = fs::read_to_string(path) else {
@@ -492,6 +510,10 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
 pub struct Batch2Context<'a> {
     pub db: &'a Arc<DeskDb>,
     pub state: &'a Arc<Batch2State>,
+    pub server_state: Option<Arc<crate::server::ServerState>>,
+    pub tailscale_serve: Option<&'a Arc<crate::tailscale_serve::TailscaleServeManager>>,
+    pub tailscale_ingress_host: Option<&'a str>,
+    pub tailscale_authenticated: bool,
     pub data_dir: &'a Path,
     pub host_state: &'a HostRuntimeState,
     pub model_discovery: Option<&'a Arc<ModelDiscoveryCache>>,
