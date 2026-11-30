@@ -282,6 +282,10 @@ fn load_legacy_codex_prior_totals(
     .map_err(DbError::from)
 }
 
+fn non_neg_delta(cur: i64, base: i64) -> i64 {
+    cur.saturating_sub(base).max(0)
+}
+
 fn apply_codex_cumulative_delta(
     conn: &Connection,
     input: &mut RecordTurnUsageInput,
@@ -332,13 +336,12 @@ fn apply_codex_cumulative_delta(
         {
             baseline = CumulativeTokenCounts::default();
         }
-        let delta_cr = cur.cache_read_tokens.saturating_sub(baseline.cache_read_tokens);
-        let delta_raw_in =
-            cur_raw_in.saturating_sub(baseline.input_tokens + baseline.cache_read_tokens);
-        let delta_inp = delta_raw_in.saturating_sub(delta_cr);
-        let delta_outp = cur.output_tokens.saturating_sub(baseline.output_tokens);
-        let delta_cw = cur.cache_write_tokens.saturating_sub(baseline.cache_write_tokens);
-        let delta_reas = cur.reasoning_tokens.saturating_sub(baseline.reasoning_tokens);
+        let delta_cr = non_neg_delta(cur.cache_read_tokens, baseline.cache_read_tokens);
+        let delta_raw_in = non_neg_delta(cur_raw_in, baseline.input_tokens + baseline.cache_read_tokens);
+        let delta_inp = non_neg_delta(delta_raw_in, delta_cr);
+        let delta_outp = non_neg_delta(cur.output_tokens, baseline.output_tokens);
+        let delta_cw = non_neg_delta(cur.cache_write_tokens, baseline.cache_write_tokens);
+        let delta_reas = non_neg_delta(cur.reasoning_tokens, baseline.reasoning_tokens);
         let next_last = CumulativeTokenCounts {
             input_tokens: cur.input_tokens,
             output_tokens: cur.output_tokens,
@@ -1128,5 +1131,92 @@ mod tests {
         assert_eq!(summary.totals.input_tokens, 160);
         assert_eq!(summary.totals.output_tokens, 45);
         assert_eq!(summary.totals.reasoning_tokens, 15);
+    }
+
+    #[test]
+    fn codex_cumulative_omitted_reasoning_does_not_clamp_delta_total_negative() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+
+        let mut turn1 = RecordTurnUsageInput {
+            session_id: "s-reas-small".to_string(),
+            turn_id: "rs-1".to_string(),
+            thread_id: "th-reas-small".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 15,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T02:10:00Z".to_string()),
+        };
+        let recorded1 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn1,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-reas-small-1".to_string(),
+                        is_resumed: false,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("apply turn 1");
+        assert!(recorded1);
+        db.record_turn_usage(turn1).expect("record turn 1");
+
+        let mut turn2 = RecordTurnUsageInput {
+            session_id: "s-reas-small".to_string(),
+            turn_id: "rs-2".to_string(),
+            thread_id: "th-reas-small".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 105,
+            output_tokens: 21,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T02:11:00Z".to_string()),
+        };
+        let recorded2 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn2,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-reas-small-1".to_string(),
+                        is_resumed: true,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("apply turn 2");
+        assert!(recorded2, "resumed turn with small positive delta must not be dropped");
+        assert_eq!(turn2.input_tokens, 5);
+        assert_eq!(turn2.output_tokens, 1);
+        assert_eq!(turn2.reasoning_tokens, 0);
+        db.record_turn_usage(turn2).expect("record turn 2");
+
+        let csv = db
+            .usage_csv("2026-11-30", "2026-11-30", None)
+            .expect("csv");
+        let r2_row = csv.lines().find(|l| l.contains("rs-2")).expect("rs-2 row");
+        assert!(
+            r2_row.contains(",5,1,0,0,0,"),
+            "expected delta in=5, out=1, reasoning=0 in {r2_row}"
+        );
     }
 }

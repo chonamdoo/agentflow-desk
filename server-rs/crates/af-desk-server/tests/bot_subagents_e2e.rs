@@ -952,7 +952,7 @@ async fn gemini_opencode_subagents_preserve_readonly_handback_apikey_env_and_est
         "{argv_text}"
     );
     assert!(
-        argv_text.contains("opencode:run") && argv_text.contains("--agent plan") && argv_text.contains("<subagent_handback>"),
+        argv_text.contains("opencode:run") && argv_text.contains("--agent af-notools") && argv_text.contains("<subagent_handback>"),
         "{argv_text}"
     );
     let env_text = fs::read_to_string(&env_log).expect("env log");

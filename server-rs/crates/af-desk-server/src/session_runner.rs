@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
@@ -580,8 +580,14 @@ fn handoff_line(speaker: &str, text: &str, remaining: usize) -> Option<String> {
 
 fn prior_conversation_messages<'a>(
     items: &'a [Value],
+    turns: &'a [Value],
     exclude_turn_id: &'a str,
 ) -> impl Iterator<Item = (i64, &'a str, &'static str, &'a str)> {
+    let queued_turn_ids: HashSet<&'a str> = turns
+        .iter()
+        .filter(|turn| turn["status"].as_str() == Some("queued"))
+        .filter_map(|turn| turn["id"].as_str())
+        .collect();
     let current_position = items
         .iter()
         .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
@@ -590,7 +596,10 @@ fn prior_conversation_messages<'a>(
     items.iter().filter_map(move |record| {
         let turn_id = record["turnId"].as_str()?;
         let position = record["position"].as_i64()?;
-        if turn_id == exclude_turn_id || current_position.is_some_and(|current| position >= current) {
+        if turn_id == exclude_turn_id
+            || queued_turn_ids.contains(turn_id)
+            || current_position.is_some_and(|current| position >= current)
+        {
             return None;
         }
         let (speaker, text) = conversation_message(&record["item"])?;
@@ -600,9 +609,11 @@ fn prior_conversation_messages<'a>(
 
 pub(crate) fn build_conversation_handoff_context(
     items: &[Value],
+    turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let mut prior_messages: Vec<_> = prior_conversation_messages(items, exclude_turn_id).collect();
+    let mut prior_messages: Vec<_> =
+        prior_conversation_messages(items, turns, exclude_turn_id).collect();
     prior_messages.sort_unstable_by_key(|message| message.0);
 
     format_conversation_handoff(
@@ -763,18 +774,20 @@ fn append_opencode_tool_profile_args(
     match profile {
         ToolProfile::NoTools => {
             args.push("--agent".to_string());
-            args.push("plan".to_string());
+            args.push("af-notools".to_string());
             env.insert(
                 "OPENCODE_CONFIG_CONTENT".to_string(),
-                r#"{"permission":{"*":"deny"}}"#.to_string(),
+                r#"{"permission":{"*":"deny"},"agent":{"af-notools":{"permission":{"*":"deny"}}}}"#
+                    .to_string(),
             );
         }
         ToolProfile::ReadOnlyExplorer => {
             args.push("--agent".to_string());
-            args.push("plan".to_string());
+            args.push("af-readonly".to_string());
             env.insert(
                 "OPENCODE_CONFIG_CONTENT".to_string(),
-                r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"}}"#.to_string(),
+                r#"{"permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"},"glob":"allow","grep":"allow","list":"allow"},"agent":{"af-readonly":{"permission":{"*":"deny","read":{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"},"glob":"allow","grep":"allow","list":"allow"}}}}"#
+                    .to_string(),
             );
         }
         ToolProfile::WriteWorker => {}
@@ -2385,37 +2398,63 @@ impl StreamingUsageTracker {
         if trimmed.is_empty() {
             return;
         }
-        if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
-            && self.ingest_parsed_json(&val)
-        {
-            self.reset_multi_line();
-            return;
-        }
-        if !self.multi_line_buf.is_empty() {
-            if self.multi_line_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
-                self.multi_line_buf.push(b'\n');
+        if self.multi_line_buf.is_empty() {
+            if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
+                && self.ingest_parsed_json(&val)
+            {
+                return;
+            }
+            if Self::looks_like_multiline_json_start(trimmed)
+                && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
+            {
                 self.multi_line_buf.extend_from_slice(trimmed);
                 self.scan_json_nesting(trimmed);
-                if self.multi_line_depth > 0 {
-                    return;
+                if self.multi_line_depth == 0 {
+                    self.reset_multi_line();
                 }
-                let completed = std::mem::take(&mut self.multi_line_buf);
-                self.reset_multi_line();
-                if let Ok(val) = serde_json::from_slice::<Value>(&completed)
-                    && self.ingest_parsed_json(&val)
-                {
-                    return;
-                }
-            } else {
-                self.reset_multi_line();
             }
+            return;
         }
-        if Self::looks_like_multiline_json_start(trimmed)
-            && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
-        {
-            self.reset_multi_line();
+        if self.multi_line_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
+            self.multi_line_buf.push(b'\n');
             self.multi_line_buf.extend_from_slice(trimmed);
             self.scan_json_nesting(trimmed);
+            if self.multi_line_depth > 0 {
+                return;
+            }
+            let completed = std::mem::take(&mut self.multi_line_buf);
+            self.reset_multi_line();
+            if serde_json::from_slice::<Value>(&completed)
+                .ok()
+                .is_some_and(|val| self.ingest_parsed_json(&val))
+            {
+                return;
+            }
+            self.replay_multiline_lines_as_single_events(&completed);
+        } else {
+            let overflowed = std::mem::take(&mut self.multi_line_buf);
+            self.reset_multi_line();
+            self.replay_multiline_lines_as_single_events(&overflowed);
+            self.process_line(trimmed);
+        }
+    }
+
+    fn replay_multiline_lines_as_single_events(&mut self, buf: &[u8]) {
+        for raw_line in buf.split(|&b| b == b'\n').skip(1) {
+            let trimmed = raw_line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = if serde_json::from_slice::<Value>(trimmed).is_ok() {
+                trimmed
+            } else if let Some(stripped) = trimmed.strip_suffix(b",") {
+                stripped.trim_ascii()
+            } else {
+                continue;
+            };
+            if let Ok(val) = serde_json::from_slice::<Value>(candidate) {
+                self.ingest_parsed_json(&val);
+            }
         }
     }
 
@@ -2465,8 +2504,11 @@ impl StreamingUsageTracker {
         if !self.multi_line_buf.is_empty() {
             let rem = std::mem::take(&mut self.multi_line_buf);
             self.reset_multi_line();
-            if let Ok(val) = serde_json::from_slice::<Value>(&rem) {
-                self.ingest_parsed_json(&val);
+            if !serde_json::from_slice::<Value>(&rem)
+                .ok()
+                .is_some_and(|val| self.ingest_parsed_json(&val))
+            {
+                self.replay_multiline_lines_as_single_events(&rem);
             }
         }
     }
@@ -2992,49 +3034,6 @@ fn classify_cli_turn_error(
     )
 }
 
-type QueuedTurnsMap = Mutex<HashMap<(usize, String), VecDeque<SpawnTurnParams>>>;
-
-static PENDING_QUEUED_TURNS: OnceLock<QueuedTurnsMap> = OnceLock::new();
-
-fn queued_turns_map() -> &'static QueuedTurnsMap {
-    PENDING_QUEUED_TURNS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn state_queue_key(state: &Batch3State, session_id: &str) -> (usize, String) {
-    ((state as *const Batch3State) as usize, session_id.to_string())
-}
-
-fn clear_queued_turns(state: &Batch3State, session_id: &str) {
-    if let Ok(mut queue_guard) = queued_turns_map().lock() {
-        queue_guard.remove(&state_queue_key(state, session_id));
-    }
-}
-
-fn push_queued_turn_if_active(params: SpawnTurnParams) -> Option<SpawnTurnParams> {
-    let state = Arc::clone(&params.state);
-    let active_guard = state.active_turns.lock().ok()?;
-    if active_guard.contains_key(&params.session.id) {
-        let key = state_queue_key(&state, &params.session.id);
-        if let Ok(mut queue_guard) = queued_turns_map().lock() {
-            queue_guard.entry(key).or_default().push_back(params);
-            return None;
-        }
-    }
-    drop(active_guard);
-    Some(params)
-}
-
-fn pop_next_queued_turn(state: &Batch3State, session_id: &str) -> Option<SpawnTurnParams> {
-    let key = state_queue_key(state, session_id);
-    let mut queue_guard = queued_turns_map().lock().ok()?;
-    let queue = queue_guard.get_mut(&key)?;
-    let next = queue.pop_front();
-    if queue.is_empty() {
-        queue_guard.remove(&key);
-    }
-    next
-}
-
 async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
@@ -3042,46 +3041,31 @@ async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
-    let mut next = pop_next_queued_turn(state, session_id);
-    if next.is_none() {
-        let sid_q = session_id.to_string();
-        if let Ok(Some((thread_id, turn_id, prompt))) =
-            run_db(db, move |d| d.next_queued_session_turn(&sid_q)).await
-        {
-            let sid_s = session_id.to_string();
-            if let Ok(session) = run_db(db, move |d| d.get_session(&sid_s)).await {
-                next = Some(SpawnTurnParams {
-                    db: Arc::clone(db),
-                    state: Arc::clone(state),
-                    realtime: Arc::clone(realtime),
-                    data_dir: data_dir.to_path_buf(),
-                    session,
-                    thread_id,
-                    turn_id,
-                    prompt,
-                    is_queued_recovery: true,
-                });
-            }
-        }
-    }
-    let Some(mut next) = next else {
+    let sid_q = session_id.to_string();
+    let Ok(Some((thread_id, turn_id, prompt))) =
+        run_db(db, move |d| d.next_queued_session_turn(&sid_q)).await
+    else {
         return;
     };
-    let sid = session_id.to_string();
-    if let Ok(fresh) = run_db(db, move |d| d.get_session(&sid)).await {
-        next.session = fresh;
-    }
-    next.db = Arc::clone(db);
-    next.state = Arc::clone(state);
-    next.realtime = Arc::clone(realtime);
-    next.data_dir = data_dir.to_path_buf();
-    next.is_queued_recovery = true;
-    spawn_session_turn(next);
+    let sid_s = session_id.to_string();
+    let Ok(session) = run_db(db, move |d| d.get_session(&sid_s)).await else {
+        return;
+    };
+    spawn_session_turn(SpawnTurnParams {
+        db: Arc::clone(db),
+        state: Arc::clone(state),
+        realtime: Arc::clone(realtime),
+        data_dir: data_dir.to_path_buf(),
+        session,
+        thread_id,
+        turn_id,
+        prompt,
+        is_queued_recovery: true,
+    });
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
-    clear_queued_turns(state, session_id);
     if let Ok(mut guard) = state.active_turns.lock()
         && let Some(handle) = guard.remove(session_id)
     {
@@ -3795,6 +3779,11 @@ async fn load_session_handoff_context(
     let session_id = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
     run_db(db, move |d| {
+        let turns: Vec<_> = d
+            .list_turns(&session_id)?
+            .into_iter()
+            .map(|turn| json!({ "id": turn.id, "status": turn.status }))
+            .collect();
         let items: Vec<_> = d
             .list_items(&session_id)?
             .into_iter()
@@ -3805,7 +3794,11 @@ async fn load_session_handoff_context(
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
-        Ok(build_conversation_handoff_context(&items, &exclude_turn_id))
+        Ok(build_conversation_handoff_context(
+            &items,
+            &turns,
+            &exclude_turn_id,
+        ))
     })
     .await
 }
@@ -4217,13 +4210,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .is_session_turn_queued(&params.session.id, &params.turn_id)
             .unwrap_or(false)
     {
-        let Some(promoted) = push_queued_turn_if_active(params) else {
+        if let Ok(active_guard) = params.state.active_turns.lock()
+            && active_guard.contains_key(&params.session.id)
+        {
             return;
-        };
-        params = promoted;
+        }
+        if let Ok(Some((thread_id, turn_id, prompt))) =
+            params.db.next_queued_session_turn(&params.session.id)
+        {
+            params.thread_id = thread_id;
+            params.turn_id = turn_id;
+            params.prompt = prompt;
+        }
         params.is_queued_recovery = true;
-    } else if !params.is_queued_recovery {
-        clear_queued_turns(&params.state, &params.session.id);
     }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -4255,6 +4254,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let trace = InvocationTrace::root();
 
         if is_queued_recovery {
+            let session_lock = state.session_lock(&session.id);
+            let _session_guard = session_lock.lock().await;
+            if cancel_rx.try_recv().is_ok() {
+                return;
+            }
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
@@ -4262,8 +4266,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .await
                 .unwrap_or(false);
             if !started {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
@@ -4525,12 +4527,12 @@ mod tests {
             json!({"turnId": "later", "position": 30, "item": {"kind": "user_message", "input": {"text": "future"}}}),
         ]);
 
-        let handoff = build_conversation_handoff_context(&items, "13").unwrap();
+        let handoff = build_conversation_handoff_context(&items, &[], "13").unwrap();
         let expected: Vec<_> = (1..13)
             .map(|turn| format!("User: question-{turn:02}\nAssistant: answer-{turn:02}"))
             .collect();
         assert_eq!(handoff, format!("[Previous Conversation Handoff]\n{}", expected.join("\n")));
-        assert_eq!(build_conversation_handoff_context(&items[28..30], "13"), None);
+        assert_eq!(build_conversation_handoff_context(&items[28..30], &[], "13"), None);
     }
 
     #[test]
@@ -4542,7 +4544,7 @@ mod tests {
             json!({"turnId": "prior", "position": 2, "item": {"kind": "assistant_message",
                 "text": "answer {\"token\":\"synthetic-assistant-secret\"}"}}),
         ];
-        let handoff = build_conversation_handoff_context(&items, "current").unwrap();
+        let handoff = build_conversation_handoff_context(&items, &[], "current").unwrap();
         assert_eq!(handoff.chars().count(), 8_000);
         assert!(handoff.contains("\nUser: …가"));
         assert!(handoff.contains("recent"));
@@ -5838,11 +5840,19 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         });
         assert_eq!(opencode.args[0], "run");
         assert!(opencode.args.windows(2).any(|w| w == ["--format", "json"]));
-        assert!(opencode.args.windows(2).any(|w| w == ["--agent", "plan"]));
+        assert!(opencode.args.windows(2).any(|w| w == ["--agent", "af-notools"]));
         assert!(opencode.args.last().is_some_and(|a| a.contains("<subagent_handback>") && a.contains("audit config")));
+        let oc_cfg: serde_json::Value = serde_json::from_str(
+            opencode
+                .env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .expect("OPENCODE_CONFIG_CONTENT"),
+        )
+        .expect("valid OPENCODE_CONFIG_CONTENT JSON");
+        assert_eq!(oc_cfg["permission"]["*"].as_str(), Some("deny"));
         assert_eq!(
-            opencode.env.get("OPENCODE_CONFIG_CONTENT").map(String::as_str),
-            Some(r#"{"permission":{"*":"deny"}}"#)
+            oc_cfg["agent"]["af-notools"]["permission"]["*"].as_str(),
+            Some("deny")
         );
 
         let parsed_gemini = super::parse_cli_output(
@@ -5900,31 +5910,57 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
         });
-        assert!(inv.args.windows(2).any(|w| w == ["--agent", "plan"]));
+        assert!(inv.args.windows(2).any(|w| w == ["--agent", "af-readonly"]));
         let raw_cfg = inv
             .env
             .get("OPENCODE_CONFIG_CONTENT")
             .expect("OPENCODE_CONFIG_CONTENT must be set");
         let parsed: serde_json::Value =
             serde_json::from_str(raw_cfg).expect("valid OPENCODE_CONFIG_CONTENT JSON");
-        let perms = parsed["permission"]
-            .as_object()
-            .expect("permission object");
-        assert_eq!(perms.get("*").and_then(serde_json::Value::as_str), Some("deny"));
-        assert_eq!(perms.get("read").and_then(serde_json::Value::as_str), Some("allow"));
-        assert_eq!(perms.get("glob").and_then(serde_json::Value::as_str), Some("allow"));
-        assert_eq!(perms.get("grep").and_then(serde_json::Value::as_str), Some("allow"));
-        assert_eq!(perms.get("list").and_then(serde_json::Value::as_str), Some("allow"));
-        assert_eq!(perms.len(), 5, "unexpected extra permissions allowed: {perms:?}");
-        assert!(!perms.contains_key("write"));
-        assert!(!perms.contains_key("edit"));
-        assert!(!perms.contains_key("bash"));
+        for perms in [
+            parsed["permission"].as_object().expect("top permission object"),
+            parsed["agent"]["af-readonly"]["permission"]
+                .as_object()
+                .expect("agent af-readonly permission object"),
+        ] {
+            assert_eq!(perms.get("*").and_then(serde_json::Value::as_str), Some("deny"));
+            let read_rules = perms
+                .get("read")
+                .and_then(serde_json::Value::as_object)
+                .expect("read permission map");
+            assert_eq!(
+                read_rules.get("*").and_then(serde_json::Value::as_str),
+                Some("allow")
+            );
+            assert_eq!(
+                read_rules.get("*.env").and_then(serde_json::Value::as_str),
+                Some("deny")
+            );
+            assert_eq!(
+                read_rules.get("*.env.*").and_then(serde_json::Value::as_str),
+                Some("deny")
+            );
+            assert_eq!(
+                read_rules
+                    .get("*.env.example")
+                    .and_then(serde_json::Value::as_str),
+                Some("allow")
+            );
+            assert_eq!(perms.get("glob").and_then(serde_json::Value::as_str), Some("allow"));
+            assert_eq!(perms.get("grep").and_then(serde_json::Value::as_str), Some("allow"));
+            assert_eq!(perms.get("list").and_then(serde_json::Value::as_str), Some("allow"));
+            assert_eq!(perms.len(), 5, "unexpected extra permissions allowed: {perms:?}");
+            assert!(!perms.contains_key("write"));
+            assert!(!perms.contains_key("edit"));
+            assert!(!perms.contains_key("bash"));
+        }
     }
 
     #[test]
     fn streaming_usage_tracker_ignores_unclosed_bracket_log_lines_and_captures_jsonl() {
         let stream = concat!(
             "[INFO] starting\n",
+            "[\"unclosed\n",
             "[2026-11-30 [WARN] unclosed array [1, 2\n",
             "{corrupt unclosed json line\n",
             r#"{"type":"thread.started","thread_id":"th-log-1"}"#,
@@ -5937,6 +5973,20 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert_eq!(snap.cache_read_tokens, 40);
         assert_eq!(snap.output_tokens, 55);
         assert_eq!(snap.reasoning_tokens, 12);
+    }
+
+    #[test]
+    fn streaming_usage_tracker_captures_first_element_of_multiline_json_array() {
+        let stream = concat!(
+            "[\n",
+            r#"  {"type":"assistant","usage":{"input_tokens":50,"output_tokens":10}}"#,
+            ",\n",
+            r#"  {"type":"done"}"#,
+            "\n]\n",
+        );
+        let snap = super::extract_cli_usage_snapshot("claude", stream).expect("array usage captured");
+        assert_eq!(snap.input_tokens, 50);
+        assert_eq!(snap.output_tokens, 10);
     }
 
     #[test]
@@ -5959,6 +6009,12 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert_eq!(t2["status"], "queued");
         let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
 
+        let t3 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "third queued prompt" }))
+            .expect("t3 queued");
+        assert_eq!(t3["status"], "queued");
+        let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
+
         db.complete_session_turn(&sess.id, &tid, &t1_id, "first assistant reply", None)
             .expect("complete t1");
         assert!(
@@ -5967,12 +6023,31 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         );
 
         let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
+        let item_order: Vec<(&str, &str)> = snap
+            .items
+            .iter()
+            .map(|rec| (rec.turn_id.as_str(), rec.item["kind"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            item_order,
+            vec![
+                (t1_id.as_str(), "user_message"),
+                (t1_id.as_str(), "assistant_message"),
+                (t2_id.as_str(), "user_message"),
+                (t3_id.as_str(), "user_message"),
+            ]
+        );
         let items: Vec<serde_json::Value> = snap
             .items
             .into_iter()
             .filter_map(|rec| serde_json::to_value(rec).ok())
             .collect();
-        let handoff = build_conversation_handoff_context(&items, &t2_id).expect("handoff");
+        let turns: Vec<serde_json::Value> = snap
+            .turns
+            .into_iter()
+            .filter_map(|turn| serde_json::to_value(turn).ok())
+            .collect();
+        let handoff = build_conversation_handoff_context(&items, &turns, &t2_id).expect("handoff");
         assert!(
             handoff.contains("User: first prompt"),
             "missing first user prompt: {handoff}"
@@ -5980,6 +6055,10 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert!(
             handoff.contains("Assistant: first assistant reply"),
             "missing first assistant reply: {handoff}"
+        );
+        assert!(
+            !handoff.contains("third queued prompt"),
+            "still-queued turn C leaked into B handoff: {handoff}"
         );
     }
 }

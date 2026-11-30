@@ -977,7 +977,8 @@ async fn resolve_account_runtime_env(
             format!("선택한 계정({aid})의 공급자가 '{norm_provider}'와 일치하지 않습니다."),
         ));
     }
-    if acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
+    let is_isolated_dir = acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    if is_isolated_dir {
         if !is_supported_isolated_provider(&norm_provider) {
             return Err(CliTurnError::new(
                 "account_binding_unsupported",
@@ -999,7 +1000,8 @@ async fn resolve_account_runtime_env(
             env.entry(k).or_insert(v);
         }
     }
-    if acc.get("authMode").and_then(Value::as_str) == Some("api_key") {
+    let auth_mode = acc.get("authMode").and_then(Value::as_str);
+    if auth_mode == Some("api_key") {
         let secret_keys = read_vault_secret_keys(data_dir);
         let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
         let Some(api_key) = resolve_vault_secret_str(&secret_keys, vault_ref) else {
@@ -1010,6 +1012,20 @@ async fn resolve_account_runtime_env(
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
         bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
+    } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
+        let vars: &[&str] = match norm_provider.as_str() {
+            "gemini" | "agy" => &[
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+            ],
+            "claude" => &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+            "codex" => &["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"],
+            _ => &[],
+        };
+        env_remove.extend(vars.iter().map(|v| (*v).to_string()));
     }
     Ok(AccountRuntimeEnv { env, env_remove })
 }
@@ -4691,6 +4707,51 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             gemini_iso_env.env.get("XDG_DATA_HOME").map(String::as_str),
             Some(expected_gemini_home.join("data").to_string_lossy().as_ref())
         );
+        for stripped in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ] {
+            assert!(
+                gemini_iso_env.env_remove.contains(&stripped.to_string()),
+                "gemini subscription_cli + isolated_dir must strip {stripped}"
+            );
+        }
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-iso",
+            "providerKind": "claude",
+            "label": "Claude Isolated",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/claude-iso-1"
+        }))
+        .expect("claude iso");
+        let claude_iso_env =
+            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-iso"), None)
+                .await
+                .expect("claude iso env");
+        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-iso",
+            "providerKind": "codex",
+            "label": "Codex Isolated",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-iso-1"
+        }))
+        .expect("codex iso");
+        let codex_iso_env =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-iso"), None)
+                .await
+                .expect("codex iso env");
+        assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(codex_iso_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
+        assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
 
         db.create_provider_account(&json!({
             "id": "acc-unknown-iso",
@@ -4778,8 +4839,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     assert!(inv.args.iter().any(|a| a == "--sandbox"));
                 }
                 "opencode" => {
-                    assert!(inv.args.windows(2).any(|w| w == ["--agent", "plan"]));
-                    assert!(inv.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+                    assert!(inv.args.windows(2).any(|w| w == ["--agent", "af-notools"]));
+                    let raw_cfg = inv
+                        .env
+                        .get("OPENCODE_CONFIG_CONTENT")
+                        .expect("OPENCODE_CONFIG_CONTENT");
+                    let parsed: Value = serde_json::from_str(raw_cfg).expect("valid config json");
+                    assert_eq!(
+                        parsed["agent"]["af-notools"]["permission"]["*"].as_str(),
+                        Some("deny")
+                    );
                 }
                 "cursor" => {
                     assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));

@@ -2179,3 +2179,149 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_order() {
+    let root = unique_temp_dir("db-first-queue-order");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let db_path = data_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seeded db");
+    let (sess, _) = db
+        .create_session(&json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string()
+        }))
+        .expect("create seeded session");
+    let ta = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 A" }))
+        .expect("ta");
+    let ta_id = ta["turnId"].as_str().expect("ta id").to_string();
+    let tid = ta["threadId"].as_str().expect("tid").to_string();
+    let tb = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 B" }))
+        .expect("tb queued");
+    assert_eq!(tb["status"], "queued");
+    let tb_id = tb["turnId"].as_str().expect("tb id").to_string();
+    let tc = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "턴 C" }))
+        .expect("tc queued");
+    assert_eq!(tc["status"], "queued");
+    let tc_id = tc["turnId"].as_str().expect("tc id").to_string();
+    db.complete_session_turn(&sess.id, &tid, &ta_id, "응답 A", None)
+        .expect("complete ta");
+    db.close().expect("close seeded db");
+    drop(db);
+
+    let prompts_log = root.join("prompts.log");
+    let b_started = root.join("b.started");
+    let release_b = root.join("release.b");
+    let fake_cli = root.join("fake-claude");
+    write_executable(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
+             if [ ! -f \"{}\" ]; then\n\
+               touch \"{}\"\n\
+               i=0\n\
+               while [ ! -f \"{}\" ] && [ \"$i\" -lt 250 ]; do\n\
+                 /bin/sleep 0.02\n\
+                 i=$((i + 1))\n\
+               done\n\
+               printf '%s\\n' '{{\"result\":\"응답 B\"}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"result\":\"후속 응답\"}}'\n\
+             fi\n",
+            prompts_log.display(),
+            b_started.display(),
+            b_started.display(),
+            release_b.display()
+        ),
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "db-first-q-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st_rec, rec) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", sess.id),
+        Some(json!({})),
+    )
+    .await
+    .expect("resume recovery");
+    assert_eq!(st_rec, StatusCode::OK);
+    assert_eq!(rec["alreadyQueued"], true);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !b_started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn B must start");
+
+    let (st_d, resp_d) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", sess.id),
+        Some(json!({ "text": "턴 D" })),
+    )
+    .await
+    .expect("post D while B running");
+    assert_eq!(st_d, StatusCode::OK);
+    assert_eq!(resp_d["status"], "queued");
+    let td_id = resp_d["turnId"].as_str().expect("td id").to_string();
+
+    fs::write(&release_b, "go").expect("release B");
+
+    let snap = wait_for_session_idle(port, &sess.id, 4).await;
+    assert_eq!(snap["session"]["status"], "idle");
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 4);
+    for id in [&ta_id, &tb_id, &tc_id, &td_id] {
+        let found = turns.iter().find(|t| t["id"] == id.as_str()).expect("turn");
+        assert_eq!(found["status"], "completed");
+    }
+
+    let logged = fs::read_to_string(&prompts_log).expect("prompts log");
+    let calls: Vec<&str> = logged
+        .split("\n===\n")
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    assert_eq!(calls.len(), 3, "{logged}");
+    assert!(calls[0].contains("[User Message]\n턴 B"), "call 0: {}", calls[0]);
+    assert!(!calls[0].contains("턴 C"), "B handoff leaked C: {}", calls[0]);
+    assert!(!calls[0].contains("턴 D"), "B handoff leaked D: {}", calls[0]);
+    assert!(calls[1].contains("[User Message]\n턴 C"), "call 1: {}", calls[1]);
+    assert!(!calls[1].contains("턴 D"), "C handoff leaked D: {}", calls[1]);
+    assert!(calls[2].contains("[User Message]\n턴 D"), "call 2: {}", calls[2]);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
