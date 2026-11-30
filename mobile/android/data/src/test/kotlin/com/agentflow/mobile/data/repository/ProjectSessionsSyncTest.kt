@@ -4,8 +4,12 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.network.dto.AfProjectStateDto
+import com.agentflow.mobile.core.network.dto.AfRunDto
+import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -19,6 +23,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -102,9 +107,13 @@ class ProjectSessionsSyncTest {
         assertEquals(listOf("agentflow-desk", "ai_bot_trading"), snapshot.projects.map { it.name })
         assertEquals(2, snapshot.projects[0].sessions.size)
         assertEquals(listOf("하잉", "초기 설정"), snapshot.projects[0].sessions.map { it.title })
-        assertEquals(CardState.WORKING, snapshot.projects[0].sessions[0].cardState)
+        assertEquals("실행 중", snapshot.projects[0].sessions[0].statusLabelKo)
+        assertEquals(StatusTone.RUNNING, snapshot.projects[0].sessions[0].statusTone)
+        assertNull(snapshot.projects[0].sessions[0].linkedCardState)
         assertEquals("codex", snapshot.projects[0].sessions[0].provider)
-        assertEquals(CardState.IDLE, snapshot.projects[0].sessions[1].cardState)
+        assertEquals("대기", snapshot.projects[0].sessions[1].statusLabelKo)
+        assertEquals(StatusTone.IDLE, snapshot.projects[0].sessions[1].statusTone)
+        assertNull(snapshot.projects[0].sessions[1].linkedCardState)
         assertTrue(snapshot.projects[1].sessions.isEmpty())
     }
 
@@ -202,6 +211,122 @@ class ProjectSessionsSyncTest {
         assertEquals(1, mapped.size)
         assertEquals("my-repo", mapped[0].name)
         assertEquals(setOf("버그 조사", "my-repo 대화"), mapped[0].sessions.map { it.title }.toSet())
+    }
+
+    @Test
+    fun sessionStatesUseNeutralLabelsAndOnlyLinkAfCardStatesWhenAfRunMatches() {
+        val projects = listOf(ProjectDto(id = "p1", name = "desk", path = "/tmp/desk"))
+        val sessions = listOf(
+            SessionDto(id = "s-done", projectId = "p1", title = "완료 대화", status = "completed"),
+            SessionDto(id = "s-stop", projectId = "p1", title = "중단 대화", status = "stopped"),
+            SessionDto(id = "s-fail", projectId = "p1", title = "오류 대화", status = "failed"),
+            SessionDto(id = "s-linked", projectId = "p1", title = "연결 대화", status = "completed", afRun = "run_42"),
+        )
+        val af = AfStateDto(
+            projects = listOf(
+                AfProjectStateDto(
+                    id = "p1",
+                    runs = listOf(AfRunDto(run = "run_42", project = "p1", cardState = "PR_OPEN")),
+                ),
+            ),
+        )
+        val mapped = DeskMappers.mapRegisteredProjects(projects, sessions, af)
+        val byId = mapped.single().sessions.associateBy { it.sessionId }
+
+        assertEquals("완료", byId.getValue("s-done").statusLabelKo)
+        assertEquals(StatusTone.DONE, byId.getValue("s-done").statusTone)
+        assertNull(byId.getValue("s-done").linkedCardState)
+
+        assertEquals("중단", byId.getValue("s-stop").statusLabelKo)
+        assertEquals(StatusTone.IDLE, byId.getValue("s-stop").statusTone)
+        assertNull(byId.getValue("s-stop").linkedCardState)
+
+        assertEquals("오류", byId.getValue("s-fail").statusLabelKo)
+        assertEquals(StatusTone.FAILED, byId.getValue("s-fail").statusTone)
+        assertNull(byId.getValue("s-fail").linkedCardState)
+
+        assertEquals("완료", byId.getValue("s-linked").statusLabelKo)
+        assertEquals(CardState.PR_OPEN, byId.getValue("s-linked").linkedCardState)
+    }
+
+    @Test
+    fun mapsAttachmentOnlySessionMessagesWithReadableLabels() {
+        val rawDetail = """
+            {
+              "session": { "id": "sess-att", "projectId": "p1", "title": "첨부", "status": "idle" },
+              "items": [
+                {
+                  "sessionId": "sess-att",
+                  "turnId": "t1",
+                  "position": 1,
+                  "item": {
+                    "id": "m1",
+                    "kind": "user_message",
+                    "input": {
+                      "text": "",
+                      "attachments": [{ "name": "trace.log", "kind": "file" }]
+                    }
+                  }
+                },
+                {
+                  "sessionId": "sess-att",
+                  "turnId": "t1",
+                  "position": 2,
+                  "item": {
+                    "id": "m2",
+                    "kind": "user_message",
+                    "input": {
+                      "text": "   ",
+                      "attachments": [{}, {}]
+                    }
+                  }
+                },
+                {
+                  "sessionId": "sess-att",
+                  "turnId": "t1",
+                  "position": 3,
+                  "item": {
+                    "id": "m3",
+                    "kind": "user_message",
+                    "input": {
+                      "text": "확인해줘",
+                      "attachments": [{ "path": "/tmp/logs/crash.txt" }]
+                    }
+                  }
+                },
+                {
+                  "sessionId": "sess-att",
+                  "turnId": "t1",
+                  "position": 4,
+                  "item": {
+                    "id": "m4",
+                    "kind": "assistant_message",
+                    "text": "",
+                    "attachments": [{ "filename": "patch.diff" }]
+                  }
+                },
+                {
+                  "sessionId": "sess-att",
+                  "turnId": "t1",
+                  "position": 5,
+                  "item": {
+                    "id": "m5",
+                    "kind": "user_message",
+                    "input": { "text": "   ", "attachments": [] }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val detailDto = json.decodeFromString(SessionDetailResponseDto.serializer(), rawDetail)
+        val mapped = DeskMappers.mapSessionDetail(detailDto, "sess-att")
+
+        assertEquals(4, mapped.messages.size)
+        assertEquals("첨부 파일: trace.log", mapped.messages[0].content)
+        assertEquals("첨부 파일 2개", mapped.messages[1].content)
+        assertEquals("확인해줘\n\n첨부 파일: crash.txt", mapped.messages[2].content)
+        assertEquals(BotChatRole.ASSISTANT, mapped.messages[3].role)
+        assertEquals("첨부 파일: patch.diff", mapped.messages[3].content)
     }
 
     private class FakeHostRepo(scope: String) : HostConnectionRepository {

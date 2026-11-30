@@ -44,15 +44,16 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
-import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
@@ -99,7 +100,11 @@ fun ProjectSessionScreen(
                         subtitle = state.projectName.takeIf { it.isNotBlank() },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CardStateBadge(session?.cardState ?: CardState.IDLE)
+                        StatusPill(
+                            text = session?.statusLabelKo ?: "대기",
+                            tone = session?.statusTone ?: StatusTone.IDLE,
+                        )
+                        session?.linkedCardState?.let { CardStateBadge(it) }
                         session?.provider?.let { MonoTag(it) }
                         session?.model?.let { MonoTag(it) }
                     }

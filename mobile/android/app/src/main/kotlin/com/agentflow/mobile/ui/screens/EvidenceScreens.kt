@@ -226,7 +226,8 @@ fun EvidenceListScreen(
                 DsCard(onClick = { onOpenSession(session, project) }) {
                     Text(session.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CardStateBadge(session.cardState)
+                        StatusPill(session.statusLabelKo, session.statusTone)
+                        session.linkedCardState?.let { CardStateBadge(it) }
                         MonoTag("대화")
                         session.provider?.let { MonoTag(it) }
                         session.model?.let { MonoTag(it) }

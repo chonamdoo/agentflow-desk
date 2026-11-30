@@ -35,9 +35,20 @@ data class ProjectSessionUiState(
 )
 
 @HiltViewModel
-class ProjectSessionViewModel @Inject constructor(
+class ProjectSessionViewModel internal constructor(
     private val repository: ProjectSessionRepository,
+    private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
+    private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
+    private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
 ) : ViewModel() {
+
+    @Inject
+    constructor(repository: ProjectSessionRepository) : this(
+        repository = repository,
+        activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
+        idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
+        maxActivePolls = MAX_ACTIVE_POLLS,
+    )
 
     private val mutableState = MutableStateFlow(ProjectSessionUiState())
     val state: StateFlow<ProjectSessionUiState> = mutableState.asStateFlow()
@@ -47,6 +58,7 @@ class ProjectSessionViewModel @Inject constructor(
 
     private var loadJob: Job? = null
     private var pollJob: Job? = null
+    private var visibleSessionId: String? = null
 
     fun openSession(
         sessionId: String,
@@ -55,6 +67,7 @@ class ProjectSessionViewModel @Inject constructor(
     ) {
         val current = mutableState.value
         val sameSession = current.sessionId == sessionId
+        visibleSessionId = sessionId
         mutableState.value = if (sameSession) {
             current.copy(
                 projectName = projectName.ifBlank { current.projectName },
@@ -62,6 +75,8 @@ class ProjectSessionViewModel @Inject constructor(
                 errorMessage = null,
             )
         } else {
+            pollJob?.cancel()
+            pollJob = null
             ProjectSessionUiState(
                 sessionId = sessionId,
                 projectName = projectName,
@@ -70,6 +85,30 @@ class ProjectSessionViewModel @Inject constructor(
             )
         }
         loadInternal(sessionId)
+    }
+
+    fun closeSession(sessionId: String? = null) {
+        if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
+        visibleSessionId = null
+        loadJob?.cancel()
+        loadJob = null
+        pollJob?.cancel()
+        pollJob = null
+    }
+
+    fun setVisible(sessionId: String, visible: Boolean) {
+        if (!visible) {
+            if (visibleSessionId == sessionId) {
+                visibleSessionId = null
+                loadJob?.cancel()
+                loadJob = null
+                pollJob?.cancel()
+                pollJob = null
+            }
+        } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
+            visibleSessionId = sessionId
+            loadInternal(sessionId)
+        }
     }
 
     fun editInput(text: String) {
@@ -84,28 +123,37 @@ class ProjectSessionViewModel @Inject constructor(
 
     fun sendMessage() {
         val current = mutableState.value
-        val sid = current.sessionId
-        val trimmed = current.inputText.trim()
-        if (sid.isBlank() || trimmed.isEmpty() || current.isSending) return
+        val sentSessionId = current.sessionId
+        val sentText = current.inputText.trim()
+        if (sentSessionId.isBlank() || sentText.isEmpty() || current.isSending) return
 
         mutableState.value = current.copy(isSending = true, errorMessage = null)
         viewModelScope.launch {
-            repository.sendMessage(sid, trimmed)
+            repository.sendMessage(sentSessionId, sentText)
                 .onSuccess {
-                    mutableState.value = mutableState.value.copy(
-                        inputText = "",
-                        isSending = false,
-                        errorMessage = null,
-                    )
-                    loadInternal(sid, forcePoll = true)
+                    val latest = mutableState.value
+                    if (latest.sessionId == sentSessionId) {
+                        val shouldClearInput = latest.inputText.trim() == sentText
+                        mutableState.value = latest.copy(
+                            inputText = if (shouldClearInput) "" else latest.inputText,
+                            isSending = false,
+                            errorMessage = null,
+                        )
+                        if (visibleSessionId == sentSessionId) {
+                            loadInternal(sentSessionId, forcePoll = true)
+                        }
+                    }
                 }
                 .onFailure { error ->
-                    val msg = error.message ?: "메시지를 보내지 못했습니다"
-                    mutableState.value = mutableState.value.copy(
-                        isSending = false,
-                        errorMessage = msg,
-                    )
-                    effectChannel.trySend(msg)
+                    val latest = mutableState.value
+                    if (latest.sessionId == sentSessionId) {
+                        val msg = error.message ?: "메시지를 보내지 못했습니다"
+                        mutableState.value = latest.copy(
+                            isSending = false,
+                            errorMessage = msg,
+                        )
+                        effectChannel.trySend(msg)
+                    }
                 }
         }
     }
@@ -118,21 +166,17 @@ class ProjectSessionViewModel @Inject constructor(
             }
             repository.loadSession(sessionId)
                 .onSuccess { detail ->
-                    if (mutableState.value.sessionId != sessionId) return@onSuccess
+                    if (mutableState.value.sessionId != sessionId || visibleSessionId != sessionId) return@onSuccess
                     applyLoadedDetail(detail)
-                    if (forcePoll || detail.session.isActiveTurn) {
-                        ensurePolling(sessionId)
-                    } else {
-                        pollJob?.cancel()
-                        pollJob = null
-                    }
+                    ensurePolling(sessionId, forceActive = forcePoll && detail.session.isActiveTurn)
                 }
                 .onFailure { error ->
-                    if (mutableState.value.sessionId != sessionId) return@onFailure
+                    if (mutableState.value.sessionId != sessionId || visibleSessionId != sessionId) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = error.message ?: "대화를 불러오지 못했습니다",
                     )
+                    ensurePolling(sessionId, forceActive = forcePoll)
                 }
         }
     }
@@ -142,7 +186,12 @@ class ProjectSessionViewModel @Inject constructor(
         val resolvedTitle = detail.session.title.ifBlank {
             current.session?.title ?: "프로젝트 대화"
         }
-        val mergedSession = detail.session.copy(title = resolvedTitle)
+        val preservedCardState = detail.session.linkedCardState
+            ?: current.session?.takeIf { !it.afRun.isNullOrBlank() && it.afRun == detail.session.afRun }?.linkedCardState
+        val mergedSession = detail.session.copy(
+            title = resolvedTitle,
+            linkedCardState = preservedCardState,
+        )
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
@@ -151,36 +200,59 @@ class ProjectSessionViewModel @Inject constructor(
         )
     }
 
-    private fun ensurePolling(sessionId: String) {
-        if (pollJob?.isActive == true) return
-        pollJob = viewModelScope.launch {
+    private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {
+        if (visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) return
+        if (pollJob?.isActive == true) {
+            if (!forceActive) return
+            pollJob?.cancel()
+        }
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch {
             var activePolls = 0
-            while (isActive && mutableState.value.sessionId == sessionId && activePolls < MAX_ACTIVE_POLLS) {
-                delay(POLL_INTERVAL_MS)
-                activePolls += 1
-                val result = repository.loadSession(sessionId)
-                if (mutableState.value.sessionId != sessionId) break
-                result.onSuccess { detail ->
-                    applyLoadedDetail(detail)
-                    if (!detail.session.isActiveTurn) {
-                        pollJob?.cancel()
-                        pollJob = null
-                        return@launch
+            var expectActive = forceActive
+            try {
+                while (isActive && visibleSessionId == sessionId && mutableState.value.sessionId == sessionId) {
+                    val isTurnActive = expectActive || (mutableState.value.session?.isActiveTurn == true)
+                    val nextDelayMs = if (isTurnActive && activePolls < maxActivePolls) {
+                        activePolls += 1
+                        activePollIntervalMs
+                    } else {
+                        if (!isTurnActive) {
+                            activePolls = 0
+                        }
+                        idlePollIntervalMs
+                    }
+                    delay(nextDelayMs)
+                    if (!isActive || visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) break
+                    val result = repository.loadSession(sessionId)
+                    if (visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) break
+                    result.onSuccess { detail ->
+                        expectActive = false
+                        applyLoadedDetail(detail)
+                        if (!detail.session.isActiveTurn) {
+                            activePolls = 0
+                        }
                     }
                 }
+            } finally {
+                if (pollJob === launchedJob) {
+                    pollJob = null
+                }
             }
-            pollJob = null
         }
+        pollJob = launchedJob
     }
 
     override fun onCleared() {
+        visibleSessionId = null
         loadJob?.cancel()
         pollJob?.cancel()
         super.onCleared()
     }
 
     private companion object {
-        const val POLL_INTERVAL_MS = 2_000L
-        const val MAX_ACTIVE_POLLS = 90
+        const val ACTIVE_POLL_INTERVAL_MS = 2_000L
+        const val IDLE_POLL_INTERVAL_MS = 5_000L
+        const val MAX_ACTIVE_POLLS = 310
     }
 }

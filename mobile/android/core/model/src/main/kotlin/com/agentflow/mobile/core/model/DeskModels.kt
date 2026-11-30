@@ -702,16 +702,35 @@ data class ProjectSessionSummary(
     val projectId: String,
     val title: String,
     val status: String,
-    val cardState: CardState,
     val role: String = "agent",
     val provider: String? = null,
     val model: String? = null,
     val updatedAt: String? = null,
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
+    val linkedCardState: CardState? = null,
 ) {
     val isActiveTurn: Boolean
         get() = status.trim().lowercase() in setOf("running", "starting", "queued")
+
+    val statusLabelKo: String
+        get() = when (status.trim().lowercase()) {
+            "running", "starting", "queued" -> "실행 중"
+            "completed", "done" -> "완료"
+            "stopped", "interrupted" -> "중단"
+            "failed", "error" -> "오류"
+            else -> "대기"
+        }
+
+    val statusTone: StatusTone
+        get() = when (status.trim().lowercase()) {
+            "running", "starting", "queued" -> StatusTone.RUNNING
+            "completed", "done" -> StatusTone.DONE
+            "stopped", "interrupted" -> StatusTone.IDLE
+            "failed", "error" -> StatusTone.FAILED
+            "waiting", "needs_you", "waiting_approval" -> StatusTone.NEEDS
+            else -> StatusTone.IDLE
+        }
 }
 
 @Immutable

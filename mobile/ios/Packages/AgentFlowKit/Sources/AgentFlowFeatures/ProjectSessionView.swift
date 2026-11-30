@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -56,7 +57,13 @@ public struct ProjectSessionView: View {
                             .foregroundStyle(palette.fg3)
                     }
                     AgentFlowWrapLayout(spacing: 7) {
-                        CardStateBadge(state: session?.cardState ?? .idle)
+                        StatusPill(
+                            text: session?.statusLabelKo ?? "대기",
+                            tone: session?.statusTone ?? .idle
+                        )
+                        if let linkedCardState = session?.linkedCardState {
+                            CardStateBadge(state: linkedCardState)
+                        }
                         if let provider = session?.provider {
                             KindTag(provider)
                         }
@@ -129,11 +136,40 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
-        .task(id: "\(sessionId)-\(session?.isActiveTurn == true)") {
-            guard session?.isActiveTurn == true else { return }
-            for _ in 0..<90 {
-                try? await Task.sleep(for: .seconds(2))
-                if Task.isCancelled { break }
+        .task(id: "\(sessionId)-\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            await Self.runSyncLoop(
+                sessionId: sessionId,
+                store: store,
+                cachedSession: cachedSession
+            )
+        }
+    }
+
+    @MainActor
+    public static func runSyncLoop(
+        sessionId: String,
+        store: ProjectSessionStore,
+        cachedSession: ProjectSessionSummary?,
+        policy: ProjectSessionPollPolicy = .default,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        }
+    ) async {
+        var activePolls = 0
+        while !Task.isCancelled {
+            let currentSession = store.state.sessionId == sessionId ? (store.state.session ?? cachedSession) : cachedSession
+            let isActiveTurn = currentSession?.isActiveTurn == true
+            let step = policy.nextStep(isActiveTurn: isActiveTurn, activePolls: activePolls)
+            activePolls = step.nextActivePolls
+            do {
+                try await sleep(step.delaySeconds)
+            } catch {
+                break
+            }
+            if Task.isCancelled { break }
+            guard store.state.sessionId == sessionId else { break }
+            if !store.state.isLoading {
                 store.send(.refresh)
             }
         }

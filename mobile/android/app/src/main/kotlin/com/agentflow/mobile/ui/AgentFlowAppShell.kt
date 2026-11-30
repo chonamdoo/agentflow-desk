@@ -469,6 +469,20 @@ fun AgentFlowAppShell(
                             cachedSession = cachedMatch?.second,
                         )
                     }
+                    DisposableEffect(lifecycle, key.sessionId) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            when (event) {
+                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true)
+                                Lifecycle.Event.ON_STOP -> projectSessionViewModel.setVisible(key.sessionId, false)
+                                else -> Unit
+                            }
+                        }
+                        lifecycle.addObserver(observer)
+                        onDispose {
+                            lifecycle.removeObserver(observer)
+                            projectSessionViewModel.closeSession(key.sessionId)
+                        }
+                    }
                     ProjectSessionScreen(
                         state = projectSessionState,
                         scope = qaState.activeScope,

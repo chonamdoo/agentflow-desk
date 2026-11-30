@@ -777,11 +777,15 @@ final class LiveRepositoryContractTests: XCTestCase {
         let projects = try await repo.fetchProjects()
         XCTAssertEqual(projects.map(\.name), ["agentflow-desk", "ai_bot_trading"])
         XCTAssertEqual(projects[0].activeSessions, 2)
-        XCTAssertEqual(projects[0].cardState, .working)
+        XCTAssertEqual(projects[0].cardState, .idle)
         XCTAssertEqual(projects[0].sessions.map(\.title), ["하잉", "초기 대화"])
-        XCTAssertEqual(projects[0].sessions[0].cardState, .working)
+        XCTAssertEqual(projects[0].sessions[0].statusLabelKo, "실행 중")
+        XCTAssertEqual(projects[0].sessions[0].statusTone, .running)
+        XCTAssertNil(projects[0].sessions[0].linkedCardState)
         XCTAssertEqual(projects[0].sessions[0].provider, "codex")
-        XCTAssertEqual(projects[0].sessions[1].cardState, .idle)
+        XCTAssertEqual(projects[0].sessions[1].statusLabelKo, "대기")
+        XCTAssertEqual(projects[0].sessions[1].statusTone, .idle)
+        XCTAssertNil(projects[0].sessions[1].linkedCardState)
         XCTAssertTrue(projects[1].sessions.isEmpty)
         XCTAssertEqual(projects[1].cardState, .idle)
     }
@@ -872,5 +876,127 @@ final class LiveRepositoryContractTests: XCTestCase {
         } catch let DomainError.serverRefused(code, _) {
             XCTAssertEqual(code, "mobile_readonly")
         }
+    }
+
+    func testProjectSessionsNeutralStatusesLinkedAfCardStateAndAttachmentOnlyMessages() async throws {
+        let (repo, _) = try await makeRepository()
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/snapshot", request.httpMethod == "GET" {
+                let json = #"""
+                {
+                  "projects": [
+                    { "id": "proj-1", "name": "agentflow-desk", "path": "/repo" }
+                  ],
+                  "sessions": [
+                    { "id": "s-done", "projectId": "proj-1", "title": "완료 대화", "status": "completed", "updatedAt": "2026-11-30T04:00:00Z" },
+                    { "id": "s-stop", "projectId": "proj-1", "title": "중단 대화", "status": "stopped", "updatedAt": "2026-11-30T03:00:00Z" },
+                    { "id": "s-fail", "projectId": "proj-1", "title": "오류 대화", "status": "failed", "updatedAt": "2026-11-30T02:00:00Z" },
+                    { "id": "s-linked", "projectId": "proj-1", "title": "연결 대화", "status": "completed", "afRun": "run_42", "updatedAt": "2026-11-30T01:00:00Z" }
+                  ],
+                  "af": {
+                    "projects": [
+                      {
+                        "id": "proj-1",
+                        "runs": [
+                          { "run": "run_42", "project": "proj-1", "card_state": "PR_OPEN" }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """#
+                return (try self.response(url), Data(json.utf8))
+            }
+            if url.path == "/api/sessions/sess-att", request.httpMethod == "GET" {
+                let json = #"""
+                {
+                  "session": { "id": "sess-att", "projectId": "proj-1", "title": "첨부", "status": "idle" },
+                  "items": [
+                    {
+                      "sessionId": "sess-att",
+                      "turnId": "t1",
+                      "position": 1,
+                      "item": {
+                        "id": "m1",
+                        "kind": "user_message",
+                        "input": { "text": "", "attachments": [{ "name": "trace.log", "kind": "file" }] }
+                      }
+                    },
+                    {
+                      "sessionId": "sess-att",
+                      "turnId": "t1",
+                      "position": 2,
+                      "item": {
+                        "id": "m2",
+                        "kind": "user_message",
+                        "input": { "text": "   ", "attachments": [{}, {}] }
+                      }
+                    },
+                    {
+                      "sessionId": "sess-att",
+                      "turnId": "t1",
+                      "position": 3,
+                      "item": {
+                        "id": "m3",
+                        "kind": "user_message",
+                        "input": { "text": "확인해줘", "attachments": [{ "path": "/tmp/logs/crash.txt" }] }
+                      }
+                    },
+                    {
+                      "sessionId": "sess-att",
+                      "turnId": "t1",
+                      "position": 4,
+                      "item": {
+                        "id": "m4",
+                        "kind": "assistant_message",
+                        "text": "",
+                        "attachments": [{ "filename": "patch.diff" }]
+                      }
+                    },
+                    {
+                      "sessionId": "sess-att",
+                      "turnId": "t1",
+                      "position": 5,
+                      "item": {
+                        "id": "m5",
+                        "kind": "user_message",
+                        "input": { "text": "  ", "attachments": [] }
+                      }
+                    }
+                  ]
+                }
+                """#
+                return (try self.response(url), Data(json.utf8))
+            }
+            XCTFail("Unexpected endpoint \(request.httpMethod ?? "") \(url.path)")
+            throw URLError(.badURL)
+        }
+
+        let projects = try await repo.fetchProjects()
+        let sessions = Dictionary(uniqueKeysWithValues: projects[0].sessions.map { ($0.id, $0) })
+        XCTAssertEqual(sessions["s-done"]?.statusLabelKo, "완료")
+        XCTAssertEqual(sessions["s-done"]?.statusTone, .done)
+        XCTAssertNil(sessions["s-done"]?.linkedCardState)
+
+        XCTAssertEqual(sessions["s-stop"]?.statusLabelKo, "중단")
+        XCTAssertEqual(sessions["s-stop"]?.statusTone, .idle)
+        XCTAssertNil(sessions["s-stop"]?.linkedCardState)
+
+        XCTAssertEqual(sessions["s-fail"]?.statusLabelKo, "오류")
+        XCTAssertEqual(sessions["s-fail"]?.statusTone, .failed)
+        XCTAssertNil(sessions["s-fail"]?.linkedCardState)
+
+        XCTAssertEqual(sessions["s-linked"]?.statusLabelKo, "완료")
+        XCTAssertEqual(sessions["s-linked"]?.linkedCardState, .prOpen)
+
+        let detail = try await repo.fetchSessionDetail(sessionId: "sess-att")
+        XCTAssertEqual(detail.messages.count, 4)
+        XCTAssertEqual(detail.messages[0].content, "첨부 파일: trace.log")
+        XCTAssertEqual(detail.messages[1].content, "첨부 파일 2개")
+        XCTAssertEqual(detail.messages[2].content, "확인해줘\n\n첨부 파일: crash.txt")
+        XCTAssertEqual(detail.messages[3].role, .assistant)
+        XCTAssertEqual(detail.messages[3].content, "첨부 파일: patch.diff")
     }
 }
