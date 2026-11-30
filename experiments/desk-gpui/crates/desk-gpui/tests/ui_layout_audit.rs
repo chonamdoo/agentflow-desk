@@ -60,6 +60,12 @@ mod backend {
     }
 }
 
+mod bots_pane {
+    pub type LayoutProbe = std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
+    >;
+}
+
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -97,10 +103,9 @@ use crate::routine_modal::RoutineModal;
 use crate::theme::{StatusTone, ThemeMode, ThemePalette, dashed_unfilled_pill, kbd_chip, status_pill};
 use crate::ui_components::{
     BotCallDisplayKind, BotExecutionMode, BotMentionCandidate, render_block_scroll_viewport,
-    render_bot_call_row, render_bot_execution_selector, render_bot_mention_popup,
-    render_bot_model_badge, render_centered_block_scroll_viewport, render_delete_blocker_banner,
-    render_modal_scrim, render_restart_recovery_card, render_user_message_bubble,
-    UserMessageBubbleStyle,
+    render_bot_call_row, render_bot_mention_popup, render_bot_model_badge,
+    render_centered_block_scroll_viewport, render_delete_blocker_banner, render_modal_scrim,
+    render_restart_recovery_card, render_user_message_bubble, UserMessageBubbleStyle,
 };
 use crate::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 
@@ -492,44 +497,6 @@ fn audit_shared_primitives(
         failures.push(format!(
             "user_message_bubble@420: width {:.1} > 420.0",
             f32::from(nb.size.width)
-        ));
-    }
-
-    let exec_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
-    let exec_cap = Rc::clone(&exec_slot);
-    let mut exec_root = div()
-        .w(px(260.0))
-        .h(px(80.0))
-        .child(
-            render_bot_execution_selector(
-                BotExecutionMode::SinglePass,
-                true,
-                palette,
-                |_, _, _| {},
-            )
-            .on_children_prepainted(move |children, _, _| {
-                exec_cap.borrow_mut().extend(children);
-            }),
-        )
-        .into_any_element();
-    exec_root.prepaint_as_root(
-        point(px(0.0), px(0.0)),
-        size(
-            AvailableSpace::Definite(px(260.0)),
-            AvailableSpace::Definite(px(80.0)),
-        ),
-        window,
-        cx,
-    );
-    let exec_max_r = exec_slot
-        .borrow()
-        .iter()
-        .map(|b| f32::from(b.right()))
-        .fold(0.0_f32, f32::max);
-    println!("AUDIT bot_exec_selector@260       max_r={exec_max_r:6.1}/260.0");
-    if exec_max_r > 260.0 + 0.5 {
-        failures.push(format!(
-            "bot_execution_selector@260: child right {exec_max_r:.1} > 260.0"
         ));
     }
 

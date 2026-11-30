@@ -15,8 +15,7 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
-    type_scale,
+    StatusTone, ThemePalette, danger_pill_colors, radius, status_pill, type_scale,
 };
 
 pub const DEEP_DRILL_SLUG: &str = "deep-drill";
@@ -43,68 +42,6 @@ impl BotExecutionMode {
             Self::SinglePass
         }
     }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SinglePass => "일반 실행",
-            Self::RewriteAndExecute => "2단계 심화 자동 실행",
-        }
-    }
-}
-
-pub fn render_bot_execution_selector(
-    mode: BotExecutionMode,
-    enabled: bool,
-    palette: &'static ThemePalette,
-    on_select: impl Fn(&BotExecutionMode, &mut Window, &mut App) + 'static,
-) -> Div {
-    let on_select = Rc::new(on_select);
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .gap_1()
-        .p_1()
-        .rounded(px(radius::MD))
-        .bg(rgb(palette.sunk))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .children(
-            [
-                BotExecutionMode::SinglePass,
-                BotExecutionMode::RewriteAndExecute,
-            ]
-            .map(|choice| {
-                let selected = choice == mode;
-                let (selected_bg, selected_fg) = primary_action_style(palette, enabled);
-                let on_select = on_select.clone();
-                div()
-                    .id(choice.as_str())
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(radius::SM))
-                    .when(selected, |button| button.bg(selected_bg))
-                    .text_color(if selected {
-                        selected_fg
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .text_xs()
-                    .text_center()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .when(enabled && !selected, |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(palette.s2)))
-                            .on_click(move |_, window, cx| on_select(&choice, window, cx))
-                    })
-                    .child(choice.label())
-            }),
-        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1452,7 +1389,7 @@ mod tests {
 
     #[test]
     fn bot_execution_controls_use_readable_dark_and_light_tokens() {
-        use crate::theme::ThemeMode;
+        use crate::theme::{ThemeMode, primary_action_style};
 
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
         let light = ThemePalette::for_mode(ThemeMode::Light);

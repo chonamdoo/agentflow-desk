@@ -20,6 +20,12 @@ mod theme;
 #[path = "../src/ui_components.rs"]
 mod ui_components;
 
+mod bots_pane {
+    pub type LayoutProbe = std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
+    >;
+}
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};

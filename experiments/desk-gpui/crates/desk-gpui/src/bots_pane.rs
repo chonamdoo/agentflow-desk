@@ -10805,9 +10805,9 @@ fn render_bot_assistant_markdown_blocks(
 }
 
 /// Normalizes tool, skill, and peer-bot activity events into pill-strip tuples.
-pub fn collect_bot_activity_pill_items<'a>(
-    events: &'a [BotChatToolEventPayload],
-) -> Vec<(&'a str, &'a str, Option<&'a str>)> {
+pub fn collect_bot_activity_pill_items(
+    events: &[BotChatToolEventPayload],
+) -> Vec<(&str, &str, Option<&str>)> {
     events
         .iter()
         .filter(|ev| parse_bot_call_events(std::slice::from_ref(ev)).is_empty())

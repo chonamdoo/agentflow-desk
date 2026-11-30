@@ -7,6 +7,8 @@ mod banners;
 mod bot_avatars;
 #[path = "../src/bots_pane.rs"]
 mod bots_pane;
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
 #[path = "../src/cli.rs"]
 mod cli;
 #[path = "../src/composer.rs"]
@@ -59,6 +61,8 @@ mod theme;
 mod thread_pane;
 #[path = "../src/ui_components.rs"]
 mod ui_components;
+#[path = "../src/workbench_git_pane.rs"]
+mod workbench_git_pane;
 #[path = "../src/working_card.rs"]
 mod working_card;
 
@@ -268,9 +272,16 @@ fn measure_qa_browser_and_diff(
     let req_capture = Arc::clone(&req_id);
 
     let diff_pane = cx.new(|cx| {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
         let mut pane = DiffPane::new(
             cx,
             DiffScopeChoice::Session,
+            rt,
             DiffPaneCallbacks {
                 on_reload: Arc::new(|_, _| {}),
                 on_refresh_all: Arc::new(|_, _| {}),
@@ -896,6 +907,7 @@ fn measure_schedule_pane(
                 on_run_routine: Arc::new(|_, _| {}),
                 on_toggle_pause: Arc::new(|_, _, _| {}),
                 on_open_bot: Arc::new(|_| {}),
+                on_open_automations: Arc::new(|| {}),
             },
         );
         pane.set_theme(theme, cx);
