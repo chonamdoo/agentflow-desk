@@ -362,7 +362,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_ne!(ingress_port, main_port);
 
     let logged_args = fs::read_to_string(&args_log).expect("read args log");
-    let expected_serve_cmd = format!("serve --bg --https=443 http://127.0.0.1:{ingress_port}");
+    let expected_serve_cmd = format!("serve --bg --yes --https=443 http://127.0.0.1:{ingress_port}");
     assert!(logged_args.contains(&expected_serve_cmd));
 
     let (st, ts_pair) = send_http_with_headers(
@@ -752,5 +752,115 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
 
     let _ = child.start_kill();
     let _ = child.wait().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_status_clears_stale_last_error_on_recovery_and_enables() {
+    let root = temp_dir("recovery");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+
+    let stopped_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-stopped",
+        r#"{"BackendState":"Stopped","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        "{}",
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(stopped_stub));
+
+    let (st, enable_stopped) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(enable_stopped["error"]["code"], "tailscale_not_running");
+
+    let (st, status_while_stopped) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        status_while_stopped["lastError"]["code"],
+        "tailscale_not_running"
+    );
+    assert_eq!(status_while_stopped["httpsServeEnabled"], false);
+
+    let ready_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-ready",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        "{}",
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(ready_stub));
+
+    let (st, refreshed_status) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(refreshed_status["lastError"].is_null());
+    assert_eq!(refreshed_status["httpsServeEnabled"], true);
+
+    let (st, enabled_status) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_status["enabled"], true);
+    assert_eq!(enabled_status["baseUrl"], "https://desk-mac.tailnet.ts.net");
+    assert!(enabled_status["lastError"].is_null());
+
+    let (st, disabled_status) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disabled_status["enabled"], false);
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

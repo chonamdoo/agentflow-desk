@@ -19,6 +19,7 @@ use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_tailscale_ing
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
 const TAILSCALE_COMMAND_TIMEOUT: Duration = Duration::from_millis(3500);
+const TAILSCALE_SERVE_TIMEOUT: Duration = Duration::from_millis(15000);
 const TAILSCALE_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_CLI_OUTPUT_BYTES: usize = 512 * 1024;
 const TAILSCALE_BIN_ENV: &str = "AFDESK_TAILSCALE_BIN";
@@ -319,11 +320,14 @@ impl TailscaleServeManager {
         }
 
         let probe = self.probe().await;
-        let last_error = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|g| g.last_error.clone());
+        let last_error = self.runtime.lock().ok().and_then(|mut g| {
+            if let Some(ref err) = g.last_error
+                && is_error_resolved_by_probe(&err.code, &probe)
+            {
+                g.last_error = None;
+            }
+            g.last_error.clone()
+        });
         TailscaleStatus {
             feature_enabled: true,
             enabled: false,
@@ -452,8 +456,8 @@ impl TailscaleServeManager {
         let target_arg = format!("http://127.0.0.1:{ingress_port}");
         let cmd_res = run_tailscale_command(
             &bin,
-            &["serve", "--bg", &serve_port_arg, &target_arg],
-            TAILSCALE_COMMAND_TIMEOUT,
+            &["serve", "--bg", "--yes", &serve_port_arg, &target_arg],
+            TAILSCALE_SERVE_TIMEOUT,
         )
         .await;
 
@@ -462,7 +466,7 @@ impl TailscaleServeManager {
                 let _ = run_tailscale_command(
                     &bin,
                     &["serve", &serve_port_arg, "off"],
-                    TAILSCALE_COMMAND_TIMEOUT,
+                    TAILSCALE_SERVE_TIMEOUT,
                 )
                 .await;
                 Some("Tailscale serve configuration timed out.".to_string())
@@ -545,7 +549,7 @@ impl TailscaleServeManager {
         let cmd_res = run_tailscale_command(
             &bin,
             &["serve", &serve_port_arg, "off"],
-            TAILSCALE_COMMAND_TIMEOUT,
+            TAILSCALE_SERVE_TIMEOUT,
         )
         .await;
         let _ = &mut handle;
@@ -583,6 +587,14 @@ pub fn discover_tailscale_bin() -> Option<PathBuf> {
         return is_executable_file(&path).then_some(path);
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let macos_app_cli = Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        if is_executable_file(macos_app_cli) {
+            return Some(macos_app_cli.to_path_buf());
+        }
+    }
+
     let bin_name = if cfg!(windows) {
         "tailscale.exe"
     } else {
@@ -609,6 +621,19 @@ pub fn discover_tailscale_bin() -> Option<PathBuf> {
     }
 
     None
+}
+
+fn is_error_resolved_by_probe(code: &str, probe: &TailscaleProbeResult) -> bool {
+    match code {
+        "tailscale_not_running"
+        | "tailscale_not_installed"
+        | "tailscale_needs_login"
+        | "tailscale_timeout"
+        | "tailscale_status_failed" => probe.running,
+        "tailscale_magicdns_missing" => probe.dns_name.is_some(),
+        "tailscale_https_disabled" => probe.https_serve_enabled,
+        _ => false,
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
