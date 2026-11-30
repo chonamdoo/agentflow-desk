@@ -1226,7 +1226,7 @@ impl Render for WorkflowModal {
             let reason = if self.state.estop_active {
                 "전체 봇 멈춤이 켜져 있어 정의만 저장되며 자동/즉시 실행은 차단됩니다."
             } else {
-                "재개 대기(boot-hold) 상태입니다. 정의 저장 후 재개 뒤 실행할 수 있습니다."
+                "재개 대기 상태입니다. 정의 저장 후 재개 뒤 실행할 수 있습니다."
             };
             form_scroll = form_scroll.child(
                 div()

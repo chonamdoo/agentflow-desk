@@ -786,7 +786,7 @@ pub fn render_vm_runtime_notice(
         }
         HostMode::BootHold => {
             format!(
-                "{surface_name} — 재개 대기(boot-hold) 중이라 새 실행·자동 복구가 잠겨 있습니다."
+                "{surface_name} — 재개 대기 중이라 새 실행·자동 복구가 잠겨 있습니다."
             )
         }
         HostMode::Quarantine => {

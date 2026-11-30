@@ -36,7 +36,7 @@ impl ConnectionsTab {
             Self::Connectors => "커넥터",
             Self::Pairings => "페어링",
             Self::Tickets => "티켓",
-            Self::Inbound => "인바운드",
+            Self::Inbound => "수신 관리",
         }
     }
 }
@@ -147,7 +147,7 @@ pub fn gate_block_reason(
     }
     if host_mode != HostMode::Normal || !gate.host_mode.is_empty() && gate.host_mode != "normal" {
         return Some(
-            "재개 대기(boot-hold) 상태에서는 외부 연결 작업이 차단됩니다."
+            "재개 대기 중에는 외부 연결 작업이 차단됩니다."
                 .to_string(),
         );
     }
@@ -493,7 +493,7 @@ impl ConnectionsPane {
                     .py(px(14.0))
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("연결된 계정이 없습니다. 상단 '+ 연결하기'를 눌러 인바운드 포트 없이 안전하게 연결하세요."),
+                    .child("연결된 계정이 없습니다. 상단 '+ 연결하기'를 눌러 외부 포트를 열지 않고 안전하게 연결하세요."),
             );
         } else {
             for (ix, item) in items.iter().enumerate() {
@@ -787,7 +787,7 @@ impl Render for ConnectionsPane {
         body_col = body_col
             .child(self.render_section(
                 "메신저 채널",
-                "인바운드 포트 없이 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
+                "외부 포트를 열지 않고 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
                 &messenger_items,
                 ExternalConnectorKind::Slack,
                 gate_blocked,
@@ -987,6 +987,6 @@ mod tests {
         assert!(is_connector_gate_blocked(&normal, HostMode::BootHold, false));
         assert!(is_connector_gate_blocked(&normal, HostMode::Normal, true));
         let msg = gate_block_reason(&normal, HostMode::BootHold, false).expect("reason");
-        assert!(msg.contains("boot-hold"));
+        assert!(msg.contains("재개 대기"));
     }
 }

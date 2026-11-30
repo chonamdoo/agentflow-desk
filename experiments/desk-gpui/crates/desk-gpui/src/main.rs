@@ -2602,7 +2602,7 @@ impl DeskApp {
             self.server_error = Some(if !self.surface_state.connection.connected {
                 "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
             } else {
-                "재개 대기(boot-hold) 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
+                "재개 대기 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
                     .to_string()
             });
             cx.notify();
@@ -6458,9 +6458,9 @@ impl DeskApp {
                             p.settings.factory.kill_switch = ks.kill_switch;
                             p.notice = Some((
                                 if ks.kill_switch {
-                                    "글로벌 킬 스위치가 활성화되었습니다.".to_string()
+                                    "전체 긴급 정지가 켜졌습니다.".to_string()
                                 } else {
-                                    "글로벌 킬 스위치가 해제되었습니다.".to_string()
+                                    "전체 긴급 정지가 해제되었습니다.".to_string()
                                 },
                                 false,
                             ));
@@ -10179,7 +10179,7 @@ impl DeskApp {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 세션 로드 구성 · 훅 · 스킬 편집"),
+                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬 편집"),
                         ),
                 )
                 .child(

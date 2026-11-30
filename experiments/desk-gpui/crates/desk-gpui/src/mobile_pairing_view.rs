@@ -1701,7 +1701,7 @@ impl MobilePairingView {
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(palette.fg3))
-                        .child("원격 기기에서는 읽기 전용입니다. 호스트 컴퓨터에서 로컬로 Tailscale 페어링을 관리하세요."),
+                        .child("원격 기기에서는 보기만 가능합니다. 연결 설정은 이 Mac에서 직접 변경하세요."),
                 );
         }
 
@@ -1720,7 +1720,7 @@ impl MobilePairingView {
                 .base_url
                 .as_deref()
                 .map(|url| format!("{url} 에서 안전하게 제공 중"))
-                .unwrap_or_else(|| "Tailscale 보안 연결이 켜져 있습니다.".to_string()),
+                .unwrap_or_else(|| "Tailscale 보안 연결(HTTPS)이 켜져 있습니다.".to_string()),
             Some(s) if !s.is_available() => {
                 "Tailscale 앱이 아직 확인되지 않았습니다. 아래 3단계 가이드를 확인하세요."
                     .to_string()

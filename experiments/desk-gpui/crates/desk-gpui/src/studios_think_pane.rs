@@ -39,7 +39,7 @@ impl StudiosThinkTab {
             Self::Think => "생각 스튜디오",
             Self::Studios => "스튜디오",
             Self::Recipes => "레시피",
-            Self::Vault => "산출물 창고",
+            Self::Vault => "결과물 보관함",
         }
     }
 }
@@ -1458,7 +1458,7 @@ impl StudiosThinkPane {
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child(format!("산출물 창고 ({})", self.vault_items.len())),
+                .child(format!("결과물 보관함 ({})", self.vault_items.len())),
         );
 
         if self.vault_items.is_empty() {
@@ -1473,7 +1473,7 @@ impl StudiosThinkPane {
                     .text_center()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child("보관된 산출물이 없습니다."),
+                    .child("보관된 결과물이 없습니다."),
             );
         }
 

@@ -92,7 +92,7 @@ impl RemoteAttachProgress {
             step_forward: RemoteAttachStepState::Failed(reason.into()),
             step_verify_exchange: RemoteAttachStepState::Pending,
             fallback_prevented_notice: Some(
-                "로컬 서버를 대신 띄우지 않았습니다. 띄웠다면 이 기계의 원장을 보면서 원격 원장을 본다고 믿게 됩니다."
+                "로컬 서버를 대신 띄우지 않았습니다. 띄웠다면 이 Mac의 작업 기록을 원격 서버 기록으로 착각할 수 있습니다."
                     .to_string(),
             ),
         }
