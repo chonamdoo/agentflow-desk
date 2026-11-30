@@ -165,6 +165,9 @@ set -eu
 case "$*" in
   *--output-format\ json*)
     case "$*" in
+      *"claude-model-usage-only"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"claude-mu-1","result":"claude model usage ok","total_cost_usd":0.05,"usage":{{"input_tokens":0,"output_tokens":0}},"modelUsage":{{"claude-sonnet-5-5":{{"inputTokens":400,"outputTokens":100,"cacheReadInputTokens":50,"cacheCreationInputTokens":25}}}}}}'
+        ;;
       *"claude-rate-limited"*)
         printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"rateLimitType":"five_hour","status":"rejected","resetsAt":"{future_reset}"}}}}'
         printf '%s\n' '{{"type":"result","subtype":"error","is_error":true,"result":"API rate limit reached"}}'
@@ -178,6 +181,48 @@ case "$*" in
     ;;
   *exec*)
     case "$*" in
+      *"session-bot-mention"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-bot-sess"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"bot-m2","type":"agent_message","text":"session bot mention ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":450,"cached_input_tokens":50,"output_tokens":75,"reasoning_output_tokens":0}}}}'
+        ;;
+      *"codex-long-output"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-long-t1"}}'
+        pad=$(printf '%01024d' 0)
+        i=0
+        while [ "$i" -lt 1200 ]; do
+          printf '{{"type":"item.completed","item":{{"id":"pad-%s","type":"command_execution","command":"echo %s"}}}}\n' "$i" "$pad"
+          i=$((i + 1))
+        done
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"long-m1","type":"agent_message","text":"long output ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":300,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10}}}}'
+        ;;
+      *"codex-resume-turn-2"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-sess-t1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"sess-m2","type":"agent_message","text":"codex resume ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":2800,"cached_input_tokens":1200,"output_tokens":650,"reasoning_output_tokens":150}}}}'
+        ;;
+      *"room-fail-pass"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-room-fail"}}'
+        printf '%s\n' '{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":91.0,"window_minutes":300,"resets_at":{future_unix}}}}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":250,"cached_input_tokens":50,"output_tokens":40,"reasoning_output_tokens":0}}}}'
+        exit 1
+        ;;
+      *"room-drill-topic"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-room-drill"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"room-m1","type":"agent_message","text":"<rewritten_prompt>deep room task</rewritten_prompt>"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":400,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":0}}}}'
+        ;;
+      *"deep room task"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-room-drill-p2"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"room-m2","type":"agent_message","text":"room deep drill ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":500,"cached_input_tokens":100,"output_tokens":90,"reasoning_output_tokens":0}}}}'
+        ;;
+      *"room-single-topic"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-room-single"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"room-s1","type":"agent_message","text":"room single ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":350,"cached_input_tokens":50,"output_tokens":70,"reasoning_output_tokens":0}}}}'
+        ;;
       *"bot-usage-turn"*)
         printf '%s\n' '{{"type":"thread.started","thread_id":"codex-bot-t1"}}'
         printf '%s\n' '{{"type":"item.completed","item":{{"id":"bot-m1","type":"agent_message","text":"bot usage ok"}}}}'
@@ -243,6 +288,26 @@ fn parses_claude_codex_and_agy_cli_usage_snapshots() {
     assert_eq!(agy_snap.output_tokens, 150);
     assert_eq!(agy_snap.cache_read_tokens, 300);
     assert_eq!(agy_snap.reasoning_tokens, 40);
+
+    let claude_mu = r#"{"type":"result","subtype":"success","total_cost_usd":0.05,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":400,"outputTokens":100,"cacheReadInputTokens":50,"cacheCreationInputTokens":25}}}"#;
+    let claude_mu_snap = extract_cli_usage_snapshot("claude", claude_mu).expect("claude modelUsage");
+    assert_eq!(claude_mu_snap.input_tokens, 400);
+    assert_eq!(claude_mu_snap.output_tokens, 100);
+    assert_eq!(claude_mu_snap.cache_read_tokens, 50);
+    assert_eq!(claude_mu_snap.cache_write_tokens, 25);
+    assert_eq!(claude_mu_snap.reported_cost_usd, Some(0.05));
+
+    let agy_stream = concat!(
+        r#"{"type":"step_update","usage":{"input_tokens":120,"output_tokens":30,"cache_read_tokens":20,"thinking_tokens":10}}"#,
+        "\n",
+        r#"{"type":"result","model":"gemini-4-neon","result":{"usage":{"input_tokens":200,"output_tokens":60,"cache_read_tokens":40,"thinking_tokens":15}}}"#
+    );
+    let agy_stream_snap =
+        extract_cli_usage_snapshot("agy", agy_stream).expect("agy stream snapshot");
+    assert_eq!(agy_stream_snap.input_tokens, 200);
+    assert_eq!(agy_stream_snap.output_tokens, 60);
+    assert_eq!(agy_stream_snap.cache_read_tokens, 40);
+    assert_eq!(agy_stream_snap.reasoning_tokens, 15);
 }
 
 #[tokio::test]
@@ -350,7 +415,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(report["totals"]["cacheReadTokens"], 1600, "{report}");
     assert_eq!(report["totals"]["cacheWriteTokens"], 100, "{report}");
     assert_eq!(report["totals"]["reasoningTokens"], 100, "{report}");
-    assert_eq!(report["totals"]["totalTokens"], 5100, "{report}");
+    assert_eq!(report["totals"]["totalTokens"], 5000, "{report}");
     let total_cost = report["totals"]["costUsd"].as_f64().expect("costUsd");
     assert!(
         (total_cost - 0.136425).abs() < 1e-6,
@@ -414,7 +479,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .await;
     assert_eq!(status, StatusCode::OK, "{codex_sess_usage}");
     assert_eq!(codex_sess_usage["turns"], 1);
-    assert_eq!(codex_sess_usage["totals"]["totalTokens"], 2600);
+    assert_eq!(codex_sess_usage["totals"]["totalTokens"], 2500);
     let codex_cost = codex_sess_usage["totals"]["costUsd"].as_f64().expect("codex cost");
     assert!(
         (codex_cost - 0.01025).abs() < 1e-6,
@@ -432,6 +497,224 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         (bot_cost - 0.002775).abs() < 1e-6,
         "expected estimated bot cost 0.002775, got {bot_cost}"
     );
+
+    assert!(
+        report["byProject"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|b| b["key"] == "unassigned" && b["label"] == "홈 · 봇")),
+        "expected unassigned project bucket in {report}"
+    );
+
+    let (status, bad_tz) = fx
+        .request(Method::GET, "/api/usage/report?tzOffsetMinutes=999", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_tz}");
+
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{codex_sid}/messages"),
+            Some(json!({ "text": "codex-resume-turn-2" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let codex_snap_2 = fx.wait_session_idle(&codex_sid, 2).await;
+    assert_eq!(codex_snap_2["turns"][1]["status"], "completed");
+
+    let (status, codex_after_resume) = fx
+        .request(Method::GET, &format!("/api/usage/sessions/{codex_sid}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["turns"], 2, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["totals"]["inputTokens"], 1600, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["totals"]["cacheReadTokens"], 1200, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["totals"]["outputTokens"], 650, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["totals"]["reasoningTokens"], 150, "{codex_after_resume}");
+    assert_eq!(codex_after_resume["totals"]["totalTokens"], 3450, "{codex_after_resume}");
+
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{codex_sid}/messages"),
+            Some(json!({ "text": "@usage-bot session-bot-mention" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let codex_snap_3 = fx.wait_session_idle(&codex_sid, 3).await;
+    assert_eq!(codex_snap_3["turns"][2]["status"], "completed");
+
+    let (status, codex_with_bot) = fx
+        .request(Method::GET, &format!("/api/usage/sessions/{codex_sid}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{codex_with_bot}");
+    assert_eq!(codex_with_bot["turns"], 3, "{codex_with_bot}");
+    assert_eq!(codex_with_bot["totals"]["totalTokens"], 3975, "{codex_with_bot}");
+
+    let (status, long_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "input": { "text": "codex-long-output" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{long_sess}");
+    let long_sid = long_sess["sessionId"].as_str().expect("long sid").to_string();
+    let long_snap = fx.wait_session_idle(&long_sid, 1).await;
+    assert_eq!(long_snap["turns"][0]["status"], "completed");
+    let (status, long_usage) = fx
+        .request(Method::GET, &format!("/api/usage/sessions/{long_sid}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{long_usage}");
+    assert_eq!(long_usage["turns"], 1, "{long_usage}");
+    assert_eq!(long_usage["totals"]["inputTokens"], 300, "{long_usage}");
+    assert_eq!(long_usage["totals"]["outputTokens"], 50, "{long_usage}");
+
+    let (status, drill_bot) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "room-drill-bot",
+                "slug": "room-drill-bot",
+                "displayName": "Room Drill Bot",
+                "agentHarness": "codex",
+                "model": "gpt-5.4",
+                "executionMode": "rewrite_and_execute"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{drill_bot}");
+
+    let (status, created_room) = fx
+        .request(
+            Method::POST,
+            "/api/rooms",
+            Some(json!({
+                "roomId": "room-usage-1",
+                "name": "Usage Room",
+                "mode": "pipeline",
+                "memberBotIds": ["usage-bot", "room-drill-bot"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_room}");
+    let room_id = created_room["roomId"]
+        .as_str()
+        .expect("roomId")
+        .to_string();
+
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/rooms/{room_id}/messages"),
+            Some(json!({ "content": "@usage-bot room-single-topic" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, usage) = fx
+                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .await;
+            if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 1 {
+                break usage;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("single room usage");
+
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/rooms/{room_id}/messages"),
+            Some(json!({ "content": "@room-drill-bot room-drill-topic" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let room_usage_after_drill = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, usage) = fx
+                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .await;
+            if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 3 {
+                break usage;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("deep-drill room usage");
+    assert_eq!(room_usage_after_drill["turns"], 3, "{room_usage_after_drill}");
+
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/rooms/{room_id}/messages"),
+            Some(json!({ "content": "@usage-bot room-fail-pass" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let room_usage_after_fail = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, usage) = fx
+                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .await;
+            if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 4 {
+                break usage;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("failed room pass usage");
+    assert_eq!(room_usage_after_fail["turns"], 4, "{room_usage_after_fail}");
+
+    let (status, settings_ok) = fx
+        .request(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({
+                "budgets": [
+                    { "id": "b1", "projectId": project_id, "period": "daily", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true }
+                ],
+                "prices": [],
+                "rateLimitWarnPercent": 80
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settings_ok}");
+
+    let (status, budgets) = fx
+        .request(Method::GET, "/api/usage/budgets?tzOffsetMinutes=0", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{budgets}");
+    assert!(
+        budgets["budgets"][0]["spentUsd"].as_f64().unwrap_or(0.0) > 0.1,
+        "{budgets}"
+    );
+    assert!(
+        budgets["budgets"][0]["budget"]["spentUsd"].as_f64().unwrap_or(0.0) > 0.1,
+        "{budgets}"
+    );
+
+    let settings_path = fx.root.join("data").join("usage-settings.json");
+    fs::remove_file(&settings_path).expect("remove settings file");
+    fs::create_dir_all(&settings_path).expect("dir blocking settings file");
+    let (status, settings_err) = fx
+        .request(Method::PUT, "/api/usage/settings", Some(json!({ "budgets": [] })))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{settings_err}");
 
     fx.finish().await;
 }

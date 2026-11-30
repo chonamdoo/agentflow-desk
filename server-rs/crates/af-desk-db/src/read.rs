@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
 };
@@ -1240,32 +1240,19 @@ impl DeskDb {
         to: &str,
         project_id: Option<&str>,
     ) -> Result<UsageReportResponse, DbError> {
-        if !from.is_empty() {
-            crate::validation::validate_strict_datetime(from)?;
-        }
-        if !to.is_empty() {
-            crate::validation::validate_strict_datetime(to)?;
-        }
+        self.usage_report_with_tz(from, to, project_id, 0)
+    }
+
+    pub fn usage_report_with_tz(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        tz_offset_minutes: i32,
+    ) -> Result<UsageReportResponse, DbError> {
+        let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<SqlValue> = Vec::new();
-            if !from.is_empty() {
-                args.push(SqlValue::Text(from.to_string()));
-                clauses.push(format!("ts >= ?{}", args.len()));
-            }
-            if !to.is_empty() {
-                args.push(SqlValue::Text(format!("{to}\u{10ffff}")));
-                clauses.push(format!("ts <= ?{}", args.len()));
-            }
-            if let Some(pid) = project_id {
-                args.push(SqlValue::Text(pid.to_string()));
-                clauses.push(format!("project_id = ?{}", args.len()));
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", clauses.join(" AND "))
-            };
+            let (where_sql, args) = build_usage_where(&range, project_id);
             let sql = format!(
                 "SELECT provider, model, project_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -1295,6 +1282,9 @@ impl DeskDb {
                     project_names.insert(id, name);
                 }
             }
+            project_names
+                .entry("unassigned".to_string())
+                .or_insert_with(|| "홈 · 봇".to_string());
 
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
@@ -1305,7 +1295,16 @@ impl DeskDb {
 
             for row in rows {
                 let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts) = row?;
-                let day = ts.get(..10).unwrap_or(&ts).to_string();
+                let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                    continue;
+                };
+                if !range.contains(dt_utc) {
+                    continue;
+                }
+                let day = dt_utc
+                    .with_timezone(&range.offset)
+                    .format("%Y-%m-%d")
+                    .to_string();
                 let cost_val = resolve_turn_cost_usd(
                     &TurnCostInput {
                         provider: &provider,
@@ -1314,7 +1313,6 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
-                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
@@ -1347,17 +1345,21 @@ impl DeskDb {
                     reas,
                     cost_val,
                 );
-                if let Some(proj) = pid {
-                    add_usage(
-                        project_map.entry(proj).or_insert_with(empty_totals),
-                        inp,
-                        outp,
-                        cr,
-                        cw,
-                        reas,
-                        cost_val,
-                    );
-                }
+                let proj_key = pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unassigned")
+                    .to_string();
+                add_usage(
+                    project_map.entry(proj_key).or_insert_with(empty_totals),
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost_val,
+                );
             }
             round_summary_cost(&mut totals);
             for bucket_totals in day_map
@@ -1387,26 +1389,19 @@ impl DeskDb {
         to: &str,
         project_id: Option<&str>,
     ) -> Result<String, DbError> {
+        self.usage_csv_with_tz(from, to, project_id, 0)
+    }
+
+    pub fn usage_csv_with_tz(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        tz_offset_minutes: i32,
+    ) -> Result<String, DbError> {
+        let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<SqlValue> = Vec::new();
-            if !from.is_empty() {
-                args.push(SqlValue::Text(from.to_string()));
-                clauses.push(format!("ts >= ?{}", args.len()));
-            }
-            if !to.is_empty() {
-                args.push(SqlValue::Text(format!("{to}\u{10ffff}")));
-                clauses.push(format!("ts <= ?{}", args.len()));
-            }
-            if let Some(pid) = project_id {
-                args.push(SqlValue::Text(pid.to_string()));
-                clauses.push(format!("project_id = ?{}", args.len()));
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", clauses.join(" AND "))
-            };
+            let (where_sql, args) = build_usage_where(&range, project_id);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
                  FROM usage_ledger{where_sql} ORDER BY ts ASC"
@@ -1429,13 +1424,32 @@ impl DeskDb {
                     r.get::<_, Option<f64>>(12)?,
                 ))
             })?;
+            let overrides = load_price_overrides(self.data_dir());
             let mut out = String::from(
-                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd\n",
+                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource\n",
             );
             for row in rows {
                 let (ts, sid, tid, pid, prov, model, role, inp, outp, cr, cw, reas, cost) = row?;
+                let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                    continue;
+                };
+                if !range.contains(dt_utc) {
+                    continue;
+                }
+                let (effective_cost, cost_source) = resolve_turn_cost_details(
+                    &TurnCostInput {
+                        provider: &prov,
+                        model: &model,
+                        input_tokens: inp,
+                        output_tokens: outp,
+                        cache_read_tokens: cr,
+                        cache_write_tokens: cw,
+                        reported_cost_usd: cost,
+                    },
+                    &overrides,
+                );
                 let line = format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{}\n",
                     csv_cell(&ts),
                     csv_cell(&sid),
                     csv_cell(&tid),
@@ -1449,6 +1463,8 @@ impl DeskDb {
                     cw,
                     reas,
                     cost.map(|c| format!("{c:.6}")).unwrap_or_default(),
+                    effective_cost,
+                    cost_source,
                 );
                 out.push_str(&line);
             }
@@ -1457,11 +1473,26 @@ impl DeskDb {
     }
 
     pub fn usage_session(&self, session_id: &str) -> Result<UsageSessionSummary, DbError> {
+        self.usage_session_in_range(session_id, None, None, 0)
+    }
+
+    pub fn usage_session_in_range(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        tz_offset_minutes: i32,
+    ) -> Result<UsageSessionSummary, DbError> {
+        let range = resolve_usage_date_range(
+            from.unwrap_or(""),
+            to.unwrap_or(""),
+            tz_offset_minutes,
+        )?;
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
                  FROM usage_ledger WHERE session_id = ?1",
             )?;
             let rows = stmt.query_map([session_id], |r| {
@@ -1474,10 +1505,19 @@ impl DeskDb {
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, Option<f64>>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost) = row?;
+                let (provider, model, inp, outp, cr, cw, reas, cost, ts) = row?;
+                if range.has_bounds() {
+                    let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                        continue;
+                    };
+                    if !range.contains(dt_utc) {
+                        continue;
+                    }
+                }
                 let cost_val = resolve_turn_cost_usd(
                     &TurnCostInput {
                         provider: &provider,
@@ -1486,7 +1526,6 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
-                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
@@ -1533,7 +1572,6 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
-                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
@@ -1551,6 +1589,7 @@ impl DeskDb {
     }
 
     pub fn usage_limits(&self) -> Result<RateLimitsResponse, DbError> {
+        let now_ms = Utc::now().timestamp_millis();
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id
@@ -1571,22 +1610,191 @@ impl DeskDb {
             })?;
             let mut windows = Vec::new();
             for row in rows {
-                windows.push(row?);
+                let mut record = row?;
+                if record
+                    .resets_at
+                    .as_deref()
+                    .and_then(parse_ledger_ts_utc)
+                    .is_some_and(|dt| dt.timestamp_millis() <= now_ms)
+                {
+                    record.status = "expired".to_string();
+                }
+                windows.push(record);
             }
             Ok(RateLimitsResponse { windows })
         })
     }
 
     pub fn usage_budgets(&self, data_dir: Option<&Path>) -> UsageBudgetsResponse {
+        self.usage_budgets_with_tz(data_dir, 0)
+            .unwrap_or(UsageBudgetsResponse { budgets: Vec::new() })
+    }
+
+    pub fn usage_budgets_with_tz(
+        &self,
+        data_dir: Option<&Path>,
+        tz_offset_minutes: i32,
+    ) -> Result<UsageBudgetsResponse, DbError> {
+        let offset = parse_tz_offset(tz_offset_minutes)?;
         let settings = data_dir
             .map(read_usage_settings_json)
             .unwrap_or_else(|| json!({ "budgets": [] }));
-        let budgets = settings
+        let raw_budgets = settings
             .get("budgets")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        UsageBudgetsResponse { budgets }
+        if raw_budgets.is_empty() {
+            return Ok(UsageBudgetsResponse { budgets: Vec::new() });
+        }
+
+        let today_local = Utc::now().with_timezone(&offset).date_naive();
+        let tomorrow_local = today_local + Duration::days(1);
+        let month_start_local =
+            NaiveDate::from_ymd_opt(today_local.year(), today_local.month(), 1)
+                .unwrap_or(today_local);
+        let daily_start_str = today_local.format("%Y-%m-%d").to_string();
+        let monthly_start_str = month_start_local.format("%Y-%m-%d").to_string();
+
+        let daily_start_utc = local_midnight_utc(today_local, offset)?;
+        let monthly_start_utc = local_midnight_utc(month_start_local, offset)?;
+        let tomorrow_start_utc = local_midnight_utc(tomorrow_local, offset)?;
+        let prefilter_from =
+            (monthly_start_utc - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let prefilter_to = (tomorrow_start_utc + Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let (daily_all, monthly_all, daily_by_proj, monthly_by_proj) =
+            self.with_conn(|conn| {
+                let overrides = load_price_overrides(data_dir.or_else(|| self.data_dir()));
+                let mut stmt = conn.prepare(
+                    "SELECT project_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
+                     FROM usage_ledger
+                     WHERE ts >= ?1 AND ts <= ?2",
+                )?;
+                let rows = stmt.query_map(params![prefilter_from, prefilter_to], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Option<f64>>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })?;
+
+                let mut daily_all = 0.0f64;
+                let mut monthly_all = 0.0f64;
+                let mut daily_by_proj: HashMap<String, f64> = HashMap::new();
+                let mut monthly_by_proj: HashMap<String, f64> = HashMap::new();
+
+                for row in rows {
+                    let (pid, provider, model, inp, outp, cr, cw, _reas, cost, ts) = row?;
+                    let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                        continue;
+                    };
+                    if dt_utc < monthly_start_utc || dt_utc >= tomorrow_start_utc {
+                        continue;
+                    }
+                    let cost_val = resolve_turn_cost_usd(
+                        &TurnCostInput {
+                            provider: &provider,
+                            model: &model,
+                            input_tokens: inp,
+                            output_tokens: outp,
+                            cache_read_tokens: cr,
+                            cache_write_tokens: cw,
+                            reported_cost_usd: cost,
+                        },
+                        &overrides,
+                    );
+                    monthly_all += cost_val;
+                    let clean_pid = pid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if let Some(ref p) = clean_pid {
+                        *monthly_by_proj.entry(p.clone()).or_insert(0.0) += cost_val;
+                    }
+                    if dt_utc >= daily_start_utc {
+                        daily_all += cost_val;
+                        if let Some(p) = clean_pid {
+                            *daily_by_proj.entry(p).or_insert(0.0) += cost_val;
+                        }
+                    }
+                }
+                Ok((daily_all, monthly_all, daily_by_proj, monthly_by_proj))
+            })?;
+
+        let budgets = raw_budgets
+            .into_iter()
+            .filter_map(|entry| {
+                let mut budget_obj = entry.as_object()?.clone();
+                let period = budget_obj
+                    .get("period")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| *s == "monthly" || *s == "daily")
+                    .unwrap_or("daily")
+                    .to_string();
+                let project_id = budget_obj
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let limit_usd = budget_obj
+                    .get("limitUsd")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                let warn_at_percent = budget_obj
+                    .get("warnAtPercent")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(80);
+                let (period_start, raw_spent) = if period == "monthly" {
+                    let spent = match project_id.as_deref() {
+                        Some(pid) => monthly_by_proj.get(pid).copied().unwrap_or(0.0),
+                        None => monthly_all,
+                    };
+                    (monthly_start_str.clone(), spent)
+                } else {
+                    let spent = match project_id.as_deref() {
+                        Some(pid) => daily_by_proj.get(pid).copied().unwrap_or(0.0),
+                        None => daily_all,
+                    };
+                    (daily_start_str.clone(), spent)
+                };
+                let spent_usd = (raw_spent * 1e6).round() / 1e6;
+                let percent = if limit_usd > 0.0 {
+                    ((spent_usd / limit_usd) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                let state = if limit_usd > 0.0 && percent >= 100.0 {
+                    "exceeded"
+                } else if limit_usd > 0.0 && percent >= warn_at_percent as f64 {
+                    "warning"
+                } else {
+                    "ok"
+                };
+                budget_obj.insert("spentUsd".to_string(), json!(spent_usd));
+                Some(json!({
+                    "budget": Value::Object(budget_obj),
+                    "periodStart": period_start,
+                    "spentUsd": spent_usd,
+                    "percent": percent,
+                    "state": state,
+                }))
+            })
+            .collect();
+
+        Ok(UsageBudgetsResponse { budgets })
     }
 
     pub fn usage_settings(&self, data_dir: Option<&Path>) -> UsageSettingsResponse {
@@ -1734,9 +1942,178 @@ fn add_usage(
     target.cache_read_tokens += cr;
     target.cache_write_tokens += cw;
     target.reasoning_tokens += reas;
-    target.total_tokens += inp + outp + cr + cw + reas;
+    target.total_tokens += inp + outp + cr + cw;
     target.cost_usd += cost;
     target.turns += 1;
+}
+
+struct UsageDateRange {
+    start_utc: Option<DateTime<Utc>>,
+    end_utc: Option<(DateTime<Utc>, bool)>,
+    offset: FixedOffset,
+}
+
+impl UsageDateRange {
+    fn has_bounds(&self) -> bool {
+        self.start_utc.is_some() || self.end_utc.is_some()
+    }
+
+    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+        if let Some(start) = self.start_utc
+            && dt_utc < start
+        {
+            return false;
+        }
+        if let Some((end, exclusive)) = self.end_utc {
+            if exclusive {
+                if dt_utc >= end {
+                    return false;
+                }
+            } else if dt_utc > end {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parse_tz_offset(tz_offset_minutes: i32) -> Result<FixedOffset, DbError> {
+    if !(-840..=840).contains(&tz_offset_minutes) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tz_offset",
+            message: "tzOffsetMinutes must be between -840 and 840".to_string(),
+        });
+    }
+    FixedOffset::east_opt(tz_offset_minutes * 60).ok_or_else(|| DbError::InvalidInput {
+        code: "invalid_tz_offset",
+        message: "Invalid tzOffsetMinutes".to_string(),
+    })
+}
+
+fn local_midnight_utc(date: NaiveDate, offset: FixedOffset) -> Result<DateTime<Utc>, DbError> {
+    let ndt = date.and_hms_opt(0, 0, 0).ok_or_else(|| DbError::InvalidInput {
+        code: "invalid_datetime",
+        message: "Invalid calendar date".to_string(),
+    })?;
+    offset
+        .from_local_datetime(&ndt)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_datetime",
+            message: "Invalid local midnight".to_string(),
+        })
+}
+
+fn parse_bound_datetime(
+    raw: &str,
+    offset: FixedOffset,
+    is_end: bool,
+) -> Result<(DateTime<Utc>, bool), DbError> {
+    let trimmed = raw.trim();
+    crate::validation::validate_strict_datetime(trimmed)?;
+    if trimmed.len() == 10 && !trimmed.contains(['T', 't', ' ']) {
+        let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| DbError::InvalidInput {
+            code: "invalid_datetime",
+            message: format!("Invalid date '{trimmed}'"),
+        })?;
+        if is_end {
+            let next_date = date.succ_opt().ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_datetime",
+                message: format!("Date out of range '{trimmed}'"),
+            })?;
+            return Ok((local_midnight_utc(next_date, offset)?, true));
+        }
+        return Ok((local_midnight_utc(date, offset)?, false));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok((dt.with_timezone(&Utc), false));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt)
+            && let Some(local_dt) = offset.from_local_datetime(&ndt).earliest()
+        {
+            return Ok((local_dt.with_timezone(&Utc), false));
+        }
+    }
+    Err(DbError::InvalidInput {
+        code: "invalid_datetime",
+        message: format!("Invalid datetime '{trimmed}'"),
+    })
+}
+
+fn resolve_usage_date_range(
+    from: &str,
+    to: &str,
+    tz_offset_minutes: i32,
+) -> Result<UsageDateRange, DbError> {
+    let offset = parse_tz_offset(tz_offset_minutes)?;
+    let start_utc = if from.trim().is_empty() {
+        None
+    } else {
+        Some(parse_bound_datetime(from, offset, false)?.0)
+    };
+    let end_utc = if to.trim().is_empty() {
+        None
+    } else {
+        Some(parse_bound_datetime(to, offset, true)?)
+    };
+    Ok(UsageDateRange {
+        start_utc,
+        end_utc,
+        offset,
+    })
+}
+
+fn parse_ledger_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(Utc.from_utc_datetime(&ndt));
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|ndt| Utc.from_utc_datetime(&ndt));
+    }
+    None
+}
+
+fn build_usage_where(
+    range: &UsageDateRange,
+    project_id: Option<&str>,
+) -> (String, Vec<SqlValue>) {
+    let mut clauses = Vec::new();
+    let mut args: Vec<SqlValue> = Vec::new();
+    if let Some(start) = range.start_utc {
+        let pre = (start - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        args.push(SqlValue::Text(pre));
+        clauses.push(format!("ts >= ?{}", args.len()));
+    }
+    if let Some((end, _)) = range.end_utc {
+        let pre = (end + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        args.push(SqlValue::Text(pre));
+        clauses.push(format!("ts <= ?{}", args.len()));
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if pid == "unassigned" {
+            clauses.push("(project_id IS NULL OR TRIM(project_id) = '' OR project_id = 'unassigned')".to_string());
+        } else {
+            args.push(SqlValue::Text(pid.to_string()));
+            clauses.push(format!("project_id = ?{}", args.len()));
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, args)
 }
 
 fn map_to_buckets(
@@ -1997,32 +2374,80 @@ struct TurnCostInput<'a> {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
-    reasoning_tokens: i64,
     reported_cost_usd: Option<f64>,
 }
 
-fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
+fn resolve_turn_cost_details(
+    input: &TurnCostInput<'_>,
+    overrides: &[ModelPriceRate],
+) -> (f64, &'static str) {
     let total_tokens = input.input_tokens.max(0)
         + input.output_tokens.max(0)
         + input.cache_read_tokens.max(0)
-        + input.cache_write_tokens.max(0)
-        + input.reasoning_tokens.max(0);
+        + input.cache_write_tokens.max(0);
     if let Some(reported) = input.reported_cost_usd
         && reported.is_finite()
         && reported >= 0.0
         && (reported > 0.0 || total_tokens == 0)
     {
-        return reported;
+        return (reported, "reported");
     }
     let Some(price) = find_price_rate(input.provider, input.model, overrides) else {
-        return 0.0;
+        return (0.0, "unpriced");
     };
     let usd = (input.input_tokens.max(0) as f64 * price.input_per_m_tok
         + input.output_tokens.max(0) as f64 * price.output_per_m_tok
         + input.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
         + input.cache_write_tokens.max(0) as f64 * price.cache_write_per_m_tok)
         / 1_000_000.0;
-    (usd * 1e9).round() / 1e9
+    ((usd * 1e9).round() / 1e9, "estimated")
+}
+
+fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
+    resolve_turn_cost_details(input, overrides).0
+}
+
+pub(crate) fn sum_project_effective_cost_since(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    project_id: &str,
+    since_iso: &str,
+) -> Result<f64, DbError> {
+    let overrides = load_price_overrides(data_dir);
+    let mut stmt = conn.prepare(
+        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+         FROM usage_ledger
+         WHERE project_id = ?1 AND ts >= ?2",
+    )?;
+    let rows = stmt.query_map(params![project_id, since_iso], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, Option<f64>>(7)?,
+        ))
+    })?;
+    let mut total = 0.0f64;
+    for row in rows {
+        let (provider, model, inp, outp, cr, cw, _reas, reported) = row?;
+        total += resolve_turn_cost_usd(
+            &TurnCostInput {
+                provider: &provider,
+                model: &model,
+                input_tokens: inp,
+                output_tokens: outp,
+                cache_read_tokens: cr,
+                cache_write_tokens: cw,
+                reported_cost_usd: reported,
+            },
+            &overrides,
+        );
+    }
+    Ok((total * 1e9).round() / 1e9)
 }
 
 fn round_summary_cost(totals: &mut TokenCountsSummary) {
@@ -2045,4 +2470,196 @@ fn bundled_prices_json() -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use chrono::Duration;
+
+    use super::*;
+    use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn usage_report_csv_session_and_budgets_respect_tz_offset_unassigned_and_effective_cost() {
+        let dir = std::env::temp_dir().join(format!("af-db-read-usage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-kst".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            automation_id: None,
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 100,
+            reported_cost_usd: None,
+            ts: Some("2026-11-29T15:30:00Z".to_string()),
+        })
+        .expect("insert unassigned kst row");
+
+        let report_kst = db
+            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 540)
+            .expect("kst report");
+        assert_eq!(report_kst.totals.turns, 1);
+        assert_eq!(report_kst.totals.total_tokens, 1_500);
+        assert_eq!(report_kst.by_day.len(), 1);
+        assert_eq!(report_kst.by_day[0].key, "2026-11-30");
+        assert_eq!(report_kst.by_project.len(), 1);
+        assert_eq!(report_kst.by_project[0].key, "unassigned");
+        assert_eq!(report_kst.by_project[0].label, "홈 · 봇");
+
+        let report_utc = db
+            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 0)
+            .expect("utc report");
+        assert_eq!(report_utc.totals.turns, 0);
+
+        let csv = db
+            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 540)
+            .expect("csv");
+        assert!(csv.contains("costUsd,costSource"));
+        assert!(csv.contains(",0.010000,estimated"));
+
+        let sess_kst = db
+            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 540)
+            .expect("sess kst");
+        assert_eq!(sess_kst.turns, 1);
+        assert_eq!(sess_kst.totals.total_tokens, 1_500);
+        let sess_utc = db
+            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 0)
+            .expect("sess utc");
+        assert_eq!(sess_utc.turns, 0);
+
+        assert!(db.usage_report_with_tz("2026-11-30", "2026-11-30", None, 900).is_err());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_limits_marks_past_reset_as_expired_while_preserving_observed_metadata() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let past_reset = (Utc::now() - Duration::minutes(15))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs = (Utc::now() - Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+            account_id: "default:claude".to_string(),
+            provider: "claude".to_string(),
+            window_id: "5h".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some(past_reset.clone()),
+            observed_at: Some(obs.clone()),
+            session_id: Some("s-exp".to_string()),
+        })
+        .expect("insert window");
+
+        let limits = db.usage_limits().expect("limits");
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].status, "expired");
+        assert_eq!(limits.windows[0].used_percent, Some(100.0));
+        assert_eq!(limits.windows[0].resets_at.as_deref(), Some(past_reset.as_str()));
+        assert_eq!(limits.windows[0].observed_at, obs);
+    }
+
+    #[test]
+    fn usage_budgets_computes_per_window_spent_usd() {
+        let dir = std::env::temp_dir().join(format!("af-db-budgets-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let month_day = if Utc::now().day() > 1 {
+            (Utc::now() - Duration::days(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        } else {
+            now_ts.clone()
+        };
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-b1".to_string(),
+            turn_id: "t-today".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: Some("p1".to_string()),
+            provider: "claude".to_string(),
+            account_id: None,
+            model: "claude-sonnet-5-5".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: Some(2.5),
+            ts: Some(now_ts),
+        })
+        .expect("insert today");
+
+        if Utc::now().day() > 1 {
+            db.record_turn_usage(RecordTurnUsageInput {
+                session_id: "s-b1".to_string(),
+                turn_id: "t-yesterday".to_string(),
+                thread_id: "th-1".to_string(),
+                project_id: Some("p1".to_string()),
+                provider: "claude".to_string(),
+                account_id: None,
+                model: "claude-sonnet-5-5".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: Some(7.5),
+                ts: Some(month_day),
+            })
+            .expect("insert yesterday");
+        }
+
+        fs::write(
+            dir.join("usage-settings.json"),
+            serde_json::to_string(&json!({
+                "budgets": [
+                    { "id": "b-daily", "projectId": null, "period": "daily", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
+                    { "id": "b-monthly", "projectId": "p1", "period": "monthly", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true }
+                ]
+            }))
+            .expect("json"),
+        )
+        .expect("write settings");
+
+        let resp = db.usage_budgets_with_tz(Some(&dir), 0).expect("budgets");
+        assert_eq!(resp.budgets.len(), 2);
+        assert_eq!(resp.budgets[0]["periodStart"], today);
+        assert_eq!(resp.budgets[0]["spentUsd"], 2.5);
+        assert_eq!(resp.budgets[0]["budget"]["spentUsd"], 2.5);
+        assert_eq!(resp.budgets[0]["state"], "ok");
+
+        let expected_monthly = if Utc::now().day() > 1 { 10.0 } else { 2.5 };
+        assert_eq!(resp.budgets[1]["spentUsd"], expected_monthly);
+        assert_eq!(resp.budgets[1]["budget"]["spentUsd"], expected_monthly);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

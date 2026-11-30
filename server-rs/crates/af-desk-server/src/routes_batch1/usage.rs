@@ -1,5 +1,6 @@
+use af_desk_db::DbError;
 use bytes::Bytes;
-use chrono::{Duration, Utc};
+use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
@@ -12,10 +13,18 @@ use crate::routes_wave0::json_response_opts;
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/usage/report" {
         let q = parse_query_map(ctx.raw_query);
-        let (from, to) = default_range(&q);
-        let project_id = q.get("projectId").cloned();
+        let tz_offset = match parse_tz_offset_query(&q) {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, ctx)),
+        };
+        let (from, to) = default_range(&q, tz_offset);
+        let project_id = q
+            .get("projectId")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let res = run_db(ctx.db, move |db| {
-            db.usage_report(&from, &to, project_id.as_deref())
+            db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)
         })
         .await;
         return Some(match res {
@@ -26,12 +35,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
     if path == "/usage/export.csv" {
         let q = parse_query_map(ctx.raw_query);
-        let (from, to) = default_range(&q);
-        let project_id = q.get("projectId").cloned();
+        let tz_offset = match parse_tz_offset_query(&q) {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, ctx)),
+        };
+        let (from, to) = default_range(&q, tz_offset);
+        let project_id = q
+            .get("projectId")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let from_disp = from.clone();
         let to_disp = to.clone();
         let res = run_db(ctx.db, move |db| {
-            db.usage_csv(&from, &to, project_id.as_deref())
+            db.usage_csv_with_tz(&from, &to, project_id.as_deref(), tz_offset)
         })
         .await;
         return Some(match res {
@@ -63,8 +80,26 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         if session_id.is_empty() || session_id.contains('/') {
             return None;
         }
+        let q = parse_query_map(ctx.raw_query);
+        let tz_offset = match parse_tz_offset_query(&q) {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, ctx)),
+        };
+        let from = q
+            .get("from")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let to = q
+            .get("to")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let sid = session_id.to_string();
-        let res = run_db(ctx.db, move |db| db.usage_session(&sid)).await;
+        let res = run_db(ctx.db, move |db| {
+            db.usage_session_in_range(&sid, from.as_deref(), to.as_deref(), tz_offset)
+        })
+        .await;
         return Some(match res {
             Ok(summary) => json_response_opts(StatusCode::OK, &summary, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -92,8 +127,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/usage/budgets" {
+        let q = parse_query_map(ctx.raw_query);
+        let tz_offset = match parse_tz_offset_query(&q) {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, ctx)),
+        };
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| Ok(db.usage_budgets(Some(&data_dir)))).await;
+        let res = run_db(ctx.db, move |db| {
+            db.usage_budgets_with_tz(Some(&data_dir), tz_offset)
+        })
+        .await;
         return Some(match res {
             Ok(budgets) => json_response_opts(StatusCode::OK, &budgets, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -114,19 +157,57 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     None
 }
 
-fn default_range(q: &std::collections::BTreeMap<String, String>) -> (String, String) {
-    let now = Utc::now();
-    let from = q
-        .get("from")
+pub(crate) fn parse_tz_offset_query(
+    q: &std::collections::BTreeMap<String, String>,
+) -> Result<i32, DbError> {
+    let Some(raw) = q.get("tzOffsetMinutes").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let parsed = raw.parse::<i32>().map_err(|_| DbError::InvalidInput {
+        code: "invalid_tz_offset",
+        message: "tzOffsetMinutes must be an integer between -840 and 840".to_string(),
+    })?;
+    if !(-840..=840).contains(&parsed) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tz_offset",
+            message: "tzOffsetMinutes must be an integer between -840 and 840".to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn default_usage_date_range(
+    from: Option<&str>,
+    to: Option<&str>,
+    tz_offset_minutes: i32,
+) -> (String, String) {
+    let offset = FixedOffset::east_opt(tz_offset_minutes.clamp(-840, 840) * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("utc offset"));
+    let local_now = Utc::now().with_timezone(&offset).date_naive();
+    let default_from = (local_now - Duration::days(30)).format("%Y-%m-%d").to_string();
+    let default_to = local_now.format("%Y-%m-%d").to_string();
+    let from_val = from
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| (now - Duration::days(30)).format("%Y-%m-%d").to_string());
-    let to = q
-        .get("to")
+        .map(ToString::to_string)
+        .unwrap_or(default_from);
+    let to_val = to
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
-    (from, to)
+        .map(ToString::to_string)
+        .unwrap_or(default_to);
+    (from_val, to_val)
+}
+
+fn default_range(
+    q: &std::collections::BTreeMap<String, String>,
+    tz_offset_minutes: i32,
+) -> (String, String) {
+    default_usage_date_range(
+        q.get("from").map(String::as_str),
+        q.get("to").map(String::as_str),
+        tz_offset_minutes,
+    )
 }
 
 fn sanitize_filename_part(s: &str) -> String {

@@ -26,8 +26,9 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, ProviderCli, ToolProfile,
-    merge_activity_events, resolve_agy_env_for_session,
+    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, ProviderCli, ToolProfile,
+    UsagePersistenceTarget, UsageSnapshotSink, merge_activity_events, persist_usage_snapshot,
+    resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
@@ -107,6 +108,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
     }
 
     tokio::spawn(async move {
+        let exec_run_id = run_id.clone();
         let _cleanup_guard = ActiveRoomRunGuard {
             state: Arc::clone(&runtime.state),
             room_id: req.room_id.clone(),
@@ -117,7 +119,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-        execute_room_chain(&runtime, &req, &mut cancel_rx).await;
+        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx).await;
     });
 }
 
@@ -575,8 +577,10 @@ enum TurnExecutionResult {
 struct RoomCliRunParams<'a> {
     runtime: &'a RoomRunnerRuntime,
     snapshot: &'a RoomExecutionSnapshot,
+    run_id: &'a str,
     cli: &'a ProviderCli,
     provider: &'a str,
+    account_id: Option<&'a str>,
     model: Option<&'a str>,
     agy_env: Option<&'a BTreeMap<String, String>>,
     bot_id: &'a str,
@@ -590,6 +594,45 @@ struct RoomCliRunParams<'a> {
     phase: &'a str,
     label: &'a str,
     estop_epoch: i64,
+}
+
+async fn persist_room_pass_usage(
+    params: &RoomCliRunParams<'_>,
+    snapshot: Option<&CliUsageSnapshot>,
+) {
+    if snapshot.is_none() {
+        return;
+    }
+    let chain_key = params
+        .snapshot
+        .active_chain_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(params.run_id);
+    let turn_id = format!(
+        "room:{}:{chain_key}:hop{}:{}:{}:{}",
+        params.snapshot.room_id, params.hop_number, params.bot_id, params.phase, params.run_id
+    );
+    persist_usage_snapshot(
+        &params.runtime.db,
+        UsagePersistenceTarget {
+            session_id: format!("room:{}", params.snapshot.room_id),
+            turn_id,
+            thread_id: chain_key.to_string(),
+            project_id: None,
+            provider: params.provider.to_string(),
+            account_id: params.account_id.map(ToString::to_string),
+            model: params.model.map(ToString::to_string),
+            role: format!("bot:{}", params.bot_id),
+            source: "room".to_string(),
+            automation_id: None,
+            codex_thread_id: None,
+            codex_is_resumed: false,
+        },
+        snapshot,
+    )
+    .await;
 }
 
 async fn run_room_cli_pass(
@@ -622,39 +665,52 @@ async fn run_room_cli_pass(
     );
 
     let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
-    let cli_fut =
-        params
-            .cli
-            .run_with_progress(params.provider, &invocation, heartbeat_interval, |signal| {
-                emit_room_progress(
-                    params.runtime,
-                    &params.snapshot.room_id,
-                    params.snapshot.active_chain_id.as_deref(),
-                    params.bot_id,
-                    params.display_name,
-                    params.provider,
-                    params.model,
-                    params.hop_number,
-                    params.effective_max_hops,
-                    params.phase,
-                    params.label,
-                    signal,
-                );
-            });
+    let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+    let cli_fut = params.cli.run_with_progress_and_usage_sink(
+        params.provider,
+        &invocation,
+        heartbeat_interval,
+        Some(Arc::clone(&usage_sink)),
+        |signal| {
+            emit_room_progress(
+                params.runtime,
+                &params.snapshot.room_id,
+                params.snapshot.active_chain_id.as_deref(),
+                params.bot_id,
+                params.display_name,
+                params.provider,
+                params.model,
+                params.hop_number,
+                params.effective_max_hops,
+                params.phase,
+                params.label,
+                signal,
+            );
+        },
+    );
 
     tokio::select! {
         biased;
-        _ = &mut *cancel_rx => TurnExecutionResult::Cancelled,
+        _ = &mut *cancel_rx => {
+            let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+            persist_room_pass_usage(params, last_usage.as_ref()).await;
+            TurnExecutionResult::Cancelled
+        }
         trigger = wait_for_room_stop(
             params.runtime,
             &params.snapshot.room_id,
             params.snapshot.active_chain_id.as_deref(),
             params.bot_id,
             params.estop_epoch,
-        ) => TurnExecutionResult::Stopped(trigger),
+        ) => {
+            let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+            persist_room_pass_usage(params, last_usage.as_ref()).await;
+            TurnExecutionResult::Stopped(trigger)
+        }
         output = cli_fut => {
             match output {
                 Ok(out) => {
+                    persist_room_pass_usage(params, out.usage.as_ref()).await;
                     if out.machine_fallback || out.parsed.text.trim().is_empty() {
                         TurnExecutionResult::Failed(BotTurnFailure {
                             error: CliTurnError::new(
@@ -673,11 +729,19 @@ async fn run_room_cli_pass(
                         })
                     }
                 }
-                Err(err) => TurnExecutionResult::Failed(BotTurnFailure {
-                    error: err,
-                    provider: Some(params.provider.to_string()),
-                    model: params.model.map(ToString::to_string),
-                }),
+                Err(err) => {
+                    let fallback = err
+                        .usage
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                    persist_room_pass_usage(params, fallback.as_ref()).await;
+                    TurnExecutionResult::Failed(BotTurnFailure {
+                        error: err,
+                        provider: Some(params.provider.to_string()),
+                        model: params.model.map(ToString::to_string),
+                    })
+                }
             }
         }
     }
@@ -687,6 +751,7 @@ async fn run_room_cli_pass(
 async fn execute_single_room_bot_cli(
     runtime: &RoomRunnerRuntime,
     snapshot: &RoomExecutionSnapshot,
+    run_id: &str,
     bot: &Value,
     active_members: &[String],
     bots_by_id: &HashMap<String, Value>,
@@ -784,8 +849,10 @@ async fn execute_single_room_bot_cli(
             &RoomCliRunParams {
                 runtime,
                 snapshot,
+                run_id,
                 cli: &cli,
                 provider: &provider,
+                account_id: account_id.as_deref(),
                 model: model.as_deref(),
                 agy_env: agy_env.as_ref(),
                 bot_id: &bot_id,
@@ -826,8 +893,10 @@ async fn execute_single_room_bot_cli(
         &RoomCliRunParams {
             runtime,
             snapshot,
+            run_id,
             cli: &cli,
             provider: &provider,
+            account_id: account_id.as_deref(),
             model: model.as_deref(),
             agy_env: agy_env.as_ref(),
             bot_id: &bot_id,
@@ -885,8 +954,10 @@ async fn execute_single_room_bot_cli(
         &RoomCliRunParams {
             runtime,
             snapshot,
+            run_id,
             cli: &cli,
             provider: &provider,
+            account_id: account_id.as_deref(),
             model: model.as_deref(),
             agy_env: agy_env.as_ref(),
             bot_id: &bot_id,
@@ -983,6 +1054,7 @@ fn pick_initial_bot(
 async fn execute_room_chain(
     runtime: &RoomRunnerRuntime,
     req: &RoomRunRequest,
+    run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) {
     let room_id = req.room_id.clone();
@@ -1130,6 +1202,7 @@ async fn execute_room_chain(
         match execute_single_room_bot_cli(
             runtime,
             &snapshot,
+            run_id,
             bot_record,
             &active_members,
             &bots_by_id,

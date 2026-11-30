@@ -80,36 +80,49 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let b1 = ctx.as_batch1();
+        let q = parse_query_map(ctx.raw_query);
+        let tz_offset = if q.contains_key("tzOffsetMinutes") {
+            match crate::routes_batch1::usage::parse_tz_offset_query(&q) {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        } else if let Some(raw_val) = body.get("tzOffsetMinutes").filter(|v| !v.is_null()) {
+            let Some(offset) = raw_val
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| (-840..=840).contains(v))
+            else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_tz_offset",
+                    "tzOffsetMinutes must be an integer between -840 and 840",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            offset
+        } else {
+            0
+        };
         let group_by = body
             .get("groupBy")
             .and_then(Value::as_str)
             .unwrap_or("provider")
             .to_string();
-        let now = chrono::Utc::now();
-        let from = body
-            .get("from")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                (now - chrono::Duration::days(30))
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
-        let to = body
-            .get("to")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
+        let (from, to) = crate::routes_batch1::usage::default_usage_date_range(
+            body.get("from").and_then(Value::as_str),
+            body.get("to").and_then(Value::as_str),
+            tz_offset,
+        );
         let project_id = body
             .get("projectId")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let b1 = ctx.as_batch1();
         let res = run_db(ctx.db, move |db| {
-            db.usage_report(&from, &to, project_id.as_deref())
+            db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)
         })
         .await;
         return Some(match res {
@@ -142,13 +155,24 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let _ = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "settings": body, "bundledPrices": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
+            return Some(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_write_failed",
+                &format!("Failed to persist usage settings: {err}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let b1 = ctx.as_batch1();
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
+        return Some(match res {
+            Ok(settings) => {
+                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
     }
     if path == "/images/test" && *method == Method::POST {
         let _ = parse_json_body(ctx.body, ctx).ok()?;

@@ -2022,12 +2022,8 @@ impl DeskDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let cost_usd: f64 = conn.query_row(
-                "SELECT COALESCE(SUM(reported_cost_usd), 0.0) FROM usage_ledger \
-                 WHERE project_id = ?1 AND ts >= ?2",
-                params![project_id, since],
-                |r| r.get(0),
-            )?;
+            let cost_usd =
+                crate::read::sum_project_effective_cost_since(conn, self.data_dir(), project_id, &since)?;
 
             let mut merged_count = 0i64;
             let mut failed_count = 0i64;
