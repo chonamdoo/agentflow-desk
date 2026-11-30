@@ -20,9 +20,10 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, InvocationTrace,
-    MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, build_cli_turn_invocation, emit_turn_progress,
-    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
+    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
+    InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, UsagePersistenceTarget,
+    build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
+    format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
     push_activity_event, resolve_agy_env_for_session,
 };
 
@@ -520,8 +521,11 @@ pub(crate) fn collect_pinned_skill_events_from_db(
 }
 
 struct BotCliTurn {
+    db: Arc<DeskDb>,
+    bot_id: String,
     cli: ProviderCli,
     provider: String,
+    account_id: Option<String>,
     model: Option<String>,
     agy_env: Option<std::collections::BTreeMap<String, String>>,
     context: Option<String>,
@@ -582,16 +586,17 @@ impl BotCliTurn {
         trace: InvocationTrace,
     ) -> Result<Self, CliTurnError> {
         let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
+        let bot_id_for_db = bot_id.clone();
         let (provider, model, account_id, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
-                let (provider, model, account_id) = resolve_bot_provider(db, &bot_id)?;
+                let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
                 let mut skill_events = Vec::new();
-                collect_pinned_skill_events_from_db(db, &bot_id, &mut skill_events);
+                collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 Ok((
                     provider,
                     model,
                     account_id,
-                    db.get_bot_instructions_md(&bot_id)?,
+                    db.get_bot_instructions_md(&bot_id_for_db)?,
                     skill_events,
                 ))
             })
@@ -613,8 +618,11 @@ impl BotCliTurn {
             None
         };
         Ok(Self {
+            db: Arc::clone(&runtime.db),
+            bot_id,
             cli,
             provider,
+            account_id,
             model,
             agy_env,
             context,
@@ -642,14 +650,44 @@ impl BotCliTurn {
         Self::resolve_for_bot(runtime, &turn.bot, cwd, context, turn.trace.clone()).await
     }
 
+    async fn persist_pass_usage(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        snapshot: Option<&CliUsageSnapshot>,
+    ) {
+        if snapshot.is_none() {
+            return;
+        }
+        persist_usage_snapshot(
+            &self.db,
+            UsagePersistenceTarget {
+                session_id: format!("bot:{}", self.bot_id),
+                turn_id: turn_id.to_string(),
+                thread_id: thread_id.to_string(),
+                project_id: None,
+                provider: self.provider.clone(),
+                account_id: self.account_id.clone(),
+                model: self.model.clone(),
+                role: "bot".to_string(),
+                source: "bot".to_string(),
+                automation_id: None,
+            },
+            snapshot,
+        )
+        .await;
+    }
+
     async fn run_pass_with_profile(
         &self,
+        usage_target: (&str, &str),
         prompt: &str,
         role_prompt: &str,
         tool_profile: ToolProfile,
         heartbeat_interval: Duration,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
+        let (thread_id, turn_id) = usage_target;
         let invocation = build_bot_pass_invocation(
             &self.provider,
             prompt,
@@ -660,27 +698,41 @@ impl BotCliTurn {
             tool_profile,
         )
         .with_trace(&self.trace);
-        let output = self
+        let outcome = self
             .cli
             .run_with_progress(&self.provider, &invocation, heartbeat_interval, on_progress)
-            .await?;
-        if output.machine_fallback || output.parsed.text.trim().is_empty() {
-            return Err(CliTurnError::new(
-                "empty_cli_response",
-                "모델이 답변을 반환하지 않았습니다.",
-            ));
+            .await;
+        match outcome {
+            Ok(output) => {
+                self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
+                    .await;
+                if output.machine_fallback || output.parsed.text.trim().is_empty() {
+                    return Err(CliTurnError::new(
+                        "empty_cli_response",
+                        "모델이 답변을 반환하지 않았습니다.",
+                    ));
+                }
+                Ok((output.parsed.text, output.parsed.tool_events))
+            }
+            Err(err) => {
+                self.persist_pass_usage(thread_id, turn_id, err.usage.as_deref())
+                    .await;
+                Err(err)
+            }
         }
-        Ok((output.parsed.text, output.parsed.tool_events))
     }
 
     async fn run_pass(
         &self,
+        thread_id: &str,
+        turn_id: &str,
         prompt: &str,
         role_prompt: &str,
         heartbeat_interval: Duration,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
         self.run_pass_with_profile(
+            (thread_id, turn_id),
             prompt,
             role_prompt,
             self.tool_profile,
@@ -852,6 +904,8 @@ async fn run_delegated_bot_turn(
     let identity = build_bot_identity_prompt(&display_name, role);
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
+    let delegated_turn_base = format!("{}:delegated:{}", host_turn.message_id, trace.invocation_id);
+
     if !is_deep_drill_bot(mentioned_bot) {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
         let role_prompt = format!("{identity}\n\n{instructions}");
@@ -869,9 +923,16 @@ async fn run_delegated_bot_turn(
             host_turn.estop_epoch,
             targets,
             cancel,
-            cli.run_pass(task, &role_prompt, heartbeat_interval, |signal| {
-                emit_bot_progress(runtime, host_turn, &trace, "single", &single_label, signal);
-            }),
+            cli.run_pass(
+                &host_turn.conversation_id,
+                &delegated_turn_base,
+                task,
+                &role_prompt,
+                heartbeat_interval,
+                |signal| {
+                    emit_bot_progress(runtime, host_turn, &trace, "single", &single_label, signal);
+                },
+            ),
         )
         .await?;
         merge_activity_events(&mut delegated_events, &events);
@@ -892,12 +953,14 @@ async fn run_delegated_bot_turn(
     );
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
+    let pass1_turn_id = format!("{delegated_turn_base}:pass1");
     let (raw_analysis, pass1_events) = run_cancellable_pass(
         runtime,
         host_turn.estop_epoch,
         targets.clone(),
         cancel.as_deref_mut(),
         cli.run_pass_with_profile(
+            (&host_turn.conversation_id, &pass1_turn_id),
             task,
             &rewrite_prompt,
             ToolProfile::NoTools,
@@ -926,14 +989,22 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let pass2_turn_id = format!("{delegated_turn_base}:pass2");
     let (raw_result, pass2_events) = run_cancellable_pass(
         runtime,
         host_turn.estop_epoch,
         targets,
         cancel,
-        cli.run_pass(&rewritten, &pass2_role_prompt, heartbeat_interval, |signal| {
-            emit_bot_progress(runtime, host_turn, &trace, "pass2", &pass2_label, signal);
-        }),
+        cli.run_pass(
+            &host_turn.conversation_id,
+            &pass2_turn_id,
+            &rewritten,
+            &pass2_role_prompt,
+            heartbeat_interval,
+            |signal| {
+                emit_bot_progress(runtime, host_turn, &trace, "pass2", &pass2_label, signal);
+            },
+        ),
     )
     .await?;
     merge_activity_events(&mut delegated_events, &pass2_events);
@@ -1054,16 +1125,23 @@ async fn run_bot_passes(
             runtime,
             turn,
             cancel,
-            cli.run_pass(&turn.prompt, &role_prompt, heartbeat_interval, |signal| {
-                emit_bot_progress(
-                    runtime,
-                    turn,
-                    &turn.trace,
-                    "single",
-                    &single_label,
-                    signal,
-                );
-            }),
+            cli.run_pass(
+                &turn.conversation_id,
+                &turn.message_id,
+                &turn.prompt,
+                &role_prompt,
+                heartbeat_interval,
+                |signal| {
+                    emit_bot_progress(
+                        runtime,
+                        turn,
+                        &turn.trace,
+                        "single",
+                        &single_label,
+                        signal,
+                    );
+                },
+            ),
         )
         .await?;
         merge_activity_events(tool_events, &single_events);
@@ -1082,13 +1160,21 @@ async fn run_bot_passes(
     );
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
+    let pass1_turn_id = format!("{}:pass1", turn.message_id);
     let (analysis, pass1_events) = run_pass(
         runtime,
         turn,
         cancel.as_deref_mut(),
-        cli.run_pass(&turn.prompt, &rewrite_prompt, heartbeat_interval, |signal| {
-            emit_bot_progress(runtime, turn, &turn.trace, "pass1", &pass1_label, signal);
-        }),
+        cli.run_pass(
+            &turn.conversation_id,
+            &pass1_turn_id,
+            &turn.prompt,
+            &rewrite_prompt,
+            heartbeat_interval,
+            |signal| {
+                emit_bot_progress(runtime, turn, &turn.trace, "pass1", &pass1_label, signal);
+            },
+        ),
     )
     .await?;
     merge_activity_events(tool_events, &pass1_events);
@@ -1106,13 +1192,21 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let pass2_turn_id = format!("{}:pass2", turn.message_id);
     let (result, pass2_events) = run_pass(
         runtime,
         turn,
         cancel,
-        cli.run_pass(&rewritten, &pass2_role_prompt, heartbeat_interval, |signal| {
-            emit_bot_progress(runtime, turn, &turn.trace, "pass2", &pass2_label, signal);
-        }),
+        cli.run_pass(
+            &turn.conversation_id,
+            &pass2_turn_id,
+            &rewritten,
+            &pass2_role_prompt,
+            heartbeat_interval,
+            |signal| {
+                emit_bot_progress(runtime, turn, &turn.trace, "pass2", &pass2_label, signal);
+            },
+        ),
     )
     .await?;
     merge_activity_events(tool_events, &pass2_events);

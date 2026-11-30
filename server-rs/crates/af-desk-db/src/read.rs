@@ -17,7 +17,7 @@ use crate::models::{
     TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
 };
-use crate::settings::read_usage_settings_json;
+use crate::settings::{normalize_provider_id, read_usage_settings_json};
 
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
 const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
@@ -1296,6 +1296,7 @@ impl DeskDb {
                 }
             }
 
+            let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut day_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
             let mut provider_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
@@ -1305,7 +1306,19 @@ impl DeskDb {
             for row in rows {
                 let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts) = row?;
                 let day = ts.get(..10).unwrap_or(&ts).to_string();
-                let cost_val = cost.unwrap_or(0.0);
+                let cost_val = resolve_turn_cost_usd(
+                    &TurnCostInput {
+                        provider: &provider,
+                        model: &model,
+                        input_tokens: inp,
+                        output_tokens: outp,
+                        cache_read_tokens: cr,
+                        cache_write_tokens: cw,
+                        reasoning_tokens: reas,
+                        reported_cost_usd: cost,
+                    },
+                    &overrides,
+                );
                 add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
                 add_usage(
                     day_map.entry(day).or_insert_with(empty_totals),
@@ -1345,6 +1358,15 @@ impl DeskDb {
                         cost_val,
                     );
                 }
+            }
+            round_summary_cost(&mut totals);
+            for bucket_totals in day_map
+                .values_mut()
+                .chain(provider_map.values_mut())
+                .chain(model_map.values_mut())
+                .chain(project_map.values_mut())
+            {
+                round_summary_cost(bucket_totals);
             }
 
             Ok(UsageReportResponse {
@@ -1436,25 +1458,42 @@ impl DeskDb {
 
     pub fn usage_session(&self, session_id: &str) -> Result<UsageSessionSummary, DbError> {
         self.with_conn(|conn| {
+            let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut stmt = conn.prepare(
-                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
                  FROM usage_ledger WHERE session_id = ?1",
             )?;
             let rows = stmt.query_map([session_id], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
-                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<f64>>(7)?,
                 ))
             })?;
             for row in rows {
-                let (inp, outp, cr, cw, reas, cost) = row?;
-                add_usage(&mut totals, inp, outp, cr, cw, reas, cost.unwrap_or(0.0));
+                let (provider, model, inp, outp, cr, cw, reas, cost) = row?;
+                let cost_val = resolve_turn_cost_usd(
+                    &TurnCostInput {
+                        provider: &provider,
+                        model: &model,
+                        input_tokens: inp,
+                        output_tokens: outp,
+                        cache_read_tokens: cr,
+                        cache_write_tokens: cw,
+                        reasoning_tokens: reas,
+                        reported_cost_usd: cost,
+                    },
+                    &overrides,
+                );
+                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
             }
+            round_summary_cost(&mut totals);
             let turns = totals.turns;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
@@ -1466,25 +1505,42 @@ impl DeskDb {
 
     pub fn usage_project(&self, project_id: &str) -> Result<UsageProjectSummary, DbError> {
         self.with_conn(|conn| {
+            let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
             let mut stmt = conn.prepare(
-                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
                  FROM usage_ledger WHERE project_id = ?1",
             )?;
             let rows = stmt.query_map([project_id], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
-                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<f64>>(7)?,
                 ))
             })?;
             for row in rows {
-                let (inp, outp, cr, cw, reas, cost) = row?;
-                add_usage(&mut totals, inp, outp, cr, cw, reas, cost.unwrap_or(0.0));
+                let (provider, model, inp, outp, cr, cw, reas, cost) = row?;
+                let cost_val = resolve_turn_cost_usd(
+                    &TurnCostInput {
+                        provider: &provider,
+                        model: &model,
+                        input_tokens: inp,
+                        output_tokens: outp,
+                        cache_read_tokens: cr,
+                        cache_write_tokens: cw,
+                        reasoning_tokens: reas,
+                        reported_cost_usd: cost,
+                    },
+                    &overrides,
+                );
+                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
             }
+            round_summary_cost(&mut totals);
             let turns = totals.turns;
             Ok(UsageProjectSummary {
                 project_id: project_id.to_string(),
@@ -1709,31 +1765,272 @@ fn csv_cell(raw: &str) -> String {
     }
 }
 
+struct ModelPriceRate {
+    provider: String,
+    model: String,
+    input_per_m_tok: f64,
+    output_per_m_tok: f64,
+    cache_read_per_m_tok: f64,
+    cache_write_per_m_tok: f64,
+}
+
+const BUNDLED_MODEL_PRICES: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
+    ("claude", "claude-fable-5-2", "Fable 5.2", 8.0, 40.0, 0.2, 10.0),
+    ("claude", "claude-fable-5-1", "Fable 5.1", 10.0, 50.0, 0.25, 12.5),
+    ("claude", "claude-fable-5", "Fable 5", 10.0, 50.0, 1.0, 12.5),
+    ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
+    ("claude", "claude-opus-5", "Opus 5", 5.0, 25.0, 0.5, 6.25),
+    ("claude", "claude-opus-4-8", "Opus 4.8", 5.0, 25.0, 0.5, 6.25),
+    ("claude", "claude-opus-4-7", "Opus 4.7", 5.0, 25.0, 0.5, 6.25),
+    ("claude", "claude-opus-4-6", "Opus 4.6", 5.0, 25.0, 0.5, 6.25),
+    ("claude", "claude-opus-4-5", "Opus 4.5", 5.0, 25.0, 0.5, 6.25),
+    ("claude", "claude-opus-4-1", "Opus 4.1", 15.0, 75.0, 1.5, 18.75),
+    ("claude", "claude-opus-4", "Opus 4", 15.0, 75.0, 1.5, 18.75),
+    ("claude", "claude-sonnet-5-5", "Sonnet 5.5", 2.0, 10.0, 0.1, 2.5),
+    ("claude", "claude-sonnet-5", "Sonnet 5", 2.0, 10.0, 0.2, 2.5),
+    ("claude", "claude-sonnet-4-6", "Sonnet 4.6", 3.0, 15.0, 0.3, 3.75),
+    ("claude", "claude-sonnet-4-5", "Sonnet 4.5", 3.0, 15.0, 0.3, 3.75),
+    ("claude", "claude-haiku-5-5", "Haiku 5.5", 0.1, 0.5, 0.01, 0.125),
+    ("claude", "claude-haiku-4-5", "Haiku 4.5", 1.0, 5.0, 0.1, 1.25),
+    ("claude", "fable", "Fable (latest)", 8.0, 40.0, 0.2, 10.0),
+    ("claude", "opus", "Opus (latest)", 4.0, 20.0, 0.2, 5.0),
+    ("claude", "sonnet", "Sonnet (latest)", 2.0, 10.0, 0.1, 2.5),
+    ("claude", "haiku", "Haiku (latest)", 0.1, 0.5, 0.01, 0.125),
+    ("codex", "gpt-6.2-astra", "GPT-6.2 Astra", 8.0, 40.0, 0.4, 0.0),
+    ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 0.0),
+    ("codex", "gpt-6.1-sol", "GPT-6.1 Sol", 2.0, 10.0, 0.1, 0.0),
+    ("codex", "gpt-6.1-terra", "GPT-6.1 Terra", 1.0, 5.0, 0.05, 0.0),
+    ("codex", "gpt-6-sol", "GPT-6 Sol", 2.0, 10.0, 0.2, 0.0),
+    ("codex", "gpt-6-astra", "GPT-6 Astra", 10.0, 50.0, 1.0, 0.0),
+    ("codex", "gpt-6-luna", "GPT-6 Luna", 0.1, 0.5, 0.01, 0.0),
+    ("codex", "gpt-5.6-sol", "GPT-5.6 Sol", 4.0, 20.0, 0.4, 0.0),
+    ("codex", "gpt-5.6-terra", "GPT-5.6 Terra", 2.0, 12.0, 0.2, 0.0),
+    ("codex", "gpt-5.6-luna", "GPT-5.6 Luna", 0.2, 1.2, 0.02, 0.0),
+    ("codex", "gpt-5.5", "GPT-5.5", 5.0, 30.0, 0.5, 0.0),
+    ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 0.0),
+    ("codex", "gpt-5.4-mini", "GPT-5.4 mini", 0.75, 4.5, 0.075, 0.0),
+    ("codex", "gpt-5.3-codex", "GPT-5.3 Codex", 1.75, 14.0, 0.175, 0.0),
+    ("codex", "gpt-5.2-codex", "GPT-5.2 Codex", 1.75, 14.0, 0.175, 0.0),
+    ("codex", "gpt-5.2", "GPT-5.2", 1.75, 14.0, 0.175, 0.0),
+    ("codex", "gpt-5.1-codex-max", "GPT-5.1 Codex Max", 1.25, 10.0, 0.125, 0.0),
+    ("codex", "gpt-5.1-codex-mini", "GPT-5.1 Codex mini", 0.25, 2.0, 0.025, 0.0),
+    ("codex", "gpt-5.1-codex", "GPT-5.1 Codex", 1.25, 10.0, 0.125, 0.0),
+    ("codex", "gpt-5.1", "GPT-5.1", 1.25, 10.0, 0.125, 0.0),
+    ("codex", "gpt-5-codex", "GPT-5 Codex", 1.25, 10.0, 0.125, 0.0),
+    ("codex", "gpt-5-mini", "GPT-5 mini", 0.25, 2.0, 0.025, 0.0),
+    ("codex", "gpt-5", "GPT-5", 1.25, 10.0, 0.125, 0.0),
+    ("codex", "o3", "o3", 2.0, 8.0, 0.5, 0.0),
+    ("codex", "o4-mini", "o4-mini", 1.1, 4.4, 0.275, 0.0),
+    ("gemini", "gemini-5-pro", "Gemini 5 Pro", 1.25, 10.0, 0.125, 0.0),
+    ("gemini", "gemini-4-neon", "Gemini 4 Neon", 1.25, 10.0, 0.125, 0.0),
+    ("gemini", "gemini-4-flash", "Gemini 4 Flash", 0.3, 2.5, 0.03, 0.0),
+    ("gemini", "gemini-4-draft", "Gemini 4 Draft", 0.3, 2.5, 0.03, 0.0),
+    ("gemini", "gemini-4", "Gemini 4", 1.25, 10.0, 0.125, 0.0),
+    ("gemini", "gemini-3.8-flash", "Gemini 3.8 Flash", 0.3, 2.5, 0.03, 0.0),
+    ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro", 1.25, 10.0, 0.125, 0.0),
+    ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash", 0.3, 2.5, 0.03, 0.0),
+];
+
+fn load_price_overrides(data_dir: Option<&Path>) -> Vec<ModelPriceRate> {
+    let Some(dir) = data_dir else {
+        return Vec::new();
+    };
+    let settings = read_usage_settings_json(dir);
+    let Some(arr) = settings.get("prices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|entry| {
+            let provider = entry.get("provider").and_then(Value::as_str)?.trim();
+            let model = entry.get("model").and_then(Value::as_str)?.trim();
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            let input = entry
+                .get("inputPerMTok")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)?;
+            let output = entry
+                .get("outputPerMTok")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)?;
+            let cache_read = entry
+                .get("cacheReadPerMTok")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let cache_write = entry
+                .get("cacheWritePerMTok")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            Some(ModelPriceRate {
+                provider: normalize_provider_id(&provider.to_ascii_lowercase()).to_string(),
+                model: model.to_string(),
+                input_per_m_tok: input,
+                output_per_m_tok: output,
+                cache_read_per_m_tok: cache_read,
+                cache_write_per_m_tok: cache_write,
+            })
+        })
+        .collect()
+}
+
+fn normalize_price_model(model: &str) -> String {
+    let trimmed = model.trim().to_ascii_lowercase();
+    if let Some(open) = trimmed.rfind('[')
+        && trimmed.ends_with(']')
+    {
+        return trimmed[..open].trim().to_string();
+    }
+    trimmed
+}
+
+fn match_price_in_list(
+    provider: &str,
+    normalized_model: &str,
+    candidates: &[ModelPriceRate],
+) -> Option<ModelPriceRate> {
+    let mut best_prefix: Option<(usize, &ModelPriceRate)> = None;
+    for entry in candidates {
+        if entry.provider != provider {
+            continue;
+        }
+        let key = normalize_price_model(&entry.model);
+        if key == normalized_model {
+            return Some(ModelPriceRate {
+                provider: entry.provider.clone(),
+                model: entry.model.clone(),
+                input_per_m_tok: entry.input_per_m_tok,
+                output_per_m_tok: entry.output_per_m_tok,
+                cache_read_per_m_tok: entry.cache_read_per_m_tok,
+                cache_write_per_m_tok: entry.cache_write_per_m_tok,
+            });
+        }
+        if normalized_model.starts_with(&format!("{key}-"))
+            && best_prefix
+                .as_ref()
+                .is_none_or(|(best_len, _)| key.len() > *best_len)
+        {
+            best_prefix = Some((key.len(), entry));
+        }
+    }
+    best_prefix.map(|(_, entry)| ModelPriceRate {
+        provider: entry.provider.clone(),
+        model: entry.model.clone(),
+        input_per_m_tok: entry.input_per_m_tok,
+        output_per_m_tok: entry.output_per_m_tok,
+        cache_read_per_m_tok: entry.cache_read_per_m_tok,
+        cache_write_per_m_tok: entry.cache_write_per_m_tok,
+    })
+}
+
+fn bundled_price_rates() -> Vec<ModelPriceRate> {
+    BUNDLED_MODEL_PRICES
+        .iter()
+        .map(|(provider, model, _, inp, outp, read, write)| ModelPriceRate {
+            provider: (*provider).to_string(),
+            model: (*model).to_string(),
+            input_per_m_tok: *inp,
+            output_per_m_tok: *outp,
+            cache_read_per_m_tok: *read,
+            cache_write_per_m_tok: *write,
+        })
+        .collect()
+}
+
+fn find_price_rate(
+    provider: &str,
+    model: &str,
+    overrides: &[ModelPriceRate],
+) -> Option<ModelPriceRate> {
+    let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let norm_model = normalize_price_model(model);
+    let bundled = bundled_price_rates();
+
+    for list in [overrides, bundled.as_slice()] {
+        if let Some(found) = match_price_in_list(&norm_provider, &norm_model, list) {
+            return Some(found);
+        }
+        if norm_provider == "agy" {
+            for alias_provider in ["gemini", "claude"] {
+                if let Some(found) = match_price_in_list(alias_provider, &norm_model, list) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    if let Some((vendor, rest)) = model.split_once('/') {
+        let mapped = match vendor.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => Some("claude"),
+            "openai" => Some("codex"),
+            "google" => Some("gemini"),
+            _ => None,
+        };
+        if let Some(target_provider) = mapped
+            && target_provider != norm_provider
+        {
+            return find_price_rate(target_provider, rest, overrides);
+        }
+    }
+
+    if norm_model == "default" {
+        let default_model = match norm_provider.as_str() {
+            "claude" => Some(("claude", "sonnet")),
+            "codex" => Some(("codex", "gpt-5.4")),
+            "gemini" | "agy" => Some(("gemini", "gemini-2.5-pro")),
+            _ => None,
+        };
+        if let Some((fallback_provider, fallback_model)) = default_model {
+            return match_price_in_list(fallback_provider, fallback_model, &bundled);
+        }
+    }
+
+    None
+}
+
+struct TurnCostInput<'a> {
+    provider: &'a str,
+    model: &'a str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+    reported_cost_usd: Option<f64>,
+}
+
+fn resolve_turn_cost_usd(input: &TurnCostInput<'_>, overrides: &[ModelPriceRate]) -> f64 {
+    let total_tokens = input.input_tokens.max(0)
+        + input.output_tokens.max(0)
+        + input.cache_read_tokens.max(0)
+        + input.cache_write_tokens.max(0)
+        + input.reasoning_tokens.max(0);
+    if let Some(reported) = input.reported_cost_usd
+        && reported.is_finite()
+        && reported >= 0.0
+        && (reported > 0.0 || total_tokens == 0)
+    {
+        return reported;
+    }
+    let Some(price) = find_price_rate(input.provider, input.model, overrides) else {
+        return 0.0;
+    };
+    let usd = (input.input_tokens.max(0) as f64 * price.input_per_m_tok
+        + input.output_tokens.max(0) as f64 * price.output_per_m_tok
+        + input.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
+        + input.cache_write_tokens.max(0) as f64 * price.cache_write_per_m_tok)
+        / 1_000_000.0;
+    (usd * 1e9).round() / 1e9
+}
+
+fn round_summary_cost(totals: &mut TokenCountsSummary) {
+    totals.cost_usd = (totals.cost_usd * 1e9).round() / 1e9;
+}
+
 fn bundled_prices_json() -> Vec<Value> {
-    let entries: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
-        ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
-        (
-            "claude",
-            "claude-sonnet-5-5",
-            "Sonnet 5.5",
-            2.0,
-            10.0,
-            0.1,
-            2.5,
-        ),
-        (
-            "claude",
-            "claude-haiku-5-5",
-            "Haiku 5.5",
-            0.1,
-            0.5,
-            0.01,
-            0.125,
-        ),
-        ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 0.0),
-        ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 0.0),
-    ];
-    entries
+    BUNDLED_MODEL_PRICES
         .iter()
         .map(|(provider, model, label, inp, outp, read, write)| {
             json!({
