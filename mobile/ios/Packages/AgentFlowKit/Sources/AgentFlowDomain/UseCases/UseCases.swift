@@ -138,11 +138,7 @@ public struct PairRemoteHostUseCase: Sendable {
             probed = try await repository.fetchHostEnvironment(baseURL: payload.primaryURL)
                 .environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         } catch {
-            let failure = PairingError.classify(error, phase: .environmentProbe)
-            guard !failure.reason.isHostReachabilityFailure, !qrEnvironment.isEmpty else {
-                throw failure
-            }
-            return qrEnvironment
+            throw PairingError.classify(error, phase: .environmentProbe)
         }
         if !qrEnvironment.isEmpty {
             if !probed.isEmpty, probed != qrEnvironment {

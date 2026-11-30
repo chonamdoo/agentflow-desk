@@ -498,7 +498,7 @@ data class PendingPairingConfirmation(
             if (!payload.isExchangeCode) return null
             return PairingSas.verificationCode(
                 code = payload.pairingCodeOrToken,
-                host = payload.primaryBaseUrl,
+                host = payload.sasHost ?: payload.primaryBaseUrl,
                 environmentId = env,
                 scope = payload.scope,
             )

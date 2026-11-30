@@ -243,11 +243,33 @@ final class PairingRedesignTests: XCTestCase {
         XCTAssertNil(PairingVerification.comparison(for: manualPayload))
 
         let started = reducer.reduce(state: ConnectionState(), intent: .startManualPairing(host: goldenHost, credential: "afp_manual_1"))
-        XCTAssertEqual(started.state.stage, .connecting)
-        XCTAssertTrue(started.state.isPairing)
-        XCTAssertEqual(started.effects, [.pairURI(manualUri)])
+        XCTAssertEqual(started.state.stage, .hostCheck)
+        XCTAssertEqual(started.state.hostEnvironment, .loading)
+        XCTAssertEqual(started.effects, [.fetchHostEnvironment(manualPayload.primaryURL, attemptId: started.state.pairingAttemptId)])
+        let stagedPayload = try XCTUnwrap(started.state.pendingConfirmation?.payload)
+        XCTAssertNil(PairingVerification.comparison(for: stagedPayload))
 
-        let failed = reducer.reduce(state: started.state, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
+        let envLoaded = reducer.reduce(
+            state: started.state,
+            intent: .hostEnvironmentLoaded(HostEnvironment(environmentId: "env-real", serverVersion: "0.7.10", afVersion: "1.97.0"), attemptId: started.state.pairingAttemptId)
+        )
+        XCTAssertEqual(envLoaded.state.stage, .hostCheck)
+
+        let hostConfirmed = reducer.reduce(state: envLoaded.state, intent: .hostCodeMatches)
+        XCTAssertEqual(hostConfirmed.state.stage, .qrSummary)
+        let summaryConfirmed = reducer.reduce(state: hostConfirmed.state, intent: .qrSummaryConfirmed)
+        XCTAssertEqual(summaryConfirmed.state.stage, .scope)
+        let scopeAccepted = reducer.reduce(state: summaryConfirmed.state, intent: .scopeAccepted)
+        XCTAssertEqual(scopeAccepted.state.stage, .permissions)
+
+        let biometricDone = reducer.reduce(state: scopeAccepted.state, intent: .biometricRegistration(true))
+        XCTAssertTrue(biometricDone.state.biometricRegistered)
+        let finished = reducer.reduce(state: biometricDone.state, intent: .finishPairing)
+        XCTAssertEqual(finished.state.stage, .connecting)
+        XCTAssertTrue(finished.state.isPairing)
+        XCTAssertEqual(finished.effects, [.pairURI(manualUri)])
+
+        let failed = reducer.reduce(state: finished.state, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
         XCTAssertNotNil(failed.state.pairingRetry)
         let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
         XCTAssertEqual(retried.state.stage, .connecting)
@@ -259,6 +281,26 @@ final class PairingRedesignTests: XCTestCase {
         XCTAssertEqual(hostCheck.state.stage, .hostCheck)
         let pending = try XCTUnwrap(hostCheck.state.pendingConfirmation)
         XCTAssertEqual(PairingVerification.comparison(for: pending.payload), "9ED \u{2014} CA4")
+    }
+
+    func testHostEnvironmentLoadedMismatchHaltsImmediatelyAndClearsPendingQr() throws {
+        let reducer = ConnectionReducer()
+        let fullUri = "agentflow://pair?host=\(goldenHost)&code=afp_qr_1&env=env-qr"
+        let scanned = reducer.reduce(state: ConnectionState(), intent: .submitPairingURI(fullUri)).state
+        let hostCheck = reducer.reduce(state: scanned, intent: .confirmPendingPairing).state
+
+        let mismatched = reducer.reduce(
+            state: hostCheck,
+            intent: .hostEnvironmentLoaded(HostEnvironment(environmentId: "env-other-mac", serverVersion: "0.7.10", afVersion: nil), attemptId: hostCheck.pairingAttemptId)
+        )
+        XCTAssertEqual(mismatched.state.stage, .failed(.environmentMismatch))
+        XCTAssertNil(mismatched.state.pendingConfirmation)
+        XCTAssertNil(mismatched.state.pairingRetry)
+        XCTAssertTrue(mismatched.effects.isEmpty)
+
+        let cannotProceed = reducer.reduce(state: mismatched.state, intent: .hostCodeMatches)
+        XCTAssertEqual(cannotProceed.state.stage, .failed(.environmentMismatch))
+        XCTAssertTrue(cannotProceed.effects.isEmpty)
     }
 
     func testStaleProbeCompletionFromPreviousAttemptIsIgnored() throws {

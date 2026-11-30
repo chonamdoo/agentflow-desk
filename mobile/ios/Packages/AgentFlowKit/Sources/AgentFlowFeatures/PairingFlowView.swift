@@ -28,7 +28,6 @@ public struct PairingFlowView: View {
     @State private var pasted = ""
     @State private var manualHost = ""
     @State private var manualCredential = ""
-    @State private var manualError: String?
     @State private var showingRelaunchGuide = false
 
     public init(
@@ -101,14 +100,12 @@ public struct PairingFlowView: View {
 
     @discardableResult
     private func startPairing(_ uri: String) -> Bool {
-        manualError = nil
         connection.send(.submitPairingURI(uri))
         connection.send(.confirmPendingPairing)
         return connection.state.stage != .idle
     }
 
     private func startManualPairing() {
-        manualError = nil
         connection.send(.startManualPairing(host: manualHost, credential: manualCredential))
     }
 
@@ -119,7 +116,6 @@ public struct PairingFlowView: View {
                 ForEach(EntryMode.allCases, id: \.self) { mode in
                     FilterChip(title: mode.title, isSelected: entryMode == mode) {
                         entryMode = mode
-                        manualError = nil
                     }
                 }
             }
@@ -182,7 +178,7 @@ public struct PairingFlowView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
-                if let error = manualError ?? connection.state.errorMessage {
+                if let error = connection.state.errorMessage {
                     RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
                 }
                 InlineNotice(

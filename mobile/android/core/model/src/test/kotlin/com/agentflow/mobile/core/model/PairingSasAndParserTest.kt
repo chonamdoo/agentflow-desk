@@ -63,6 +63,24 @@ class PairingSasAndParserTest {
     }
 
     @Test
+    fun parsedTrailingDotQrPreservesSasHostParityWithRustAndIos() {
+        val parsed = PairingUriParser.parse(
+            "agentflow://pair?host=https%3A%2F%2Fmacbookpro.tail64535c.ts.net.&code=$goldenCode&env=env-test-1&scope=mobile:standard",
+        ) as PairingParseResult.Success
+        assertEquals("https://macbookpro.tail64535c.ts.net", parsed.payload.primaryBaseUrl)
+        assertEquals("https://macbookpro.tail64535c.ts.net.", parsed.payload.sasHost)
+        assertEquals(
+            "6CE \u2014 283",
+            PairingSas.verificationCode(
+                parsed.payload.pairingCodeOrToken,
+                parsed.payload.sasHost ?: parsed.payload.primaryBaseUrl,
+                parsed.payload.environmentId,
+                parsed.payload.scope,
+            ),
+        )
+    }
+
+    @Test
     fun legacyAfdeskPairUriHasNoExpiryAndKeepsItsScope() {
         val parsed = PairingUriParser.parse(
             "afdesk-pair://v1?url=https://macbookpro.tail64535c.ts.net&code=$goldenCode&env=env-test-1&scope=mobile:readonly",

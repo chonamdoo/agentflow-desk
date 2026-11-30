@@ -1197,6 +1197,30 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(recordedPaths(), [Self.environmentPath])
     }
 
+    func testProbeHttp404AfterMismatchSendsZeroExchangePosts() async throws {
+        let (useCase, _) = makePairingUseCase()
+        var callCount = 0
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                callCount += 1
+                if callCount == 1 {
+                    return (try self.response(url), Data(#"{"environmentId":"env-other-mac"}"#.utf8))
+                }
+                return (try self.response(url, 404), Data())
+            }
+            XCTFail("exchange POST must not fire when environment probe fails")
+            throw URLError(.badURL)
+        }
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_404&env=env-from-qr"
+        let firstFailure = await pairingError(useCase, uri: uri)
+        XCTAssertEqual(firstFailure, PairingError(reason: .environmentMismatch, exchangeSent: false))
+
+        let secondFailure = await pairingError(useCase, uri: uri)
+        XCTAssertEqual(secondFailure, PairingError(reason: .other("HTTP 404"), exchangeSent: false))
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath, Self.environmentPath])
+    }
+
     func testDnsFailureIsHostNotFoundBeforeAnyExchangeAndSafeToRetry() async throws {
         let (useCase, _) = makePairingUseCase()
         MockDeskURLProtocol.configure { _ in throw URLError(.cannotFindHost) }

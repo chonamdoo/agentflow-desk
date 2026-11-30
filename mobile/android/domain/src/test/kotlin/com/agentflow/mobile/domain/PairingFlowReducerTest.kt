@@ -44,6 +44,17 @@ class PairingFlowReducerTest {
     }
 
     @Test
+    fun endToEndQrParseWithTrailingDotProducesExactDesktopSas() {
+        val reduction = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.IncomingPairingDeepLink(
+                "agentflow://pair?host=https%3A%2F%2Fmacbookpro.tail64535c.ts.net.&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile:standard",
+            ),
+        )
+        assertEquals("6CE \u2014 283", reduction.state.pendingPairingConfirmation?.comparisonCode)
+    }
+
+    @Test
     fun failureBeforeTheExchangeKeepsTheSameQrForRetry() {
         val dnsFailure = PairingFailedException(PairingFailureReason.HOST_NOT_FOUND, "Unable to resolve host", exchangeRequestSent = false)
         val failure = PairingFailure.from(dnsFailure, payload)

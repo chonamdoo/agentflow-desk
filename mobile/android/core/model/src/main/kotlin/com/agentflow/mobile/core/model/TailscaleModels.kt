@@ -49,6 +49,7 @@ data class PairingPayload(
     val transportKind: TailscaleTransportKind,
     val isExchangeCode: Boolean,
     val expiresAtEpochMs: Long? = null,
+    val sasHost: String? = null,
 ) {
     fun isExpiredAt(nowMs: Long): Boolean = expiresAtEpochMs != null && nowMs >= expiresAtEpochMs
 }
@@ -78,6 +79,7 @@ sealed interface HostValidationResult {
         val host: String,
         val transportKind: TailscaleTransportKind,
         val port: Int = 443,
+        val sasBaseUrl: String = normalizedBaseUrl,
     ) : HostValidationResult
 
     @Immutable
@@ -186,8 +188,9 @@ object TailscaleHostValidator {
         if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
             return HostValidationResult.Invalid("호스트 URL에는 사용자 정보, 쿼리 또는 프래그먼트를 포함할 수 없습니다")
         }
-        val host = uri.host?.lowercase()?.trimEnd('.')
+        val rawHost = uri.host?.lowercase()
             ?: return HostValidationResult.Invalid("호스트 이름을 확인할 수 없습니다")
+        val host = rawHost.trimEnd('.')
 
         val kind = classifyHost(host)
             ?: return HostValidationResult.Invalid("Tailscale(*.ts.net, 100.64.0.0/10) 또는 사설 LAN 주소만 허용됩니다")
@@ -216,6 +219,7 @@ object TailscaleHostValidator {
             host = host,
             transportKind = kind,
             port = resolvedPort,
+            sasBaseUrl = "$scheme://$rawHost$portPart",
         )
     }
 
@@ -403,6 +407,7 @@ object PairingUriParser {
                 transportKind = validated.transportKind,
                 isExchangeCode = explicitCode || secret.startsWith("afp_"),
                 expiresAtEpochMs = expiresAtEpochMs,
+                sasHost = validated.sasBaseUrl,
             ),
         )
     }

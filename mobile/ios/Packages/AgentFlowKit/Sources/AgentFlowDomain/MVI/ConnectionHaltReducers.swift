@@ -250,11 +250,10 @@ public struct ConnectionReducer: MviReducer {
                     existingProfile: matchingProfile(for: payload, in: next.profiles)
                 )
                 next.pairingRetry = nil
-                next.hostEnvironment = .idle
                 next.errorMessage = nil
-                next.stage = .connecting
-                next.isPairing = true
-                return ReduceResult(state: next, effects: [.pairURI(uri)])
+                next.stage = .hostCheck
+                next.hostEnvironment = .loading
+                return ReduceResult(state: next, effects: [.fetchHostEnvironment(payload.primaryURL, attemptId: next.pairingAttemptId)])
             } catch {
                 next.errorMessage = error.localizedDescription
                 return ReduceResult(state: next)
@@ -438,6 +437,18 @@ public struct ConnectionReducer: MviReducer {
 
         case .hostEnvironmentLoaded(let environment, let attemptId):
             guard attemptId == next.pairingAttemptId else {
+                return ReduceResult(state: next)
+            }
+            let qrEnv = next.pendingConfirmation?.payload.environmentId?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let probedEnv = environment.environmentId?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !qrEnv.isEmpty, !probedEnv.isEmpty, probedEnv != qrEnv {
+                next.pairingAttemptId &+= 1
+                next.hostEnvironment = .failed(PairingFailureReason.environmentMismatch.titleKo)
+                next.pendingConfirmation = nil
+                next.pairingRetry = nil
+                next.stage = .failed(.environmentMismatch)
                 return ReduceResult(state: next)
             }
             next.hostEnvironment = .loaded(environment)
