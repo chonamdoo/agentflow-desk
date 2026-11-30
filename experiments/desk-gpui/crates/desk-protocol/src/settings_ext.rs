@@ -1153,20 +1153,6 @@ pub struct NetworkSettingsResponse {
     pub tailscale: Option<Value>,
 }
 
-/// Response from `POST /api/network/password`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetNetworkPasswordResponse {
-    #[serde(default)]
-    pub ok: Option<bool>,
-    #[serde(default)]
-    pub has_password: Option<bool>,
-    #[serde(default)]
-    pub generated: Option<String>,
-    #[serde(default)]
-    pub status: Option<Value>,
-}
-
 /// Validates a secret key matching `server-rs` `/api/secrets/:key` path rules.
 pub fn validate_secret_key(key: &str) -> Result<&str, DeskError> {
     let trimmed = key.trim();
@@ -1470,21 +1456,6 @@ impl DeskClient {
     /// Calls `GET /api/github/connection` to inspect runtime `gh` authentication status.
     pub async fn get_github_connection(&self) -> Result<GitHubConnectionResponse, DeskError> {
         self.get_json("api/github/connection").await
-    }
-
-    /// Calls `POST /api/network/password` with `{ "password": ... }` (>= 8 chars).
-    pub async fn set_network_password(
-        &self,
-        password: &str,
-    ) -> Result<SetNetworkPasswordResponse, DeskError> {
-        if let Err(msg) = validate_network_password(password) {
-            return Err(DeskError::InvalidConfig(msg.to_string()));
-        }
-        self.post_url_json(
-            self.config().http_url("api/network/password")?,
-            &json!({ "password": password }),
-        )
-        .await
     }
 
     /// Calls `PUT /api/network` to update allowed remote network settings.
@@ -1820,7 +1791,12 @@ mod tests {
         let gh = client.get_github_connection().await.unwrap();
         assert!(!gh.connected);
 
-        let pw = client.set_network_password("correct-horse-battery").await.unwrap();
+        let pw = client
+            .set_network_password(&crate::SetNetworkPasswordRequest::Password {
+                password: "correct-horse-battery".to_string(),
+            })
+            .await
+            .unwrap();
         assert_eq!(pw.has_password, Some(true));
 
         let net = client

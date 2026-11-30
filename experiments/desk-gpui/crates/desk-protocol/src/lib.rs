@@ -229,7 +229,7 @@ pub use settings_ext::{
     NotificationCategories, NotificationSettings, ProjectPatchResult, ProjectSettingsPatch,
     ProvidersSettings, PutSecretResponse, QuietHoursWindow, ReadAloudSettings,
     RefreshProviderModelsResponse, RoleDefaults, SecretEntryStatus, SecretsListResponse,
-    SessionBehaviorSettings, SetNetworkPasswordResponse, SettingsDocument,
+    SessionBehaviorSettings, SettingsDocument,
     TokenSaverLevel, TokenSaverProjectOverride, TokenSaverRoleDefaults, TokenSaverSettings,
     UpdateActionResponse, UpdateMode, UpdateModeSettings, UpdateNotesResponse,
     UpdateStatusResponse, UtilityJobsSettings, UtilityModelSettings, VoiceEntry,

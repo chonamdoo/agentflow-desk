@@ -32,7 +32,8 @@ use desk_protocol::{
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail,
     RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SendExecuteRequest, SendRoomMessageRequest,
-    SessionSnapshot, SessionStatus, SetNetworkPasswordResponse, SettingsDocument,
+    SessionSnapshot, SessionStatus, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument,
     StartSessionOutcome, StartSessionRequest, TailscalePairRequest, TailscalePairResponse,
     TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse,
     UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
@@ -2082,6 +2083,12 @@ impl BackendController {
     }
 
     pub fn set_network_password(&self, password: String) {
+        if let Err(msg) = desk_protocol::validate_network_password(&password) {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::NetworkPasswordUpdated(Err(msg.to_string())));
+            return;
+        }
         let Some(client) = self.current_desk_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkPasswordUpdated(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -2091,7 +2098,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .set_network_password(&password)
+                .set_network_password(&SetNetworkPasswordRequest::Password { password })
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::NetworkPasswordUpdated(res)).await;
