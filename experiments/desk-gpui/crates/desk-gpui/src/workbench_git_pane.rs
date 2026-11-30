@@ -25,6 +25,9 @@ use crate::theme::{
 use crate::ui_components::render_block_scroll_viewport;
 
 const MAX_TERMINAL_LINES: usize = 500;
+const MAX_TERMINAL_LINE_BYTES: usize = 4096;
+const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 256 * 1024;
+const MAX_GITHUB_LIST_ITEMS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkbenchSectionTab {
@@ -63,6 +66,7 @@ fn set_composer(buf: &mut ComposerBuffer, value: &str) {
 pub struct TerminalScreenBuffer {
     lines: VecDeque<String>,
     current_line: String,
+    total_bytes: usize,
     escape_state: EscapeParseState,
     pending_cr: bool,
 }
@@ -81,6 +85,7 @@ impl Default for TerminalScreenBuffer {
         Self {
             lines: VecDeque::new(),
             current_line: String::new(),
+            total_bytes: 0,
             escape_state: EscapeParseState::Normal,
             pending_cr: false,
         }
@@ -98,11 +103,7 @@ impl TerminalScreenBuffer {
                     }
                     '\n' => {
                         self.pending_cr = false;
-                        let finished = std::mem::take(&mut self.current_line);
-                        self.lines.push_back(finished);
-                        while self.lines.len() > MAX_TERMINAL_LINES {
-                            self.lines.pop_front();
-                        }
+                        self.commit_current_line();
                     }
                     '\u{0008}' => {
                         if !self.pending_cr {
@@ -114,7 +115,9 @@ impl TerminalScreenBuffer {
                         if std::mem::take(&mut self.pending_cr) {
                             self.current_line.clear();
                         }
-                        self.current_line.push(c);
+                        if self.current_line.len() + c.len_utf8() <= MAX_TERMINAL_LINE_BYTES {
+                            self.current_line.push(c);
+                        }
                     }
                 },
                 EscapeParseState::Esc => match ch {
@@ -139,6 +142,19 @@ impl TerminalScreenBuffer {
         }
     }
 
+    fn commit_current_line(&mut self) {
+        let finished = std::mem::take(&mut self.current_line);
+        self.total_bytes = self.total_bytes.saturating_add(finished.len());
+        self.lines.push_back(finished);
+        while self.lines.len() > MAX_TERMINAL_LINES || self.total_bytes > MAX_TERMINAL_SCROLLBACK_BYTES {
+            if let Some(removed) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn visible_lines(&self, max_lines: usize) -> Vec<String> {
         let mut out: Vec<String> = self
             .lines
@@ -157,8 +173,14 @@ impl TerminalScreenBuffer {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.current_line.clear();
+        self.total_bytes = 0;
         self.escape_state = EscapeParseState::Normal;
         self.pending_cr = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_stats(&self) -> (usize, usize, usize) {
+        (self.lines.len(), self.total_bytes, self.current_line.len())
     }
 }
 
@@ -239,6 +261,8 @@ pub struct WorkbenchGitPane {
     field_caret_x: [Option<Pixels>; 3],
     main_scroll: ScrollHandle,
     terminal_scroll: ScrollHandle,
+    github_dirty: bool,
+    github_loading: bool,
     callbacks: WorkbenchGitCallbacks,
 }
 
@@ -280,6 +304,8 @@ impl WorkbenchGitPane {
             field_caret_x: [None, None, None],
             main_scroll: ScrollHandle::new(),
             terminal_scroll: ScrollHandle::new(),
+            github_dirty: false,
+            github_loading: false,
             callbacks,
         }
     }
@@ -294,7 +320,11 @@ impl WorkbenchGitPane {
     pub fn set_tab(&mut self, tab: WorkbenchSectionTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.active_tab = tab;
-            cx.notify();
+            if tab == WorkbenchSectionTab::GitAndGithub && self.github_dirty && !self.github_loading {
+                self.reload_github(cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -307,15 +337,23 @@ impl WorkbenchGitPane {
         cx: &mut Context<Self>,
     ) {
         let project_changed = self.project_id != project_id;
+        let session_changed = self.session_id != session_id;
+        let client_became_ready = self.client.is_none() && client.is_some();
         self.client = client;
         self.project_id = project_id;
         self.session_id = session_id;
         self.git_status = git_status;
-        if project_changed {
-            self.reload_github(cx);
-        } else {
-            cx.notify();
+        if session_changed && !self.pty_connected {
+            self.terminal_buf.clear();
         }
+        if project_changed {
+            self.issues.clear();
+            self.prs.clear();
+            self.github_dirty = self.project_id.is_some();
+        } else if client_became_ready && self.project_id.is_some() {
+            self.github_dirty = true;
+        }
+        cx.notify();
     }
 
     /// Seeds fixture state for deterministic tests and layout measurement.
@@ -342,6 +380,8 @@ impl WorkbenchGitPane {
             return;
         };
         let pid = self.project_id.clone();
+        self.github_dirty = false;
+        self.github_loading = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -358,20 +398,31 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok((conn, project_data)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    pane.github_loading = false;
                     if let Ok(c) = conn {
                         pane.github_conn = Some(c);
                     }
                     if let Some((issues_res, prs_res)) = project_data {
                         match issues_res {
-                            Ok(list) => pane.issues = list,
+                            Ok(mut list) => {
+                                list.truncate(MAX_GITHUB_LIST_ITEMS);
+                                pane.issues = list;
+                            }
                             Err(err) => pane.error_message = Some(err.to_string()),
                         }
                         match prs_res {
-                            Ok(list) => pane.prs = list,
+                            Ok(mut list) => {
+                                list.truncate(MAX_GITHUB_LIST_ITEMS);
+                                pane.prs = list;
+                            }
                             Err(err) => pane.error_message = Some(err.to_string()),
                         }
                     }
                     cx.notify();
+                });
+            } else {
+                let _ = this.update(cx, |pane, _| {
+                    pane.github_loading = false;
                 });
             }
         })
@@ -1674,6 +1725,13 @@ impl EntityInputHandler for WorkbenchGitPane {
 
 impl Render for WorkbenchGitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.github_dirty
+            && self.active_tab == WorkbenchSectionTab::GitAndGithub
+            && !self.github_loading
+            && self.client.is_some()
+        {
+            self.reload_github(cx);
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -2009,5 +2067,33 @@ mod tests {
             github_pr_badge("open", "CHANGES_REQUESTED").1,
             StatusTone::Failed
         );
+    }
+
+    #[test]
+    fn terminal_scrollback_buffer_caps_lines_bytes_and_long_single_line() {
+        let mut buf = TerminalScreenBuffer::default();
+        for idx in 0..700 {
+            buf.push_output(&format!("line-{idx:04}\n"));
+        }
+        let (line_count, total_bytes, _) = buf.buffer_stats();
+        assert_eq!(line_count, MAX_TERMINAL_LINES);
+        assert!(total_bytes <= MAX_TERMINAL_SCROLLBACK_BYTES);
+        let visible = buf.visible_lines(5);
+        assert_eq!(visible[0], "line-0696");
+
+        let mut big = TerminalScreenBuffer::default();
+        let big_line = "x".repeat(MAX_TERMINAL_LINE_BYTES * 3);
+        big.push_output(&big_line);
+        let (_, _, cur_len) = big.buffer_stats();
+        assert_eq!(cur_len, MAX_TERMINAL_LINE_BYTES);
+
+        let mut byte_capped = TerminalScreenBuffer::default();
+        let chunk = format!("{}\n", "a".repeat(2048));
+        for _ in 0..200 {
+            byte_capped.push_output(&chunk);
+        }
+        let (capped_lines, capped_bytes, _) = byte_capped.buffer_stats();
+        assert!(capped_lines <= MAX_TERMINAL_LINES);
+        assert!(capped_bytes <= MAX_TERMINAL_SCROLLBACK_BYTES);
     }
 }
