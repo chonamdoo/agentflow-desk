@@ -130,7 +130,11 @@ pub enum BackendMsg {
     RetryPinnedAbort(String),
     RetryRemoteAttach,
     QaNodesLoaded(Result<QaNodesResponse, String>),
-    QaRequestsLoaded(Result<Vec<QaRequest>, String>),
+    QaRequestsLoaded {
+        project_id: Option<String>,
+        af_run: Option<String>,
+        result: Result<Vec<QaRequest>, String>,
+    },
     ResumableSessionsLoaded(Vec<ResumableSessionEntry>),
     SessionResumeRecoveryResult {
         session_id: String,
@@ -325,7 +329,10 @@ pub enum BackendMsg {
         members: Option<Vec<RoomMemberRef>>,
     },
     RoomProgressEvent(RoomProgressEvent),
-    BotModelPreferencesLoaded(Vec<(String, Option<BotProviderPreference>, Option<BotProviderBinding>)>),
+    BotModelPreferencesLoaded {
+        prefs: Vec<(String, Option<BotProviderPreference>, Option<BotProviderBinding>)>,
+        requested_at: Instant,
+    },
     BotsLoaded {
         estop: bool,
         bots: Vec<BotSummary>,
@@ -562,10 +569,13 @@ pub struct BotChatSettings {
     pub instructions_md: Option<String>,
 }
 
+type QaScope = (Option<String>, Option<String>);
+
 #[derive(Default)]
 struct BotPatchQueueEntry {
     latest_issued_gen: u64,
     latest_handled_gen: u64,
+    last_completed_gen: u64,
     tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatchRequest)>>,
 }
 
@@ -580,7 +590,10 @@ pub struct BackendController {
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
+    active_qa_scope: Arc<Mutex<Option<QaScope>>>,
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
+    active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
+    last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 fn map_import_preview_response(
@@ -756,7 +769,10 @@ impl BackendController {
         let managed_server_slot = Arc::new(Mutex::new(None));
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
+        let active_qa_scope = Arc::new(Mutex::new(None));
         let bot_patch_queues = Arc::new(Mutex::new(HashMap::new()));
+        let active_bot_model_patches = Arc::new(Mutex::new(HashMap::new()));
+        let last_bot_patch_completed_at = Arc::new(Mutex::new(HashMap::new()));
 
         Self {
             runtime,
@@ -769,7 +785,10 @@ impl BackendController {
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
+            active_qa_scope,
             bot_patch_queues,
+            active_bot_model_patches,
+            last_bot_patch_completed_at,
         }
     }
 
@@ -2474,20 +2493,58 @@ impl BackendController {
             return true;
         };
         entry.latest_handled_gen = entry.latest_handled_gen.max(patch_gen);
-        patch_gen == entry.latest_issued_gen
+        let is_latest = patch_gen == entry.latest_issued_gen;
+        if entry.last_completed_gen < patch_gen {
+            entry.last_completed_gen = patch_gen;
+            if is_latest {
+                self.last_bot_patch_completed_at
+                    .lock()
+                    .expect("bot patch completed at")
+                    .insert(bot_id.to_string(), Instant::now());
+            }
+        }
+        is_latest
     }
 
     pub fn has_in_flight_bot_patch(&self, bot_id: &str) -> bool {
-        let queues = self.bot_patch_queues.lock().expect("bot patch queues");
-        queues
+        let settings_in_flight = self
+            .bot_patch_queues
+            .lock()
+            .expect("bot patch queues")
             .get(bot_id)
-            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen)
+            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen);
+        let model_in_flight = self
+            .active_bot_model_patches
+            .lock()
+            .expect("bot model patches")
+            .get(bot_id)
+            .is_some_and(|&count| count > 0);
+        settings_in_flight || model_in_flight
+    }
+
+    pub fn should_apply_bot_snapshot(&self, bot_id: &str, requested_at: Instant) -> bool {
+        if self.has_in_flight_bot_patch(bot_id) {
+            return false;
+        }
+        self.last_bot_patch_completed_at
+            .lock()
+            .expect("bot patch completed at")
+            .get(bot_id)
+            .is_none_or(|done_at| requested_at >= *done_at)
     }
 
     pub fn clear_bot_patch_state(&self, bot_id: &str) {
         self.bot_patch_queues
             .lock()
             .expect("bot patch queues")
+            .remove(bot_id);
+        self.active_bot_model_patches
+            .lock()
+            .expect("bot model patches")
+            .remove(bot_id);
+        self.last_bot_patch_completed_at
+            .lock()
+            .expect("bot patch completed at")
             .remove(bot_id);
     }
 
@@ -2508,6 +2565,8 @@ impl BackendController {
                     )>();
                     let bot_id_worker = bot_id.clone();
                     let ui_tx = self.ui_tx.clone();
+                    let queues_ref = self.bot_patch_queues.clone();
+                    let completed_ref = self.last_bot_patch_completed_at.clone();
                     self.runtime.spawn(async move {
                         while let Some((queued_gen, client, queued_patch)) = q_rx.recv().await {
                             let mut saved_subagent = None;
@@ -2523,6 +2582,15 @@ impl BackendController {
                                 }
                                 Err(err) => Err(err.to_string()),
                             };
+                            let completed_at = Instant::now();
+                            if let Ok(mut queues) = queues_ref.lock()
+                                && let Some(entry) = queues.get_mut(&bot_id_worker)
+                            {
+                                entry.last_completed_gen = entry.last_completed_gen.max(queued_gen);
+                            }
+                            if let Ok(mut completed) = completed_ref.lock() {
+                                completed.insert(bot_id_worker.clone(), completed_at);
+                            }
                             let _ = ui_tx
                                 .send(BackendMsg::BotSettingsPatched {
                                     bot_id: bot_id_worker.clone(),
@@ -2685,15 +2753,36 @@ impl BackendController {
             });
             return;
         };
+        {
+            let mut active = self
+                .active_bot_model_patches
+                .lock()
+                .expect("bot model patches");
+            *active.entry(bot_id.clone()).or_insert(0) += 1;
+        }
         let tx = self.ui_tx.clone();
+        let active_ref = self.active_bot_model_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
         self.runtime.spawn(async move {
             let patch = BotPatchRequest {
                 agent_harness: Some(harness),
                 model: Some(model),
                 ..Default::default()
             };
-            match client.patch_bot(&bot_id, &patch).await {
+            let patch_outcome = client.patch_bot(&bot_id, &patch).await;
+            if let Ok(mut active) = active_ref.lock()
+                && let Some(count) = active.get_mut(&bot_id)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(&bot_id);
+                }
+            }
+            match patch_outcome {
                 Ok(_) => {
+                    if let Ok(mut completed) = completed_ref.lock() {
+                        completed.insert(bot_id.clone(), Instant::now());
+                    }
                     let result = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
                 }
@@ -4025,6 +4114,8 @@ impl BackendController {
     }
 
     pub fn refresh_qa_requests(&self, project_id: Option<String>, af_run: Option<String>) {
+        *self.active_qa_scope.lock().expect("active qa scope") =
+            Some((project_id.clone(), af_run.clone()));
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
@@ -4038,9 +4129,11 @@ impl BackendController {
                 let _ = tx.send(BackendMsg::QaNodesLoaded(Ok(nodes))).await;
             }
             let _ = tx
-                .send(BackendMsg::QaRequestsLoaded(
-                    req_res.map_err(|e| e.to_string()),
-                ))
+                .send(BackendMsg::QaRequestsLoaded {
+                    project_id,
+                    af_run,
+                    result: req_res.map_err(|e| e.to_string()),
+                })
                 .await;
         });
     }
@@ -4209,6 +4302,7 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
             let req_id = format!(
                 "qa-gpui-{}",
@@ -4226,11 +4320,14 @@ impl BackendController {
             };
             match client.create_qa_request(&body).await {
                 Ok(_) => {
-                    let list = client
-                        .list_qa_requests(Some(&project_id), Some(&af_run))
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    refresh_qa_requests_after_mutation(
+                        &client,
+                        &active_qa_scope,
+                        project_id,
+                        af_run,
+                        &tx,
+                    )
+                    .await;
                     let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
                 }
                 Err(err) => {
@@ -4247,17 +4344,21 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
             match client
                 .approve_qa_request(&request_id, &expected_payload_sha256)
                 .await
             {
                 Ok(updated) => {
-                    let list = client
-                        .list_qa_requests(Some(&updated.project_id), Some(&updated.af_run))
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    refresh_qa_requests_after_mutation(
+                        &client,
+                        &active_qa_scope,
+                        updated.project_id,
+                        updated.af_run,
+                        &tx,
+                    )
+                    .await;
                     let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
                 }
                 Err(err) => {
@@ -4274,15 +4375,19 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
             match client.cancel_qa_job(&request_id, platform, attempt).await {
                 Ok(_) => {
                     if let Ok(req) = client.get_qa_request(&request_id).await {
-                        let list = client
-                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
-                            .await
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                        refresh_qa_requests_after_mutation(
+                            &client,
+                            &active_qa_scope,
+                            req.project_id,
+                            req.af_run,
+                            &tx,
+                        )
+                        .await;
                     }
                     let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
                 }
@@ -4300,15 +4405,19 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
             match client.rerun_qa_job(&request_id, platform).await {
                 Ok(_) => {
                     if let Ok(req) = client.get_qa_request(&request_id).await {
-                        let list = client
-                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
-                            .await
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                        refresh_qa_requests_after_mutation(
+                            &client,
+                            &active_qa_scope,
+                            req.project_id,
+                            req.af_run,
+                            &tx,
+                        )
+                        .await;
                     }
                     let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
                 }
@@ -4326,14 +4435,18 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
             match client.discard_qa_request(&request_id).await {
                 Ok(updated) => {
-                    let list = client
-                        .list_qa_requests(Some(&updated.project_id), Some(&updated.af_run))
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    refresh_qa_requests_after_mutation(
+                        &client,
+                        &active_qa_scope,
+                        updated.project_id,
+                        updated.af_run,
+                        &tx,
+                    )
+                    .await;
                     let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
                 }
                 Err(err) => {
@@ -4860,6 +4973,31 @@ async fn ensure_preset_bot(
     Ok((bot_id, true))
 }
 
+async fn refresh_qa_requests_after_mutation(
+    client: &DeskClient,
+    active_qa_scope: &Mutex<Option<QaScope>>,
+    fallback_project_id: String,
+    fallback_af_run: String,
+    tx: &async_channel::Sender<BackendMsg>,
+) {
+    let (scope_pid, scope_run) = active_qa_scope
+        .lock()
+        .expect("active qa scope")
+        .clone()
+        .unwrap_or((Some(fallback_project_id), Some(fallback_af_run)));
+    let list = client
+        .list_qa_requests(scope_pid.as_deref(), scope_run.as_deref())
+        .await
+        .map_err(|e| e.to_string());
+    let _ = tx
+        .send(BackendMsg::QaRequestsLoaded {
+            project_id: scope_pid,
+            af_run: scope_run,
+            result: list,
+        })
+        .await;
+}
+
 async fn fetch_and_emit_bots(
     client: &DeskClient,
     active_bot_slot: &Arc<Mutex<Option<String>>>,
@@ -4927,7 +5065,10 @@ async fn fetch_and_emit_bots(
             }
             if !prefs.is_empty() {
                 let _ = tx_prefs
-                    .send(BackendMsg::BotModelPreferencesLoaded(prefs))
+                    .send(BackendMsg::BotModelPreferencesLoaded {
+                        prefs,
+                        requested_at,
+                    })
                     .await;
             }
         });
@@ -7667,5 +7808,36 @@ Idle: 2
                 ("bot-2".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn bot_snapshot_guard_rejects_pre_patch_get_after_patch_completes() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx);
+
+        let t0 = Instant::now();
+        assert!(backend.should_apply_bot_snapshot("bot-1", t0));
+
+        std::thread::sleep(Duration::from_millis(2));
+        let g1 = backend.patch_bot_settings("bot-1".to_string(), BotPatchRequest::default());
+        assert!(!backend.should_apply_bot_snapshot("bot-1", t0));
+
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(backend.mark_bot_patch_handled("bot-1", g1));
+        assert!(!backend.has_in_flight_bot_patch("bot-1"));
+        assert!(!backend.should_apply_bot_snapshot("bot-1", t0));
+
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = Instant::now();
+        assert!(backend.should_apply_bot_snapshot("bot-1", t2));
+
+        backend.clear_bot_patch_state("bot-1");
+        assert!(backend.should_apply_bot_snapshot("bot-1", t0));
     }
 }

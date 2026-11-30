@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse,
@@ -34,9 +34,9 @@ actions!(desk_reports, [ReportsPaste]);
 const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = 48.0;
 const MS_PER_SECOND: i64 = 1_000;
+const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// Returns the system local UTC offset in minutes (clamped to `-840..=840`).
-pub fn local_tz_offset_minutes() -> i32 {
+fn compute_local_tz_offset_minutes() -> i32 {
     std::process::Command::new("date")
         .arg("+%z")
         .output()
@@ -46,6 +46,36 @@ pub fn local_tz_offset_minutes() -> i32 {
         .and_then(|s| parse_utc_offset_hhmm(&s))
         .unwrap_or(0)
         .clamp(-840, 840)
+}
+
+fn refresh_tz_cache_if_expired(
+    entry: &mut (Instant, i32),
+    now: Instant,
+    ttl: Duration,
+    compute: impl FnOnce() -> i32,
+) -> i32 {
+    if now.duration_since(entry.0) >= ttl {
+        entry.0 = now;
+        entry.1 = compute().clamp(-840, 840);
+    }
+    entry.1
+}
+
+/// Returns the system local UTC offset in minutes (clamped to `-840..=840`).
+pub fn local_tz_offset_minutes() -> i32 {
+    static CACHE: OnceLock<Mutex<(Instant, i32)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((Instant::now(), compute_local_tz_offset_minutes()))
+    });
+    if let Ok(mut guard) = cache.lock() {
+        return refresh_tz_cache_if_expired(
+            &mut guard,
+            Instant::now(),
+            TZ_OFFSET_CACHE_TTL,
+            compute_local_tz_offset_minutes,
+        );
+    }
+    compute_local_tz_offset_minutes()
 }
 
 /// Preset date range windows matching Web reports range picker.
@@ -3342,7 +3372,37 @@ mod tests {
             inclusive_calendar_days("2026-11-30", "2026-11-30"),
             Some(1)
         );
-        assert!((-840..=840).contains(&local_tz_offset_minutes()));
+        let tz_first = local_tz_offset_minutes();
+        let tz_second = local_tz_offset_minutes();
+        assert!((-840..=840).contains(&tz_first));
+        assert_eq!(tz_first, tz_second);
+
+        let base = Instant::now();
+        let mut cache_entry = (base, 540);
+        let mut compute_calls = 0usize;
+        let cached = refresh_tz_cache_if_expired(
+            &mut cache_entry,
+            base + Duration::from_secs(30),
+            TZ_OFFSET_CACHE_TTL,
+            || {
+                compute_calls += 1;
+                -300
+            },
+        );
+        assert_eq!(cached, 540);
+        assert_eq!(compute_calls, 0);
+
+        let refreshed = refresh_tz_cache_if_expired(
+            &mut cache_entry,
+            base + Duration::from_secs(60),
+            TZ_OFFSET_CACHE_TTL,
+            || {
+                compute_calls += 1;
+                -1000
+            },
+        );
+        assert_eq!(refreshed, -840);
+        assert_eq!(compute_calls, 1);
     }
 
     #[test]

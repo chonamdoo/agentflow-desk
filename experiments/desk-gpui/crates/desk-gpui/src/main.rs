@@ -493,6 +493,16 @@ impl SecondaryHydrationTracker {
         self.qa_dirty = false;
     }
 
+    fn should_apply_qa_requests(
+        &self,
+        project_id: &Option<String>,
+        af_run: &Option<String>,
+    ) -> bool {
+        self.qa_hydrated_scope
+            .as_ref()
+            .is_some_and(|(active_pid, active_run)| active_pid == project_id && active_run == af_run)
+    }
+
     fn should_hydrate_qa_now(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
         center_mode == CenterMode::Bots
             || (center_mode == CenterMode::Project && project_tab == ProjectTab::Qa)
@@ -4013,6 +4023,14 @@ impl DeskApp {
                 self.backend.refresh_status_bar_session_usage(sid.to_string());
             }
         }
+        let throttled_with_cached_date = !force
+            && self.status_bar_today_usage.is_some()
+            && self
+                .status_bar_last_today_usage_fetch
+                .is_some_and(|ts| now.duration_since(ts) < Duration::from_secs(15));
+        if throttled_with_cached_date {
+            return;
+        }
         let today = format_ymd(local_today_civil());
         let date_changed = self
             .status_bar_today_usage
@@ -4456,10 +4474,14 @@ impl DeskApp {
                     self.center_mode,
                     self.project_tab,
                 ) {
-                    let run_opt = Some(af_run);
+                    let (req_pid, req_run) = if self.center_mode == CenterMode::Bots {
+                        (None, None)
+                    } else {
+                        (target_pid, Some(af_run))
+                    };
                     self.hydration
-                        .mark_qa_hydrated(target_pid.clone(), run_opt.clone());
-                    self.backend.refresh_qa_requests(target_pid, run_opt);
+                        .mark_qa_hydrated(req_pid.clone(), req_run.clone());
+                    self.backend.refresh_qa_requests(req_pid, req_run);
                 } else {
                     self.hydration.qa_dirty = true;
                 }
@@ -4520,8 +4542,18 @@ impl DeskApp {
                 self.backend.retry_discovery(self.args.clone());
                 cx.notify();
             }
-            BackendMsg::QaRequestsLoaded(res) => {
-                match res {
+            BackendMsg::QaRequestsLoaded {
+                project_id,
+                af_run,
+                result,
+            } => {
+                if !self
+                    .hydration
+                    .should_apply_qa_requests(&project_id, &af_run)
+                {
+                    return;
+                }
+                match result {
                     Ok(reqs) => {
                         let mut by_run: HashMap<String, OverallQaVerdict> = HashMap::new();
                         for req in &reqs {
@@ -6175,9 +6207,21 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::BotModelPreferencesLoaded(prefs) => {
+            BackendMsg::BotModelPreferencesLoaded {
+                prefs,
+                requested_at,
+            } => {
+                let fresh_prefs: Vec<_> = prefs
+                    .into_iter()
+                    .filter(|(bot_id, _, _)| {
+                        self.backend.should_apply_bot_snapshot(bot_id, requested_at)
+                    })
+                    .collect();
+                if fresh_prefs.is_empty() {
+                    return;
+                }
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.seed_bot_model_preferences(prefs, cx);
+                    pane.seed_bot_model_preferences(fresh_prefs, cx);
                 });
                 let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                 self.add_bot_modal.update(cx, |modal, cx| {
@@ -6218,7 +6262,10 @@ impl DeskApp {
                 });
                 let model_prefs: Vec<_> = bots
                     .iter()
-                    .filter(|b| b.provider_preference.is_some() || b.provider_binding.is_some())
+                    .filter(|b| {
+                        (b.provider_preference.is_some() || b.provider_binding.is_some())
+                            && self.backend.should_apply_bot_snapshot(&b.bot_id, requested_at)
+                    })
                     .map(|b| {
                         (
                             b.bot_id.clone(),
@@ -6281,7 +6328,7 @@ impl DeskApp {
                     pane.set_bots(views, next_selected, cx);
                     pane.seed_bot_model_preferences(model_prefs, cx);
                     for (bot_id, cfg) in subagent_configs {
-                        if !self.backend.has_in_flight_bot_patch(&bot_id) {
+                        if self.backend.should_apply_bot_snapshot(&bot_id, requested_at) {
                             pane.set_bot_subagent_config(&bot_id, cfg, cx);
                         }
                     }
@@ -6391,13 +6438,18 @@ impl DeskApp {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
                 let walkthrough_view = walkthrough.map(walkthrough_to_view);
+                let allow_bot_snapshot = self
+                    .backend
+                    .should_apply_bot_snapshot(&bot_id, requested_at);
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
-                    if let Some(settings) = settings {
-                        pane.set_bot_settings(&bot_id, requested_at, settings, cx);
-                    }
-                    if detail_loaded && !self.backend.has_in_flight_bot_patch(&bot_id) {
-                        pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                    if allow_bot_snapshot {
+                        if let Some(settings) = settings {
+                            pane.set_bot_settings(&bot_id, requested_at, settings, cx);
+                        }
+                        if detail_loaded {
+                            pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
+                        }
                     }
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -6409,13 +6461,15 @@ impl DeskApp {
                         cx,
                     );
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
-                    pane.set_bot_model_preference(
-                        &bot_id,
-                        detail_loaded,
-                        provider_preference,
-                        provider_binding,
-                        cx,
-                    );
+                    if allow_bot_snapshot {
+                        pane.set_bot_model_preference(
+                            &bot_id,
+                            detail_loaded,
+                            provider_preference,
+                            provider_binding,
+                            cx,
+                        );
+                    }
                 });
                 cx.notify();
             }
@@ -15220,6 +15274,19 @@ mod tests {
         tracker.mark_qa_hydrated(None, None);
         assert!(!tracker.needs_qa_hydration(&None, &None));
         assert!(tracker.needs_qa_hydration(&Some("proj-1".to_string()), &None));
+        assert!(tracker.should_apply_qa_requests(&None, &None));
+        assert!(!tracker.should_apply_qa_requests(
+            &Some("proj-1".to_string()),
+            &Some("run-1".to_string()),
+        ));
+        assert!(!tracker.should_apply_qa_requests(&Some("proj-1".to_string()), &None));
+
+        tracker.mark_qa_hydrated(Some("proj-1".to_string()), Some("run-1".to_string()));
+        assert!(!tracker.should_apply_qa_requests(&None, &None));
+        assert!(tracker.should_apply_qa_requests(
+            &Some("proj-1".to_string()),
+            &Some("run-1".to_string()),
+        ));
 
         tracker.qa_dirty = true;
         assert!(tracker.needs_qa_hydration(&None, &None));

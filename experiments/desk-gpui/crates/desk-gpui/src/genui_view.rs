@@ -250,6 +250,7 @@ impl BreakdownCacheStore {
         self.entries.entry(key).or_default().insert(item_key, value);
     }
 
+    #[cfg(test)]
     fn remove_block(&mut self, scope_key: &str, block_id: &str) {
         let key = (scope_key.to_string(), block_id.to_string());
         self.entries.remove(&key);
@@ -291,21 +292,53 @@ fn dispatch_form_submit(
 }
 
 fn dispatch_breakdown_submit(
-    scope_key: &str,
+    _scope_key: &str,
     block_id: &str,
     numeric_payload: &serde_json::Value,
     string_payload: &HashMap<String, String>,
     typed_cb: Option<&GenUiTypedSubmitHandler>,
     legacy_cb: Option<&GenUiFormSubmitHandler>,
 ) {
-    if let Ok(mut guard) = breakdown_state_store().lock() {
-        guard.remove_block(scope_key, block_id);
-    }
     if let Some(cb) = typed_cb {
         cb(block_id.to_string(), numeric_payload.clone());
     } else if let Some(cb) = legacy_cb {
         cb(block_id.to_string(), string_payload.clone());
     }
+}
+
+fn resolve_breakdown_state(
+    scope_key: &str,
+    block_id: &str,
+    breakdown: &GenUiBreakdown,
+    breakdown_values: Option<&HashMap<String, f64>>,
+) -> GenUiBreakdownState {
+    let stored_map = breakdown_state_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(scope_key, block_id));
+
+    let mut state = GenUiBreakdownState::from_breakdown(breakdown.clone());
+    for (idx, item) in breakdown.items.iter().enumerate() {
+        let key = if item.submit_key().is_empty() {
+            format!("item-{idx}")
+        } else {
+            item.submit_key().to_string()
+        };
+        if let Some(override_val) = breakdown_values.and_then(|m| m.get(&key)).copied()
+            && override_val.is_finite()
+            && override_val >= 0.0
+        {
+            state.set_amount(idx, override_val);
+        } else if let Some(stored_val) = stored_map.as_ref().and_then(|m| m.get(&key)).copied()
+            && stored_val.is_finite()
+            && stored_val >= 0.0
+        {
+            state.set_amount(idx, stored_val);
+        } else {
+            state.set_amount(idx, item.safe_amount());
+        }
+    }
+    state
 }
 
 fn format_plain_number(value: f64) -> String {
@@ -1408,36 +1441,7 @@ fn render_breakdown_body(
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
-    let stored_map = if submitted {
-        None
-    } else {
-        breakdown_state_store()
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(scope_key, block_id))
-    };
-
-    let mut state = GenUiBreakdownState::from_breakdown(breakdown.clone());
-    for (idx, item) in breakdown.items.iter().enumerate() {
-        let key = if item.submit_key().is_empty() {
-            format!("item-{idx}")
-        } else {
-            item.submit_key().to_string()
-        };
-        if let Some(override_val) = ctx.breakdown_values.and_then(|m| m.get(&key)).copied()
-            && override_val.is_finite()
-            && override_val >= 0.0
-        {
-            state.set_amount(idx, override_val);
-        } else if let Some(stored_val) = stored_map.as_ref().and_then(|m| m.get(&key)).copied()
-            && stored_val.is_finite()
-            && stored_val >= 0.0
-        {
-            state.set_amount(idx, stored_val);
-        } else {
-            state.set_amount(idx, item.safe_amount());
-        }
-    }
+    let state = resolve_breakdown_state(scope_key, block_id, breakdown, ctx.breakdown_values);
     let total = state.total();
     let total_label = state.breakdown.effective_total_label().to_string();
 
@@ -2551,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn breakdown_cache_scopes_by_bot_evicts_bounded_and_clears_on_submit() {
+    fn breakdown_cache_scopes_by_bot_evicts_bounded_and_preserves_on_submit() {
         let mut store = BreakdownCacheStore::new(2);
         store.set_item("bot-a".to_string(), "blk-1".to_string(), "x".to_string(), 10.0);
         store.set_item("bot-b".to_string(), "blk-1".to_string(), "x".to_string(), 25.0);
@@ -2579,6 +2583,55 @@ mod tests {
             .lock()
             .ok()
             .and_then(|g| g.get("bot-submit", "blk-sub"));
-        assert!(after_submit.is_none());
+        assert_eq!(
+            after_submit.and_then(|m| m.get("a").copied()),
+            Some(42.0)
+        );
+
+        let submitted_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-sub",
+            "botId": "bot-submit",
+            "status": "submitted",
+            "kind": "breakdown",
+            "title": "예산 분배",
+            "content": {
+                "currency": "₩",
+                "totalLabel": "합계",
+                "items": [
+                    { "id": "a", "label": "항목 A", "amount": 10 },
+                    { "id": "b", "label": "항목 B", "amount": 20 }
+                ]
+            }
+        }))
+        .unwrap();
+        let GenUiResolvedView::Breakdown {
+            breakdown,
+            submitted,
+            ..
+        } = resolve_genui_view(&submitted_block)
+        else {
+            panic!("expected Breakdown");
+        };
+        assert!(submitted);
+        let resolved_state = resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, None);
+        assert_eq!(resolved_state.breakdown.items[0].amount, 42.0);
+        assert_eq!(resolved_state.breakdown.items[1].amount, 20.0);
+        assert_eq!(resolved_state.total(), 62.0);
+
+        let mut override_vals = HashMap::new();
+        override_vals.insert("a".to_string(), 99.0);
+        let overridden_state =
+            resolve_breakdown_state("bot-submit", "blk-sub", &breakdown, Some(&override_vals));
+        assert_eq!(overridden_state.total(), 119.0);
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let mut ctx = GenUiRenderContext::new("예산 봇", palette, &callbacks);
+        ctx.scope_key = Some("bot-submit");
+        let _rendered = render_genui_block(&submitted_block, &ctx);
+
+        if let Ok(mut global) = breakdown_state_store().lock() {
+            global.remove_block("bot-submit", "blk-sub");
+        }
     }
 }
