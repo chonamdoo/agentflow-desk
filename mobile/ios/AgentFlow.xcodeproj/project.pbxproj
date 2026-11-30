@@ -114,6 +114,7 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					CCA33F1967BB721183E82F88 = {
+						DevelopmentTeam = DR24JU87FM;
 						ProvisioningStyle = Automatic;
 						SystemCapabilities = "[\"com.apple.Push\": [\"enabled\": 1]]";
 					};
@@ -295,6 +296,7 @@
 				CODE_SIGN_ENTITLEMENTS = AgentFlowApp/AgentFlow.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = DR24JU87FM;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AgentFlowApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -315,6 +317,7 @@
 				CODE_SIGN_ENTITLEMENTS = AgentFlowApp/AgentFlow.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = DR24JU87FM;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AgentFlowApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
