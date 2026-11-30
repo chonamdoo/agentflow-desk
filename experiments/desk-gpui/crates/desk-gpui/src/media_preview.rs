@@ -1169,6 +1169,15 @@ pub fn render_image_preview_panel(
     palette: &'static ThemePalette,
     callbacks: ImagePreviewPanelCallbacks,
 ) -> Stateful<Div> {
+    render_image_preview_panel_observed(gallery, palette, callbacks, None)
+}
+
+pub fn render_image_preview_panel_observed(
+    gallery: &ImagePreviewGallery,
+    palette: &'static ThemePalette,
+    callbacks: ImagePreviewPanelCallbacks,
+    observer: Option<MediaGalleryBoundsObserver>,
+) -> Stateful<Div> {
     let total = gallery.len();
     let active_ix = gallery.active_index;
     let active = gallery.active_item();
@@ -1478,10 +1487,22 @@ pub fn render_image_preview_panel(
                     .child(div().min_w_0().truncate().child(format!("{}. {}", ix + 1, item.label))),
             );
         }
-        footer = footer.child(picker_strip);
+        footer = footer.child(
+            div()
+                .id("image-preview-picker-scroll")
+                .block()
+                .w_full()
+                .min_w_0()
+                .max_h(px(88.0))
+                .overflow_y_scroll()
+                .child(picker_strip),
+        );
     }
 
     div()
+        .when_some(observer, |el, obs| {
+            el.on_children_prepainted(move |children, _, _| obs(children))
+        })
         .id("right-image-preview-panel")
         .w_full()
         .h_full()

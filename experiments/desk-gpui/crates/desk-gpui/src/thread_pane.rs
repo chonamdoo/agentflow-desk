@@ -457,7 +457,7 @@ pub struct ThreadPane {
     text_selection: SharedChatTextSelection,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
-    search_open: bool,
+    pub search_open: bool,
     search_focused: bool,
     search_composer: ComposerBuffer,
     search_match_indices: Vec<usize>,
@@ -470,7 +470,7 @@ pub struct ThreadPane {
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
     model_picker: ThreadModelPickerController,
-    model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
@@ -497,6 +497,7 @@ pub struct ThreadPane {
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl ThreadPane {
@@ -591,6 +592,7 @@ impl ThreadPane {
             on_refresh_models: None,
             on_open_image_preview: None,
             on_open_loopback_url: None,
+            layout_probe: None,
         }
     }
 
@@ -2318,16 +2320,29 @@ impl Render for ThreadPane {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock() {
+                                        if let Some(b) = children.first().copied() {
+                                            map.insert("thread-header-title", b);
+                                        }
+                                        if let Some(b) = children.get(1).copied() {
+                                            map.insert("thread-header-badge", b);
+                                        }
+                                    }
+                                })
+                            })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
                                     .child(display_title),
                             )
-                            .child(status_badge(palette, status_spec)),
+                            .child(div().flex_shrink_0().child(status_badge(palette, status_spec))),
                     ),
             );
         }
@@ -2379,11 +2394,13 @@ impl Render for ThreadPane {
                                     cx.notify();
                                 }),
                             )
-                            .child(icon_svg(
-                                IconName::Search,
-                                13.0,
-                                Hsla::from(rgb(palette.fg3)),
-                            ))
+                            .child(
+                                div().flex_shrink_0().child(icon_svg(
+                                    IconName::Search,
+                                    13.0,
+                                    Hsla::from(rgb(palette.fg3)),
+                                )),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -2394,8 +2411,7 @@ impl Render for ThreadPane {
                                     } else {
                                         rgb(palette.fg)
                                     })
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .child(if query.is_empty() {
                                         "대화에서 찾기… (Esc 닫기)".to_string()
                                     } else {
@@ -2404,6 +2420,7 @@ impl Render for ThreadPane {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .text_size(px(10.5))
                                     .text_color(rgb(palette.fg4))
@@ -2414,6 +2431,8 @@ impl Render for ThreadPane {
                                 d.child(
                                     div()
                                         .id("thread-search-clear")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(radius::SM))
@@ -2433,6 +2452,7 @@ impl Render for ThreadPane {
                             .child(
                                 div()
                                     .id("thread-search-close")
+                                    .flex_shrink_0()
                                     .size(px(20.0))
                                     .rounded(px(radius::SM))
                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -2744,17 +2764,25 @@ impl Render for ThreadPane {
                         .text_xs()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(detail.badge),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
@@ -2908,16 +2936,35 @@ impl Render for ThreadPane {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .px_3p5()
                     .pt_1p5()
                     .pb_3()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("thread-composer-hints", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("thread-composer-actions", b);
+                                }
+                            }
+                        })
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(render_attach_button(
@@ -2941,9 +2988,21 @@ impl Render for ThreadPane {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .max_w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && let Some(b) = children.last().copied()
+                                    {
+                                        map.insert("thread-send-btn", b);
+                                    }
+                                })
+                            })
                             .when(
                                 !self.model_picker.picker_providers.is_empty()
                                     || self.model_picker.model_selection.is_some(),
@@ -3000,10 +3059,12 @@ impl Render for ThreadPane {
                                         this.stop_active_working_turn(cx);
                                     }),
                                 )
+                                .flex_shrink_0()
                             } else {
                                 div()
                                     .id("thread-send-btn")
                                     .size(px(32.0))
+                                    .flex_shrink_0()
                                     .rounded(px(radius::MD))
                                     .flex()
                                     .items_center()
@@ -3505,20 +3566,23 @@ fn render_turn_divider(
         div()
             .id(("thread-turn-divider", ix))
             .w_full()
+            .min_w_0()
             .py_3()
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
+            .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgba(palette.line)))
             .child(
                 div()
+                    .min_w_0()
+                    .max_w_full()
+                    .truncate()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg4))
-                    .whitespace_nowrap()
                     .child(label),
             )
-            .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line))),
+            .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgba(palette.line))),
     )
     .into_any_element()
 }
@@ -4150,13 +4214,16 @@ fn render_tool_row(
                 cx.notify();
             });
         })
-        .child(icon_svg(
-            IconName::Terminal,
-            12.5,
-            Hsla::from(rgb(palette.running)),
-        ))
+        .child(
+            div().flex_shrink_0().child(icon_svg(
+                IconName::Terminal,
+                12.5,
+                Hsla::from(rgb(palette.running)),
+            )),
+        )
         .child(
             div()
+                .flex_shrink_0()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .whitespace_nowrap()
@@ -4182,6 +4249,7 @@ fn render_tool_row(
     {
         strip = strip.child(
             div()
+                .flex_shrink_0()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))

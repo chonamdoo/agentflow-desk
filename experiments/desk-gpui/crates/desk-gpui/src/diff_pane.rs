@@ -148,9 +148,10 @@ pub struct DiffPane {
     viewer_lines_scroll: UniformListScrollHandle,
     viewer_md_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
-    browser: Entity<QaBrowserPanel>,
+    pub browser: Entity<QaBrowserPanel>,
     inspector_visible: bool,
     browser_project: Option<String>,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl DiffPane {
@@ -209,6 +210,7 @@ impl DiffPane {
             browser,
             inspector_visible: false,
             browser_project: None,
+            layout_probe: None,
         }
     }
 
@@ -1410,9 +1412,19 @@ impl Render for DiffPane {
         let body = self.active_tab.body(self.is_no_workspace_state());
         if body != InspectorBody::Workspace {
             let content = match body {
-                InspectorBody::Browser => div().flex_1().min_h_0().child(self.browser.clone()),
+                InspectorBody::Browser => div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.browser.clone()),
                 _ => div()
                     .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1423,15 +1435,39 @@ impl Render for DiffPane {
                     .child("파일을 찾아보려면 프로젝트를 선택하세요."),
             };
             return div()
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert("diff-header", b);
+                            }
+                            if let Some(b) = children.last().copied() {
+                                map.insert("diff-body", b);
+                            }
+                        }
+                    })
+                })
                 .id("diff-pane")
                 .track_focus(&self.focus_handle)
                 .flex()
                 .flex_col()
                 .size_full()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
                 .bg(rgb(palette.sunk))
                 .border_l_1()
                 .border_color(panel_border(palette, is_focused))
-                .child(div().px_2().py_1p5().bg(rgb(palette.s1)).child(self.render_primary_tabs(0, palette, cx)))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1p5()
+                        .bg(rgb(palette.s1))
+                        .child(self.render_primary_tabs(0, palette, cx)),
+                )
                 .child(content);
         }
         let changed_files = self.changed_files();
@@ -1574,6 +1610,18 @@ impl Render for DiffPane {
             .child(primary_tabs);
 
         let mut root = div()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("diff-header", b);
+                        }
+                        if let Some(b) = children.last().copied() {
+                            map.insert("diff-body", b);
+                        }
+                    }
+                })
+            })
             .id("diff-pane")
             .key_context("DiffPane")
             .track_focus(&self.focus_handle)
@@ -1617,7 +1665,17 @@ impl Render for DiffPane {
                     root.child(self.render_files_explorer(window, palette, &changed_files, cx))
                 }
             }
-            InspectorTab::Browser => root.child(self.browser.clone()),
+            InspectorTab::Browser => root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.browser.clone()),
+            ),
             InspectorTab::Changes => {
                 root.child(self.render_changes_tab(
                     palette,
@@ -1649,8 +1707,12 @@ impl DiffPane {
             let selected = self.active_tab == tab;
             div().id(id)
                 .flex_1()
+                .min_w_0()
                 .h(px(26.0))
+                .px_1()
                 .rounded(px(radius::SM))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2015,7 +2077,8 @@ impl DiffPane {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
@@ -2025,6 +2088,7 @@ impl DiffPane {
                                 d.child(
                                     div()
                                         .min_w_0()
+                                        .flex_shrink()
                                         .truncate()
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::XS3))
@@ -2051,12 +2115,16 @@ impl DiffPane {
             .gap_1p5()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_1()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
@@ -2064,6 +2132,7 @@ impl DiffPane {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1p5()
                             .py(px(1.0))
                             .rounded_full()
@@ -2412,14 +2481,20 @@ impl DiffPane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .text_xs()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .overflow_hidden()
@@ -2465,6 +2540,7 @@ impl DiffPane {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_0p5()
@@ -2492,7 +2568,10 @@ impl DiffPane {
 
         if !self.turns.is_empty() {
             let mut turn_bar = div()
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
@@ -2504,6 +2583,8 @@ impl DiffPane {
                 turn_bar = turn_bar.child(
                     div()
                         .id(("diff-turn", turn.index as usize))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_2()
                         .py_0p5()
                         .rounded_full()
@@ -3017,6 +3098,7 @@ fn render_file_row(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -3024,6 +3106,7 @@ fn render_file_row(
                         .child(
                             div()
                                 .size(px(18.0))
+                                .flex_shrink_0()
                                 .rounded_sm()
                                 .bg(palette.tint_bg(tone_hex))
                                 .border_1()
@@ -3039,6 +3122,7 @@ fn render_file_row(
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -3046,6 +3130,8 @@ fn render_file_row(
                                 .whitespace_nowrap()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_weight(if is_sel {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -3057,8 +3143,9 @@ fn render_file_row(
                                 .when_some(dir, |d, dir_path| {
                                     d.child(
                                         div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .min_w_0()
+                                            .flex_shrink()
+                                            .truncate()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_color(rgb(palette.fg4))
                                             .child(dir_path.to_string()),
@@ -3068,6 +3155,8 @@ fn render_file_row(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -3123,12 +3212,14 @@ fn render_virtual_row(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(MONO_FONT_FAMILY)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(tone_hex))
@@ -3137,8 +3228,8 @@ fn render_virtual_row(
                         .child(
                             div()
                                 .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_color(rgb(palette.fg))
                                 .child(display_path),
@@ -3146,6 +3237,8 @@ fn render_virtual_row(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .flex()
                         .gap_1p5()
                         .font_family(MONO_FONT_FAMILY)

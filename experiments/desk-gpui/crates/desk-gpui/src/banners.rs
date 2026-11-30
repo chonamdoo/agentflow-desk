@@ -72,11 +72,17 @@ pub fn render_disconnect_banner(
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(icon_svg(IconName::Alert, 15.0, Hsla::from(danger_fg)))
+                    .min_w(px(200.0))
+                    .max_w_full()
+                    .flex_grow()
+                    .child(div().flex_shrink_0().child(icon_svg(
+                        IconName::Alert,
+                        15.0,
+                        Hsla::from(danger_fg),
+                    )))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -100,6 +106,7 @@ pub fn render_disconnect_banner(
                 div()
                     .id("disconnect-banner-reconnect-btn")
                     .relative()
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(radius::MD))
@@ -157,8 +164,9 @@ pub fn render_host_mode_banner(
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .min_w_0()
-                        .flex_1()
+                        .min_w(px(200.0))
+                        .max_w_full()
+                        .flex_grow()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -169,6 +177,7 @@ pub fn render_host_mode_banner(
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
@@ -200,6 +209,7 @@ pub fn render_host_mode_banner(
                 banner = banner.child(
                     div()
                         .id("host-mode-resume-btn")
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(radius::MD))
@@ -252,11 +262,17 @@ pub fn render_host_mode_banner(
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon_svg(IconName::Alert, 15.0, Hsla::from(danger_fg)))
+                            .min_w(px(200.0))
+                            .max_w_full()
+                            .flex_grow()
+                            .child(div().flex_shrink_0().child(icon_svg(
+                                IconName::Alert,
+                                15.0,
+                                Hsla::from(danger_fg),
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
@@ -278,7 +294,12 @@ pub fn render_host_mode_banner(
                                     ),
                             ),
                     )
-                    .child(status_pill(palette, "⊘", "읽기 전용", StatusTone::Failed)),
+                    .child(div().flex_shrink_0().child(status_pill(
+                        palette,
+                        "⊘",
+                        "읽기 전용",
+                        StatusTone::Failed,
+                    ))),
             )
         }
         HostMode::Adopting => {
@@ -304,11 +325,13 @@ pub fn render_host_mode_banner(
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(icon_svg(IconName::Shield, 15.0, fg))
+                            .min_w(px(200.0))
+                            .max_w_full()
+                            .flex_grow()
+                            .child(div().flex_shrink_0().child(icon_svg(IconName::Shield, 15.0, fg)))
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
@@ -328,7 +351,12 @@ pub fn render_host_mode_banner(
                                     ),
                             ),
                     )
-                    .child(status_pill(palette, "●", "받는 중", StatusTone::Refusal)),
+                    .child(div().flex_shrink_0().child(status_pill(
+                        palette,
+                        "●",
+                        "받는 중",
+                        StatusTone::Refusal,
+                    ))),
             )
         }
     }
@@ -395,8 +423,9 @@ pub fn render_abort_request_banner(
         .gap(px(12.0))
         .child(
             div()
-                .min_w_0()
-                .flex_1()
+                .min_w(px(200.0))
+                .max_w_full()
+                .flex_grow()
                 .flex()
                 .items_start()
                 .gap(px(10.0))
@@ -432,10 +461,15 @@ pub fn render_abort_request_banner(
                         .child(
                             div()
                                 .mt(px(2.0))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .child(
                                     div()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .truncate()
                                         .px(px(8.0))
                                         .py(px(2.5))
                                         .rounded(px(radius::SM))
@@ -458,6 +492,8 @@ pub fn render_abort_request_banner(
                     "abort-retry-{}",
                     entry.card_key
                 )))
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px(px(12.0))
                 .py(px(6.0))
                 .rounded(px(radius::MD))
@@ -533,6 +569,8 @@ pub fn render_remote_attach_card(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -540,6 +578,9 @@ pub fn render_remote_attach_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w(px(160.0))
+                        .max_w_full()
+                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -552,18 +593,20 @@ pub fn render_remote_attach_card(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(palette.fg3))
                                 .child(format!("{} · 포워드 전용 키", progress.destination)),
                         ),
                 )
-                .child(status_pill(
+                .child(div().flex_shrink_0().child(status_pill(
                     palette,
                     "●",
                     format!("원격 VM · {}", progress.destination),
                     StatusTone::Running,
-                )),
+                ))),
         );
 
     for (num, title, desc, state) in steps {

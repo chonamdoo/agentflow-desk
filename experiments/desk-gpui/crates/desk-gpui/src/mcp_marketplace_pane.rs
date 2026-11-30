@@ -253,6 +253,7 @@ pub struct McpMarketplacePane {
     search_bounds: Option<Bounds<Pixels>>,
     search_caret_x: Option<Pixels>,
     callbacks: McpMarketplaceCallbacks,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl McpMarketplacePane {
@@ -275,6 +276,7 @@ impl McpMarketplacePane {
             search_bounds: None,
             search_caret_x: None,
             callbacks,
+            layout_probe: None,
         }
     }
 
@@ -432,9 +434,22 @@ impl McpMarketplacePane {
                     .justify_between()
                     .flex_wrap()
                     .gap(px(8.0))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("mcp-inst-left", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("mcp-inst-btns", b);
+                                }
+                            }
+                        })
+                    })
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .flex_1()
                             .flex()
                             .items_center()
@@ -443,6 +458,7 @@ impl McpMarketplacePane {
                             .child(
                                 div()
                                     .min_w_0()
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -464,6 +480,7 @@ impl McpMarketplacePane {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .flex_wrap()
@@ -471,6 +488,8 @@ impl McpMarketplacePane {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mcp-test-{install_id}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -492,6 +511,8 @@ impl McpMarketplacePane {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mcp-toggle-{install_id}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -514,6 +535,8 @@ impl McpMarketplacePane {
                                 d.child(
                                     div()
                                         .id(SharedString::from(format!("mcp-edit-{install_id}")))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(radius::SM))
@@ -537,6 +560,8 @@ impl McpMarketplacePane {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mcp-remove-{install_id}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -709,13 +734,18 @@ impl McpMarketplacePane {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg3))
                             .child(card.publisher),
@@ -723,6 +753,8 @@ impl McpMarketplacePane {
                     .child(
                         div()
                             .id(card.cta_id)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(radius::MD))
@@ -1307,15 +1339,18 @@ impl Render for McpMarketplacePane {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.0))
+                            .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -1337,6 +1372,7 @@ impl Render for McpMarketplacePane {
                         div()
                             .id("mcp-marketplace-refresh")
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(radius::MD))

@@ -6,8 +6,9 @@ use desk_protocol::{
     ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
 };
 use gpui::{
-    Context, Div, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, Styled, Window, div, prelude::*, px, rgb, rgba,
+    App, Bounds, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle, Styled, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
@@ -384,8 +385,11 @@ pub struct SchedulePane {
     occurrences: Vec<ScheduleOccurrenceItem>,
     upcoming: Vec<ScheduleUpcomingItem>,
     calendar_scroll: ScrollHandle,
+    week_col_scrolls: [ScrollHandle; 7],
     upcoming_scroll: ScrollHandle,
+    container_width_px: f32,
     callbacks: SchedulePaneCallbacks,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl SchedulePane {
@@ -408,8 +412,11 @@ impl SchedulePane {
             occurrences: Vec::new(),
             upcoming: Vec::new(),
             calendar_scroll: ScrollHandle::new(),
+            week_col_scrolls: std::array::from_fn(|_| ScrollHandle::new()),
             upcoming_scroll: ScrollHandle::new(),
+            container_width_px: 0.0,
             callbacks,
+            layout_probe: None,
         }
     }
 
@@ -598,6 +605,7 @@ impl SchedulePane {
             .gap(px(10.0))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -730,7 +738,16 @@ impl SchedulePane {
             .min_h_0()
             .w_full()
             .flex()
-            .gap(px(8.0));
+            .gap(px(8.0))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.first().copied()
+                    {
+                        map.insert("schedule-week-col-0", b);
+                    }
+                })
+            });
 
         for col_ix in 0..7usize {
             let col_date = add_days(week_start, col_ix as i64);
@@ -739,9 +756,8 @@ impl SchedulePane {
             let (visible, overflow) = slice_day_overflow(day_items, WEEK_CARD_VISIBLE_LIMIT);
 
             let mut cards_col = div()
-                .flex_1()
-                .min_h_0()
                 .w_full()
+                .min_w_0()
                 .p(px(7.0))
                 .flex()
                 .flex_col()
@@ -801,26 +817,28 @@ impl SchedulePane {
                                             .min_w_0()
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(10.5))
                                                     .text_color(rgb(palette.tone_hex(tone)))
                                                     .child(glyph),
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .font_family(MONO_FONT_FAMILY)
                                                     .text_size(px(10.5))
                                                     .text_color(rgb(palette.fg3))
-                                                    .whitespace_nowrap()
                                                     .child(time_str),
                                             ),
                                     )
-                                    .child(render_resolved_bot_avatar(
+                                    .child(div().flex_shrink_0().child(render_resolved_bot_avatar(
                                         &avatar,
                                         palette,
                                         None,
                                         16.0,
                                         palette.s2,
-                                    )),
+                                    ))),
                             )
                             .child(
                                 div()
@@ -893,11 +911,15 @@ impl SchedulePane {
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_today {
@@ -909,7 +931,8 @@ impl SchedulePane {
                                 )
                                 .child(
                                     div()
-                                        .px(px(6.0))
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(radius::PILL))
                                         .bg(if is_today {
@@ -934,6 +957,7 @@ impl SchedulePane {
                         .when(!day_items.is_empty(), |d| {
                             d.child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg4))
@@ -941,7 +965,11 @@ impl SchedulePane {
                             )
                         }),
                 )
-                .child(cards_col);
+                .child(render_block_scroll_viewport(
+                    ("schedule-week-col-scroll", col_ix),
+                    &self.week_col_scrolls[col_ix],
+                    cards_col,
+                ));
 
             grid = grid.child(col);
         }
@@ -1250,6 +1278,8 @@ impl SchedulePane {
             header_row = header_row.child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .px(px(6.0))
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1417,6 +1447,7 @@ impl SchedulePane {
 
     fn render_upcoming_sidebar(
         &self,
+        compact_stack: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1763,9 +1794,7 @@ impl SchedulePane {
                 ))
         };
 
-        div()
-            .w(px(280.0))
-            .flex_shrink_0()
+        let mut sidebar = div()
             .min_h_0()
             .rounded(px(radius::LG))
             .bg(rgb(palette.surface_card))
@@ -1774,7 +1803,87 @@ impl SchedulePane {
             .flex()
             .flex_col()
             .child(header)
-            .child(body)
+            .child(body);
+        if compact_stack {
+            sidebar = sidebar.w_full().h(px(190.0)).flex_shrink_0();
+        } else {
+            sidebar = sidebar.w(px(280.0)).flex_shrink_0();
+        }
+        sidebar
+    }
+}
+
+struct ScheduleWidthProbe {
+    pane: Entity<SchedulePane>,
+}
+
+impl IntoElement for ScheduleWidthProbe {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for ScheduleWidthProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let width_px = f32::from(bounds.size.width);
+        if width_px > 10.0 {
+            let changed = (self.pane.read(cx).container_width_px - width_px).abs() > 1.0;
+            if changed {
+                let pane = self.pane.clone();
+                pane.update(cx, |p, _| {
+                    p.container_width_px = width_px;
+                });
+                cx.defer(move |cx| {
+                    pane.update(cx, |_, cx| cx.notify());
+                });
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
     }
 }
 
@@ -1785,8 +1894,14 @@ impl Focusable for SchedulePane {
 }
 
 impl Render for SchedulePane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
+        let measured_w = if self.container_width_px > 10.0 {
+            self.container_width_px
+        } else {
+            f32::from(window.viewport_size().width) - 260.0
+        };
+        let compact_stack = measured_w < 860.0;
         let grouped = self.group_occurrences_by_date();
 
         let calendar_surface = match self.view_mode {
@@ -1797,12 +1912,21 @@ impl Render for SchedulePane {
 
         let mut root = div()
             .id("schedule-pane")
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .child(ScheduleWidthProbe { pane: cx.entity() }),
+            )
             .child(self.render_top_bar(palette, cx));
 
         if let Some(err) = self.error_message.as_ref() {
@@ -1849,14 +1973,32 @@ impl Render for SchedulePane {
             );
         }
 
+        let mut split = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(16.0))
+            .flex()
+            .gap(px(14.0));
+        if compact_stack {
+            split = split.flex_col();
+        } else {
+            split = split.flex_row();
+        }
         root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .p(px(16.0))
-                .flex()
-                .gap(px(14.0))
+            split
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert("schedule-calendar-col", b);
+                            }
+                            if let Some(b) = children.get(1).copied() {
+                                map.insert("schedule-upcoming-sidebar", b);
+                            }
+                        }
+                    })
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1866,7 +2008,7 @@ impl Render for SchedulePane {
                         .flex_col()
                         .child(calendar_surface),
                 )
-                .child(self.render_upcoming_sidebar(palette, cx)),
+                .child(self.render_upcoming_sidebar(compact_stack, palette, cx)),
         )
     }
 }

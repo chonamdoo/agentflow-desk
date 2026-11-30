@@ -53,6 +53,7 @@ pub struct QaPane {
     pub error_message: Option<String>,
     scroll_handle: ScrollHandle,
     callbacks: QaPaneCallbacks,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl QaPane {
@@ -73,6 +74,7 @@ impl QaPane {
             error_message: None,
             scroll_handle: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
         }
     }
 
@@ -278,7 +280,8 @@ impl QaPane {
         let mut card = div()
             .relative()
             .flex_1()
-            .min_w(px(280.0))
+            .min_w(px(200.0))
+            .max_w_full()
             .p(px(16.0))
             .rounded(px(radius::XL))
             .bg(if is_unknown {
@@ -299,22 +302,29 @@ impl QaPane {
             .gap(px(10.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(platform.display_label()),
                     )
-                    .child(if pill_is_unknown {
-                        dashed_unfilled_pill(palette, pill_glyph, pill_label)
-                    } else {
-                        status_pill(palette, pill_glyph, pill_label, pill_tone)
-                    }),
+                    .child(
+                        div().flex_shrink_0().child(if pill_is_unknown {
+                            dashed_unfilled_pill(palette, pill_glyph, pill_label)
+                        } else {
+                            status_pill(palette, pill_glyph, pill_label, pill_tone)
+                        }),
+                    ),
             );
 
         if attempts.len() > 1 {
@@ -634,7 +644,9 @@ impl Render for QaPane {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -643,10 +655,12 @@ impl Render for QaPane {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .min_w_0()
-                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w_full()
+                            .flex_grow()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(node_fg)
@@ -661,6 +675,8 @@ impl Render for QaPane {
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
@@ -668,6 +684,8 @@ impl Render for QaPane {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.0))
                                             .text_color(rgb(palette.fg3))
                                             .child(node_sub),
@@ -678,6 +696,8 @@ impl Render for QaPane {
                         div()
                             .id("qa-refresh-btn")
                             .relative()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(11.0))
                             .py(px(5.0))
                             .rounded(px(radius::MD))
@@ -983,7 +1003,16 @@ impl Render for QaPane {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.0));
+                .gap(px(12.0))
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(b) = children.first().copied()
+                        {
+                            map.insert("qa-platform-card-0", b);
+                        }
+                    })
+                });
             for &platform in &req.required_platforms {
                 platform_row = platform_row.child(self.render_platform_card(&req, platform, palette, cx));
             }
@@ -1034,20 +1063,27 @@ impl Render for QaPane {
         for row in REAL_DEVICE_MANUAL_ROWS {
             manual_card = manual_card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
@@ -1055,6 +1091,7 @@ impl Render for QaPane {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg3))
                                     .child(row.reason),
@@ -1062,6 +1099,8 @@ impl Render for QaPane {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg3))
                             .child("실기기 확인 필요"),
@@ -1072,6 +1111,7 @@ impl Render for QaPane {
         content = content.child(manual_card).child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .px(px(14.0))
                 .py(px(10.0))
@@ -1080,6 +1120,7 @@ impl Render for QaPane {
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))

@@ -889,11 +889,12 @@ fn render_step_row(
         .gap(px(8.0))
         .py(px(3.0))
         .when(opacity < 1.0, |d| d.opacity(opacity))
-        .child(leading)
+        .child(div().flex_shrink_0().child(leading))
         .child(
             div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .when(step.status.is_semibold(), |d| {
@@ -917,11 +918,11 @@ fn render_step_row(
     );
 
     if step.status == WorkingStepStatus::Done {
-        row = row.child(icon_svg(
+        row = row.child(div().flex_shrink_0().child(icon_svg(
             IconName::Check,
             14.0,
             Hsla::from(rgb(palette.done)),
-        ));
+        )));
     }
 
     row
@@ -988,13 +989,15 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
     if let Some(lead) = note.lead.as_deref().filter(|s| !s.trim().is_empty()) {
         text_col = text_col.child(
             div()
+                .min_w_0()
+                .max_w_full()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(lead.to_string()),
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(note.body.clone());
+        text_col = text_col.child(div().min_w_0().max_w_full().child(note.body.clone()));
     }
 
     div()
@@ -1302,6 +1305,14 @@ pub fn render_working_card(
 }
 
 pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalette) -> Div {
+    render_working_room_observed(room, palette, None)
+}
+
+pub fn render_working_room_observed(
+    room: &WorkingRoomData,
+    palette: &'static ThemePalette,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
     let active_count = room_active_count(&room.entries);
     let count_label = room_count_label_ko(active_count);
     let stop_all_label = room_stop_all_label_ko(active_count);
@@ -1319,17 +1330,38 @@ pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalett
         .bg(rgb(palette.s1))
         .border_b_1()
         .border_color(rgba(palette.line))
+        .when_some(probe, |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("wk-room-name", b);
+                    }
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert("wk-room-count", b);
+                    }
+                    if let Some(b) = children.get(2).copied() {
+                        map.insert("wk-room-spacer", b);
+                    }
+                    if let Some(b) = children.get(3).copied() {
+                        map.insert("wk-room-stop-all", b);
+                    }
+                }
+            })
+        })
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .whitespace_nowrap()
                 .child(room.room_name.clone()),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(7.0))
@@ -1352,7 +1384,7 @@ pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalett
                 })
                 .child(count_label),
         )
-        .child(div().flex_1());
+        .child(div().min_w_0().flex_shrink());
 
     if active_count > 0
         && let Some(on_stop_all) = room.on_stop_all.clone()
@@ -1361,6 +1393,8 @@ pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalett
         header = header.child(
             div()
                 .id(stop_all_id)
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .min_h(px(28.0))
                 .px(px(10.0))
                 .rounded(px(radius::MD))
