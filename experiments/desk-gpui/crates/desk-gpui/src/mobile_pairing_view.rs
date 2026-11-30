@@ -1210,8 +1210,10 @@ pub struct RevokeDeviceUpdate {
     pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
+pub type MobilePairingClickProbe = Rc<dyn Fn(&mut MobilePairingView, &mut Context<MobilePairingView>)>;
+
 /// Measured GPUI/Taffy layout snapshot emitted by [`MobilePairingView`] during prepaint.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MobilePairingMeasuredBounds {
     pub modal_children: Vec<Bounds<Pixels>>,
     pub scroll_children: Vec<Bounds<Pixels>>,
@@ -1221,7 +1223,33 @@ pub struct MobilePairingMeasuredBounds {
     pub sas_row_children: Vec<Bounds<Pixels>>,
     pub issuance_action_buttons: Vec<Bounds<Pixels>>,
     pub tailscale_toggle_btn_bounds: Option<Bounds<Pixels>>,
+    pub scope_caption_bounds: Option<Bounds<Pixels>>,
     pub rendered_scope_caption: Option<String>,
+    pub tailscale_toggle_click: Option<MobilePairingClickProbe>,
+}
+
+impl std::fmt::Debug for MobilePairingMeasuredBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobilePairingMeasuredBounds")
+            .field("modal_children", &self.modal_children)
+            .field("scroll_children", &self.scroll_children)
+            .field("body_sections", &self.body_sections)
+            .field("qr_canvas_bounds", &self.qr_canvas_bounds)
+            .field("expired_notice_bounds", &self.expired_notice_bounds)
+            .field("sas_row_children", &self.sas_row_children)
+            .field("issuance_action_buttons", &self.issuance_action_buttons)
+            .field(
+                "tailscale_toggle_btn_bounds",
+                &self.tailscale_toggle_btn_bounds,
+            )
+            .field("scope_caption_bounds", &self.scope_caption_bounds)
+            .field("rendered_scope_caption", &self.rendered_scope_caption)
+            .field(
+                "tailscale_toggle_click",
+                &self.tailscale_toggle_click.as_ref().map(|_| "<fn>"),
+            )
+            .finish()
+    }
 }
 
 /// Observer callback invoked after prepaint when layout measurement probes are attached.
@@ -1414,7 +1442,7 @@ impl MobilePairingView {
         req_gen
     }
 
-    pub(super) fn on_tailscale_toggle_click(&mut self, cx: &mut Context<Self>) {
+    fn on_tailscale_toggle_click(&mut self, cx: &mut Context<Self>) {
         let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
         let enable = !ts_enabled;
         let req_gen = self.begin_tailscale_toggle(enable, cx);
@@ -1722,6 +1750,19 @@ impl MobilePairingView {
         on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_pill_button_with_probe(id, label, enabled, palette, on_click, None, cx)
+    }
+
+    fn render_pill_button_with_probe(
+        id: SharedString,
+        label: &'static str,
+        enabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        click_probe: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let handler: MobilePairingClickProbe = Rc::new(on_click);
         div()
             .id(id)
             .flex_shrink_0()
@@ -1737,8 +1778,12 @@ impl MobilePairingView {
             .text_color(rgb(palette.fg2))
             .whitespace_nowrap()
             .when(enabled, |d| {
+                if let Some(slot) = click_probe {
+                    slot.borrow_mut().tailscale_toggle_click = Some(Rc::clone(&handler));
+                }
+                let on_click_handler = Rc::clone(&handler);
                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    on_click(this, cx);
+                    on_click_handler(this, cx);
                 }))
             })
             .when(!enabled, |d| d.opacity(0.45))
@@ -2030,8 +2075,28 @@ impl MobilePairingView {
         };
 
         let scope_caption = self.active_scope_description();
+
+        let mut caption_wrap = div()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .child(scope_caption),
+            );
         if let Some(slot) = measure_slot {
-            slot.borrow_mut().rendered_scope_caption = Some(scope_caption.to_string());
+            let slot_caption = Rc::clone(slot);
+            caption_wrap = caption_wrap.on_children_prepainted(move |children, _, _| {
+                if let Some(bounds) = children.first().copied() {
+                    let mut guard = slot_caption.borrow_mut();
+                    guard.scope_caption_bounds = Some(bounds);
+                    guard.rendered_scope_caption = Some(scope_caption.to_string());
+                }
+            });
         }
 
         let mut section = div()
@@ -2113,15 +2178,7 @@ impl MobilePairingView {
                             .child(button_label),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg2))
-                    .child(scope_caption),
-            );
+            .child(caption_wrap);
 
         match self.active_issuance.as_ref() {
             Some(PairingIssuance::LoopbackOnly(pair)) if !ts_enabled => {
@@ -2325,20 +2382,23 @@ impl MobilePairingView {
         let toggle_enabled = !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
 
         let toggle_btn_wrap = {
-            let mut wrap = div().flex_shrink_0().child(Self::render_pill_button(
-                SharedString::from("tailscale-toggle-btn"),
-                if ts_enabled {
-                    "Tailscale 끄기"
-                } else {
-                    "Tailscale 켜기"
-                },
-                toggle_enabled,
-                palette,
-                move |this, cx| {
-                    this.on_tailscale_toggle_click(cx);
-                },
-                cx,
-            ));
+            let mut wrap = div()
+                .flex_shrink_0()
+                .child(Self::render_pill_button_with_probe(
+                    SharedString::from("tailscale-toggle-btn"),
+                    if ts_enabled {
+                        "Tailscale 끄기"
+                    } else {
+                        "Tailscale 켜기"
+                    },
+                    toggle_enabled,
+                    palette,
+                    move |this, cx| {
+                        this.on_tailscale_toggle_click(cx);
+                    },
+                    measure_slot,
+                    cx,
+                ));
             if let Some(slot) = measure_slot {
                 let slot_btn = Rc::clone(slot);
                 wrap = wrap.on_children_prepainted(move |children, _, _| {

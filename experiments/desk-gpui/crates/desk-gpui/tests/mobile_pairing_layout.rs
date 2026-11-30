@@ -433,7 +433,7 @@ fn build_view_for_scenario(
                         (
                             GOLDEN_TS_PAIR_URI.replace("mobile%3Astandard", "mobile%3Areadonly"),
                             MobileScope::MobileReadonly,
-                            "6F5 \u{2014} 281",
+                            "6E7 \u{2014} 97F",
                         )
                     } else {
                         (
@@ -461,7 +461,6 @@ fn build_view_for_scenario(
                     }),
                     cx,
                 );
-                let _ = expected_sas;
                 assert!(
                     matches!(
                         &view.active_issuance,
@@ -469,9 +468,10 @@ fn build_view_for_scenario(
                             if active.source == IssuanceSource::Tailscale
                                 && active.pair_uri == pair_uri
                                 && active.scope == expected_scope
+                                && active.verification_code == expected_sas
                                 && !active.is_expired(fixed_live_now_secs())
                     ),
-                    "Tailscale QR must replace the earlier local issuance"
+                    "Tailscale QR must replace the earlier local issuance with expected SAS"
                 );
             }
         }
@@ -611,6 +611,16 @@ fn measure_case(
         ));
     }
 
+    let caption_box = inner
+        .scope_caption_bounds
+        .ok_or_else(|| format!("{tag}: scope_caption_bounds was not captured"))?;
+    if f32::from(caption_box.size.width) < 60.0 || !(10.0..=44.0).contains(&f32::from(caption_box.size.height)) {
+        return Err(format!(
+            "{tag}: scope caption box invalid {:.1}x{:.1}",
+            f32::from(caption_box.size.width),
+            f32::from(caption_box.size.height)
+        ));
+    }
     let actual_caption = inner
         .rendered_scope_caption
         .as_deref()
@@ -823,11 +833,13 @@ struct ClickProbeRoot {
 
 impl ClickProbeRoot {
     fn verify_clicked_toggle(&self, cx: &mut Context<Self>) -> Result<(), String> {
-        let btn_bounds = self
+        let measured = self
             .measured
             .borrow()
-            .as_ref()
-            .and_then(|m| m.tailscale_toggle_btn_bounds)
+            .clone()
+            .ok_or_else(|| "ClickProbeRoot bounds were not captured".to_string())?;
+        let btn_bounds = measured
+            .tailscale_toggle_btn_bounds
             .ok_or_else(|| "tailscale-toggle-btn bounds were not captured".to_string())?;
         if f32::from(btn_bounds.size.width) < 28.0 || f32::from(btn_bounds.size.height) < 16.0 {
             return Err(format!(
@@ -836,9 +848,11 @@ impl ClickProbeRoot {
                 f32::from(btn_bounds.size.height)
             ));
         }
+        let click_handler = measured
+            .tailscale_toggle_click
+            .ok_or_else(|| "tailscale-toggle-btn click handler was not captured".to_string())?;
 
-        self.view
-            .update(cx, |view, cx| view.on_tailscale_toggle_click(cx));
+        self.view.update(cx, |view, cx| click_handler(view, cx));
 
         let calls = self.toggle_calls.lock().expect("toggle calls").clone();
         let (enabled_arg, scope_arg, req_gen) = calls
