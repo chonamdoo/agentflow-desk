@@ -6,6 +6,8 @@ use desk_protocol::{
     A2UI_ALLOWED_COMPONENTS, A2UI_REJECTED_CATALOG_COMPONENTS, A2UI_SPEC_VERSION,
     A2UiActionPayload, DeskClient, DeskConfig, DeskError, GENUI_ALLOWED_KINDS,
     GENUI_FORBIDDEN_KINDS, GenUiBlock, GenUiKind, RealtimeClient, RealtimeNotice,
+    a2ui::{A2UI_PRIVACY_REJECTED_COMPONENTS, validate_and_classify_a2ui_surface},
+    genui::{GENUI_PRIVACY_REJECTED_KINDS, is_privacy_rejected_genui_kind},
     is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
     parse_bot_genui_ws_event, safe_submit_label,
 };
@@ -319,10 +321,16 @@ fn policy_gate_rejects_all_five_forbidden_kinds_and_authority_mimicry() {
         assert_eq!(block.fallback_text(), "plain text fallback");
     }
 
-    assert_eq!(GENUI_ALLOWED_KINDS.len(), 6);
+    assert_eq!(GENUI_ALLOWED_KINDS.len(), 7);
     for allowed in GENUI_ALLOWED_KINDS {
         assert!(!is_forbidden_genui_kind(allowed));
+        assert!(!is_privacy_rejected_genui_kind(allowed));
         assert!(GenUiKind::from_wire(allowed).is_allowed());
+    }
+    assert_eq!(GENUI_PRIVACY_REJECTED_KINDS.len(), 4);
+    for rejected in GENUI_PRIVACY_REJECTED_KINDS {
+        assert!(is_privacy_rejected_genui_kind(rejected));
+        assert!(!GenUiKind::from_wire(rejected).is_allowed());
     }
 
     for word in [
@@ -471,6 +479,31 @@ fn parses_all_six_allowed_kinds_from_live_server_payloads() {
     assert_eq!(toggle_items[0].schedule, "평일 08:30");
     assert!(toggle_items[0].enabled);
     assert!(!toggle_items[1].enabled);
+
+    let breakdown: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_breakdown_1",
+        "status": "open",
+        "content": {
+            "kind": "breakdown",
+            "componentType": "breakdown",
+            "title": "주간 지출",
+            "currency": "₩",
+            "totalLabel": "총 지출",
+            "max": 100000,
+            "items": [
+                { "id": "coffee", "label": "커피", "amount": 18000 },
+                { "id": "lunch", "label": "점심", "amount": 42000 }
+            ]
+        }
+    }))
+    .unwrap();
+    assert_eq!(breakdown.kind, GenUiKind::Breakdown);
+    assert!(breakdown.is_policy_allowed());
+    let bd = breakdown.breakdown();
+    assert_eq!(bd.items.len(), 2);
+    assert_eq!(bd.total(), 60000.0);
+    assert_eq!(bd.format_amount(60000.0), "₩60,000");
+    assert_eq!(bd.effective_total_label(), "총 지출");
 }
 
 #[tokio::test]
@@ -707,7 +740,14 @@ async fn realtime_client_emits_bot_genui_block_notice_on_ws_bot_event() {
 async fn a2ui_v1_surface_deserialization_and_action_submit_round_trip() {
     assert_eq!(A2UI_SPEC_VERSION, "1.0");
     assert!(A2UI_ALLOWED_COMPONENTS.contains(&"ProgressBar"));
-    assert_eq!(A2UI_REJECTED_CATALOG_COMPONENTS, ["Tabs", "Modal"]);
+    assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Breakdown"));
+    assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Code"));
+    assert!(A2UI_ALLOWED_COMPONENTS.contains(&"Markdown"));
+    assert_eq!(A2UI_PRIVACY_REJECTED_COMPONENTS, ["Map", "Favicon", "LinkCard", "Citation"]);
+    assert_eq!(
+        A2UI_REJECTED_CATALOG_COMPONENTS,
+        ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"]
+    );
 
     let state = Arc::new(Mutex::new(MockGenUiServerState::default()));
     let base_url = spawn_mock_genui_http_server(state.clone()).await;
@@ -748,4 +788,110 @@ async fn a2ui_v1_surface_deserialization_and_action_submit_round_trip() {
         .submit_bot_genui_action("bot-research", "gen_0123456789abcdef0123", spoof, None)
         .await;
     assert!(matches!(err, Err(DeskError::InvalidConfig(_))));
+}
+
+#[tokio::test]
+async fn typed_numeric_form_and_breakdown_submit_round_trip_and_privacy_guard() {
+    let state = Arc::new(Mutex::new(MockGenUiServerState::default()));
+    let base_url = spawn_mock_genui_http_server(state.clone()).await;
+    let client = DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).unwrap()).unwrap();
+
+    let numeric_form: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_0123456789abcdef0123",
+        "botId": "bot-research",
+        "status": "open",
+        "content": {
+            "surfaceId": "gen_0123456789abcdef0123",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t", "qty", "ratio", "label"] },
+                { "id": "t", "component": "Text", "text": "수치 폼" },
+                { "id": "qty", "component": "TextField", "label": "수량", "type": "integer", "value": "5" },
+                { "id": "ratio", "component": "TextField", "label": "비율", "type": "decimal", "value": "0.75" },
+                { "id": "label", "component": "TextField", "label": "비고", "value": "정상" }
+            ],
+            "dataModel": {}
+        }
+    }))
+    .unwrap();
+
+    let mut form_values = numeric_form.default_form_values();
+    form_values.insert("qty".to_string(), "12".to_string());
+    let submit = client
+        .submit_bot_genui_typed("bot-research", &numeric_form, &form_values)
+        .await
+        .unwrap();
+    assert!(submit.ok);
+
+    let reqs = state.lock().await.requests.clone();
+    let last_body = reqs.last().and_then(|r| r.body.as_ref()).unwrap();
+    assert_eq!(
+        last_body,
+        &json!({
+            "values": {
+                "qty": 12,
+                "ratio": 0.75,
+                "label": "정상"
+            }
+        })
+    );
+
+    let breakdown_block: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_0123456789abcdef0123",
+        "botId": "bot-research",
+        "status": "open",
+        "content": {
+            "surfaceId": "gen_0123456789abcdef0123",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "bd" },
+                {
+                    "id": "bd",
+                    "component": "Breakdown",
+                    "title": "예산",
+                    "currency": "USD",
+                    "items": [
+                        { "id": "compute", "label": "연산", "amount": 250 },
+                        { "id": "storage", "label": "저장", "amount": 50 }
+                    ]
+                }
+            ],
+            "dataModel": {}
+        }
+    }))
+    .unwrap();
+    let mut bd_values = HashMap::new();
+    bd_values.insert("compute".to_string(), "300".to_string());
+    bd_values.insert("storage".to_string(), "50".to_string());
+    let bd_submit = client
+        .submit_bot_genui_typed("bot-research", &breakdown_block, &bd_values)
+        .await
+        .unwrap();
+    assert!(bd_submit.ok);
+    let reqs = state.lock().await.requests.clone();
+    let bd_body = reqs.last().and_then(|r| r.body.as_ref()).unwrap();
+    assert_eq!(
+        bd_body,
+        &json!({
+            "values": {
+                "compute": 300,
+                "storage": 50,
+                "total": 350
+            }
+        })
+    );
+
+    for comp in A2UI_PRIVACY_REJECTED_COMPONENTS {
+        let surface = json!({
+            "surfaceId": format!("priv_{comp}"),
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "n" },
+                { "id": "n", "component": comp, "text": "차단된 컴포넌트" }
+            ],
+            "dataModel": {}
+        });
+        assert!(validate_and_classify_a2ui_surface(&surface).is_err());
+    }
 }

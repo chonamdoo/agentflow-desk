@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::genui::{
-    GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiTable,
-    GenUiToggleItem, is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
+    GenUiBreakdown, GenUiBreakdownItem, GenUiField, GenUiKind, GenUiOption, GenUiPreview,
+    GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_submit_label, is_forbidden_title,
+    is_secret_field_hint,
 };
 
 /// Finalized A2UI specification version locked by `ds-genui.html`.
 pub const A2UI_SPEC_VERSION: &str = "1.0";
 
-/// Allowed A2UI v1.0 catalog components (16 basic catalog components + AgentFlow `ProgressBar` extension).
-pub const A2UI_ALLOWED_COMPONENTS: [&str; 17] = [
+/// Allowed A2UI v1.0 catalog components (16 basic catalog components + `ProgressBar`, `Breakdown`, `Code`, `Markdown`).
+pub const A2UI_ALLOWED_COMPONENTS: [&str; 20] = [
     "Row",
     "Column",
     "List",
@@ -30,10 +31,36 @@ pub const A2UI_ALLOWED_COMPONENTS: [&str; 17] = [
     "AudioPlayer",
     "Divider",
     "ProgressBar",
+    "Breakdown",
+    "Code",
+    "Markdown",
+];
+
+/// Third-party network-leaking or unshipped catalog components rejected for privacy and scope safety.
+pub const A2UI_PRIVACY_REJECTED_COMPONENTS: [&str; 4] = [
+    "Map",
+    "Favicon",
+    "LinkCard",
+    "Citation",
 ];
 
 /// Basic catalog components explicitly rejected by AgentFlow policy.
-pub const A2UI_REJECTED_CATALOG_COMPONENTS: [&str; 2] = ["Tabs", "Modal"];
+pub const A2UI_REJECTED_CATALOG_COMPONENTS: [&str; 6] = [
+    "Tabs",
+    "Modal",
+    "Map",
+    "Favicon",
+    "LinkCard",
+    "Citation",
+];
+
+/// Returns true when `component` is an explicitly rejected catalog component.
+pub fn is_rejected_catalog_component(component: &str) -> bool {
+    matches!(
+        component.trim().to_ascii_lowercase().as_str(),
+        "tabs" | "modal" | "map" | "favicon" | "linkcard" | "link_card" | "citation"
+    )
+}
 
 /// Downward A2UI v1.0 message names (agent/server -> client/renderer).
 pub const A2UI_SERVER_MESSAGE_TYPES: [&str; 6] = [
@@ -223,6 +250,7 @@ pub struct A2UiValidatedBlock {
     pub table: GenUiTable,
     pub preview: Option<GenUiPreview>,
     pub toggles: Vec<GenUiToggleItem>,
+    pub breakdown: Option<GenUiBreakdown>,
     pub fallback: String,
 }
 
@@ -263,6 +291,33 @@ impl A2UiValidatedBlock {
                 payload.insert("previewUrl".to_string(), Value::String(url.clone()));
             }
             payload.insert("previewLive".to_string(), Value::Bool(preview.live));
+            if let Some(code) = &preview.code {
+                payload.insert("previewCode".to_string(), Value::String(code.clone()));
+            }
+            if let Some(lang) = &preview.language {
+                payload.insert("previewLanguage".to_string(), Value::String(lang.clone()));
+            }
+            if let Some(markdown) = &preview.markdown {
+                payload.insert("previewMarkdown".to_string(), Value::String(markdown.clone()));
+            }
+        }
+        if let Some(breakdown) = &self.breakdown {
+            payload.insert(
+                "items".to_string(),
+                serde_json::to_value(&breakdown.items).unwrap_or(Value::Array(Vec::new())),
+            );
+            if let Some(currency) = &breakdown.currency {
+                payload.insert("currency".to_string(), Value::String(currency.clone()));
+            }
+            if let Some(unit) = &breakdown.unit {
+                payload.insert("unit".to_string(), Value::String(unit.clone()));
+            }
+            if let Some(total_label) = &breakdown.total_label {
+                payload.insert("totalLabel".to_string(), Value::String(total_label.clone()));
+            }
+            if let Some(max) = breakdown.max {
+                payload.insert("max".to_string(), json!(max));
+            }
         }
         payload.insert("fallbackText".to_string(), Value::String(self.fallback.clone()));
         Value::Object(payload)
@@ -925,6 +980,7 @@ fn try_classify_choice_list(
         table: GenUiTable::default(),
         preview: None,
         toggles: Vec::new(),
+        breakdown: None,
         fallback,
     })
 }
@@ -1002,12 +1058,23 @@ fn try_classify_form(
                         fallback_text: fallback_text.to_string(),
                     }));
                 }
+                let raw_type = resolve_bound_string(
+                    child
+                        .props
+                        .get("type")
+                        .or_else(|| child.props.get("inputType"))
+                        .or_else(|| child.props.get("variant"))
+                        .or_else(|| child.props.get("usageHint")),
+                    data_model,
+                );
+                let field_type = (!raw_type.is_empty()).then(|| raw_type.to_ascii_lowercase());
                 fields.push(GenUiField {
                     id: child.id.clone(),
                     label,
                     value,
                     placeholder,
                     required,
+                    field_type,
                 });
             }
             "CheckBox" => {
@@ -1028,6 +1095,7 @@ fn try_classify_form(
                     value: if checked { "true" } else { "false" }.to_string(),
                     placeholder: String::new(),
                     required: false,
+                    field_type: Some("boolean".to_string()),
                 });
             }
             "Button" => {
@@ -1084,6 +1152,7 @@ fn try_classify_form(
         table: GenUiTable::default(),
         preview: None,
         toggles: Vec::new(),
+        breakdown: None,
         fallback: fallback_text.to_string(),
     }))
 }
@@ -1144,8 +1213,24 @@ fn try_classify_table(
         table: GenUiTable { columns, rows },
         preview: None,
         toggles: Vec::new(),
+        breakdown: None,
         fallback: fallback_text.to_string(),
     })
+}
+
+fn resolve_raw_bound_string(bound: Option<&Value>, data_model: &Value) -> String {
+    let Some(raw) = bound else {
+        return String::new();
+    };
+    let Some(resolved) = resolve_bound_value(raw, data_model) else {
+        return String::new();
+    };
+    match resolved {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn try_classify_preview_card(
@@ -1155,37 +1240,100 @@ fn try_classify_preview_card(
     fallback_text: &str,
 ) -> Option<A2UiValidatedBlock> {
     let children = resolve_children(column, by_id);
-    if children.len() < 2
-        || children
-            .iter()
-            .any(|c| !matches!(c.component.as_str(), "Image" | "Video" | "Text" | "Button"))
+    if children.is_empty()
+        || children.iter().any(|c| {
+            !matches!(
+                c.component.as_str(),
+                "Image" | "Video" | "Code" | "Markdown" | "Text" | "Button"
+            )
+        })
     {
         return None;
     }
     let media = children
         .iter()
-        .find(|c| matches!(c.component.as_str(), "Image" | "Video"))?;
+        .find(|c| matches!(c.component.as_str(), "Image" | "Video"));
+    let code_node = children.iter().find(|c| c.component == "Code");
+    let markdown_node = children.iter().find(|c| c.component == "Markdown");
+    if media.is_none() && code_node.is_none() && markdown_node.is_none() {
+        return None;
+    }
+
     let texts: Vec<String> = children
         .iter()
         .filter(|c| c.component == "Text")
         .map(|c| node_text(c, data_model))
         .filter(|t| !t.is_empty())
         .collect();
-    let title = texts.first()?.clone();
+    let title = texts
+        .first()
+        .cloned()
+        .or_else(|| {
+            code_node
+                .and_then(|c| {
+                    let t = resolve_bound_string(c.props.get("title"), data_model);
+                    (!t.is_empty()).then_some(t)
+                })
+                .or_else(|| {
+                    markdown_node.and_then(|m| {
+                        let t = resolve_bound_string(m.props.get("title"), data_model);
+                        (!t.is_empty()).then_some(t)
+                    })
+                })
+        })
+        .unwrap_or_else(|| {
+            if code_node.is_some() {
+                "코드 미리보기".to_string()
+            } else if markdown_node.is_some() {
+                "문서 미리보기".to_string()
+            } else {
+                String::new()
+            }
+        });
+    if title.is_empty() {
+        return None;
+    }
     let subtitle = texts.get(1).cloned();
     let button = children.iter().find(|c| c.component == "Button");
     let raw_url = button
         .and_then(|b| b.props.get("url"))
-        .or_else(|| media.props.get("url"))
-        .or_else(|| media.props.get("src"));
+        .or_else(|| media.and_then(|m| m.props.get("url").or_else(|| m.props.get("src"))));
     let url_str = resolve_bound_string(raw_url, data_model);
     let url = if url_str.starts_with("https://") || url_str.starts_with("http://") {
         Some(url_str)
     } else {
         None
     };
-    let live = media.component == "Video"
-        || resolve_bound_bool(media.props.get("live"), data_model);
+    let live = media.is_some_and(|m| {
+        m.component == "Video" || resolve_bound_bool(m.props.get("live"), data_model)
+    });
+    let code = code_node.and_then(|c| {
+        let raw = resolve_raw_bound_string(
+            c.props
+                .get("code")
+                .or_else(|| c.props.get("text"))
+                .or_else(|| c.props.get("content")),
+            data_model,
+        );
+        (!raw.trim().is_empty()).then_some(raw)
+    });
+    let language = code_node.and_then(|c| {
+        let lang = resolve_bound_string(
+            c.props.get("language").or_else(|| c.props.get("lang")),
+            data_model,
+        );
+        (!lang.is_empty()).then_some(lang)
+    });
+    let markdown = markdown_node.and_then(|m| {
+        let raw = resolve_raw_bound_string(
+            m.props
+                .get("markdown")
+                .or_else(|| m.props.get("text"))
+                .or_else(|| m.props.get("content")),
+            data_model,
+        );
+        (!raw.trim().is_empty()).then_some(raw)
+    });
 
     Some(A2UiValidatedBlock {
         kind: GenUiKind::PreviewCard,
@@ -1202,8 +1350,12 @@ fn try_classify_preview_card(
             subtitle,
             url,
             live,
+            code,
+            language,
+            markdown,
         }),
         toggles: Vec::new(),
+        breakdown: None,
         fallback: fallback_text.to_string(),
     })
 }
@@ -1296,6 +1448,7 @@ fn try_classify_toggle_group(
         table: GenUiTable::default(),
         preview: None,
         toggles,
+        breakdown: None,
         fallback: fallback_text.to_string(),
     })
 }
@@ -1423,8 +1576,265 @@ fn try_classify_progress_group(
         table: GenUiTable::default(),
         preview: None,
         toggles: Vec::new(),
+        breakdown: None,
         fallback: fallback_text.to_string(),
     })
+}
+
+fn parse_breakdown_items_from_prop(
+    raw_items: Option<&Value>,
+    data_model: &Value,
+) -> Vec<GenUiBreakdownItem> {
+    let Some(bound) = raw_items else {
+        return Vec::new();
+    };
+    let Some(Value::Array(arr)) = resolve_bound_value(bound, data_model) else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for (idx, entry) in arr.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let id = resolve_bound_string(obj.get("id"), data_model);
+        let resolved_id = if id.is_empty() {
+            format!("item-{idx}")
+        } else {
+            id
+        };
+        let label = resolve_bound_string(
+            obj.get("label").or_else(|| obj.get("title")),
+            data_model,
+        );
+        let amount = resolve_bound_f64(
+            obj.get("amount").or_else(|| obj.get("value")),
+            data_model,
+        )
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+        let step = resolve_bound_f64(obj.get("step"), data_model)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if label.is_empty() && amount == 0.0 {
+            continue;
+        }
+        items.push(GenUiBreakdownItem {
+            id: resolved_id,
+            label: if label.is_empty() {
+                format!("항목 {}", idx + 1)
+            } else {
+                label
+            },
+            amount,
+            step,
+        });
+    }
+    items
+}
+
+fn classify_breakdown_node(
+    bd_node: &A2UiComponentNode,
+    heading_title: Option<String>,
+    heading_subtitle: Option<String>,
+    button_node: Option<&A2UiComponentNode>,
+    by_id: &HashMap<&str, &A2UiComponentNode>,
+    data_model: &Value,
+    fallback_text: &str,
+) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
+    let mut items = parse_breakdown_items_from_prop(bd_node.props.get("items"), data_model);
+    if items.is_empty() {
+        for (idx, row) in resolve_children(bd_node, by_id).into_iter().enumerate() {
+            if row.component != "Row" {
+                return None;
+            }
+            let mut label = String::new();
+            let mut amount: Option<f64> = None;
+            for rc in resolve_children(row, by_id) {
+                match rc.component.as_str() {
+                    "Text" => {
+                        let txt = node_text(rc, data_model);
+                        if label.is_empty() {
+                            label = txt;
+                        } else if amount.is_none() {
+                            amount = txt.replace(',', "").trim().parse::<f64>().ok();
+                        }
+                    }
+                    "Slider" => {
+                        amount = resolve_bound_f64(
+                            rc.props.get("value").or_else(|| rc.props.get("amount")),
+                            data_model,
+                        );
+                    }
+                    _ => return None,
+                }
+            }
+            if !label.is_empty() || amount.is_some() {
+                items.push(GenUiBreakdownItem {
+                    id: row.id.clone(),
+                    label: if label.is_empty() {
+                        format!("항목 {}", idx + 1)
+                    } else {
+                        label
+                    },
+                    amount: amount.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+                    step: None,
+                });
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let node_title = resolve_bound_string(bd_node.props.get("title"), data_model);
+    let title = heading_title
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!node_title.is_empty()).then_some(node_title))
+        .unwrap_or_else(|| "항목별 비중".to_string());
+    if is_forbidden_title(&title) {
+        return Some(Err(A2UiValidationError {
+            code: A2UiRejectionCode::AuthorityMimicry,
+            message: "A2UI title must not imitate the app verification summary".to_string(),
+            fallback_text: fallback_text.to_string(),
+        }));
+    }
+
+    let node_subtitle = resolve_bound_string(bd_node.props.get("subtitle"), data_model);
+    let subtitle = heading_subtitle
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!node_subtitle.is_empty()).then_some(node_subtitle));
+
+    let currency = {
+        let s = resolve_bound_string(bd_node.props.get("currency"), data_model);
+        (!s.is_empty()).then_some(s)
+    };
+    let unit = {
+        let s = resolve_bound_string(bd_node.props.get("unit"), data_model);
+        (!s.is_empty()).then_some(s)
+    };
+    let total_label = {
+        let s = resolve_bound_string(bd_node.props.get("totalLabel"), data_model);
+        (!s.is_empty()).then_some(s)
+    };
+    let max = resolve_bound_f64(bd_node.props.get("max"), data_model)
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let mut submit_label = None;
+    let mut action_name = None;
+    if let Some(btn) = button_node {
+        let lbl = button_label(btn, by_id, data_model);
+        if !lbl.is_empty() {
+            if is_forbidden_submit_label(&lbl) {
+                return Some(Err(A2UiValidationError {
+                    code: A2UiRejectionCode::AuthorityMimicry,
+                    message: "A2UI Button label must not mimic an approval button".to_string(),
+                    fallback_text: fallback_text.to_string(),
+                }));
+            }
+            submit_label = Some(lbl);
+        }
+        if let Some(act) = button_action_name(btn) {
+            if is_forbidden_submit_label(&act) {
+                return Some(Err(A2UiValidationError {
+                    code: A2UiRejectionCode::AuthorityMimicry,
+                    message: "A2UI action name must not mimic an approval decision".to_string(),
+                    fallback_text: fallback_text.to_string(),
+                }));
+            }
+            action_name = Some(act);
+        }
+    }
+
+    let breakdown = GenUiBreakdown {
+        items,
+        currency,
+        unit,
+        total_label,
+        max,
+    };
+
+    Some(Ok(A2UiValidatedBlock {
+        kind: GenUiKind::Breakdown,
+        title,
+        subtitle,
+        submit_label,
+        action_name,
+        fields: Vec::new(),
+        options: Vec::new(),
+        progress: Vec::new(),
+        table: GenUiTable::default(),
+        preview: None,
+        toggles: Vec::new(),
+        breakdown: Some(breakdown),
+        fallback: fallback_text.to_string(),
+    }))
+}
+
+fn try_classify_breakdown_card(
+    card: &A2UiComponentNode,
+    by_id: &HashMap<&str, &A2UiComponentNode>,
+    data_model: &Value,
+    fallback_text: &str,
+) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
+    let children = resolve_children(card, by_id);
+    if children.len() != 1 || children[0].component != "Breakdown" {
+        return None;
+    }
+    classify_breakdown_node(
+        children[0],
+        None,
+        None,
+        None,
+        by_id,
+        data_model,
+        fallback_text,
+    )
+}
+
+fn try_classify_breakdown(
+    column: &A2UiComponentNode,
+    by_id: &HashMap<&str, &A2UiComponentNode>,
+    data_model: &Value,
+    fallback_text: &str,
+) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
+    let children = resolve_children(column, by_id);
+    if children.is_empty()
+        || children
+            .iter()
+            .any(|c| !matches!(c.component.as_str(), "Text" | "Breakdown" | "Button"))
+    {
+        return None;
+    }
+    let bd_nodes: Vec<&A2UiComponentNode> = children
+        .iter()
+        .copied()
+        .filter(|c| c.component == "Breakdown")
+        .collect();
+    if bd_nodes.len() != 1 {
+        return None;
+    }
+    let button_nodes: Vec<&A2UiComponentNode> = children
+        .iter()
+        .copied()
+        .filter(|c| c.component == "Button")
+        .collect();
+    if button_nodes.len() > 1 {
+        return None;
+    }
+    let texts: Vec<String> = children
+        .iter()
+        .filter(|c| c.component == "Text")
+        .map(|c| node_text(c, data_model))
+        .filter(|t| !t.is_empty())
+        .collect();
+    classify_breakdown_node(
+        bd_nodes[0],
+        texts.first().cloned(),
+        texts.get(1).cloned(),
+        button_nodes.first().copied(),
+        by_id,
+        data_model,
+        fallback_text,
+    )
 }
 
 /// Validates an A2UI v1.0 surface against AgentFlow's catalog allowlist (16 standard + `ProgressBar`,
@@ -1451,7 +1861,7 @@ pub fn validate_and_classify_a2ui_surface(
     let mut by_id: HashMap<&str, &A2UiComponentNode> = HashMap::new();
 
     for node in &surface.components {
-        if A2UI_REJECTED_CATALOG_COMPONENTS.contains(&node.component.as_str()) {
+        if is_rejected_catalog_component(&node.component) {
             return Err(A2UiValidationError {
                 code: A2UiRejectionCode::RejectedCatalogComponent,
                 message: format!(
@@ -1520,17 +1930,28 @@ pub fn validate_and_classify_a2ui_surface(
         return Ok((surface, choice));
     }
 
+    if let Some(bd_res) =
+        try_classify_breakdown_card(root_node, &by_id, &surface.data_model, &fallback_text)
+    {
+        return bd_res.map(|block| (surface, block));
+    }
+
     let card_children = resolve_children(root_node, &by_id);
     if card_children.len() != 1 || card_children[0].component != "Column" {
         return Err(A2UiValidationError {
             code: A2UiRejectionCode::InvalidComposition,
-            message: "A2UI Card must wrap a single Column or List matching one of the 6 compositions"
+            message: "A2UI Card must wrap a single Column, List, or Breakdown matching one of the allowed compositions"
                 .to_string(),
             fallback_text,
         });
     }
     let column = card_children[0];
 
+    if let Some(bd_res) =
+        try_classify_breakdown(column, &by_id, &surface.data_model, &fallback_text)
+    {
+        return bd_res.map(|block| (surface, block));
+    }
     if let Some(form_res) = try_classify_form(column, &by_id, &surface.data_model, &fallback_text) {
         return form_res.map(|block| (surface, block));
     }
@@ -1815,5 +2236,126 @@ mod tests {
             resolve_json_pointer(&s1.data_model, "/progress/w1"),
             Some(&json!(0.85))
         );
+    }
+
+    #[test]
+    fn translates_breakdown_numeric_textfield_and_code_markdown_previews() {
+        let breakdown_surface = json!({
+            "surfaceId": "s_bd",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t", "bd", "btn"] },
+                { "id": "t", "component": "Text", "text": "출장 경비 배분" },
+                {
+                    "id": "bd",
+                    "component": "Breakdown",
+                    "currency": "USD",
+                    "totalLabel": "Total",
+                    "max": 2000,
+                    "items": [
+                        { "id": "flight", "label": "항공", "amount": { "@path": "/budget/flight" } },
+                        { "id": "hotel", "label": "숙박", "amount": 600 }
+                    ]
+                },
+                { "id": "btn", "component": "Button", "label": "제출", "action": { "event": { "name": "genui.submit" } } }
+            ],
+            "dataModel": { "budget": { "flight": 900 } }
+        });
+        let (_, validated_bd) = validate_and_classify_a2ui_surface(&breakdown_surface).unwrap();
+        assert_eq!(validated_bd.kind, GenUiKind::Breakdown);
+        assert_eq!(validated_bd.title, "출장 경비 배분");
+        assert_eq!(validated_bd.submit_label.as_deref(), Some("제출"));
+        let bd = validated_bd.breakdown.as_ref().unwrap();
+        assert_eq!(bd.items.len(), 2);
+        assert_eq!(bd.items[0].amount, 900.0);
+        assert_eq!(bd.items[1].amount, 600.0);
+        assert_eq!(bd.total(), 1500.0);
+        assert_eq!(bd.currency.as_deref(), Some("USD"));
+        assert_eq!(bd.total_label.as_deref(), Some("Total"));
+        assert_eq!(bd.max, Some(2000.0));
+
+        let direct_bd = json!({
+            "surfaceId": "s_bd_direct",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "bd" },
+                {
+                    "id": "bd",
+                    "component": "Breakdown",
+                    "title": "예산",
+                    "unit": "시간",
+                    "items": { "@path": "/rows" }
+                }
+            ],
+            "dataModel": {
+                "rows": [
+                    { "label": "설계", "amount": 4 },
+                    { "label": "구현", "amount": 8 }
+                ]
+            }
+        });
+        let (_, validated_direct) = validate_and_classify_a2ui_surface(&direct_bd).unwrap();
+        assert_eq!(validated_direct.kind, GenUiKind::Breakdown);
+        assert_eq!(validated_direct.breakdown.as_ref().unwrap().total(), 12.0);
+
+        let numeric_form = json!({
+            "surfaceId": "s_num_form",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t", "qty", "ratio", "price"] },
+                { "id": "t", "component": "Text", "text": "주문 수량" },
+                { "id": "qty", "component": "TextField", "label": "개수", "type": "integer", "value": { "@path": "/qty" } },
+                { "id": "ratio", "component": "TextField", "label": "비율", "variant": "decimal", "value": "0.5" },
+                { "id": "price", "component": "TextField", "label": "금액", "inputType": "number", "value": "15000" }
+            ],
+            "dataModel": { "qty": 4 }
+        });
+        let (_, validated_num_form) = validate_and_classify_a2ui_surface(&numeric_form).unwrap();
+        assert_eq!(validated_num_form.fields.len(), 3);
+        assert_eq!(validated_num_form.fields[0].field_type.as_deref(), Some("integer"));
+        assert_eq!(validated_num_form.fields[1].field_type.as_deref(), Some("decimal"));
+        assert_eq!(validated_num_form.fields[2].field_type.as_deref(), Some("number"));
+        assert_eq!(validated_num_form.fields[0].to_submitted_json_value("4"), json!(4));
+        assert_eq!(validated_num_form.fields[1].to_submitted_json_value("0.5"), json!(0.5));
+        assert_eq!(validated_num_form.fields[2].to_submitted_json_value("15000"), json!(15000));
+
+        let code_preview = json!({
+            "surfaceId": "s_code_prev",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t1", "code1", "md1"] },
+                { "id": "t1", "component": "Text", "text": "스니펫" },
+                { "id": "code1", "component": "Code", "code": "let x = 1;", "language": "rust" },
+                { "id": "md1", "component": "Markdown", "text": "## 안내\n- 확인" }
+            ],
+            "dataModel": {}
+        });
+        let (_, validated_code) = validate_and_classify_a2ui_surface(&code_preview).unwrap();
+        assert_eq!(validated_code.kind, GenUiKind::PreviewCard);
+        let prev = validated_code.preview.as_ref().unwrap();
+        assert_eq!(prev.code.as_deref(), Some("let x = 1;"));
+        assert_eq!(prev.language.as_deref(), Some("rust"));
+        assert_eq!(prev.markdown.as_deref(), Some("## 안내\n- 확인"));
+    }
+
+    #[test]
+    fn rejects_privacy_leaking_and_unshipped_a2ui_components() {
+        for forbidden in ["Map", "Favicon", "LinkCard", "Citation", "link_card"] {
+            let surface = json!({
+                "surfaceId": format!("bad_{forbidden}"),
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "c" },
+                    { "id": "c", "component": forbidden, "text": "대체 텍스트" }
+                ],
+                "dataModel": {}
+            });
+            let err = validate_and_classify_a2ui_surface(&surface).unwrap_err();
+            assert_eq!(err.code, A2UiRejectionCode::RejectedCatalogComponent);
+            assert_eq!(err.fallback_text, "대체 텍스트");
+        }
     }
 }
