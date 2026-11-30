@@ -1,20 +1,45 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    ConnectorGateState, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
-    ExternalConnectorStatus, HostMode, McpConnectorSummary, UnifiedConnectorsResponse,
+    ConnectorGateState, ConnectorTransportMode, DeskClient, ExternalConnectorKind,
+    ExternalConnectorState, ExternalConnectorStatus, HostMode, McpConnectorSummary,
+    UnifiedConnectorsResponse,
 };
 use gpui::{
-    Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb,
     rgba,
 };
+
+use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
     status_pill,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionsTab {
+    #[default]
+    Connectors,
+    Pairings,
+    Tickets,
+    Inbound,
+}
+
+impl ConnectionsTab {
+    pub const ALL: [Self; 4] = [Self::Connectors, Self::Pairings, Self::Tickets, Self::Inbound];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connectors => "커넥터",
+            Self::Pairings => "페어링",
+            Self::Tickets => "티켓",
+            Self::Inbound => "인바운드",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectorSectionGroup {
@@ -34,6 +59,8 @@ pub struct ConnectionsPaneCallbacks {
 pub struct ConnectionsPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub active_tab: ConnectionsTab,
+    pub ops_view: Entity<ChannelsOpsView>,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub mcp_connectors: Vec<McpConnectorSummary>,
     pub gate: ConnectorGateState,
@@ -134,9 +161,12 @@ pub fn gate_block_reason(
 
 impl ConnectionsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
+        let ops_view = cx.new(ChannelsOpsView::new);
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            active_tab: ConnectionsTab::Connectors,
+            ops_view,
             connectors: Vec::new(),
             mcp_connectors: Vec::new(),
             gate: ConnectorGateState::default(),
@@ -149,6 +179,23 @@ impl ConnectionsPane {
             scroll: ScrollHandle::new(),
             callbacks,
         }
+    }
+
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<tokio::runtime::Runtime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ops_view.update(cx, |ops, cx| {
+            ops.set_backend_context(client_slot, runtime, cx);
+        });
+    }
+
+    pub fn reload_ops(&mut self, cx: &mut Context<Self>) {
+        self.ops_view.update(cx, |ops, cx| {
+            ops.reload_all(cx);
+        });
     }
 
     pub fn apply_response(&mut self, resp: UnifiedConnectorsResponse, cx: &mut Context<Self>) {
@@ -424,6 +471,7 @@ impl ConnectionsPane {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
+                            .whitespace_nowrap()
                             .when(!gate_blocked && !self.busy, |d| {
                                 d.cursor_pointer()
                                     .on_click(move |_, _, _| on_add(Some(default_kind)))
@@ -482,12 +530,20 @@ fn render_action_pill(
 }
 
 impl Render for ConnectionsPane {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ops_view.read(cx).theme_mode != self.theme_mode {
+            let mode = self.theme_mode;
+            self.ops_view.update(cx, |ops, cx| {
+                ops.theme_mode = mode;
+                cx.notify();
+            });
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let gate_blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_open_wizard = self.callbacks.on_open_wizard.clone();
+        let active_tab = self.active_tab;
 
         let messenger_items: Vec<&ExternalConnectorStatus> = self
             .connectors
@@ -505,11 +561,14 @@ impl Render for ConnectionsPane {
             .max_w(px(860.0))
             .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(240.0))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -533,13 +592,29 @@ impl Render for ConnectionsPane {
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
-                    .child(render_action_pill(
-                        SharedString::from("connections-refresh"),
-                        "새로고침",
-                        !self.loading,
-                        palette,
-                        move || on_refresh(),
-                    ))
+                    .child(
+                        div()
+                            .id("connections-refresh")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .when(!self.loading, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    on_refresh();
+                                    this.reload_ops(cx);
+                                }))
+                            })
+                            .when(self.loading, |d| d.opacity(0.45))
+                            .child("새로고침"),
+                    )
                     .child(
                         div()
                             .id("connections-new-wizard")
@@ -551,12 +626,79 @@ impl Render for ConnectionsPane {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
+                            .whitespace_nowrap()
                             .when(!gate_blocked && !self.busy, |d| {
                                 d.cursor_pointer().on_click(move |_, _, _| on_open_wizard(None))
                             })
                             .child("새 채널 연결"),
                     ),
             );
+
+        let mut tab_strip = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+        for (ix, tab) in ConnectionsTab::ALL.iter().enumerate() {
+            let selected = active_tab == *tab;
+            let tab_val = *tab;
+            tab_strip = tab_strip.child(
+                div()
+                    .id(("connections-tab", ix))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_2()
+                    .border_color(if selected {
+                        Hsla::from(rgb(palette.ember))
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab = tab_val;
+                        match tab_val {
+                            ConnectionsTab::Connectors => {}
+                            ConnectionsTab::Pairings => {
+                                this.ops_view.update(cx, |ops, cx| {
+                                    ops.set_active_tab(ChannelsOpsTab::Pairings, cx);
+                                    ops.reload_all(cx);
+                                });
+                            }
+                            ConnectionsTab::Tickets => {
+                                this.ops_view.update(cx, |ops, cx| {
+                                    ops.set_active_tab(ChannelsOpsTab::Tickets, cx);
+                                    ops.reload_all(cx);
+                                });
+                            }
+                            ConnectionsTab::Inbound => {
+                                this.ops_view.update(cx, |ops, cx| {
+                                    ops.set_active_tab(ChannelsOpsTab::Inbound, cx);
+                                    ops.reload_all(cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
 
         let mut body_col = div()
             .w_full()
@@ -566,10 +708,32 @@ impl Render for ConnectionsPane {
             .flex_col()
             .items_center()
             .gap(px(18.0))
-            .child(header);
+            .child(header)
+            .child(tab_strip);
 
         if let Some(banner) = self.render_gate_banner(palette) {
             body_col = body_col.child(banner);
+        }
+
+        if active_tab != ConnectionsTab::Connectors {
+            body_col = body_col.child(self.ops_view.clone());
+            let scroll = crate::ui_components::render_block_scroll_viewport(
+                "connections-pane-scroll",
+                &self.scroll,
+                body_col,
+            );
+            return div()
+                .id("connections-pane-root")
+                .track_focus(&self.focus_handle)
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(rgb(palette.bg))
+                .child(scroll);
         }
 
         if let Some(err) = self.error_message.as_deref() {

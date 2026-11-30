@@ -12,6 +12,7 @@
 
 pub mod a2ui;
 pub mod af_ops;
+pub mod agent_config;
 pub mod approval_outcomes;
 pub mod auth;
 pub mod automations;
@@ -69,6 +70,18 @@ pub use af_ops::{
     parse_project_remove_error_code, parse_project_remove_http_blocker,
     parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
     validate_project_id,
+};
+pub use agent_config::{
+    AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
+    AgentConfigFilesResponse, AgentConfigHooksResponse, AgentConfigMcpResponse,
+    AgentConfigSkillsResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem,
+    BiometricChallengeResponse, BotTicketActionResponse, ChannelActionTicket,
+    ChannelIngressResponse, ChannelOkResponse, ChannelPairingRecord, ChannelPairingsResponse,
+    ChannelTicketsResponse, ConfirmChannelPairingBody, ConfirmChannelPairingResponse,
+    CreateChannelTicketRequest, InboundEmailPreviewRequest, InboundEmailPreviewResponse,
+    InboundTestRequest, InboundTestResponse, LoadedSessionAgentConfig,
+    RequestChannelPairingBody, RequestChannelPairingResponse, WriteAgentConfigFileRequest,
+    WriteAgentConfigFileResponse,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,
