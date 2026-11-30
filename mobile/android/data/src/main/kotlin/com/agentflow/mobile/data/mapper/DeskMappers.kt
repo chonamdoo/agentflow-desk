@@ -11,6 +11,8 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotIntegrationSummary
@@ -18,6 +20,7 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.BudgetRow
@@ -72,12 +75,14 @@ import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.AutomationDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotCapabilityDto
+import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationDto
 import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
+import com.agentflow.mobile.core.network.dto.BotToolEventDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
@@ -110,6 +115,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -419,6 +425,26 @@ object DeskMappers {
             )
         }
 
+    fun mapToolActivities(
+        toolEvents: List<BotToolEventDto>,
+        toolCalls: List<BotToolEventDto> = emptyList(),
+    ): ImmutableList<BotToolActivity> = BotToolActivity.normalizeAll(
+        primary = toolEvents.map { it.toActivityInput() },
+        fallback = toolCalls.map { it.toActivityInput() },
+    )
+
+    fun mapBotChatMessage(dto: BotChatMessageDto): BotChatMessage = BotChatMessage(
+        messageId = dto.messageId.ifBlank { "msg-${dto.seq}-${dto.createdAt}" },
+        conversationId = dto.conversationId,
+        seq = dto.seq,
+        role = BotChatRole.fromWire(dto.role),
+        content = dto.content,
+        linkedRunId = dto.linkedRunId?.takeIf { it.isNotBlank() },
+        linkedApprovalId = dto.linkedApprovalId?.takeIf { it.isNotBlank() },
+        createdAtEpochMs = if (dto.createdAt > 0L) normalizeEpochMs(dto.createdAt) else 0L,
+        toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
+    )
+
     fun mapRoomMember(dto: RoomMemberDto): RoomMemberDetail = RoomMemberDetail(
         botId = dto.botId,
         ordinal = dto.ordinal,
@@ -465,6 +491,7 @@ object DeskMappers {
             model = dto.model?.takeIf { it.isNotBlank() },
             status = dto.status.ifBlank { "done" },
             createdAtEpochMs = normalizeEpochMs(dto.createdAt),
+            toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
         )
     }
 

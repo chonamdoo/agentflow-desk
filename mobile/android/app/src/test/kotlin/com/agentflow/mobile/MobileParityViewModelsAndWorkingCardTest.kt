@@ -13,12 +13,17 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.BotToolActivity
+import com.agentflow.mobile.core.model.BotToolActivityKind
+import com.agentflow.mobile.core.model.BotToolEventInput
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -51,6 +56,7 @@ import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -562,7 +568,6 @@ class MobileParityViewModelsAndWorkingCardTest {
         val encoded = Json.encodeToString(AppDestination.serializer(), dest)
         assertEquals(dest, Json.decodeFromString(AppDestination.serializer(), encoded))
 
-        assertEquals("2단계 심화 자동 실행", BotExecutionMode.TWO_STAGE_BADGE_KO)
         assertEquals("2단계 심화 자동 실행", BotExecutionMode.REWRITE_AND_EXECUTE.labelKo)
         assertEquals("단일 실행", BotExecutionMode.SINGLE_PASS.labelKo)
         assertTrue(BotExecutionMode.fromWire("rewrite_and_execute").isTwoStageDeepExecution)
@@ -572,6 +577,54 @@ class MobileParityViewModelsAndWorkingCardTest {
             listOf("coordinator", "pipeline", "standup"),
             CANONICAL_ROOM_MODE_OPTIONS.map { it.first },
         )
+    }
+
+    @Test
+    fun botToolActivityFormatsKoreanLabelsNormalizesAndHidesTwoStageBadgeCopyInUiModels() {
+        val skill = BotToolActivity(BotToolActivityKind.SKILL, "qa-summary", "req-1")
+        val botWithoutAt = BotToolActivity(BotToolActivityKind.BOT, "qa-bot", "검증 요청")
+        val botWithAt = BotToolActivity(BotToolActivityKind.BOT, "@design-bot", "시안 확인")
+        val tool = BotToolActivity(BotToolActivityKind.TOOL, "read_file", "README.md")
+
+        assertEquals("스킬 · qa-summary", skill.badgeLabelKo)
+        assertEquals("협업 · @qa-bot", botWithoutAt.badgeLabelKo)
+        assertEquals("협업 · @design-bot", botWithAt.badgeLabelKo)
+        assertEquals("도구 · read_file", tool.badgeLabelKo)
+
+        val normalized = BotToolActivity.normalizeAll(
+            primary = listOf(
+                BotToolEventInput(kind = "skill", name = "qa-summary", detail = "req-1"),
+                BotToolEventInput(kind = "bot", name = "qa-bot", detail = "협업"),
+                BotToolEventInput(kind = "collaboration", name = "@qa-bot", detail = "협업"),
+                BotToolEventInput(tool = "bot_call_delegate", name = "bot_call_delegate"),
+                BotToolEventInput(tool = "bot_handoff", summary = "{\"kind\":\"outgoing\",\"mode\":\"delegate\",\"peerBotName\":\"qa-bot\"}"),
+                BotToolEventInput(tool = "read_file", summary = "README.md", status = "done"),
+            ),
+        )
+        assertEquals(3, normalized.size)
+        assertEquals(listOf("스킬 · qa-summary", "협업 · @qa-bot", "도구 · read_file"), normalized.map { it.badgeLabelKo })
+
+        val chatMsg = BotChatMessage(
+            messageId = "m1",
+            conversationId = "c1",
+            seq = 1,
+            role = BotChatRole.ASSISTANT,
+            content = "완료",
+            toolEvents = normalized,
+        )
+        val roomMsg = RoomMessage(
+            messageId = "r1",
+            roomId = "room-1",
+            senderRole = "assistant",
+            senderBotId = "bot-1",
+            content = "완료",
+            toolEvents = normalized,
+        )
+        assertEquals(3, chatMsg.toolEvents.size)
+        assertEquals(3, roomMsg.toolEvents.size)
+
+        val companionMethods = BotExecutionMode.Companion::class.java.declaredMethods.map { it.name }
+        assertFalse(companionMethods.any { it.contains("TWO_STAGE_BADGE_KO") })
     }
 
     private object FakeGenUiRepo : GenUiRepository {

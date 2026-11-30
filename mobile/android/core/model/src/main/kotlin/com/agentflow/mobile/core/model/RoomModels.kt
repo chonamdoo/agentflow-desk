@@ -1,6 +1,8 @@
 package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -15,8 +17,6 @@ enum class BotExecutionMode(
         get() = this == REWRITE_AND_EXECUTE
 
     companion object {
-        const val TWO_STAGE_BADGE_KO: String = "2단계 심화 자동 실행"
-
         fun fromWire(raw: String?): BotExecutionMode {
             val normalized = raw?.trim()?.lowercase().orEmpty()
             return entries.firstOrNull { it.wire == normalized } ?: SINGLE_PASS
@@ -58,6 +58,7 @@ data class RoomMessage(
     val model: String? = null,
     val status: String = "done",
     val createdAtEpochMs: Long = 0L,
+    val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
 ) {
     val isUser: Boolean
         get() = senderRole.equals("user", ignoreCase = true) || senderRole.equals("owner", ignoreCase = true)

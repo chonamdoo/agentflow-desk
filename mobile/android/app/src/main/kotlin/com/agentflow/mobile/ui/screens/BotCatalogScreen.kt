@@ -37,7 +37,6 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
-import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
@@ -142,9 +141,6 @@ fun BotCatalogScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 CardStateBadge(bot.cardState)
-                                if (bot.isTwoStageDeepExecution) {
-                                    StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
-                                }
                             }
                         }
                     }
@@ -282,14 +278,6 @@ private fun BotTemplateCard(
                 modifier = Modifier.weight(1f),
             )
             StatusPill("데스크톱에서 설치", tokens.fg3)
-        }
-        if (template.isTwoStageDeepExecution) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
-            }
         }
         Text(
             text = template.summaryKo,

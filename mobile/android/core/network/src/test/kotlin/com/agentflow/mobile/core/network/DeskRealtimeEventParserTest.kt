@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network
 
+import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
@@ -241,5 +242,76 @@ class DeskRealtimeEventParserTest {
         val client = DeskRealtimeClient(OkHttpClient())
         assertEquals("wss://desk.tail9f.ts.net/ws", client.buildWebSocketUrl("https://desk.tail9f.ts.net/api"))
         assertEquals("ws://127.0.0.1:4310/ws", client.buildWebSocketUrl("http://127.0.0.1:4310"))
+    }
+
+    @Test
+    fun parsesRoomMessageToolEventsAndLegacyToolCallsWithEnvelopeFilteringAndDedup() {
+        val frame = """
+            {
+              "type": "events",
+              "events": [
+                {
+                  "seq": 201,
+                  "type": "room.message",
+                  "ts": 1732903000000,
+                  "payload": {
+                    "roomId": "room-tools",
+                    "message": {
+                      "messageId": "rmsg-tools-1",
+                      "senderRole": "assistant",
+                      "senderBotId": "bot-dev",
+                      "content": "검토 완료",
+                      "toolEvents": [
+                        null,
+                        { "kind": "skill", "name": "qa-summary", "detail": "req-1" },
+                        { "kind": "skill", "name": "qa-summary", "detail": "req-1" },
+                        { "kind": "collaboration", "name": "design-bot", "detail": "UI 검토" },
+                        { "tool": "bot_handoff", "summary": "{\"kind\":\"outgoing\",\"mode\":\"delegate\",\"peerBotName\":\"design-bot\"}" },
+                        { "tool": "bot_call_delegate", "name": "bot_call_delegate" },
+                        { "kind": "tool", "name": "read_file", "detail": "README.md" }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "seq": 202,
+                  "type": "room.message",
+                  "ts": 1732903005000,
+                  "payload": {
+                    "roomId": "room-tools",
+                    "message": {
+                      "messageId": "rmsg-tools-2",
+                      "senderRole": "assistant",
+                      "senderBotId": "bot-legacy",
+                      "content": "레거시 도구 호출",
+                      "toolEvents": null,
+                      "toolCalls": [
+                        { "tool": "run_shell", "actionClass": "exec", "summary": "git status", "status": "done" },
+                        { "tool": "run_shell", "actionClass": "exec", "summary": "git status", "status": "done" }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val events = DeskRealtimeEventParser.parseFrame(frame)
+        assertEquals(2, events.size)
+
+        val modern = (events[0] as DeskRealtimeEvent.RoomMessageReceived).message
+        assertEquals(3, modern.toolEvents.size)
+        assertEquals(BotToolActivityKind.SKILL, modern.toolEvents[0].kind)
+        assertEquals("스킬 · qa-summary", modern.toolEvents[0].badgeLabelKo)
+        assertEquals(BotToolActivityKind.BOT, modern.toolEvents[1].kind)
+        assertEquals("협업 · @design-bot", modern.toolEvents[1].badgeLabelKo)
+        assertEquals(BotToolActivityKind.TOOL, modern.toolEvents[2].kind)
+        assertEquals("도구 · read_file", modern.toolEvents[2].badgeLabelKo)
+
+        val legacy = (events[1] as DeskRealtimeEvent.RoomMessageReceived).message
+        assertEquals(1, legacy.toolEvents.size)
+        assertEquals(BotToolActivityKind.TOOL, legacy.toolEvents[0].kind)
+        assertEquals("도구 · run_shell", legacy.toolEvents[0].badgeLabelKo)
+        assertEquals("git status", legacy.toolEvents[0].detail)
     }
 }

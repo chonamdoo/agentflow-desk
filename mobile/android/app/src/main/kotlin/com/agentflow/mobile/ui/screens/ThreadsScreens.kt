@@ -70,6 +70,7 @@ import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BandedFrame
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
+import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
@@ -116,7 +117,6 @@ import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
-import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
@@ -1106,9 +1106,6 @@ private fun BotThreadHeader(
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             CardStateBadge(bot.cardState)
-            if (bot.isTwoStageDeepExecution) {
-                StatusPill(BotExecutionMode.TWO_STAGE_BADGE_KO, StatusTone.RUNNING)
-            }
             when (connectionStatus) {
                 AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
                 AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중…", StatusTone.NEEDS)
@@ -1615,6 +1612,7 @@ private fun BotChatMessageItem(
                     style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
                     color = tokens.fg2,
                 )
+                BotToolActivityStrip(activities = message.toolEvents)
             }
         }
         BotChatRole.SYSTEM -> {
@@ -1624,6 +1622,11 @@ private fun BotChatMessageItem(
             BotProseCard(
                 text = message.content,
                 headerLabel = "$botDisplayName 봇이 쓴 글 (참고용, 판단 근거 아님)",
+                footer = if (message.toolEvents.isNotEmpty()) {
+                    { BotToolActivityStrip(activities = message.toolEvents) }
+                } else {
+                    null
+                },
             )
         }
     }

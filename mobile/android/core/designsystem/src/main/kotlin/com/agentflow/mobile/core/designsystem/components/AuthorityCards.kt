@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -21,11 +23,15 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotToolActivity
+import com.agentflow.mobile.core.model.BotToolActivityKind
+import com.agentflow.mobile.core.model.StatusTone
 
 data class AuthorityEntry(
     val label: String,
@@ -100,6 +106,7 @@ fun BotProseCard(
     text: String,
     modifier: Modifier = Modifier,
     headerLabel: String = "봇이 쓴 글 (참고용, 판단 근거 아님)",
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val dashColor = tokens.fg.copy(alpha = 0.22f)
@@ -127,10 +134,57 @@ fun BotProseCard(
             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.8.sp),
             color = tokens.fg4,
         )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-            color = tokens.fg3,
-        )
+        if (text.isNotBlank() || footer == null) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                color = tokens.fg3,
+            )
+        }
+        footer?.invoke()
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BotToolActivityStrip(
+    activities: List<BotToolActivity>,
+    modifier: Modifier = Modifier,
+) {
+    if (activities.isEmpty()) return
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        activities.forEach { activity ->
+            BotToolActivityPill(activity = activity)
+        }
+    }
+}
+
+@Composable
+private fun BotToolActivityPill(
+    activity: BotToolActivity,
+) {
+    val tokens = AgentFlowTokens.colors
+    val tone = when (activity.kind) {
+        BotToolActivityKind.SKILL -> StatusTone.DONE
+        BotToolActivityKind.BOT -> StatusTone.RUNNING
+        BotToolActivityKind.TOOL -> StatusTone.IDLE
+    }
+    val containerTone = tokens.toneColor(tone)
+    val textColor = tokens.accessibleToneTextColor(tone)
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    Text(
+        text = activity.badgeLabelKo,
+        style = MaterialTheme.typography.labelMedium,
+        color = textColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .background(containerTone.copy(alpha = 0.14f), pillShape)
+            .border(1.dp, containerTone.copy(alpha = 0.28f), pillShape)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+    )
 }

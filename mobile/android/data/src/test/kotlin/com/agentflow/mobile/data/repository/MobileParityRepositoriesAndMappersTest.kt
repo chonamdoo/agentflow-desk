@@ -1,15 +1,21 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BotExecutionMode
+import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.dto.BotChatMessageDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
+import com.agentflow.mobile.core.network.dto.RoomMessageDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -339,6 +345,97 @@ class MobileParityRepositoriesAndMappersTest {
         val detail = BotOperationsRepositoryImpl(FakeHostRepository(), api).loadBotDetail("b-ui").getOrThrow()
         assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, detail.bot.executionMode)
         assertTrue(detail.bot.isTwoStageDeepExecution)
+    }
+
+    @Test
+    fun decodesAndNormalizesToolEventsAndLegacyToolCallsAcrossOneToOneAndRoomMessages() = runTest {
+        val chatDto = json.decodeFromString(
+            BotChatMessageDto.serializer(),
+            """
+            {
+              "messageId": "chat-1",
+              "conversationId": "conv-1",
+              "botId": "bot-1",
+              "seq": 2,
+              "role": "assistant",
+              "content": "처리했습니다.",
+              "toolEvents": [
+                null,
+                { "kind": "skill", "name": "qa-summary", "detail": "req-42" },
+                { "kind": "skill", "name": "qa-summary", "detail": "req-42" },
+                { "kind": "bot", "name": "@review-bot", "detail": "코드 검토" },
+                { "kind": "collaboration", "name": "review-bot", "detail": "코드 검토" },
+                { "tool": "bot_call", "name": "bot_call", "summary": "{\"kind\":\"outgoing\",\"mode\":\"ask\",\"peerBotName\":\"review-bot\"}" },
+                { "tool": "bot_handoff_internal", "type": "bot_handoff" },
+                { "kind": "tool", "name": "read_file", "detail": { "unexpected": true } }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val mappedChat = DeskMappers.mapBotChatMessage(chatDto)
+        assertEquals(3, mappedChat.toolEvents.size)
+        assertEquals(BotToolActivityKind.SKILL, mappedChat.toolEvents[0].kind)
+        assertEquals("스킬 · qa-summary", mappedChat.toolEvents[0].badgeLabelKo)
+        assertEquals(BotToolActivityKind.BOT, mappedChat.toolEvents[1].kind)
+        assertEquals("협업 · @review-bot", mappedChat.toolEvents[1].badgeLabelKo)
+        assertEquals(BotToolActivityKind.TOOL, mappedChat.toolEvents[2].kind)
+        assertEquals("도구 · read_file", mappedChat.toolEvents[2].badgeLabelKo)
+
+        val legacyRoomDto = json.decodeFromString(
+            RoomMessageDto.serializer(),
+            """
+            {
+              "messageId": "rmsg-legacy",
+              "roomId": "room-1",
+              "senderRole": "assistant",
+              "senderBotId": "bot-2",
+              "content": "명령 확인 완료",
+              "toolEvents": null,
+              "toolCalls": [
+                { "tool": "command_execution", "actionClass": "exec", "summary": "git diff", "status": "done" },
+                { "tool": "command_execution", "actionClass": "exec", "summary": "git diff", "status": "done" },
+                { "tool": "bot_handoff", "summary": "{\"kind\":\"reply\",\"peerBotName\":\"bot-1\",\"replyPreview\":\"완료\"}" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val mappedRoomMsg = DeskMappers.mapRoomMessage(legacyRoomDto)
+        assertEquals(1, mappedRoomMsg.toolEvents.size)
+        assertEquals(BotToolActivityKind.TOOL, mappedRoomMsg.toolEvents[0].kind)
+        assertEquals("도구 · command_execution", mappedRoomMsg.toolEvents[0].badgeLabelKo)
+        assertEquals("git diff", mappedRoomMsg.toolEvents[0].detail)
+
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(
+                botId: String,
+                conversationId: String?,
+                afterSeq: Int?,
+                limit: Int?,
+            ): Response<BotChatMessagesResponseDto> = Response.success(
+                BotChatMessagesResponseDto(
+                    ok = true,
+                    conversationId = "conv-1",
+                    botId = botId,
+                    messages = listOf(chatDto),
+                ),
+            )
+
+            override suspend fun sendBotMessage(
+                botId: String,
+                request: BotChatSendRequestDto,
+            ): Response<BotChatSendResponseDto> = Response.success(
+                BotChatSendResponseDto(
+                    ok = true,
+                    conversationId = "conv-1",
+                    assistantMessage = chatDto,
+                ),
+            )
+        }
+        val chatRepo = BotChatRepositoryImpl(FakeHostRepository(), api)
+        val thread = chatRepo.loadMessages("bot-1", "conv-1").getOrThrow()
+        assertEquals(3, thread.messages.single().toolEvents.size)
+        val sent = chatRepo.sendMessage("bot-1", "요약해줘", "conv-1").getOrThrow()
+        assertEquals(3, sent.assistantMessage?.toolEvents?.size)
     }
 
     private class ReadonlyHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {
