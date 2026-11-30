@@ -1,17 +1,24 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use desk_protocol::genui::{
+    GenUiBreakdown, is_privacy_rejected_genui_kind, serialize_form_values_json,
+};
 use desk_protocol::{
-    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
-    GenUiTable, GenUiToggleItem, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem,
+    GenUiStepCall, GenUiTable, GenUiToggleItem, is_block_left_out_of_transcript,
+    is_forbidden_genui_kind,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     Styled, div, px, relative, rgb, rgba,
 };
 
-use crate::theme::{StatusTone, ThemePalette, primary_action_style, radius, status_pill};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, primary_action_style, radius, status_pill,
+    type_scale,
+};
 
 const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 GenUI 블록";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
@@ -20,6 +27,9 @@ const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주�
 
 /// Callback invoked when the user submits a GenUI form block `(block_id, values)`.
 pub type GenUiFormSubmitHandler = Arc<dyn Fn(String, HashMap<String, String>) + Send + Sync>;
+
+/// Callback invoked with typed JSON payload when submitting a `Form` or `Breakdown` block.
+pub type GenUiTypedSubmitHandler = Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
 
 /// Callback invoked when the user picks an option in a GenUI choice list `(block_id, option_id)`.
 pub type GenUiChoiceHandler = Arc<dyn Fn(String, String) + Send + Sync>;
@@ -35,13 +45,15 @@ pub struct GenUiCallbacks {
     pub on_toggle: Option<GenUiToggleHandler>,
 }
 
-/// Rendering context shared across [`GenUiFrame`] and all six GenUI component renderers.
+/// Rendering context shared across [`GenUiFrame`] and all seven GenUI component renderers.
 pub struct GenUiRenderContext<'a> {
     pub bot_name: &'a str,
     pub palette: &'a ThemePalette,
     pub accent_hex: u32,
     pub callbacks: &'a GenUiCallbacks,
     pub form_values: Option<&'a HashMap<String, String>>,
+    pub breakdown_values: Option<&'a HashMap<String, f64>>,
+    pub on_submit_typed: Option<GenUiTypedSubmitHandler>,
     pub selected_choice_id: Option<&'a str>,
     pub toggle_overrides: Option<&'a HashMap<String, bool>>,
     pub banner_override: Option<&'a str>,
@@ -60,6 +72,8 @@ impl<'a> GenUiRenderContext<'a> {
             accent_hex: palette.agents[1],
             callbacks,
             form_values: None,
+            breakdown_values: None,
+            on_submit_typed: None,
             selected_choice_id: None,
             toggle_overrides: None,
             banner_override: None,
@@ -100,6 +114,13 @@ pub enum GenUiResolvedView {
         subtitle: Option<String>,
         toggles: Vec<GenUiToggleItem>,
     },
+    Breakdown {
+        title: String,
+        subtitle: Option<String>,
+        breakdown: GenUiBreakdown,
+        submit_label: Option<String>,
+        submitted: bool,
+    },
     Fallback {
         kind: String,
         reason: &'static str,
@@ -109,6 +130,103 @@ pub enum GenUiResolvedView {
         kind: String,
         reason: &'static str,
     },
+}
+
+/// Interactive state wrapper for a `breakdown` GenUI block supporting step adjustment and numeric payload export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenUiBreakdownState {
+    pub breakdown: GenUiBreakdown,
+}
+
+impl GenUiBreakdownState {
+    /// Initializes breakdown state from a [`GenUiBreakdown`].
+    pub fn from_breakdown(breakdown: GenUiBreakdown) -> Self {
+        Self { breakdown }
+    }
+
+    /// Adjusts item at `index` by `delta`, clamping to non-negative values.
+    pub fn adjust(&mut self, index: usize, delta: f64) -> Option<f64> {
+        let item = self.breakdown.items.get_mut(index)?;
+        let next = if delta.is_finite() {
+            (item.safe_amount() + delta).max(0.0)
+        } else {
+            item.safe_amount()
+        };
+        item.amount = next;
+        Some(next)
+    }
+
+    /// Sets item at `index` to `value`, clamping negative or non-finite values to `0.0`.
+    pub fn set_amount(&mut self, index: usize, value: f64) -> Option<f64> {
+        let item = self.breakdown.items.get_mut(index)?;
+        let safe = if value.is_finite() && value >= 0.0 {
+            value
+        } else {
+            0.0
+        };
+        item.amount = safe;
+        Some(safe)
+    }
+
+    /// Returns the live computed total across all items.
+    pub fn total(&self) -> f64 {
+        self.breakdown.total()
+    }
+
+    /// Exports current breakdown item values and total as typed JSON numbers.
+    pub fn to_numeric_payload(&self) -> serde_json::Value {
+        self.breakdown.to_submit_json()
+    }
+
+    /// Exports current breakdown item values and total as string values for legacy string form handlers.
+    pub fn to_submit_strings(&self) -> HashMap<String, String> {
+        let mut out = HashMap::with_capacity(self.breakdown.items.len() + 1);
+        for (idx, item) in self.breakdown.items.iter().enumerate() {
+            let key = if item.submit_key().is_empty() {
+                format!("item-{idx}")
+            } else {
+                item.submit_key().to_string()
+            };
+            out.insert(key, format_plain_number(item.safe_amount()));
+        }
+        out.insert("total".to_string(), format_plain_number(self.total()));
+        out
+    }
+}
+
+/// Selects one of the 6 `theme.rs` series accent tokens for `0..6` and `palette.idle` muted fallback beyond 6 items.
+pub fn breakdown_series_color(palette: &ThemePalette, index: usize) -> u32 {
+    let series = [
+        palette.running,
+        palette.done,
+        palette.needs,
+        palette.sealed,
+        palette.merged,
+        palette.human,
+    ];
+    series.get(index).copied().unwrap_or(palette.idle)
+}
+
+fn breakdown_state_store() -> &'static Mutex<HashMap<String, HashMap<String, f64>>> {
+    static STORE: OnceLock<Mutex<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn format_plain_number(value: f64) -> String {
+    let safe = if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    };
+    if (safe - safe.round()).abs() < 1e-6 && safe <= i64::MAX as f64 {
+        (safe.round() as i64).to_string()
+    } else {
+        let formatted = format!("{safe:.2}");
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
 }
 
 /// Step-level tool execution context used to hold back premature GenUI blocks.
@@ -144,7 +262,10 @@ pub fn resolve_genui_view_with_step(
     block: &GenUiBlock,
     step: Option<&GenUiStepContext<'_>>,
 ) -> GenUiResolvedView {
-    if is_forbidden_genui_kind(block.kind.as_str()) || !block.is_policy_allowed() {
+    if is_forbidden_genui_kind(block.kind.as_str())
+        || is_privacy_rejected_genui_kind(block.kind.as_str())
+        || !block.is_policy_allowed()
+    {
         return GenUiResolvedView::Fallback {
             kind: block.kind.as_str().to_string(),
             reason: FALLBACK_HEADING,
@@ -204,6 +325,16 @@ pub fn resolve_genui_view_with_step(
             subtitle: effective.subtitle.clone(),
             toggles: effective.toggles(),
         },
+        GenUiKind::Breakdown => GenUiResolvedView::Breakdown {
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            breakdown: effective.breakdown(),
+            submit_label: effective
+                .submit_label
+                .as_deref()
+                .map(|_| effective.effective_submit_label()),
+            submitted: effective.status.eq_ignore_ascii_case("submitted"),
+        },
         GenUiKind::Unsupported(kind) => GenUiResolvedView::Fallback {
             kind: kind.clone(),
             reason: FALLBACK_HEADING,
@@ -219,6 +350,7 @@ pub struct GenUiFrame<'a> {
     accent_hex: u32,
     live: bool,
     banner_override: Option<&'a str>,
+    collapse_outer_frame: bool,
 }
 
 impl<'a> GenUiFrame<'a> {
@@ -230,6 +362,7 @@ impl<'a> GenUiFrame<'a> {
             accent_hex: palette.agents[1],
             live: false,
             banner_override: None,
+            collapse_outer_frame: false,
         }
     }
 
@@ -250,8 +383,19 @@ impl<'a> GenUiFrame<'a> {
         self
     }
 
-    /// Renders the frame wrapping `body` with the 3px left accent rail and provenance header.
+    /// Collapses redundant outer card border and padding when the wrapped body draws its own frame.
+    pub fn collapse_outer_frame(mut self, collapse: bool) -> Self {
+        self.collapse_outer_frame = collapse;
+        self
+    }
+
+    /// Renders the frame wrapping `body` with the 3px left accent rail and provenance header,
+    /// or collapses the outer border/padding when `collapse_outer_frame` is enabled.
     pub fn render(self, body: impl IntoElement) -> Div {
+        if self.collapse_outer_frame {
+            return div().w_full().min_w_0().flex().flex_col().child(body);
+        }
+
         let palette = self.palette;
         let provenance = self
             .banner_override
@@ -344,6 +488,21 @@ pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
     )
 }
 
+/// Returns true when the resolved GenUI block already draws its own outer frame (`PreviewCard`, `Breakdown`, `Table`).
+pub fn genui_view_has_own_frame(resolved: &GenUiResolvedView) -> bool {
+    matches!(
+        resolved,
+        GenUiResolvedView::PreviewCard { .. }
+            | GenUiResolvedView::Breakdown { .. }
+            | GenUiResolvedView::Table { .. }
+    )
+}
+
+/// Returns true when redundant outer card border and padding must be collapsed around `resolved`.
+pub fn should_collapse_outer_frame(resolved: &GenUiResolvedView) -> bool {
+    genui_view_has_own_frame(resolved)
+}
+
 fn render_resolved_genui_view(
     block_id: &str,
     resolved: GenUiResolvedView,
@@ -353,6 +512,7 @@ fn render_resolved_genui_view(
         return div();
     }
     let interactive = is_interactive_genui_view(&resolved);
+    let own_frame = should_collapse_outer_frame(&resolved);
     let is_live = matches!(
         &resolved,
         GenUiResolvedView::PreviewCard { preview } if preview.live
@@ -396,6 +556,21 @@ fn render_resolved_genui_view(
             subtitle,
             toggles,
         } => render_toggle_group_body(block_id, &title, subtitle.as_deref(), &toggles, ctx),
+        GenUiResolvedView::Breakdown {
+            title,
+            subtitle,
+            breakdown,
+            submit_label,
+            submitted,
+        } => render_breakdown_body(
+            block_id,
+            &title,
+            subtitle.as_deref(),
+            &breakdown,
+            submit_label.as_deref(),
+            submitted,
+            ctx,
+        ),
         GenUiResolvedView::Fallback {
             kind,
             reason,
@@ -404,11 +579,12 @@ fn render_resolved_genui_view(
         GenUiResolvedView::Suppressed { .. } => return div(),
     };
 
-    if interactive {
+    if interactive || own_frame {
         GenUiFrame::new(ctx.bot_name, ctx.palette)
             .accent(ctx.accent_hex)
             .live(is_live)
             .banner_override(ctx.banner_override)
+            .collapse_outer_frame(own_frame)
             .render(body)
     } else {
         div()
@@ -549,17 +725,37 @@ fn render_form_body(
             "입력 대기".to_string()
         };
 
+        let mut label_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(label_text),
+            );
+        if field.is_numeric() {
+            label_row = label_row.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS3))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_color(rgb(palette.fg3))
+                    .child("123"),
+            );
+        }
+
         container = container.child(
             div()
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette.fg4))
-                        .child(label_text),
-                )
+                .child(label_row)
                 .child(
                     div()
                         .min_h(px(34.0))
@@ -582,7 +778,8 @@ fn render_form_body(
         );
     }
 
-    let can_submit = !submitted && ctx.callbacks.on_submit_form.is_some();
+    let can_submit = !submitted
+        && (ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some());
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
     let mut submit_btn = div()
         .px_3()
@@ -598,13 +795,24 @@ fn render_form_body(
             submit_label.to_string()
         });
 
-    if can_submit && let Some(cb) = ctx.callbacks.on_submit_form.clone() {
+    if can_submit {
         let block_id_owned = block_id.to_string();
         let values_to_send = effective_values;
+        let fields_owned = fields.to_vec();
+        let legacy_cb = ctx.callbacks.on_submit_form.clone();
+        let typed_cb = ctx.on_submit_typed.clone();
         submit_btn = submit_btn.cursor_pointer().on_mouse_down(
             MouseButton::Left,
             move |_event, _window, _cx| {
-                cb(block_id_owned.clone(), values_to_send.clone());
+                if let Some(cb) = &typed_cb {
+                    cb(
+                        block_id_owned.clone(),
+                        serialize_form_values_json(&fields_owned, &values_to_send),
+                    );
+                }
+                if let Some(cb) = &legacy_cb {
+                    cb(block_id_owned.clone(), values_to_send.clone());
+                }
             },
         );
     }
@@ -872,6 +1080,86 @@ fn render_table_body(
         .child(table_box)
 }
 
+fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div {
+    let mut box_el = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .px_3()
+        .py_2p5()
+        .bg(palette.bot_prose_bg())
+        .border_t_1()
+        .border_color(rgba(palette.line));
+
+    let mut in_fence = false;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_fence {
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.sunk))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(12.0))
+                    .line_height(px(19.5))
+                    .text_color(rgb(palette.fg2))
+                    .child(raw_line.to_string()),
+            );
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            box_el = box_el.child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(heading.trim().to_string()),
+            );
+            continue;
+        }
+        if let Some(bullet) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            box_el = box_el.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_BODY))
+                    .text_color(rgb(palette.fg2))
+                    .child(div().flex_shrink_0().text_color(rgb(palette.fg4)).child("•"))
+                    .child(div().flex_1().min_w_0().child(bullet.trim().to_string())),
+            );
+            continue;
+        }
+        box_el = box_el.child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(rgb(palette.fg2))
+                .child(trimmed.to_string()),
+        );
+    }
+
+    box_el
+}
+
 fn render_preview_card_body(
     preview: &GenUiPreview,
     palette: &ThemePalette,
@@ -886,6 +1174,25 @@ fn render_preview_card_body(
             .text_color(rgb(palette.fg))
             .child(preview.title.clone()),
     );
+    if let Some(lang) = preview
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header_row = header_row.child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg4))
+                .child(lang.to_string()),
+        );
+    }
     if preview.live {
         header_row = header_row.child(status_pill(palette, "•", "공개 중", StatusTone::Done));
     }
@@ -928,15 +1235,27 @@ fn render_preview_card_body(
         );
     }
 
-    div()
+    let has_code = preview
+        .code
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_markdown = preview
+        .markdown
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let mut card = div()
         .flex()
         .flex_col()
-        .rounded_md()
+        .rounded(px(radius::LG))
         .overflow_hidden()
-        .bg(rgb(palette.sunk))
+        .bg(rgb(palette.s1))
         .border_1()
         .border_color(rgba(palette.line))
-        .child(
+        .shadow(palette.lift_1());
+
+    if !has_code && !has_markdown {
+        card = card.child(
             div()
                 .h(px(64.0))
                 .w_full()
@@ -949,8 +1268,332 @@ fn render_preview_card_body(
                 .text_color(rgb(palette.fg4))
                 .text_xs()
                 .child("미리보기"),
+        );
+    }
+
+    card = card.child(body);
+
+    if let Some(code) = preview.code.as_deref().filter(|s| !s.trim().is_empty()) {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2p5()
+                .bg(rgb(palette.sunk))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(12.0))
+                .line_height(px(19.5))
+                .text_color(rgb(palette.fg2))
+                .child(code.to_string()),
+        );
+    }
+
+    if let Some(markdown) = preview.markdown.as_deref().filter(|s| !s.trim().is_empty()) {
+        card = card.child(render_markdown_preview_lines(markdown, palette));
+    }
+
+    card
+}
+
+fn render_breakdown_body(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    breakdown: &GenUiBreakdown,
+    submit_label: Option<&str>,
+    submitted: bool,
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let palette = ctx.palette;
+    let stored_map = breakdown_state_store()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(block_id).cloned());
+
+    let mut state = GenUiBreakdownState::from_breakdown(breakdown.clone());
+    for (idx, item) in breakdown.items.iter().enumerate() {
+        let key = if item.submit_key().is_empty() {
+            format!("item-{idx}")
+        } else {
+            item.submit_key().to_string()
+        };
+        if let Some(override_val) = ctx.breakdown_values.and_then(|m| m.get(&key)).copied()
+            && override_val.is_finite()
+            && override_val >= 0.0
+        {
+            state.set_amount(idx, override_val);
+        } else if let Some(stored_val) = stored_map.as_ref().and_then(|m| m.get(&key)).copied()
+            && stored_val.is_finite()
+            && stored_val >= 0.0
+        {
+            state.set_amount(idx, stored_val);
+        } else {
+            state.set_amount(idx, item.safe_amount());
+        }
+    }
+    let total = state.total();
+    let total_label = state.breakdown.effective_total_label().to_string();
+
+    let mut bar_track = div()
+        .w_full()
+        .h(px(10.0))
+        .rounded_full()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .gap(px(1.0))
+        .bg(rgb(palette.s3));
+    for (idx, item) in state.breakdown.items.iter().enumerate() {
+        let share = state.breakdown.share_for(item.safe_amount());
+        if share > 0.0 {
+            bar_track = bar_track.child(
+                div()
+                    .h_full()
+                    .w(relative(share as f32))
+                    .bg(rgb(breakdown_series_color(palette, idx))),
+            );
+        }
+    }
+
+    let mut rows_col = div().w_full().min_w_0().flex().flex_col().gap_2();
+    for (idx, item) in state.breakdown.items.iter().enumerate() {
+        let amount = item.safe_amount();
+        let share = state.breakdown.share_for(amount);
+        let pct = (share * 100.0).round() as u8;
+        let swatch_hex = breakdown_series_color(palette, idx);
+        let formatted_amount = state.breakdown.format_amount(amount);
+        let step = state.breakdown.effective_step(item);
+        let item_key = if item.submit_key().is_empty() {
+            format!("item-{idx}")
+        } else {
+            item.submit_key().to_string()
+        };
+
+        let mut row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(swatch_hex)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(72.0))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .child(item.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(format!("{pct}%")),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
+                    .child(formatted_amount),
+            );
+
+        if !submitted {
+            let block_dec = block_id.to_string();
+            let key_dec = item_key.clone();
+            let mut dec_state = state.clone();
+            let dec_next = dec_state.adjust(idx, -step).unwrap_or(0.0);
+            let dec_btn = div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_xs()
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
+                    if let Ok(mut guard) = breakdown_state_store().lock() {
+                        let entry = guard.entry(block_dec.clone()).or_default();
+                        entry.insert(key_dec.clone(), dec_next);
+                    }
+                    window.refresh();
+                })
+                .child("-");
+
+            let block_inc = block_id.to_string();
+            let key_inc = item_key;
+            let mut inc_state = state.clone();
+            let inc_next = inc_state.adjust(idx, step).unwrap_or(amount + step);
+            let inc_btn = div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_xs()
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
+                    if let Ok(mut guard) = breakdown_state_store().lock() {
+                        let entry = guard.entry(block_inc.clone()).or_default();
+                        entry.insert(key_inc.clone(), inc_next);
+                    }
+                    window.refresh();
+                })
+                .child("+");
+
+            row = row.child(dec_btn).child(inc_btn);
+        }
+
+        rows_col = rows_col.child(row);
+    }
+
+    let total_display = state.breakdown.format_amount(total);
+    let max_suffix = state
+        .breakdown
+        .max
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .map(|m| format!(" / {}", state.breakdown.format_amount(m)));
+
+    let mut total_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt_2p5()
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(total_label),
         )
-        .child(body)
+        .child({
+            let mut right = div().flex().items_center().gap_1().child(
+                div()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(total_display),
+            );
+            if let Some(suffix) = max_suffix {
+                right = right.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_xs()
+                        .text_color(rgb(palette.fg4))
+                        .child(suffix),
+                );
+            }
+            right
+        });
+
+    let has_submit_handler =
+        ctx.callbacks.on_submit_form.is_some() || ctx.on_submit_typed.is_some();
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .px_4()
+        .py_3p5()
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .child(render_block_heading(title, subtitle, palette))
+        .child(bar_track)
+        .child(rows_col)
+        .child(total_row);
+
+    if has_submit_handler || submit_label.is_some() || submitted {
+        let can_submit = !submitted && has_submit_handler;
+        let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
+        let btn_text = if submitted {
+            "제출됨".to_string()
+        } else {
+            submit_label.unwrap_or("보내기").to_string()
+        };
+        let mut submit_btn = div()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .bg(btn_bg)
+            .text_color(btn_fg)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(btn_text);
+
+        if can_submit {
+            let block_id_owned = block_id.to_string();
+            let numeric_payload = state.to_numeric_payload();
+            let string_payload = state.to_submit_strings();
+            let typed_cb = ctx.on_submit_typed.clone();
+            let legacy_cb = ctx.callbacks.on_submit_form.clone();
+            submit_btn = submit_btn.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |_event, _window, _cx| {
+                    if let Some(cb) = &typed_cb {
+                        cb(block_id_owned.clone(), numeric_payload.clone());
+                    }
+                    if let Some(cb) = &legacy_cb {
+                        cb(block_id_owned.clone(), string_payload.clone());
+                    }
+                },
+            );
+        }
+
+        let footer_hint = if submitted {
+            SUBMITTED_NOTICE
+        } else {
+            REVIEW_GATE_HINT
+        };
+        total_row = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(footer_hint),
+            )
+            .child(submit_btn);
+        card = card.child(total_row);
+    }
+
+    card
 }
 
 fn render_toggle_group_body(
@@ -1557,6 +2200,9 @@ mod tests {
                 subtitle: None,
                 url: None,
                 live: false,
+                code: None,
+                language: None,
+                markdown: None,
             },
         };
         let fallback = GenUiResolvedView::Fallback {
@@ -1572,5 +2218,153 @@ mod tests {
         assert!(!is_interactive_genui_view(&table));
         assert!(!is_interactive_genui_view(&preview_card));
         assert!(!is_interactive_genui_view(&fallback));
+    }
+
+    #[test]
+    fn breakdown_state_colors_and_single_frame_rendering_work_in_dark_and_light() {
+        let bd_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_bd_view_1",
+            "status": "open",
+            "kind": "breakdown",
+            "title": "예산 분배",
+            "content": {
+                "currency": "₩",
+                "totalLabel": "합계",
+                "max": 100000,
+                "items": [
+                    { "id": "a", "label": "항목 1", "amount": 20000 },
+                    { "id": "b", "label": "항목 2", "amount": 15000 },
+                    { "id": "c", "label": "항목 3", "amount": 10000 },
+                    { "id": "d", "label": "항목 4", "amount": 8000 },
+                    { "id": "e", "label": "항목 5", "amount": 5000 },
+                    { "id": "f", "label": "항목 6", "amount": 2000 },
+                    { "id": "g", "label": "항목 7", "amount": 1000 }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let resolved = resolve_genui_view(&bd_block);
+        assert!(matches!(resolved, GenUiResolvedView::Breakdown { .. }));
+        assert!(genui_view_has_own_frame(&resolved));
+        assert!(should_collapse_outer_frame(&resolved));
+
+        let GenUiResolvedView::Breakdown { breakdown, .. } = resolved else {
+            panic!("expected Breakdown");
+        };
+        let mut state = GenUiBreakdownState::from_breakdown(breakdown);
+        assert_eq!(state.total(), 61000.0);
+        state.adjust(0, 5000.0);
+        assert_eq!(state.total(), 66000.0);
+        state.adjust(0, -100000.0);
+        assert_eq!(state.breakdown.items[0].amount, 0.0);
+        let payload = state.to_numeric_payload();
+        assert_eq!(payload["a"], json!(0));
+        assert_eq!(payload["total"], json!(41000));
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let series: Vec<u32> = (0..6).map(|i| breakdown_series_color(palette, i)).collect();
+            let unique: std::collections::HashSet<u32> = series.iter().copied().collect();
+            assert_eq!(unique.len(), 6);
+            assert_eq!(breakdown_series_color(palette, 6), palette.idle);
+            assert_eq!(breakdown_series_color(palette, 7), palette.idle);
+
+            let callbacks = GenUiCallbacks::default();
+            let mut rendered_bd = render_genui_block_default(&bd_block, "예산 봇", palette, &callbacks);
+            let outer_style = rendered_bd.style();
+            assert!(outer_style.border_widths.top.is_none());
+            assert!(outer_style.padding.top.is_none());
+
+            let collapsed_frame = GenUiFrame::new("예산 봇", palette)
+                .collapse_outer_frame(true)
+                .render(div());
+            let mut collapsed_div = collapsed_frame;
+            let collapsed_style = collapsed_div.style();
+            assert!(collapsed_style.border_widths.top.is_none());
+            assert!(collapsed_style.padding.top.is_none());
+        }
+    }
+
+    #[test]
+    fn preview_card_table_and_privacy_fallback_render_cleanly_in_both_themes() {
+        let preview_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_prev_code_view",
+            "status": "open",
+            "kind": "preview_card",
+            "title": "설정 코드",
+            "payload": {
+                "previewTitle": "config.toml",
+                "previewCode": "port = 8080\nhost = \"127.0.0.1\"",
+                "previewLanguage": "toml",
+                "previewMarkdown": "# 제목\n- 항목 1\n본문 텍스트"
+            }
+        }))
+        .unwrap();
+        let table_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_tbl_single_frame",
+            "status": "open",
+            "kind": "table",
+            "title": "비교",
+            "content": {
+                "columns": ["이름", "값"],
+                "rows": [["A", "1"]]
+            }
+        }))
+        .unwrap();
+
+        assert!(genui_view_has_own_frame(&resolve_genui_view(&preview_block)));
+        assert!(genui_view_has_own_frame(&resolve_genui_view(&table_block)));
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let callbacks = GenUiCallbacks::default();
+            let mut prev_div = render_genui_block_default(&preview_block, "코드 봇", palette, &callbacks);
+            assert!(prev_div.style().border_widths.top.is_none());
+            assert!(prev_div.style().padding.top.is_none());
+
+            let mut tbl_div = render_genui_block_default(&table_block, "표 봇", palette, &callbacks);
+            assert!(tbl_div.style().border_widths.top.is_none());
+            assert!(tbl_div.style().padding.top.is_none());
+        }
+
+        let map_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_a2ui_map",
+            "status": "open",
+            "content": {
+                "surfaceId": "gen_a2ui_map",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "map1" },
+                    { "id": "map1", "component": "Map", "text": "지도 미지원 대체 텍스트" }
+                ],
+                "dataModel": {}
+            }
+        }))
+        .unwrap();
+        match resolve_genui_view(&map_block) {
+            GenUiResolvedView::Fallback { plain_text, .. } => {
+                assert_eq!(plain_text, "지도 미지원 대체 텍스트");
+            }
+            other => panic!("expected privacy-rejected Map to fall back, got {other:?}"),
+        }
+
+        let form_block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_num_submit",
+            "status": "open",
+            "kind": "form",
+            "title": "수치 입력",
+            "content": {
+                "fields": [
+                    { "id": "count", "label": "수량", "type": "integer", "value": "5" },
+                    { "id": "ratio", "label": "비율", "type": "decimal", "value": "1.25" }
+                ]
+            }
+        }))
+        .unwrap();
+        let mut vals = form_block.default_form_values();
+        vals.insert("count".to_string(), "12".to_string());
+        let typed = form_block.serialize_submit_values(&vals);
+        assert_eq!(typed, json!({ "count": 12, "ratio": 1.25 }));
     }
 }
