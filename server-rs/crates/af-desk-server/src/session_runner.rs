@@ -2368,59 +2368,101 @@ impl StreamingUsageTracker {
             .and_then(|s| serde_json::from_slice::<Value>(s).ok())
     }
 
-    fn replay_multiline_subblocks(&mut self, buf: &[u8]) {
-        let mut sub_buf: Vec<u8> = Vec::new();
-        let mut scanner = JsonNestingScanner::default();
-
-        for raw_line in buf.split(|&b| b == b'\n').skip(1) {
-            let trimmed = raw_line.trim_ascii();
-            if trimmed.is_empty() {
+    fn line_brace_delta(bytes: &[u8]) -> isize {
+        let mut delta: isize = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &b in bytes {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
                 continue;
             }
-            if !sub_buf.is_empty() {
-                if sub_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
-                    sub_buf.push(b'\n');
-                    sub_buf.extend_from_slice(trimmed);
-                    scanner.scan(trimmed);
-                    if scanner.depth == 0 {
-                        let completed = std::mem::take(&mut sub_buf);
-                        scanner.reset();
-                        if !Self::try_parse_json_candidate(&completed)
-                            .is_some_and(|val| self.ingest_parsed_json(&val))
-                        {
-                            self.replay_multiline_subblocks(&completed);
-                        }
-                    }
-                    continue;
-                }
-                let overflowed = std::mem::take(&mut sub_buf);
-                scanner.reset();
-                self.replay_multiline_subblocks(&overflowed);
-            }
-            if let Some(val) = Self::try_parse_json_candidate(trimmed)
-                && self.ingest_parsed_json(&val)
-            {
-                continue;
-            }
-            if Self::looks_like_multiline_json_start(trimmed)
-                && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
-            {
-                sub_buf.extend_from_slice(trimmed);
-                scanner.scan(trimmed);
-                if scanner.depth == 0 {
-                    sub_buf.clear();
-                    scanner.reset();
-                }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => delta += 1,
+                b'}' | b']' => delta -= 1,
+                _ => {}
             }
         }
+        delta
+    }
 
-        if !sub_buf.is_empty() {
-            let rem = std::mem::take(&mut sub_buf);
-            if !Self::try_parse_json_candidate(&rem)
-                .is_some_and(|val| self.ingest_parsed_json(&val))
-            {
-                self.replay_multiline_subblocks(&rem);
+    fn replay_multiline_subblocks(&mut self, buf: &[u8]) {
+        let lines: Vec<&[u8]> = buf
+            .split(|&b| b == b'\n')
+            .map(|line| line.trim_ascii())
+            .collect();
+        if lines.len() <= 1 {
+            return;
+        }
+        let line_deltas: Vec<isize> = lines.iter().map(|line| Self::line_brace_delta(line)).collect();
+        let mut sub_buf: Vec<u8> = Vec::new();
+        let mut parsed_chronological: Vec<Value> = Vec::new();
+        let mut end = lines.len();
+        let mut recovery_budget = MAX_USAGE_MULTILINE_BYTES * 2;
+
+        while end > 1 {
+            let trimmed = lines[end - 1];
+            if trimmed.is_empty() {
+                end -= 1;
+                continue;
             }
+            if let Some(val) = Self::try_parse_json_candidate(trimmed) {
+                parsed_chronological.push(val);
+                end -= 1;
+                continue;
+            }
+            if line_deltas[end - 1] < 0 && recovery_budget > 0 {
+                let mut balance = line_deltas[end - 1];
+                let mut start = end - 1;
+                let mut total_bytes = trimmed.len();
+                let mut matched_val: Option<Value> = None;
+                while start > 1 && total_bytes <= MAX_USAGE_MULTILINE_BYTES && recovery_budget > 0 {
+                    start -= 1;
+                    let candidate_line = lines[start];
+                    recovery_budget = recovery_budget.saturating_sub(candidate_line.len() + 1);
+                    if candidate_line.is_empty() {
+                        continue;
+                    }
+                    total_bytes += 1 + candidate_line.len();
+                    balance += line_deltas[start];
+                    if balance == 0 && Self::looks_like_multiline_json_start(candidate_line) {
+                        sub_buf.clear();
+                        for part in &lines[start..end] {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if !sub_buf.is_empty() {
+                                sub_buf.push(b'\n');
+                            }
+                            sub_buf.extend_from_slice(part);
+                        }
+                        if let Some(val) = Self::try_parse_json_candidate(&sub_buf) {
+                            matched_val = Some(val);
+                        }
+                        break;
+                    }
+                    if balance > 0 {
+                        break;
+                    }
+                }
+                if let Some(val) = matched_val {
+                    parsed_chronological.push(val);
+                    end = start;
+                    continue;
+                }
+            }
+            end -= 1;
+        }
+
+        for val in parsed_chronological.into_iter().rev() {
+            self.ingest_parsed_json(&val);
         }
     }
 
@@ -3729,17 +3771,60 @@ pub(crate) fn resolve_isolated_profile_env(
     env
 }
 
+fn is_default_host_account_alias(req_id: &str) -> bool {
+    let trimmed = req_id.trim();
+    trimmed.is_empty() || trimmed.starts_with("default:")
+}
+
 pub(crate) async fn resolve_session_account_isolation(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
     account_id: Option<&str>,
-) -> (BTreeMap<String, String>, Vec<String>) {
+) -> Result<(BTreeMap<String, String>, Vec<String>), CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| !is_default_host_account_alias(s));
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
-        .unwrap_or_default();
-    let matched = select_active_account_for_provider(&accounts, &norm_provider, account_id);
+        .map_err(|err| {
+            CliTurnError::new(
+                "account_lookup_failed",
+                format!("Failed to load provider accounts: {err}"),
+            )
+        })?;
+    let matched = if let Some(req_id) = explicit_id {
+        if norm_provider == "agy" && crate::agy_account::is_legacy_agy_alias(req_id) {
+            None
+        } else {
+            let Some(found) = accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
+            else {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+                ));
+            };
+            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+            let kind = found
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+                .unwrap_or_default();
+            if !enabled || archived || kind != norm_provider {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+                ));
+            }
+            Some(found.clone())
+        }
+    } else {
+        select_active_account_for_provider(&accounts, &norm_provider, account_id)
+    };
     let env = if norm_provider == "agy" {
         let home_dir = resolve_user_home_dir(data_dir);
         let env_agy_home = std::env::var("AGY_HOME").ok();
@@ -3760,7 +3845,7 @@ pub(crate) async fn resolve_session_account_isolation(
     } else {
         Vec::new()
     };
-    (env, env_remove)
+    Ok((env, env_remove))
 }
 
 pub(crate) async fn resolve_agy_env_for_session(
@@ -4396,13 +4481,27 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             session.provider.trim().to_ascii_lowercase().as_str(),
             "agy" | "antigravity"
         );
-        let (account_env, account_env_remove) = resolve_session_account_isolation(
+        let (account_env, account_env_remove) = match resolve_session_account_isolation(
             &db,
             &data_dir,
             &session.provider,
             session.account_id.as_deref(),
         )
-        .await;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
 
         let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
         let handoff_context =
@@ -6037,8 +6136,14 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
 
     #[test]
     fn streaming_usage_tracker_recovers_multiline_json_after_unclosed_brace_prefix() {
-        let stream = "{corrupt\n{\n  \"type\": \"result\",\n  \"usage\": {\"input_tokens\": 80, \"output_tokens\": 20}\n}\n";
-        let snap = super::extract_cli_usage_snapshot("claude", stream)
+        let mut repeated = String::new();
+        for _ in 0..5_000 {
+            repeated.push_str("{corrupt\n");
+        }
+        repeated.push_str(
+            "{\n  \"type\": \"result\",\n  \"usage\": {\"input_tokens\": 80, \"output_tokens\": 20}\n}\n",
+        );
+        let snap = super::extract_cli_usage_snapshot("claude", &repeated)
             .expect("multiline sub-object recovered");
         assert_eq!(snap.input_tokens, 80);
         assert_eq!(snap.output_tokens, 20);
@@ -6095,7 +6200,8 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             "gemini",
             Some("acc-gemini-iso"),
         )
-        .await;
+        .await
+        .expect("gemini iso");
         assert!(gem_env.contains_key("GEMINI_CLI_HOME"));
         for var in [
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -6132,7 +6238,8 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             "claude",
             Some("acc-claude-iso"),
         )
-        .await;
+        .await
+        .expect("claude iso");
         assert!(claude_env.contains_key("CLAUDE_CONFIG_DIR"));
         for var in [
             "ANTHROPIC_API_KEY",
@@ -6149,7 +6256,8 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             "codex",
             Some("acc-codex-iso"),
         )
-        .await;
+        .await
+        .expect("codex iso");
         assert!(codex_env.contains_key("CODEX_HOME"));
         for var in [
             "OPENAI_API_KEY",
@@ -6159,6 +6267,36 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         ] {
             assert!(codex_remove.contains(&var.to_string()), "missing {var}");
         }
+
+        let missing_err = super::resolve_session_account_isolation(
+            &db,
+            &dir,
+            "claude",
+            Some("acc-missing-id"),
+        )
+        .await
+        .expect_err("explicit missing account must fail closed");
+        assert_eq!(missing_err.code, "account_unavailable");
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-disabled",
+            "providerKind": "claude",
+            "label": "Claude Disabled",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/claude-disabled",
+            "enabled": false
+        }))
+        .expect("disabled account");
+        let disabled_err = super::resolve_session_account_isolation(
+            &db,
+            &dir,
+            "claude",
+            Some("acc-claude-disabled"),
+        )
+        .await
+        .expect_err("explicit disabled account must fail closed");
+        assert_eq!(disabled_err.code, "account_unavailable");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

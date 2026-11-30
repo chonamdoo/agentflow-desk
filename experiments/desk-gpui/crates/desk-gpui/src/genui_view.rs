@@ -395,7 +395,9 @@ fn extract_submitted_breakdown_values(
     };
     let mut parsed = HashMap::new();
     for (key, value) in map {
-        if let Some(num) = value.as_f64()
+        if let Some(num) = value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
             && num.is_finite()
             && num >= 0.0
         {
@@ -2868,6 +2870,31 @@ mod tests {
             submitted_values.as_ref(),
         );
         assert_eq!(overridden_state.breakdown.items[0].amount, 75.0);
+
+        let string_block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "blk-persisted-str",
+            "botId": "bot-persisted",
+            "kind": "breakdown",
+            "title": "예산 분배",
+            "status": "submitted",
+            "submittedValues": { "rent": "42" },
+            "payload": {
+                "currency": "USD",
+                "items": [{ "id": "rent", "label": "주거비", "amount": 10 }]
+            }
+        }))
+        .unwrap();
+        let GenUiResolvedView::Breakdown {
+            submitted_values: str_submitted_vals,
+            ..
+        } = resolve_genui_view(&string_block)
+        else {
+            panic!("expected Breakdown");
+        };
+        assert_eq!(
+            str_submitted_vals.as_ref().and_then(|m| m.get("rent").copied()),
+            Some(42.0)
+        );
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let callbacks = GenUiCallbacks::default();

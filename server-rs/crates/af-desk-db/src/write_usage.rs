@@ -336,9 +336,10 @@ fn apply_codex_cumulative_delta(
         {
             baseline = CumulativeTokenCounts::default();
         }
-        let delta_cr = non_neg_delta(cur.cache_read_tokens, baseline.cache_read_tokens);
         let delta_raw_in = non_neg_delta(cur_raw_in, baseline.input_tokens + baseline.cache_read_tokens);
-        let delta_inp = non_neg_delta(delta_raw_in, delta_cr);
+        let delta_cr =
+            non_neg_delta(cur.cache_read_tokens, baseline.cache_read_tokens).min(delta_raw_in);
+        let delta_inp = delta_raw_in - delta_cr;
         let delta_outp = non_neg_delta(cur.output_tokens, baseline.output_tokens);
         let delta_cw = non_neg_delta(cur.cache_write_tokens, baseline.cache_write_tokens);
         let delta_reas = non_neg_delta(cur.reasoning_tokens, baseline.reasoning_tokens);
@@ -1333,5 +1334,111 @@ mod tests {
         assert!(!r3);
         assert_eq!(turn3.input_tokens, 0);
         assert_eq!(turn3.cache_read_tokens, 0);
+
+        let mut inc1 = RecordTurnUsageInput {
+            session_id: "s-cr-inc".to_string(),
+            turn_id: "cri-1".to_string(),
+            thread_id: "th-cr-inc".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 60,
+            output_tokens: 10,
+            cache_read_tokens: 40,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:03:00Z".to_string()),
+        };
+        assert!(
+            db.with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut inc1,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-inc-1".to_string(),
+                        is_resumed: false,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("inc 1")
+        );
+
+        let mut inc2 = RecordTurnUsageInput {
+            session_id: "s-cr-inc".to_string(),
+            turn_id: "cri-2".to_string(),
+            thread_id: "th-cr-inc".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 160,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:04:00Z".to_string()),
+        };
+        assert!(
+            db.with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut inc2,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-inc-1".to_string(),
+                        is_resumed: true,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("inc 2")
+        );
+        assert_eq!(inc2.input_tokens, 60);
+        assert_eq!(inc2.cache_read_tokens, 0);
+
+        let mut inc3 = RecordTurnUsageInput {
+            session_id: "s-cr-inc".to_string(),
+            turn_id: "cri-3".to_string(),
+            thread_id: "th-cr-inc".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 60,
+            output_tokens: 10,
+            cache_read_tokens: 100,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:05:00Z".to_string()),
+        };
+        let r_inc3 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut inc3,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-inc-1".to_string(),
+                        is_resumed: true,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("inc 3");
+        assert!(!r_inc3);
+        assert_eq!(inc3.input_tokens, 0);
+        assert_eq!(inc3.cache_read_tokens, 0);
     }
 }
