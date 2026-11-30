@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
@@ -20,7 +20,9 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::global_search_modal::provider_display_name;
 use crate::icons::{IconName, icon_svg};
-use crate::schedule_pane::{CivilDate, add_days, local_date_time_from_utc_ms};
+use crate::schedule_pane::{
+    CivilDate, add_days, days_from_civil, local_date_time_from_utc_ms, parse_utc_offset_hhmm,
+};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
     neutral_chip, primary_action_style, radius, status_pill,
@@ -30,8 +32,24 @@ use crate::ui_components::{render_block_scroll_viewport, truncate_utf8_preview};
 actions!(desk_reports, [ReportsPaste]);
 
 const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
-const DEFAULT_TZ_OFFSET_MINUTES: i32 = 540;
+const DAILY_BAR_MAX_WIDTH_PX: f32 = 48.0;
 const MS_PER_SECOND: i64 = 1_000;
+
+/// Returns the system local UTC offset in minutes (clamped to `-840..=840`).
+pub fn local_tz_offset_minutes() -> i32 {
+    static LOCAL_TZ_OFFSET: OnceLock<i32> = OnceLock::new();
+    *LOCAL_TZ_OFFSET.get_or_init(|| {
+        std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|s| parse_utc_offset_hhmm(&s))
+            .unwrap_or(0)
+            .clamp(-840, 840)
+    })
+}
 
 /// Preset date range windows matching Web reports range picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,10 +141,10 @@ pub struct ReportsPaneCallbacks {
     pub on_load_report: Arc<dyn Fn(u64, UsageReportQuery) + Send + Sync>,
     pub on_load_breakdown: Arc<dyn Fn(u64, UsageBreakdownRequest) + Send + Sync>,
     pub on_load_limits: Arc<dyn Fn() + Send + Sync>,
-    pub on_load_budgets: Arc<dyn Fn() + Send + Sync>,
+    pub on_load_budgets: Arc<dyn Fn(i32) + Send + Sync>,
     pub on_load_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_save_settings: Arc<dyn Fn(UsageSettings) + Send + Sync>,
-    pub on_load_session: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_load_session: Arc<dyn Fn(String, UsageReportQuery) + Send + Sync>,
     pub on_load_project: Arc<dyn Fn(String) + Send + Sync>,
     pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
     pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
@@ -140,8 +158,32 @@ pub fn local_today_civil() -> CivilDate {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let (date, _, _) =
-        local_date_time_from_utc_ms(now_secs.saturating_mul(MS_PER_SECOND), DEFAULT_TZ_OFFSET_MINUTES);
+        local_date_time_from_utc_ms(now_secs.saturating_mul(MS_PER_SECOND), local_tz_offset_minutes());
     date
+}
+
+/// Parses a `YYYY-MM-DD` date string into a [`CivilDate`].
+pub fn parse_ymd_civil(raw: &str) -> Option<CivilDate> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = trimmed[0..4].parse().ok()?;
+    let month: u8 = trimmed[5..7].parse().ok()?;
+    let day: u8 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(CivilDate::new(year, month, day))
+}
+
+/// Computes the inclusive number of calendar days between `from_ymd` and `to_ymd`.
+pub fn inclusive_calendar_days(from_ymd: &str, to_ymd: &str) -> Option<usize> {
+    let from = parse_ymd_civil(from_ymd)?;
+    let to = parse_ymd_civil(to_ymd)?;
+    let diff = days_from_civil(to) - days_from_civil(from) + 1;
+    usize::try_from(diff.max(1)).ok()
 }
 
 /// Formats a [`CivilDate`] as `YYYY-MM-DD`.
@@ -230,25 +272,15 @@ pub fn format_short_day(ymd: &str) -> String {
     trimmed.to_string()
 }
 
-/// Computes effective budget spend, percentage, and status tone from server entry or report totals.
+/// Computes effective budget spend, percentage, and status tone from server-provided budget spend.
 pub fn evaluate_budget_progress(
     entry: &UsageBudgetEntry,
-    report: Option<&UsageReportResponse>,
+    _report: Option<&UsageReportResponse>,
 ) -> (f64, f64, &'static str, StatusTone) {
-    let spent = entry.spent_usd.unwrap_or_else(|| {
-        let Some(rep) = report else {
-            return 0.0;
-        };
-        if let Some(pid) = entry.budget.project_id.as_deref() {
-            rep.by_project
-                .iter()
-                .find(|b| b.key == pid)
-                .map(|b| b.totals.cost_usd)
-                .unwrap_or(0.0)
-        } else {
-            rep.totals.cost_usd
-        }
-    });
+    if entry.spent_usd.is_none() && entry.percent.is_none() && entry.state.is_none() {
+        return (0.0, 0.0, "미집계", StatusTone::Idle);
+    }
+    let spent = entry.spent_usd.unwrap_or(0.0).max(0.0);
     let limit = entry.budget.limit_usd;
     let percent = entry.percent.unwrap_or_else(|| {
         if limit > 0.0 {
@@ -271,11 +303,87 @@ pub fn evaluate_budget_progress(
     }
 }
 
-/// Maps a rate-limit window record to `(label, tone)`.
-pub fn rate_limit_status_spec(
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 19
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u8 = s.get(5..7)?.parse().ok()?;
+    let day: u8 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let rest = s.get(19..)?;
+    let tz_start = rest.find(['Z', 'z', '+', '-'])?;
+    let tz = &rest[tz_start..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let digits = tz.get(1..)?;
+        let (hh_str, mm_str) = if let Some((h, m)) = digits.split_once(':') {
+            (h, m)
+        } else if digits.len() >= 4 {
+            (&digits[..2], &digits[2..4])
+        } else {
+            return None;
+        };
+        let off_h: i64 = hh_str.parse().ok()?;
+        let off_m: i64 = mm_str.parse().ok()?;
+        sign * (off_h * 3600 + off_m * 60)
+    };
+    let days = days_from_civil(CivilDate::new(year, month, day));
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
+}
+
+/// Returns whether a rate-limit window is expired relative to `now_secs`.
+pub fn is_rate_limit_expired_at(window: &UsageRateLimitWindowRecord, now_secs: i64) -> bool {
+    window.status.eq_ignore_ascii_case("expired")
+        || window
+            .resets_at
+            .as_deref()
+            .and_then(parse_rfc3339_unix_secs)
+            .is_some_and(|reset_secs| reset_secs <= now_secs)
+}
+
+/// Maps a rate-limit window record to `(label, tone)` at `now_secs`.
+pub fn rate_limit_status_spec_at(
     window: &UsageRateLimitWindowRecord,
     warn_percent: i64,
+    now_secs: i64,
 ) -> (&'static str, StatusTone) {
+    if is_rate_limit_expired_at(window, now_secs) {
+        return ("만료·리셋됨", StatusTone::Idle);
+    }
+    if window.status.eq_ignore_ascii_case("unobserved")
+        || window.status.eq_ignore_ascii_case("unknown")
+        || (window.used_percent.is_none() && !window.status.eq_ignore_ascii_case("limited"))
+    {
+        return ("미관측", StatusTone::Idle);
+    }
     let pct = window.used_percent.unwrap_or(0.0);
     if window.status.eq_ignore_ascii_case("limited") || pct >= 100.0 {
         ("한도 도달", StatusTone::Failed)
@@ -284,6 +392,14 @@ pub fn rate_limit_status_spec(
     } else {
         ("정상", StatusTone::Done)
     }
+}
+
+/// Maps a rate-limit window record to `(label, tone)`.
+pub fn rate_limit_status_spec(
+    window: &UsageRateLimitWindowRecord,
+    warn_percent: i64,
+) -> (&'static str, StatusTone) {
+    rate_limit_status_spec_at(window, warn_percent, now_unix_secs())
 }
 
 /// Selects a palette accent hex token for chart/breakdown series index without raw hex literals.
@@ -303,6 +419,23 @@ pub fn series_color_hex(palette: &ThemePalette, ix: usize) -> u32 {
 /// Checks if a breakdown/report generation matches the latest issued request.
 pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool {
     active_gen > 0 && active_gen == response_gen
+}
+
+/// Checks if an async session-detail response matches the active selected session.
+pub fn should_apply_session_response(
+    selected_session_id: Option<&str>,
+    response_session_id: &str,
+    payload_session_id: Option<&str>,
+) -> bool {
+    let Some(selected) = selected_session_id else {
+        return false;
+    };
+    if selected != response_session_id {
+        return false;
+    }
+    payload_session_id
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| s == selected)
 }
 
 fn render_segmented_chip(
@@ -344,6 +477,7 @@ pub struct ReportsPane {
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
     theme_mode: ThemeMode,
+    tz_offset_minutes: i32,
     preset: ReportRangePreset,
     from_date: String,
     to_date: String,
@@ -360,11 +494,14 @@ pub struct ReportsPane {
     breakdown: Option<UsageBreakdownResponse>,
     breakdown_gen: u64,
     limits: Option<UsageLimitsResponse>,
+    limits_error: Option<String>,
     budgets: Option<UsageBudgetsResponse>,
+    budgets_error: Option<String>,
     settings_resp: Option<UsageSettingsResponse>,
     selected_session_id: Option<String>,
     session_usage: Option<UsageSessionSummary>,
     session_loading: bool,
+    session_error: Option<String>,
     project_usage: Option<UsageProjectSummary>,
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
@@ -385,6 +522,7 @@ pub struct ReportsPane {
 impl ReportsPane {
     /// Creates a new [`ReportsPane`] initialized to the last 30 days.
     pub fn new(cx: &mut Context<Self>, callbacks: ReportsPaneCallbacks) -> Self {
+        let tz_offset_minutes = local_tz_offset_minutes();
         let today = local_today_civil();
         let (from_date, to_date) = preset_date_range(ReportRangePreset::ThirtyDays, today);
         let mut limit_input = ComposerBuffer::new();
@@ -399,6 +537,7 @@ impl ReportsPane {
             cursor_blink: CursorBlink::default(),
             scroll_handle: ScrollHandle::new(),
             theme_mode: ThemeMode::Dark,
+            tz_offset_minutes,
             preset: ReportRangePreset::ThirtyDays,
             from_date,
             to_date,
@@ -415,11 +554,14 @@ impl ReportsPane {
             breakdown: None,
             breakdown_gen: 0,
             limits: None,
+            limits_error: None,
             budgets: None,
+            budgets_error: None,
             settings_resp: None,
             selected_session_id: None,
             session_usage: None,
             session_loading: false,
+            session_error: None,
             project_usage: None,
             adding_budget: false,
             draft_budget_project_id: None,
@@ -471,16 +613,15 @@ impl ReportsPane {
 
     /// Loads report, breakdown, rate limits, budgets, and usage settings from `server-rs`.
     pub fn reload_all(&mut self, cx: &mut Context<Self>) {
+        self.tz_offset_minutes = local_tz_offset_minutes();
+        self.limits_error = None;
+        self.budgets_error = None;
         self.reload_report_and_breakdown(cx);
         (self.callbacks.on_load_limits)();
-        (self.callbacks.on_load_budgets)();
+        (self.callbacks.on_load_budgets)(self.tz_offset_minutes);
         (self.callbacks.on_load_settings)();
         if let Some(pid) = self.selected_project_id.clone() {
             (self.callbacks.on_load_project)(pid);
-        }
-        if let Some(sid) = self.selected_session_id.clone() {
-            self.session_loading = true;
-            (self.callbacks.on_load_session)(sid);
         }
         cx.notify();
     }
@@ -501,8 +642,14 @@ impl ReportsPane {
                 from: Some(self.from_date.clone()),
                 to: Some(self.to_date.clone()),
                 project_id: self.selected_project_id.clone(),
+                tz_offset_minutes: Some(self.tz_offset_minutes),
             },
         );
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.session_loading = true;
+            self.session_error = None;
+            (self.callbacks.on_load_session)(sid, self.session_query());
+        }
         cx.notify();
     }
 
@@ -511,6 +658,16 @@ impl ReportsPane {
             from: Some(self.from_date.clone()),
             to: Some(self.to_date.clone()),
             project_id: self.selected_project_id.clone(),
+            tz_offset_minutes: Some(self.tz_offset_minutes),
+        }
+    }
+
+    fn session_query(&self) -> UsageReportQuery {
+        UsageReportQuery {
+            from: Some(self.from_date.clone()),
+            to: Some(self.to_date.clone()),
+            project_id: None,
+            tz_offset_minutes: Some(self.tz_offset_minutes),
         }
     }
 
@@ -547,10 +704,15 @@ impl ReportsPane {
         if !should_apply_report_response(self.breakdown_gen, request_gen) {
             return;
         }
-        if let Ok(resp) = result {
-            self.breakdown = Some(resp);
-            cx.notify();
+        match result {
+            Ok(resp) => {
+                self.breakdown = Some(resp);
+            }
+            Err(_) => {
+                self.breakdown = None;
+            }
         }
+        cx.notify();
     }
 
     /// Applies a completed `GET /api/usage/limits` response.
@@ -559,10 +721,17 @@ impl ReportsPane {
         result: Result<UsageLimitsResponse, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(limits) = result {
-            self.limits = Some(limits);
-            cx.notify();
+        match result {
+            Ok(limits) => {
+                self.limits_error = None;
+                self.limits = Some(limits);
+            }
+            Err(err) => {
+                self.limits = None;
+                self.limits_error = Some(err);
+            }
         }
+        cx.notify();
     }
 
     /// Applies a completed `GET /api/usage/budgets` response.
@@ -571,10 +740,17 @@ impl ReportsPane {
         result: Result<UsageBudgetsResponse, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(budgets) = result {
-            self.budgets = Some(budgets);
-            cx.notify();
+        match result {
+            Ok(budgets) => {
+                self.budgets_error = None;
+                self.budgets = Some(budgets);
+            }
+            Err(err) => {
+                self.budgets = None;
+                self.budgets_error = Some(err);
+            }
         }
+        cx.notify();
     }
 
     /// Applies a completed `GET /api/usage/settings` or `PUT /api/usage/settings` response.
@@ -600,7 +776,7 @@ impl ReportsPane {
                 self.settings_resp = Some(resp);
                 if saved {
                     self.notice = Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
-                    (self.callbacks.on_load_budgets)();
+                    (self.callbacks.on_load_budgets)(self.tz_offset_minutes);
                 }
             }
             Err(err) => {
@@ -612,17 +788,35 @@ impl ReportsPane {
         cx.notify();
     }
 
-    /// Applies a completed `GET /api/usage/sessions/{id}` response.
+    /// Applies a completed `GET /api/usage/sessions/{id}` response if it matches the active selection.
     pub fn apply_session_usage_result(
         &mut self,
+        session_id: &str,
         result: Result<UsageSessionSummary, String>,
         cx: &mut Context<Self>,
     ) {
-        self.session_loading = false;
-        if let Ok(summary) = result {
-            self.session_usage = Some(summary);
-            cx.notify();
+        if !should_apply_session_response(self.selected_session_id.as_deref(), session_id, None) {
+            return;
         }
+        self.session_loading = false;
+        match result {
+            Ok(summary) => {
+                if !should_apply_session_response(
+                    self.selected_session_id.as_deref(),
+                    session_id,
+                    Some(summary.session_id.as_str()),
+                ) {
+                    return;
+                }
+                self.session_error = None;
+                self.session_usage = Some(summary);
+            }
+            Err(err) => {
+                self.session_usage = None;
+                self.session_error = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     /// Applies a completed `GET /api/usage/projects/{id}` response.
@@ -1257,6 +1451,7 @@ fn render_daily_bar_chart(
                 .child(
                     div()
                         .w_full()
+                        .max_w(px(DAILY_BAR_MAX_WIDTH_PX))
                         .h(px(h_px))
                         .rounded_t(px(3.0))
                         .bg(rgb(bar_color)),
@@ -1417,8 +1612,15 @@ fn render_breakdown_rows(
 fn render_rate_limits_section(
     windows: &[UsageRateLimitWindowRecord],
     warn_percent: i64,
+    limits_error: Option<&str>,
     palette: &'static ThemePalette,
 ) -> Div {
+    let mut header_right = div().flex().items_center().flex_wrap().gap(px(6.0));
+    if limits_error.is_none() && windows.is_empty() {
+        header_right = header_right.child(status_pill(palette, "•", "미관측", StatusTone::Idle));
+    }
+    header_right = header_right.child(neutral_chip(palette, format!("경고 기준 {warn_percent}%")));
+
     let card = div()
         .w_full()
         .min_w_0()
@@ -1436,6 +1638,7 @@ fn render_rate_limits_section(
                 .flex()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap(px(8.0))
                 .child(
                     div()
@@ -1444,8 +1647,23 @@ fn render_rate_limits_section(
                         .text_color(rgb(palette.fg))
                         .child("구독 · 호출 한도 (Rate Limits)"),
                 )
-                .child(neutral_chip(palette, format!("경고 기준 {warn_percent}%"))),
+                .child(header_right),
         );
+
+    if let Some(err) = limits_error {
+        return card.child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(radius::MD))
+                .bg(palette.danger_bg())
+                .border_1()
+                .border_color(palette.danger_border())
+                .text_size(px(11.5))
+                .text_color(rgb(palette.failed))
+                .child(format!("한도 정보를 불러오지 못했습니다: {err}")),
+        );
+    }
 
     if windows.is_empty() {
         return card.child(
@@ -1458,7 +1676,7 @@ fn render_rate_limits_section(
                 .border_color(rgba(palette.line))
                 .text_size(px(11.5))
                 .text_color(rgb(palette.fg3))
-                .child("아직 수집된 한도 창 기록이 없습니다. 프로바이더 세션 실행 시 자동으로 업데이트됩니다."),
+                .child("미관측 · 아직 수집된 한도 창 기록이 없습니다. 프로바이더가 한도 이벤트를 반환하면 자동으로 업데이트됩니다."),
         );
     }
 
@@ -1490,7 +1708,21 @@ fn render_rate_limits_section(
 
         for w in items {
             let (label, tone) = rate_limit_status_spec(w, warn_percent);
-            let pct = w.used_percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+            let is_expired = label == "만료·리셋됨";
+            let is_unobserved = label == "미관측";
+            let pct = if is_expired || is_unobserved {
+                0.0_f32
+            } else {
+                w.used_percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32
+            };
+            let pill_text = if is_expired || is_unobserved {
+                label.to_string()
+            } else {
+                match w.used_percent {
+                    Some(p) => format!("유효 · {label} ({}%)", p.round() as i64),
+                    None => format!("유효 · {label}"),
+                }
+            };
             let bar_hex = palette.tone_hex(tone);
             p_card = p_card.child(
                 div()
@@ -1503,6 +1735,7 @@ fn render_rate_limits_section(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -1511,15 +1744,7 @@ fn render_rate_limits_section(
                                     .text_color(rgb(palette.fg2))
                                     .child(format!("{} · {}", w.window_id, w.account_id)),
                             )
-                            .child(status_pill(
-                                palette,
-                                "•",
-                                match w.used_percent {
-                                    Some(p) => format!("{label} ({}%)", p.round() as i64),
-                                    None => label.to_string(),
-                                },
-                                tone,
-                            )),
+                            .child(status_pill(palette, "•", pill_text, tone)),
                     )
                     .child(
                         div()
@@ -1542,6 +1767,7 @@ fn render_rate_limits_section(
                             .text_size(px(10.0))
                             .text_color(rgb(palette.fg4))
                             .child(match w.resets_at.as_deref() {
+                                Some(r) if is_expired => format!("만료·리셋 시각: {r}"),
                                 Some(r) => format!("초기화: {r}"),
                                 None => format!("관측: {}", w.observed_at),
                             }),
@@ -1578,9 +1804,12 @@ pub struct ReportsLiveControls<'a> {
     pub selected_session_id: Option<&'a str>,
     pub session_usage: Option<&'a UsageSessionSummary>,
     pub session_loading: bool,
+    pub session_error: Option<&'a str>,
     pub project_usage: Option<&'a UsageProjectSummary>,
     pub report_loading: bool,
     pub report_error: Option<&'a str>,
+    pub limits_error: Option<&'a str>,
+    pub budgets_error: Option<&'a str>,
     pub notice: Option<&'a (String, bool)>,
     pub exporting_csv: bool,
     pub saving_settings: bool,
@@ -1799,6 +2028,7 @@ pub fn render_reports_inner(
                             from: Some(this.from_date.clone()),
                             to: Some(this.to_date.clone()),
                             project_id: this.selected_project_id.clone(),
+                            tz_offset_minutes: Some(this.tz_offset_minutes),
                         },
                     );
                     cx.notify();
@@ -1945,7 +2175,21 @@ pub fn render_reports_inner(
         .gap(px(8.0))
         .child(budgets_header);
 
-    if snap.budgets.is_empty() && !adding_budget {
+    let budgets_error = live.as_ref().and_then(|l| l.budgets_error);
+    if let Some(err) = budgets_error {
+        budgets_card = budgets_card.child(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(palette.danger_bg())
+                .border_1()
+                .border_color(palette.danger_border())
+                .text_size(px(11.5))
+                .text_color(rgb(palette.failed))
+                .child(format!("예산 정보를 불러오지 못했습니다: {err}")),
+        );
+    } else if snap.budgets.is_empty() && !adding_budget {
         budgets_card = budgets_card.child(
             div()
                 .text_size(px(11.5))
@@ -1956,6 +2200,7 @@ pub fn render_reports_inner(
 
     for (ix, entry) in snap.budgets.iter().enumerate() {
         let (spent, pct, state_label, tone) = evaluate_budget_progress(entry, Some(snap.report));
+        let has_server_spend = entry.spent_usd.is_some() || entry.percent.is_some();
         let scope_name = match entry.budget.project_id.as_deref() {
             None => "전체 프로젝트".to_string(),
             Some(pid) => snap
@@ -1974,16 +2219,16 @@ pub fn render_reports_inner(
         let bar_hex = palette.tone_hex(tone);
         let bid = entry.budget.id.clone();
 
+        let status_text = if has_server_spend {
+            format!("{state_label} ({}%)", pct.round() as i64)
+        } else {
+            state_label.to_string()
+        };
         let mut right_meta = div()
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(status_pill(
-                palette,
-                "•",
-                format!("{state_label} ({}%)", pct.round() as i64),
-                tone,
-            ));
+            .child(status_pill(palette, "•", status_text, tone));
         if let Some(pane) = pane_entity.clone() {
             right_meta = right_meta.child(
                 div()
@@ -2056,11 +2301,15 @@ pub fn render_reports_inner(
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(10.5))
                         .text_color(rgb(palette.fg4))
-                        .child(format!(
-                            "{} / {}",
-                            format_usd(spent),
-                            format_usd(entry.budget.limit_usd)
-                        )),
+                        .child(if has_server_spend {
+                            format!(
+                                "{} / {}",
+                                format_usd(spent),
+                                format_usd(entry.budget.limit_usd)
+                            )
+                        } else {
+                            format!("미집계 / {}", format_usd(entry.budget.limit_usd))
+                        }),
                 ),
         );
     }
@@ -2267,8 +2516,14 @@ pub fn render_reports_inner(
     }
 
     let bottom_row = if let Some(live_ref) = live.as_ref() {
-        let mut session_chips = div().w_full().flex().items_center().flex_wrap().gap(px(5.0));
-        for (ix, sess) in live_ref.sessions.iter().take(8).enumerate() {
+        let mut session_chips = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0));
+        for (ix, sess) in live_ref.sessions.iter().enumerate() {
             let sid = sess.id.clone();
             let active = live_ref.selected_session_id == Some(sid.as_str());
             let label = if sess.title.trim().is_empty() {
@@ -2287,8 +2542,11 @@ pub fn render_reports_inner(
                     let sid = sid.clone();
                     pane.update(app, |this, cx| {
                         this.selected_session_id = Some(sid.clone());
+                        this.session_usage = None;
+                        this.session_error = None;
                         this.session_loading = true;
-                        (this.callbacks.on_load_session)(sid);
+                        let query = this.session_query();
+                        (this.callbacks.on_load_session)(sid, query);
                         cx.notify();
                     });
                 });
@@ -2350,7 +2608,20 @@ pub fn render_reports_inner(
             .child(session_header)
             .child(session_chips);
 
-        if let Some(su) = live_ref.session_usage {
+        if let Some(err) = live_ref.session_error {
+            session_card = session_card.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(palette.danger_bg())
+                    .border_1()
+                    .border_color(palette.danger_border())
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.failed))
+                    .child(format!("세션 사용량을 불러오지 못했습니다: {err}")),
+            );
+        } else if let Some(su) = live_ref.session_usage {
             session_card = session_card.child(
                 div()
                     .w_full()
@@ -2596,15 +2867,19 @@ pub fn render_reports_inner(
         }
     }
 
+    let limits_error = live.as_ref().and_then(|l| l.limits_error);
+    let calendar_days = inclusive_calendar_days(snap.from_date, snap.to_date)
+        .unwrap_or_else(|| usize::try_from(snap.preset.days()).unwrap_or(1));
     root.child(render_kpi_row(
         &snap.report.totals,
-        snap.report.by_day.len(),
+        calendar_days,
         palette,
     ))
     .child(spend_card)
     .child(render_rate_limits_section(
         snap.limits,
         snap.rate_limit_warn_percent,
+        limits_error,
         palette,
     ))
     .child(bottom_row)
@@ -2807,9 +3082,12 @@ impl Render for ReportsPane {
             selected_session_id: self.selected_session_id.as_deref(),
             session_usage: self.session_usage.as_ref(),
             session_loading: self.session_loading,
+            session_error: self.session_error.as_deref(),
             project_usage: self.project_usage.as_ref(),
             report_loading: self.report_loading,
             report_error: self.report_error.as_deref(),
+            limits_error: self.limits_error.as_deref(),
+            budgets_error: self.budgets_error.as_deref(),
             notice: self.notice.as_ref(),
             exporting_csv: self.exporting_csv,
             saving_settings: self.saving_settings,
@@ -2908,6 +3186,7 @@ mod tests {
                 warn_at_percent: 80,
                 enabled: true,
             },
+            spent_usd: Some(90.0),
             ..Default::default()
         };
         let (spent, pct, label, tone) = evaluate_budget_progress(&warn_entry, Some(&report));
@@ -2916,21 +3195,42 @@ mod tests {
         assert_eq!(label, "주의 도달");
         assert_eq!(tone, StatusTone::Needs);
 
-        let ok_proj = UsageBudgetEntry {
+        let daily_missing_spend = UsageBudgetEntry {
             budget: UsageBudget {
                 id: "b2".to_string(),
+                project_id: Some("p-1".to_string()),
+                period: "daily".to_string(),
+                limit_usd: 10.0,
+                warn_at_percent: 80,
+                enabled: true,
+            },
+            spent_usd: None,
+            ..Default::default()
+        };
+        let (untracked_spent, untracked_pct, untracked_label, untracked_tone) =
+            evaluate_budget_progress(&daily_missing_spend, Some(&report));
+        assert_eq!(untracked_spent, 0.0);
+        assert_eq!(untracked_pct, 0.0);
+        assert_eq!(untracked_label, "미집계");
+        assert_eq!(untracked_tone, StatusTone::Idle);
+
+        let daily_ok = UsageBudgetEntry {
+            budget: UsageBudget {
+                id: "b3".to_string(),
                 project_id: Some("p-1".to_string()),
                 period: "daily".to_string(),
                 limit_usd: 100.0,
                 warn_at_percent: 80,
                 enabled: true,
             },
+            spent_usd: Some(25.0),
             ..Default::default()
         };
-        let (_, _, ok_label, ok_tone) = evaluate_budget_progress(&ok_proj, Some(&report));
+        let (_, _, ok_label, ok_tone) = evaluate_budget_progress(&daily_ok, Some(&report));
         assert_eq!(ok_label, "정상");
         assert_eq!(ok_tone, StatusTone::Done);
 
+        let now_secs = 1_796_000_000;
         let win = UsageRateLimitWindowRecord {
             account_id: "a1".to_string(),
             provider: "claude".to_string(),
@@ -2942,7 +3242,51 @@ mod tests {
             observed_at: "2026-11-30T00:00:00Z".to_string(),
             session_id: None,
         };
-        assert_eq!(rate_limit_status_spec(&win, 85), ("주의", StatusTone::Needs));
+        assert_eq!(
+            rate_limit_status_spec_at(&win, 85, now_secs),
+            ("주의", StatusTone::Needs)
+        );
+
+        let expired_status_win = UsageRateLimitWindowRecord {
+            status: "expired".to_string(),
+            used_percent: Some(100.0),
+            ..win.clone()
+        };
+        assert_eq!(
+            rate_limit_status_spec_at(&expired_status_win, 85, now_secs),
+            ("만료·리셋됨", StatusTone::Idle)
+        );
+
+        let expired_time_win = UsageRateLimitWindowRecord {
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some("2026-11-29T00:00:00Z".to_string()),
+            ..win.clone()
+        };
+        assert_eq!(
+            rate_limit_status_spec_at(&expired_time_win, 85, now_secs),
+            ("만료·리셋됨", StatusTone::Idle)
+        );
+
+        let unobserved_win = UsageRateLimitWindowRecord {
+            status: "ok".to_string(),
+            used_percent: None,
+            ..win
+        };
+        assert_eq!(
+            rate_limit_status_spec_at(&unobserved_win, 85, now_secs),
+            ("미관측", StatusTone::Idle)
+        );
+
+        assert_eq!(
+            inclusive_calendar_days("2026-11-01", "2026-11-30"),
+            Some(30)
+        );
+        assert_eq!(
+            inclusive_calendar_days("2026-11-30", "2026-11-30"),
+            Some(1)
+        );
+        assert!((-840..=840).contains(&local_tz_offset_minutes()));
     }
 
     #[test]
@@ -3027,5 +3371,29 @@ mod tests {
         ] {
             assert!(!prod_source.contains(token));
         }
+    }
+
+    #[test]
+    fn session_stale_guard_and_single_day_chart_bar_width_cap_hold() {
+        assert!(should_apply_session_response(Some("s-2"), "s-2", Some("s-2")));
+        assert!(should_apply_session_response(Some("s-2"), "s-2", Some("")));
+        assert!(!should_apply_session_response(Some("s-2"), "s-1", Some("s-1")));
+        assert!(!should_apply_session_response(Some("s-2"), "s-2", Some("s-1")));
+        assert!(!should_apply_session_response(None, "s-2", None));
+
+        assert_eq!(DAILY_BAR_MAX_WIDTH_PX, 48.0);
+        let one_day = vec![UsageBucket {
+            key: "2026-11-30".to_string(),
+            label: "2026-11-30".to_string(),
+            totals: TokenCountsSummary {
+                cost_usd: 1.5,
+                total_tokens: 1000,
+                turns: 1,
+                ..Default::default()
+            },
+        }];
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut chart = render_daily_bar_chart(&one_day, ReportChartMetric::Cost, None, palette);
+        assert_eq!(chart.style().display, Some(gpui::Display::Flex));
     }
 }
