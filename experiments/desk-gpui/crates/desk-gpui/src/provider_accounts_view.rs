@@ -676,7 +676,7 @@ pub fn render_provider_accounts_settings_observed(
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .min_w_0()
+                                        .min_w(px(120.0))
                                         .max_w_full()
                                         .truncate()
                                         .text_size(px(12.5))
@@ -704,6 +704,7 @@ pub fn render_provider_accounts_settings_observed(
                         )
                         .child(
                             div()
+                                .w_full()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(10.5))

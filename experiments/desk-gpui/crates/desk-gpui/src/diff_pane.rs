@@ -2123,7 +2123,8 @@ impl DiffPane {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(64.0))
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
@@ -2169,6 +2170,7 @@ impl DiffPane {
                     .px_1()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(type_scale::XS2))
@@ -3176,7 +3178,8 @@ fn render_file_row(
                                 .whitespace_nowrap()
                                 .child(
                                     div()
-                                        .min_w_0()
+                                        .min_w(px(64.0))
+                                        .max_w_full()
                                         .truncate()
                                         .font_weight(if is_sel {
                                             FontWeight::SEMIBOLD

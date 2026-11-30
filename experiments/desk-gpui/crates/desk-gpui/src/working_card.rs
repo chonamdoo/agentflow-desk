@@ -892,7 +892,7 @@ fn render_step_row(
         .child(div().flex_shrink_0().child(leading))
         .child(
             div()
-                .min_w_0()
+                .min_w(px(80.0))
                 .max_w_full()
                 .truncate()
                 .text_size(px(type_scale::XS2))
@@ -989,7 +989,7 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
     if let Some(lead) = note.lead.as_deref().filter(|s| !s.trim().is_empty()) {
         text_col = text_col.child(
             div()
-                .min_w_0()
+                .flex_shrink_0()
                 .max_w_full()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
@@ -997,7 +997,13 @@ fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(div().min_w_0().max_w_full().child(note.body.clone()));
+        text_col = text_col.child(
+            div()
+                .min_w(px(140.0))
+                .max_w_full()
+                .flex_1()
+                .child(note.body.clone()),
+        );
     }
 
     div()

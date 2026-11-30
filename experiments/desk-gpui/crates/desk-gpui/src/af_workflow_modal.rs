@@ -1337,6 +1337,7 @@ pub struct AfWorkflowModal {
     yaml_caret_pos: Option<Point<Pixels>>,
     yaml_lines: Vec<YamlLineMetrics>,
     pub(crate) body_scroll: ScrollHandle,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     callbacks: AfWorkflowModalCallbacks,
 }
 
@@ -1355,6 +1356,7 @@ impl AfWorkflowModal {
             yaml_caret_pos: None,
             yaml_lines: Vec::new(),
             body_scroll: ScrollHandle::new(),
+            layout_probe: None,
             callbacks,
         }
     }
@@ -2416,7 +2418,7 @@ impl Render for AfWorkflowModal {
                     .when(!self.state.project_name.is_empty(), |d| {
                         d.child(
                             div()
-                                .min_w_0()
+                                .flex_shrink_0()
                                 .max_w(px(240.0))
                                 .truncate()
                                 .px(px(7.0))
@@ -2509,8 +2511,9 @@ impl Render for AfWorkflowModal {
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w(px(140.0))
+                        .max_w_full()
                         .flex_1()
-                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(rgb(palette.fg2))
                         .child(ACTIVE_RUN_IMMUTABILITY_NOTICE_KO),
@@ -3032,15 +3035,33 @@ impl Render for AfWorkflowModal {
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w(px(180.0))
+                        .max_w_full()
                         .flex_1()
-                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(&first) = children.first()
+                                {
+                                    map.insert("af-yaml-header-id", first);
+                                    for b in children {
+                                        let w = f32::from(b.size.width);
+                                        let h = f32::from(b.size.height);
+                                        if w < 28.0 && h > 44.0 {
+                                            map.insert("af-yaml-crushed", b);
+                                        }
+                                    }
+                                }
+                            })
+                        })
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .max_w_full()
                                 .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(11.5))
@@ -3090,7 +3111,7 @@ impl Render for AfWorkflowModal {
                         .when_some(rel_path_badge, |d, rel_path| {
                             d.child(
                                 div()
-                                    .min_w_0()
+                                    .flex_shrink_0()
                                     .max_w(px(220.0))
                                     .truncate()
                                     .px(px(6.0))
@@ -3753,9 +3774,36 @@ impl AfWorkflowModal {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .when_some(self.layout_probe.clone(), |el, probe| {
+                                        el.on_children_prepainted(move |children, _, _| {
+                                            const TITLE_KEYS: [&str; 6] = [
+                                                "af-stage-title-0",
+                                                "af-stage-title-1",
+                                                "af-stage-title-2",
+                                                "af-stage-title-3",
+                                                "af-stage-title-4",
+                                                "af-stage-title-5",
+                                            ];
+                                            if let Ok(mut map) = probe.lock() {
+                                                if let (Some(&key), Some(&first)) =
+                                                    (TITLE_KEYS.get(idx), children.first())
+                                                {
+                                                    map.insert(key, first);
+                                                }
+                                                for b in children {
+                                                    let w = f32::from(b.size.width);
+                                                    let h = f32::from(b.size.height);
+                                                    if w < 28.0 && h > 44.0 {
+                                                        map.insert("af-stage-crushed", b);
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    })
                                     .child(
                                         div()
-                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .max_w_full()
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
                                             .text_xs()
@@ -4504,14 +4552,34 @@ impl AfWorkflowModal {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(140.0))
+                            .max_w_full()
+                            .flex_1()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && let Some(&first) = children.first()
+                                    {
+                                        map.insert("af-model-card-title", first);
+                                        for b in children {
+                                            let w = f32::from(b.size.width);
+                                            let h = f32::from(b.size.height);
+                                            if w < 28.0 && h > 44.0 {
+                                                map.insert("af-model-card-crushed", b);
+                                            }
+                                        }
+                                    }
+                                })
+                            })
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .max_w_full()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -4718,7 +4786,7 @@ impl AfWorkflowModal {
                 overview_row = overview_row.child(
                     div()
                         .id(("af-wf-default-overview", oidx))
-                        .min_w_0()
+                        .flex_shrink_0()
                         .max_w_full()
                         .px(px(8.0))
                         .py(px(3.5))
@@ -4749,6 +4817,8 @@ impl AfWorkflowModal {
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_weight(if is_selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -4763,6 +4833,9 @@ impl AfWorkflowModal {
                         )
                         .child(
                             div()
+                                .min_w(px(36.0))
+                                .max_w_full()
+                                .truncate()
                                 .text_color(if is_configured {
                                     rgb(palette.done)
                                 } else {

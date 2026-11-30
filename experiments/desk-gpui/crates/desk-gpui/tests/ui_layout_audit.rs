@@ -300,6 +300,22 @@ fn check_scrim_fit(
     }
 }
 
+fn check_no_vertical_crush(
+    label: &str,
+    win_w: f32,
+    win_h: f32,
+    b: Bounds<Pixels>,
+    failures: &mut Vec<String>,
+) {
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    if w < 28.0 && h > 44.0 {
+        failures.push(format!(
+            "{label}@{win_w}x{win_h}: vertical text crush detected w={w:.1} (<28.0) h={h:.1} (>44.0)"
+        ));
+    }
+}
+
 fn measure_scrim_modal(
     window: &mut Window,
     cx: &mut App,
@@ -579,6 +595,43 @@ fn audit_shared_primitives(
     println!("AUDIT delete_blocker_banner@420   row_r={br:6.1}/420.0");
     if br > 420.0 + 0.5 {
         failures.push(format!("delete_blocker_banner@420: row_r {br:.1} > 420.0"));
+    }
+
+    let mention_kids: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mk_cap = Rc::clone(&mention_kids);
+    let candidates = vec![BotMentionCandidate {
+        bot_id: "b1".to_string(),
+        slug: "deep-drill".to_string(),
+        display_name: "딥드릴".to_string(),
+        role: "리서치".to_string(),
+        avatar_key: None,
+    }];
+    let mention_el = crate::ui_components::render_user_message_with_mentions_observed(
+        "@딥드릴 긴 한국어 안내 문장과 함께 좁은 폭에서도 글자가 세로로 꺾이지 않는지 점검합니다",
+        &candidates,
+        palette,
+        Some(Rc::new(move |children| {
+            mk_cap.borrow_mut().extend(children);
+        })),
+    );
+    let mut mention_root = div().w(px(280.0)).child(mention_el).into_any_element();
+    mention_root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(280.0)),
+            AvailableSpace::Definite(px(200.0)),
+        ),
+        window,
+        cx,
+    );
+    for (idx, b) in mention_kids.borrow().iter().copied().enumerate() {
+        check_no_vertical_crush(
+            &format!("user_mention[{mode_label}]:seg-{idx}"),
+            280.0,
+            200.0,
+            b,
+            failures,
+        );
     }
 
     let pill_shrink = status_pill(palette, "●", "실행 중", StatusTone::Running)
@@ -950,6 +1003,8 @@ fn audit_other_modals(
     };
     let providers = sample_providers();
 
+    let af_wf_probe: crate::bots_pane::LayoutProbe =
+        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
     let af_wf = cx.new(|cx| {
         let mut m = AfWorkflowModal::new(
             cx,
@@ -966,12 +1021,14 @@ fn audit_other_modals(
             },
         );
         m.theme_mode = theme_mode;
+        m.layout_probe = Some(Arc::clone(&af_wf_probe));
         m.state.project_name = "매우긴프로젝트이름테스트저장소".to_string();
         m.state.has_live_runs = true;
         m.state.active_run_count = 3;
         m.state.diagnostics_open = true;
         m.state.raw_diagnostic_detail = Some("line1\nline2\nline3\nline4\nline5".to_string());
         m.state.picker_providers = providers.clone();
+        m.state.clone_builtin_template("core-stage1");
         m
     });
 
@@ -1080,13 +1137,118 @@ fn audit_other_modals(
     });
 
     for &(win_w, win_h) in &WINDOW_SIZES {
+        af_wf_probe.lock().expect("af_wf_probe").clear();
         af_wf.update(cx, |m, _| m.state.active_tab = AfWorkflowTab::Stages);
         let b1 = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
         check_scrim_fit(&format!("af_workflow[{mode_label}]:Stages"), win_w, win_h, b1, failures);
+        {
+            let map = af_wf_probe.lock().expect("af_wf_probe");
+            for (idx, label) in ["1. spec", "2. plan", "3. work"].iter().enumerate() {
+                let key = match idx {
+                    0 => "af-stage-title-0",
+                    1 => "af-stage-title-1",
+                    _ => "af-stage-title-2",
+                };
+                if let Some(b) = map.get(key).copied() {
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    println!(
+                        "STAGE_TITLE[{mode_label}] {win_w}x{win_h} {label}: w={w:.1} h={h:.1}"
+                    );
+                    if w < 45.0 || h > 26.0 {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} {label}: expected w>=45.0 && h<=26.0, got w={w:.1} h={h:.1}"
+                        ));
+                    }
+                    check_no_vertical_crush(
+                        &format!("af_workflow[{mode_label}]:{label}"),
+                        win_w,
+                        win_h,
+                        b,
+                        failures,
+                    );
+                } else {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} {label}: missing stage title bounds"
+                    ));
+                }
+            }
+            if let Some(crushed) = map.get("af-stage-crushed").copied() {
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:stage-header-child"),
+                    win_w,
+                    win_h,
+                    crushed,
+                    failures,
+                );
+            }
+            if let Some(b) = map.get("af-model-card-title").copied() {
+                let w = f32::from(b.size.width);
+                let h = f32::from(b.size.height);
+                if w < 45.0 || h > 26.0 {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} model-card-title: expected w>=45.0 && h<=26.0, got w={w:.1} h={h:.1}"
+                    ));
+                }
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:model-card-title"),
+                    win_w,
+                    win_h,
+                    b,
+                    failures,
+                );
+            } else {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing af-model-card-title bounds"
+                ));
+            }
+            if let Some(crushed) = map.get("af-model-card-crushed").copied() {
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:model-card-child"),
+                    win_w,
+                    win_h,
+                    crushed,
+                    failures,
+                );
+            }
+        }
 
+        af_wf_probe.lock().expect("af_wf_probe").clear();
         af_wf.update(cx, |m, _| m.state.active_tab = AfWorkflowTab::YamlRaw);
         let b1y = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
         check_scrim_fit(&format!("af_workflow[{mode_label}]:YamlRaw"), win_w, win_h, b1y, failures);
+        {
+            let map = af_wf_probe.lock().expect("af_wf_probe");
+            if let Some(b) = map.get("af-yaml-header-id").copied() {
+                let w = f32::from(b.size.width);
+                let h = f32::from(b.size.height);
+                if w < 45.0 || h > 26.0 {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} yaml-header-id: expected w>=45.0 && h<=26.0, got w={w:.1} h={h:.1}"
+                    ));
+                }
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:yaml-header-id"),
+                    win_w,
+                    win_h,
+                    b,
+                    failures,
+                );
+            } else {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing af-yaml-header-id bounds"
+                ));
+            }
+            if let Some(crushed) = map.get("af-yaml-crushed").copied() {
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:yaml-header-child"),
+                    win_w,
+                    win_h,
+                    crushed,
+                    failures,
+                );
+            }
+        }
 
         let b2 = measure_scrim_modal(window, cx, win_w, win_h, palette, wf.clone());
         check_scrim_fit(&format!("workflow_modal[{mode_label}]"), win_w, win_h, b2, failures);

@@ -5242,7 +5242,8 @@ impl BotsPane {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(60.0))
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::BOLD)
@@ -5269,6 +5270,7 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .w_full()
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
@@ -5960,8 +5962,9 @@ impl BotsPane {
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
                                     .flex_1()
-                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -5974,6 +5977,7 @@ impl BotsPane {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(11.0))
@@ -6776,7 +6780,7 @@ impl BotsPane {
             ))
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(px(120.0))
                     .max_w_full()
                     .truncate()
                     .text_size(px(15.0))
@@ -6975,7 +6979,7 @@ impl BotsPane {
             let model_badge = self.bot_model_badge(bot_id);
             let pill_ground = palette.s1;
             let mut pill = div()
-                .min_w_0()
+                .flex_shrink_0()
                 .max_w_full()
                 .flex()
                 .items_center()
@@ -7003,7 +7007,8 @@ impl BotsPane {
                 ))
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(48.0))
+                        .max_w_full()
                         .truncate()
                         .text_size(px(11.5))
                         .font_weight(if is_turn_owner {
@@ -7090,7 +7095,7 @@ impl BotsPane {
                 };
                 let mut chip = div()
                     .id(("room-member-edit-toggle", ix))
-                    .min_w_0()
+                    .flex_shrink_0()
                     .max_w_full()
                     .px(px(9.0))
                     .py(px(4.5))
@@ -7120,7 +7125,8 @@ impl BotsPane {
                     ))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(48.0))
+                            .max_w_full()
                             .truncate()
                             .text_size(px(11.5))
                             .font_weight(if selected {
@@ -8601,7 +8607,9 @@ impl BotsPane {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .max_w_full()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -9245,7 +9253,9 @@ impl BotsPane {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .max_w_full()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -9622,7 +9632,9 @@ impl BotsPane {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .max_w_full()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -10875,8 +10887,8 @@ pub fn render_bot_activity_pill_strip(
         };
         strip = strip.child(
             div()
+                .flex_shrink_0()
                 .max_w_full()
-                .min_w_0()
                 .px(px(8.0))
                 .py(px(2.5))
                 .rounded_full()
@@ -10886,7 +10898,7 @@ pub fn render_bot_activity_pill_strip(
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
-                .child(div().min_w_0().truncate().child(label)),
+                .child(div().w_full().min_w_0().truncate().child(label)),
         );
     }
     Some(strip)

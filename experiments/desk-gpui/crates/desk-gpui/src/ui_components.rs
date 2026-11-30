@@ -274,6 +274,7 @@ pub fn render_bot_mention_popup(
                         ))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(type_scale::UI))
@@ -514,7 +515,7 @@ pub fn render_bot_call_row(
                         ))
                         .child(
                             div()
-                                .min_w_0()
+                                .min_w(px(48.0))
                                 .max_w(px(160.0))
                                 .truncate()
                                 .text_size(px(type_scale::XS2))
@@ -631,7 +632,7 @@ pub fn render_bot_call_row(
                             ))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(48.0))
                                     .max_w(px(160.0))
                                     .truncate()
                                     .text_size(px(type_scale::XS2))
@@ -1130,11 +1131,12 @@ pub fn render_restart_recovery_card(
         .gap(px(10.0))
         .child(
             div()
+                .min_w(px(140.0))
+                .max_w_full()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .min_w_0()
-                .flex_1()
                 .child(div().flex_shrink_0().child(icon_svg(IconName::Refresh, 13.0, fg)))
                 .child(
                     div()
@@ -1283,7 +1285,8 @@ pub fn render_delete_blocker_banner(
                 .gap(px(10.0))
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(140.0))
+                        .max_w_full()
                         .flex_1()
                         .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_size(px(10.5))
@@ -1367,7 +1370,7 @@ pub fn format_bot_model_badge(provider: Option<&str>, model: Option<&str>) -> Op
 pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Div {
     let (fg, bg, border) = palette.chip_colors();
     div()
-        .min_w_0()
+        .min_w(px(48.0))
         .max_w(px(180.0))
         .truncate()
         .px(px(6.0))

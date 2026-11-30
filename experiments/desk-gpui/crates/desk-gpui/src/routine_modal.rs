@@ -1529,7 +1529,9 @@ impl Render for RoutineModal {
                 .pt_1()
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(140.0))
+                        .max_w_full()
+                        .flex_1()
                         .text_xs()
                         .text_color(rgb(palette.fg4))
                         .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),

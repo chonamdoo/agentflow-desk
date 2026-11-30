@@ -2773,7 +2773,7 @@ impl Render for ThreadPane {
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .max_w_full()
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -3574,7 +3574,7 @@ fn render_turn_divider(
             .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgba(palette.line)))
             .child(
                 div()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .max_w_full()
                     .truncate()
                     .font_family(crate::theme::MONO_FONT_FAMILY)

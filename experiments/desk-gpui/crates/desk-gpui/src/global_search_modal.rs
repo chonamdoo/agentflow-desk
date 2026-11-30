@@ -1434,7 +1434,9 @@ fn render_hit_card(
         .gap(px(6.0))
         .child(
             div()
-                .min_w_0()
+                .min_w(px(140.0))
+                .max_w_full()
+                .flex_1()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))

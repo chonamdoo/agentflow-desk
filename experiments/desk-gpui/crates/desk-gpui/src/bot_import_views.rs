@@ -441,6 +441,7 @@ pub fn render_gallery_tab(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_xs()

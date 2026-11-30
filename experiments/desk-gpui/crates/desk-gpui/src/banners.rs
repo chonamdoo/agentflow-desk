@@ -593,6 +593,7 @@ pub fn render_remote_attach_card(
                         )
                         .child(
                             div()
+                                .w_full()
                                 .min_w_0()
                                 .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)

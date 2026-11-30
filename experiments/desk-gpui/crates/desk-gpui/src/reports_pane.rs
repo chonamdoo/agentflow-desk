@@ -1343,7 +1343,9 @@ fn render_breakdown_rows(
                         .child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.fg))

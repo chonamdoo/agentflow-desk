@@ -194,6 +194,30 @@ fn bottom_of(b: Bounds<Pixels>) -> f32 {
     px_f(b.origin.y) + px_f(b.size.height)
 }
 
+fn check_no_vertical_crush(
+    label: &str,
+    b: Bounds<Pixels>,
+    failures: &mut Vec<String>,
+) {
+    let w = px_f(b.size.width);
+    let h = px_f(b.size.height);
+    if w < 28.0 && h > 44.0 {
+        failures.push(format!(
+            "{label}: vertical text crush detected w={w:.1} (<28.0) h={h:.1} (>44.0)"
+        ));
+    }
+}
+
+fn check_probe_no_vertical_crush(
+    scope: &str,
+    map: &BTreeMap<&'static str, Bounds<Pixels>>,
+    failures: &mut Vec<String>,
+) {
+    for (key, b) in map {
+        check_no_vertical_crush(&format!("{scope}:{key}"), *b, failures);
+    }
+}
+
 fn prepaint_sized(
     element: AnyElement,
     width: f32,
@@ -536,6 +560,7 @@ fn measure_bots_pane(
 
     let outer = prepaint_entity_in_window(bots_pane.clone(), pane_w, pane_h, window, cx);
     let map = probe.lock().expect("probe").clone();
+    check_probe_no_vertical_crush(&format!("bots_pane {win_w}x{win_h}"), &map, failures);
     let center = map.get("bots-body-first").copied().unwrap_or_default();
     let insp = map.get("bots-body-second").copied().unwrap_or_default();
     let hero_id = map.get("bots-hero-identity").copied().unwrap_or_default();
@@ -601,6 +626,13 @@ fn measure_bots_pane(
         prepaint_sized(strip_wrap.into_any_element(), strip_w, 200.0, window, cx);
         let kids = s_kids.borrow();
         let max_pill_r = kids.iter().map(|b| right_of(*b)).fold(0.0f32, f32::max);
+        for (idx, b) in kids.iter().copied().enumerate() {
+            check_no_vertical_crush(
+                &format!("bots_pane activity strip {win_w}x{win_h}:pill-{idx}"),
+                b,
+                failures,
+            );
+        }
         if max_pill_r > strip_w + EPS {
             failures.push(format!(
                 "bots_pane activity strip {win_w}x{win_h}: pill right {max_pill_r:.1} > strip {strip_w:.1}"
@@ -690,6 +722,7 @@ fn measure_thread_pane(
 
     let outer = prepaint_entity_in_window(thread_pane.clone(), center_w, pane_h, window, cx);
     let map = probe.lock().expect("probe").clone();
+    check_probe_no_vertical_crush(&format!("thread_pane {win_w}x{win_h}"), &map, failures);
     let hdr_title = map.get("thread-header-title").copied().unwrap_or_default();
     let hdr_badge = map.get("thread-header-badge").copied().unwrap_or_default();
     let comp_hints = map.get("thread-composer-hints").copied().unwrap_or_default();
@@ -1019,6 +1052,7 @@ fn measure_inbox_pane(
 
     let outer = prepaint_entity_in_window(inbox_pane, pane_w, pane_h, window, cx);
     let map = probe.lock().expect("probe").clone();
+    check_probe_no_vertical_crush(&format!("inbox_pane {win_w}x{win_h}"), &map, failures);
     let list_col = map.get("inbox-list-col").copied().unwrap_or_default();
     let detail = map.get("inbox-detail-panel").copied().unwrap_or_default();
     let row_card = map.get("inbox-row-0-card").copied().unwrap_or_default();
@@ -1301,6 +1335,7 @@ fn measure_qa_marketplace_media_accounts_banners(
         cx,
     );
     let amap = acct_probe.lock().expect("aprobe").clone();
+    check_probe_no_vertical_crush(&format!("provider_accounts {win_w}x{win_h}"), &amap, failures);
     let acct_info = amap.get("acct-row-0-info").copied().unwrap_or_default();
     let acct_acts = amap.get("acct-row-0-actions").copied().unwrap_or_default();
     let acct_outer = acct_slot.borrow().unwrap_or_default();
@@ -1433,6 +1468,7 @@ fn measure_qa_marketplace_media_accounts_banners(
     });
     let mcp_outer = prepaint_entity_in_window(mcp_pane, pane_w, pane_h, window, cx);
     let mmap = mcp_probe.lock().expect("mprobe").clone();
+    check_probe_no_vertical_crush(&format!("mcp_marketplace {win_w}x{win_h}"), &mmap, failures);
     let mcp_btns = mmap.get("mcp-inst-btns").copied().unwrap_or_default();
     println!(
         "[mcp_marketplace] w={pane_w:.0} ({theme:?}): outer_r={:.1} inst_btns_r={:.1}",

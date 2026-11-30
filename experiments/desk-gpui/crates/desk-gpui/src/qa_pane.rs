@@ -311,7 +311,8 @@ impl QaPane {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .max_w_full()
                             .truncate()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -675,6 +676,7 @@ impl Render for QaPane {
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .w_full()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(12.5))
@@ -684,6 +686,7 @@ impl Render for QaPane {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(11.0))
@@ -1076,7 +1079,9 @@ impl Render for QaPane {
                     .bg(rgb(palette.s2))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(140.0))
+                            .max_w_full()
+                            .flex_1()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1091,7 +1096,9 @@ impl Render for QaPane {
                             )
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
+                                    .flex_1()
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg3))
                                     .child(row.reason),

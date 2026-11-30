@@ -1338,7 +1338,7 @@ fn control(
         .gap_1()
         .px_2()
         .py_1()
-        .min_w_0()
+        .flex_shrink_0()
         .max_w_full()
         .rounded(px(radius::SM))
         .border_1()
