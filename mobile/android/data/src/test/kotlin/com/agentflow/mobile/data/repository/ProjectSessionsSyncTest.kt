@@ -387,6 +387,74 @@ class ProjectSessionsSyncTest {
         assertNull(fallback.session.linkedCardState)
     }
 
+    @Test
+    fun loadSessionResolvesCardStateFromTopLevelAfRunsOnly() = runTest {
+        val rawDetail = """
+            {
+              "session": {
+                "id": "sess-af-top",
+                "projectId": "p1",
+                "title": "상위 런 연동",
+                "status": "completed",
+                "afRun": "run_99"
+              },
+              "items": []
+            }
+        """.trimIndent()
+        val rawSnapshot = """
+            {
+              "seq": 50,
+              "projects": [
+                {
+                  "id": "p1",
+                  "name": "desk",
+                  "path": "/tmp/desk"
+                }
+              ],
+              "sessions": [
+                {
+                  "id": "sess-af-top",
+                  "projectId": "p1",
+                  "title": "상위 런 연동",
+                  "status": "completed",
+                  "afRun": "run_99"
+                }
+              ],
+              "af": {
+                "projects": [],
+                "runs": [
+                  {
+                    "run": "run_99",
+                    "project": "p1",
+                    "card_state": "PR_OPEN"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val detailDto = json.decodeFromString(SessionDetailResponseDto.serializer(), rawDetail)
+        val snapshotDto = json.decodeFromString(SnapshotResponseDto.serializer(), rawSnapshot)
+        val api = object : StubApiService() {
+            override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> =
+                Response.success(detailDto)
+
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(snapshotDto)
+        }
+
+        val repo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:standard"), api)
+        val loaded = repo.loadSession("sess-af-top").getOrThrow()
+        assertTrue(loaded.hasResolvedCardState)
+        assertEquals(CardState.PR_OPEN, loaded.session.linkedCardState)
+
+        val mappedProjects = DeskMappers.mapRegisteredProjects(
+            projects = snapshotDto.projects,
+            sessions = snapshotDto.sessions,
+            af = snapshotDto.af,
+        )
+        assertEquals(CardState.PR_OPEN, mappedProjects.single().sessions.single().linkedCardState)
+    }
+
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
         private val profile = HostProfile(
             id = "pair-1",

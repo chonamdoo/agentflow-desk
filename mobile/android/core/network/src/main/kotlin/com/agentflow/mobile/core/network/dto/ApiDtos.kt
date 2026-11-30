@@ -382,6 +382,7 @@ data class AfProjectStateDto(
 @Serializable
 data class AfStateDto(
     val projects: List<AfProjectStateDto> = emptyList(),
+    val runs: List<AfRunDto> = emptyList(),
 )
 
 @Serializable

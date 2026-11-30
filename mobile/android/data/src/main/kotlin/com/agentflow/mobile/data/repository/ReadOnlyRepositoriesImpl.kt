@@ -280,11 +280,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         if (snapBody == null) {
             return@runCatching detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
         }
-        val resolvedCardState = snapBody.af?.projects.orEmpty()
-            .asSequence()
-            .flatMap { it.runs.asSequence() }
-            .firstOrNull { it.run == afRun }
-            ?.let { DeskMappers.mapCardState(it.cardState) }
+        val resolvedCardState = DeskMappers.mapAfRunCardStates(snapBody.af)[afRun]
         detail.copy(
             session = detail.session.copy(linkedCardState = resolvedCardState),
             hasResolvedCardState = true,

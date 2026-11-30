@@ -639,14 +639,25 @@ object DeskMappers {
         )
     }
 
+    fun mapAfRunCardStates(af: AfStateDto?): Map<String, CardState> {
+        val byRun = LinkedHashMap<String, CardState>()
+        af?.projects.orEmpty().forEach { project ->
+            project.runs.forEach { run ->
+                byRun[run.run] = mapCardState(run.cardState)
+            }
+        }
+        af?.runs.orEmpty().forEach { run ->
+            byRun[run.run] = mapCardState(run.cardState)
+        }
+        return byRun
+    }
+
     fun mapRegisteredProjects(
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
         af: AfStateDto? = null,
     ): List<RegisteredProject> {
-        val afRunCardStates = af?.projects.orEmpty()
-            .flatMap { it.runs }
-            .associate { it.run to mapCardState(it.cardState) }
+        val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter { it.archivedAt.isNullOrBlank() && !it.projectId.isNullOrBlank() }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
