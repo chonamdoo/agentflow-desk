@@ -342,6 +342,38 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
     fs::create_dir_all(&active_dir).expect("active dir");
     fs::create_dir_all(&sub_prompts_dir).expect("sub prompts dir");
 
+    let barrier_done = fx.root.join("barrier.done");
+    let barrier_block = |tag: &str| {
+        format!(
+            "slot=\"{}/{tag}-$$\"\n\
+             touch \"$slot\"\n\
+             i=0\n\
+             cnt=1\n\
+             while [ \"$i\" -lt 80 ]; do\n\
+               cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+               if [ \"$cnt\" -ge 2 ]; then\n\
+                 touch \"{}\"\n\
+                 break\n\
+               fi\n\
+               if [ -f \"{}\" ]; then\n\
+                 break\n\
+               fi\n\
+               /bin/sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+             printf '%s\\n' \"$cnt\" >> \"{}\"\n\
+             /bin/sleep 0.10\n\
+             rm -f \"$slot\"",
+            active_dir.display(),
+            active_dir.display(),
+            barrier_done.display(),
+            barrier_done.display(),
+            active_dir.display(),
+            peak_file.display()
+        )
+    };
+
     write_executable(
         &fx.bin_dir.join("codex"),
         &format!(
@@ -356,14 +388,8 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
                  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":120,\"output_tokens\":40}}}}'\n\
                  ;;\n\
                *\"max_depth=1\"*)\n\
-                 slot=\"{}/codex-$$\"\n\
-                 touch \"$slot\"\n\
                  printf '%s' \"$last\" > \"{}/codex-$$.txt\"\n\
-                 /bin/sleep 0.15\n\
-                 cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
-                 printf '%s\\n' \"$cnt\" >> \"{}\"\n\
-                 /bin/sleep 0.25\n\
-                 rm -f \"$slot\"\n\
+                 {}\n\
                  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"sub-codex-1\"}}'\n\
                  printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"sc\",\"type\":\"agent_message\",\"text\":\"<subagent_handback>{{\\\"reason\\\":\\\"캐시 삭제 승인 필요\\\",\\\"proposedAction\\\":\\\"rm cache\\\"}}</subagent_handback>\"}}}}'\n\
                  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":20}}}}'\n\
@@ -375,10 +401,8 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
                  ;;\n\
              esac\n",
             argv_log.display(),
-            active_dir.display(),
             sub_prompts_dir.display(),
-            active_dir.display(),
-            peak_file.display()
+            barrier_block("codex")
         ),
     );
 
@@ -387,21 +411,13 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-             slot=\"{}/claude-$$\"\n\
-             touch \"$slot\"\n\
              printf 'claude:%s\\n' \"$*\" >> \"{}\"\n\
              printf '%s' \"$*\" > \"{}/claude-$$.txt\"\n\
-             /bin/sleep 0.15\n\
-             cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
-             printf '%s\\n' \"$cnt\" >> \"{}\"\n\
-             /bin/sleep 0.25\n\
-             rm -f \"$slot\"\n\
+             {}\n\
              printf '%s\\n' '{{\"type\":\"result\",\"result\":\"Claude 보조 조사 완료\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":65}}}}'\n",
-            active_dir.display(),
             argv_log.display(),
             sub_prompts_dir.display(),
-            active_dir.display(),
-            peak_file.display()
+            barrier_block("claude")
         ),
     );
 
@@ -410,21 +426,13 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-             slot=\"{}/agy-$$\"\n\
-             touch \"$slot\"\n\
              printf 'agy:%s\\n' \"$*\" >> \"{}\"\n\
              printf '%s' \"$*\" > \"{}/agy-$$.txt\"\n\
-             /bin/sleep 0.15\n\
-             cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
-             printf '%s\\n' \"$cnt\" >> \"{}\"\n\
-             /bin/sleep 0.25\n\
-             rm -f \"$slot\"\n\
+             {}\n\
              printf '%s\\n' '{{\"response\":\"AGY 교차 검증 완료\",\"usage\":{{\"input_tokens\":140,\"output_tokens\":45}}}}'\n",
-            active_dir.display(),
             argv_log.display(),
             sub_prompts_dir.display(),
-            active_dir.display(),
-            peak_file.display()
+            barrier_block("agy")
         ),
     );
 

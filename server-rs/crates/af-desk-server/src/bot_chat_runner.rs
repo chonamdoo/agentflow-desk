@@ -1380,6 +1380,22 @@ struct SubagentPoolResolution {
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
+    effective_primary_account_id: Option<String>,
+    default_account_by_provider: BTreeMap<String, String>,
+}
+
+impl SubagentPoolResolution {
+    fn effective_account_id<'a>(
+        &'a self,
+        provider: &str,
+        explicit_account_id: Option<&'a str>,
+    ) -> Option<&'a str> {
+        explicit_account_id.or_else(|| {
+            self.default_account_by_provider
+                .get(provider)
+                .map(String::as_str)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1679,6 +1695,8 @@ fn resolve_subagent_pool_on_db(
             max_concurrency: 1,
             failover_on_limit: false,
             primary_limited: false,
+            effective_primary_account_id: None,
+            default_account_by_provider: BTreeMap::new(),
         });
     }
     let config = db.get_bot_subagent_config(bot_id)?.unwrap_or_default();
@@ -1689,6 +1707,8 @@ fn resolve_subagent_pool_on_db(
             max_concurrency: 1,
             failover_on_limit: false,
             primary_limited: false,
+            effective_primary_account_id: None,
+            default_account_by_provider: BTreeMap::new(),
         });
     }
 
@@ -1697,6 +1717,32 @@ fn resolve_subagent_pool_on_db(
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
     let secret_keys = read_vault_secret_keys(data_dir);
     let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
+    for acc in &accounts {
+        if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+            || acc.get("archivedAt").is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
+        let Some(id) = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
+            continue;
+        };
+        let norm = normalize_provider_id(&kind.trim().to_ascii_lowercase()).to_string();
+        if !norm.is_empty() {
+            default_account_by_provider
+                .entry(norm)
+                .or_insert_with(|| id.to_string());
+        }
+    }
 
     let eligible_accounts =
         collect_eligible_accounts(&accounts, &disabled, &windows, &secret_keys, now_ms);
@@ -1743,21 +1789,9 @@ fn resolve_subagent_pool_on_db(
         }
     }
 
-    let effective_primary_account = primary_account_id.map(ToString::to_string).or_else(|| {
-        accounts
-            .iter()
-            .find(|a| {
-                a.get("enabled").and_then(Value::as_bool) == Some(true)
-                    && a.get("providerKind")
-                        .and_then(Value::as_str)
-                        .is_some_and(|k| {
-                            normalize_provider_id(&k.trim().to_ascii_lowercase())
-                                == primary_provider
-                        })
-            })
-            .and_then(|a| a.get("id").and_then(Value::as_str))
-            .map(ToString::to_string)
-    });
+    let effective_primary_account = primary_account_id
+        .map(ToString::to_string)
+        .or_else(|| default_account_by_provider.get(primary_provider).cloned());
     let primary_limited = is_account_rate_limited(
         &windows,
         primary_provider,
@@ -1771,6 +1805,8 @@ fn resolve_subagent_pool_on_db(
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
+        effective_primary_account_id: effective_primary_account,
+        default_account_by_provider,
     })
 }
 
@@ -2182,6 +2218,7 @@ struct PassOutputWithFailover {
     used_model: Option<String>,
     used_account_id: Option<String>,
     failover_event: Option<Value>,
+    failover_cli: Option<BotCliTurn>,
 }
 
 struct PassExecRequest<'a> {
@@ -2227,6 +2264,7 @@ async fn run_pass_with_failover(
                 used_model: primary_cli.model.clone(),
                 used_account_id: primary_cli.account_id.clone(),
                 failover_event: None,
+                failover_cli: None,
             });
         }
         Err(err) => {
@@ -2239,12 +2277,14 @@ async fn run_pass_with_failover(
         return Err(first_err);
     }
 
+    let effective_failed_account =
+        pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
     for candidate in &pool.failover_candidates {
         if is_same_subscription(
             candidate,
             &primary_cli.provider,
             primary_cli.account_id.as_deref(),
-            primary_cli.account_id.as_deref(),
+            effective_failed_account,
         ) {
             continue;
         }
@@ -2292,10 +2332,11 @@ async fn run_pass_with_failover(
                 return Ok(PassOutputWithFailover {
                     text,
                     cli_events,
-                    used_provider: backup_cli.provider,
-                    used_model: backup_cli.model,
-                    used_account_id: backup_cli.account_id,
+                    used_provider: backup_cli.provider.clone(),
+                    used_model: backup_cli.model.clone(),
+                    used_account_id: backup_cli.account_id.clone(),
                     failover_event: Some(failover_event),
+                    failover_cli: Some(backup_cli),
                 });
             }
             Err(backup_err) => {
@@ -2405,12 +2446,14 @@ async fn run_single_subagent_task(
             }
             if pool.failover_on_limit && is_rate_limit_turn_error(&err) {
                 let mut retried = Err(err);
+                let effective_failed_account =
+                    pool.effective_account_id(&used_provider, used_account.as_deref());
                 for candidate in &pool.failover_candidates {
                     if is_same_subscription(
                         candidate,
                         &used_provider,
                         used_account.as_deref(),
-                        used_account.as_deref(),
+                        effective_failed_account,
                     ) {
                         continue;
                     }
@@ -2659,6 +2702,26 @@ async fn run_subagent_fanout_and_synthesis(
     )))
 }
 
+fn record_direct_pool_response_event(
+    tool_events: &mut Vec<Value>,
+    display_name: &str,
+    out: &PassOutputWithFailover,
+) {
+    let detail = provider_model_detail(&out.used_provider, out.used_model.as_deref());
+    tool_events.push(json!({
+        "kind": "subagent",
+        "tool": display_name,
+        "name": display_name,
+        "label": display_name,
+        "provider": out.used_provider,
+        "model": out.used_model,
+        "accountId": out.used_account_id,
+        "status": "done",
+        "detail": detail,
+        "summary": "직접 응답",
+    }));
+}
+
 async fn run_bot_passes(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -2692,12 +2755,16 @@ async fn run_bot_passes(
     .map_err(bot_db_error)?;
 
     if pool.primary_limited && pool.failover_on_limit {
+        let effective_primary = pool
+            .effective_primary_account_id
+            .as_deref()
+            .or(cli.account_id.as_deref());
         for candidate in &pool.failover_candidates {
             if is_same_subscription(
                 candidate,
                 &cli.provider,
                 cli.account_id.as_deref(),
-                cli.account_id.as_deref(),
+                effective_primary,
             ) {
                 continue;
             }
@@ -2771,16 +2838,17 @@ async fn run_bot_passes(
         )
         .await?;
         merge_activity_events(tool_events, &first_out.cli_events);
-        if let Some(failover_ev) = first_out.failover_event {
-            tool_events.push(failover_ev);
+        if let Some(failover_ev) = &first_out.failover_event {
+            tool_events.push(failover_ev.clone());
         }
+        let active_cli = first_out.failover_cli.as_ref().unwrap_or(&cli);
         if !pool.slots.is_empty()
             && let Some(tasks) = parse_subagent_plan(&first_out.text, &pool.slots)
         {
             return Box::pin(run_subagent_fanout_and_synthesis(
                 runtime,
                 turn,
-                &cli,
+                active_cli,
                 &pool,
                 SubagentFanoutRequest {
                     tasks,
@@ -2795,22 +2863,7 @@ async fn run_bot_passes(
         let clean_text = if pool.slots.is_empty() {
             first_out.text
         } else {
-            let detail = provider_model_detail(
-                &first_out.used_provider,
-                first_out.used_model.as_deref(),
-            );
-            tool_events.push(json!({
-                "kind": "subagent",
-                "tool": display_name,
-                "name": display_name,
-                "label": display_name,
-                "provider": first_out.used_provider,
-                "model": first_out.used_model,
-                "accountId": first_out.used_account_id,
-                "status": "done",
-                "detail": detail,
-                "summary": "직접 응답",
-            }));
+            record_direct_pool_response_event(tool_events, &display_name, &first_out);
             strip_subagent_plan_tags(&first_out.text)
         };
         return Ok(redact_bot_response(&clean_text));
@@ -2849,6 +2902,9 @@ async fn run_bot_passes(
     merge_activity_events(tool_events, &pass1_out.cli_events);
     if let Some(failover_ev) = pass1_out.failover_event {
         tool_events.push(failover_ev);
+    }
+    if let Some(next_cli) = pass1_out.failover_cli {
+        cli = next_cli;
     }
     let (rewritten, analysis) = prepare_rewrite(&pass1_out.text);
     *pass1 = Some(analysis);
@@ -2891,16 +2947,17 @@ async fn run_bot_passes(
     )
     .await?;
     merge_activity_events(tool_events, &pass2_out.cli_events);
-    if let Some(failover_ev) = pass2_out.failover_event {
-        tool_events.push(failover_ev);
+    if let Some(failover_ev) = &pass2_out.failover_event {
+        tool_events.push(failover_ev.clone());
     }
+    let active_cli = pass2_out.failover_cli.as_ref().unwrap_or(&cli);
     if !pool.slots.is_empty()
         && let Some(tasks) = parse_subagent_plan(&pass2_out.text, &pool.slots)
     {
         let synthesized = Box::pin(run_subagent_fanout_and_synthesis(
             runtime,
             turn,
-            &cli,
+            active_cli,
             &pool,
             SubagentFanoutRequest {
                 tasks,
@@ -2916,6 +2973,7 @@ async fn run_bot_passes(
     let clean_pass2 = if pool.slots.is_empty() {
         pass2_out.text
     } else {
+        record_direct_pool_response_event(tool_events, &display_name, &pass2_out);
         strip_subagent_plan_tags(&pass2_out.text)
     };
     Ok(combine_passes(analysis, &redact_bot_response(&clean_pass2)))
@@ -3925,6 +3983,28 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(two_acc_pool.slots.len(), 2);
         assert_eq!(two_acc_pool.slots[0].harness, "claude");
         assert_eq!(two_acc_pool.slots[0].effort.as_deref(), Some("high"));
+
+        let implicit_primary_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
+                .expect("implicit primary pool");
+        assert_eq!(
+            implicit_primary_pool.effective_primary_account_id.as_deref(),
+            Some("acc-codex-1")
+        );
+        let eff_codex = implicit_primary_pool.effective_account_id("codex", None);
+        assert_eq!(eff_codex, Some("acc-codex-1"));
+        assert!(is_same_subscription(
+            &implicit_primary_pool.failover_candidates[1],
+            "codex",
+            None,
+            eff_codex,
+        ));
+        assert!(!is_same_subscription(
+            &implicit_primary_pool.failover_candidates[0],
+            "codex",
+            None,
+            eff_codex,
+        ));
 
         let depth1_pool =
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 1)
