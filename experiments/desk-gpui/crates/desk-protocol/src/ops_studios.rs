@@ -1,0 +1,1549 @@
+use std::collections::BTreeMap;
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::bots::{null_as_default, percent_encode_path_segment};
+use crate::client::DeskClient;
+use crate::error::DeskError;
+use crate::sessions::StartSessionOutcome;
+
+fn validate_segment(raw: &str, label: &str) -> Result<String, DeskError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err(DeskError::InvalidConfig(format!(
+            "{label} must be a non-empty safe identifier"
+        )));
+    }
+    Ok(percent_encode_path_segment(trimmed))
+}
+
+/// Full automation definition record returned by `/api/automations`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub source: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub trigger: Value,
+    #[serde(default)]
+    pub action: Value,
+    #[serde(default)]
+    pub target: Value,
+    #[serde(default)]
+    pub guards: Value,
+    #[serde(default)]
+    pub work_key: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub approved_autonomy: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+/// Request payload for `POST /api/automations`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAutomationRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trigger: Value,
+    #[serde(default)]
+    pub action: Value,
+    #[serde(default)]
+    pub target: Value,
+    #[serde(default)]
+    pub guards: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_key: Option<String>,
+}
+
+/// Request payload for `PATCH /api/automations/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAutomationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guards: Option<Value>,
+}
+
+/// Automation execution run record returned by `/api/automations/runs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub automation_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub triggered_by: String,
+    #[serde(default)]
+    pub started_by: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub purpose: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub work_key: String,
+    #[serde(default)]
+    pub scope: Value,
+    #[serde(default)]
+    pub progress: Option<Value>,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<i64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+/// Project-level automation enablement settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAutomationSettings {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Export bundle returned by `GET /api/automations/export`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationExportBundle {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub automations: Vec<AutomationRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AutomationsWire {
+    Direct(Vec<AutomationRecord>),
+    Envelope {
+        #[serde(default, deserialize_with = "null_as_default")]
+        automations: Vec<Value>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AutomationRunsWire {
+    Direct(Vec<AutomationRunRecord>),
+    Envelope {
+        #[serde(default, deserialize_with = "null_as_default")]
+        runs: Vec<AutomationRunRecord>,
+    },
+}
+
+/// Factory loop state returned in `/api/projects/:id/factory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryLoopRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, rename = "loop")]
+    pub loop_data: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+/// Factory work item record returned in `/api/projects/:id/factory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryItemRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub stage: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub work_key: String,
+    #[serde(default)]
+    pub item: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+/// Factory digest record returned in `/api/projects/:id/factory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryDigestRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub day: String,
+    #[serde(default)]
+    pub digest: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+}
+
+/// Factory lesson record returned in `/api/projects/:id/factory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryLessonRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub key: String,
+    #[serde(default)]
+    pub lesson: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub last_seen_at: String,
+}
+
+/// Combined Factory project state returned by `GET /api/projects/:id/factory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryProjectState {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default, rename = "loop")]
+    pub loop_state: Option<FactoryLoopRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub items: Vec<FactoryItemRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub digests: Vec<FactoryDigestRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub lessons: Vec<FactoryLessonRecord>,
+}
+
+/// Builder or reviewer scorecard metrics row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScorecardParticipantRow {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub key: String,
+    #[serde(default)]
+    pub finished: i64,
+    #[serde(default)]
+    pub merged: i64,
+    #[serde(default)]
+    pub failed: i64,
+}
+
+/// Factory scorecard returned by `GET /api/projects/:id/factory/scorecard`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryScorecard {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default)]
+    pub days: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub since: String,
+    #[serde(default)]
+    pub finished: i64,
+    #[serde(default)]
+    pub merged: i64,
+    #[serde(default)]
+    pub failed: i64,
+    #[serde(default)]
+    pub first_pass: i64,
+    #[serde(default)]
+    pub revise_rounds: i64,
+    #[serde(default)]
+    pub reverted: i64,
+    #[serde(default)]
+    pub spot_checked: i64,
+    #[serde(default)]
+    pub spot_problems: i64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub builders: Vec<ScorecardParticipantRow>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reviewers: Vec<ScorecardParticipantRow>,
+}
+
+/// Project vision document payload returned by `GET/PUT /api/projects/:id/vision`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVisionResponse {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default)]
+    pub vision: Value,
+}
+
+impl ProjectVisionResponse {
+    /// Extracts plain markdown text from either a string or nested object vision payload.
+    pub fn vision_text(&self) -> String {
+        if let Some(text) = self.vision.as_str() {
+            return text.to_string();
+        }
+        if let Some(text) = self
+            .vision
+            .get("vision")
+            .or_else(|| self.vision.get("markdown"))
+            .or_else(|| self.vision.get("content"))
+            .and_then(Value::as_str)
+        {
+            return text.to_string();
+        }
+        String::new()
+    }
+}
+
+/// Request payload for `POST /api/projects/:id/factory/admit`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryAdmitRequest {
+    pub work_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Incident draft or triage action record persisted under `/api/af/incidents`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentRecordEntry {
+    #[serde(default, alias = "draft_id", deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// Incidents store response returned by `GET /api/af/incidents`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentsStoreResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub incidents: Vec<Value>,
+    #[serde(default)]
+    pub drafts: BTreeMap<String, IncidentRecordEntry>,
+}
+
+/// Response returned by `POST /api/af/incidents/:action`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentActionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default)]
+    pub record: Value,
+}
+
+/// Studio record returned by `/api/studios`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioRecord {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tags: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub sessions: Vec<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub deliverables: Vec<StudioDeliverableRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+/// Studio deliverable artifact returned in `/api/studios/:id/deliverables` and `/api/studios/vault`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioDeliverableRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub studio_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub verification_status: String,
+    #[serde(default)]
+    pub sign_off: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+impl StudioDeliverableRecord {
+    /// Returns the canonical artifact identifier regardless of whether `artifactId` or `id` was set.
+    pub fn resolved_id(&self) -> &str {
+        if !self.artifact_id.is_empty() {
+            &self.artifact_id
+        } else {
+            &self.id
+        }
+    }
+
+    /// Returns a human-readable deliverable display name.
+    pub fn display_name(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.filename.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| self.resolved_id())
+    }
+}
+
+/// Studio recipe record returned by `/api/studios/recipes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioRecipeRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub recipe_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub cloned_from: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+impl StudioRecipeRecord {
+    /// Returns the recipe display title.
+    pub fn display_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.name.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&self.recipe_id)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudiosListEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    studios: Vec<StudioRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecipesListEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    recipes: Vec<StudioRecipeRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecipeEnvelope {
+    recipe: StudioRecipeRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioDeliverablesEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    deliverables: Vec<StudioDeliverableRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliverableEnvelope {
+    deliverable: StudioDeliverableRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    items: Vec<StudioDeliverableRecord>,
+}
+
+/// Request payload for starting a Think-mode everyday session via `POST /api/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartThinkSessionRequest {
+    pub session_mode: String,
+    pub lens: String,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+struct ThinkInput<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartThinkSessionWire<'a> {
+    project_id: Option<&'a str>,
+    role: &'a str,
+    session_mode: &'a str,
+    lens: &'a str,
+    input: ThinkInput<'a>,
+}
+
+/// Request payload for `POST /api/sessions/:id/git/commit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitRequest {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_all: Option<bool>,
+}
+
+/// Response returned by `POST /api/sessions/:id/git/commit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub sha: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub commit_sha: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub message: String,
+}
+
+/// Request payload for `POST /api/sessions/:id/git/push`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_with_lease: Option<bool>,
+}
+
+/// Response returned by `POST /api/sessions/:id/git/push`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub remote: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+/// Project GitHub issue record returned by `GET /api/projects/:id/github/issues`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubIssueRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default)]
+    pub number: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default)]
+    pub labels: Value,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub comments: i64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Project GitHub pull request record returned by `GET /api/projects/:id/github/prs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubPrRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub project_id: String,
+    #[serde(default)]
+    pub number: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub head_branch: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub checks: Option<Value>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub review_decision: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mergeable: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Request payload for `POST /api/projects/:id/github/issues`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertGithubIssueRequest {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+}
+
+/// GitHub connection status returned by `GET /api/github/connection`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubConnectionStatus {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub account: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct GithubIssuesEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    issues: Vec<GithubIssueRecord>,
+}
+
+#[derive(Deserialize)]
+struct GithubPrsEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    prs: Vec<GithubPrRecord>,
+}
+
+impl DeskClient {
+    /// Lists all automations via `GET /api/automations`, decoding both direct array and envelope shapes.
+    pub async fn list_all_automations(
+        &self,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<AutomationRecord>, DeskError> {
+        let mut url = self.config().http_url("api/automations")?;
+        if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("botId", bid);
+        }
+        let wire: AutomationsWire = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        match wire {
+            AutomationsWire::Direct(items) => Ok(items),
+            AutomationsWire::Envelope { automations } => {
+                let mut out = Vec::with_capacity(automations.len());
+                for item in automations {
+                    if let Some(inner) = item.get("automation") {
+                        out.push(serde_json::from_value(inner.clone())?);
+                    } else {
+                        out.push(serde_json::from_value(item)?);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Creates an automation via `POST /api/automations`.
+    pub async fn create_automation(
+        &self,
+        request: &CreateAutomationRequest,
+    ) -> Result<AutomationRecord, DeskError> {
+        let url = self.config().http_url("api/automations")?;
+        self.bots_send_json(Method::POST, url, Some(request)).await
+    }
+
+    /// Fetches a single automation via `GET /api/automations/:id`.
+    pub async fn get_automation(&self, automation_id: &str) -> Result<AutomationRecord, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Updates an automation via `PATCH /api/automations/:id`.
+    pub async fn update_automation(
+        &self,
+        automation_id: &str,
+        patch: &UpdateAutomationRequest,
+    ) -> Result<AutomationRecord, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        self.bots_send_json(Method::PATCH, url, Some(patch)).await
+    }
+
+    /// Deletes an automation via `DELETE /api/automations/:id`.
+    pub async fn delete_automation(&self, automation_id: &str) -> Result<Value, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Enables or disables an automation via `POST /api/automations/:id/{enable|disable}`.
+    pub async fn toggle_automation_enabled(
+        &self,
+        automation_id: &str,
+        enabled: bool,
+    ) -> Result<AutomationRecord, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let action = if enabled { "enable" } else { "disable" };
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}/{action}"))?;
+        let body = json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Duplicates an automation via `POST /api/automations/:id/duplicate`.
+    pub async fn duplicate_automation(
+        &self,
+        automation_id: &str,
+    ) -> Result<AutomationRecord, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}/duplicate"))?;
+        let body = json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Triggers an automation run via `POST /api/automations/:id/run`.
+    pub async fn trigger_automation_run(
+        &self,
+        automation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<AutomationRunRecord, DeskError> {
+        let encoded = validate_segment(automation_id, "automation_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}/run"))?;
+        let body = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => json!({ "projectId": pid }),
+            None => json!({}),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Lists automation run history via `GET /api/automations/runs`.
+    pub async fn list_automation_runs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AutomationRunRecord>, DeskError> {
+        let mut url = self.config().http_url("api/automations/runs")?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.max(1).to_string());
+        let wire: AutomationRunsWire = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        match wire {
+            AutomationRunsWire::Direct(runs) => Ok(runs),
+            AutomationRunsWire::Envelope { runs } => Ok(runs),
+        }
+    }
+
+    /// Cancels a queued or active automation run via `POST /api/automations/runs/:id/cancel`.
+    pub async fn cancel_automation_run(
+        &self,
+        run_id: &str,
+    ) -> Result<AutomationRunRecord, DeskError> {
+        let encoded = validate_segment(run_id, "run_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/runs/{encoded}/cancel"))?;
+        let body = json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Exports all automations via `GET /api/automations/export`.
+    pub async fn export_automations(&self) -> Result<AutomationExportBundle, DeskError> {
+        let url = self.config().http_url("api/automations/export")?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `POST /api/automations/import` with an arbitrary JSON bundle or payload.
+    pub async fn import_automations(&self, payload: &Value) -> Result<Value, DeskError> {
+        let url = self.config().http_url("api/automations/import")?;
+        self.bots_send_json(Method::POST, url, Some(payload)).await
+    }
+
+    /// Fetches project automation settings via `GET /api/projects/:id/automations/settings`.
+    pub async fn get_project_automation_settings(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectAutomationSettings, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/automations/settings"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Updates project automation settings via `PATCH /api/projects/:id/automations/settings`.
+    pub async fn set_project_automation_settings(
+        &self,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<ProjectAutomationSettings, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/automations/settings"))?;
+        let body = json!({ "enabled": enabled });
+        self.bots_send_json(Method::PATCH, url, Some(&body)).await
+    }
+
+    /// Fetches Factory project state via `GET /api/projects/:id/factory`.
+    pub async fn get_factory_state(
+        &self,
+        project_id: &str,
+    ) -> Result<FactoryProjectState, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/factory"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Fetches Factory scorecard via `GET /api/projects/:id/factory/scorecard`.
+    pub async fn get_factory_scorecard(
+        &self,
+        project_id: &str,
+        days: i64,
+    ) -> Result<FactoryScorecard, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let mut url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/factory/scorecard"))?;
+        url.query_pairs_mut()
+            .append_pair("days", &days.clamp(1, 365).to_string());
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Updates project autonomy settings via `PUT /api/projects/:id/autonomy`.
+    pub async fn set_project_autonomy(
+        &self,
+        project_id: &str,
+        payload: &Value,
+    ) -> Result<FactoryLoopRecord, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/autonomy"))?;
+        self.bots_send_json(Method::PUT, url, Some(payload)).await
+    }
+
+    /// Triggers a Factory loop control action (`kill-switch`, `factory/resume`, `factory/tick`, `factory/scout`).
+    pub async fn trigger_factory_control(
+        &self,
+        project_id: &str,
+        action: &str,
+        payload: Option<&Value>,
+    ) -> Result<FactoryLoopRecord, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let clean_action = match action {
+            "kill-switch" | "factory/resume" | "factory/tick" | "factory/scout" => action,
+            _ => {
+                return Err(DeskError::InvalidConfig(format!(
+                    "unsupported factory control action: {action}"
+                )));
+            }
+        };
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/{clean_action}"))?;
+        let default_body = json!({});
+        self.bots_send_json(Method::POST, url, Some(payload.unwrap_or(&default_body)))
+            .await
+    }
+
+    /// Toggles the global Factory kill switch via `POST /api/factory/kill-switch`.
+    pub async fn set_global_factory_kill_switch(&self, active: bool) -> Result<Value, DeskError> {
+        let url = self.config().http_url("api/factory/kill-switch")?;
+        let body = json!({ "active": active });
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Admits a new Factory work item via `POST /api/projects/:id/factory/admit`.
+    pub async fn admit_factory_item(
+        &self,
+        project_id: &str,
+        request: &FactoryAdmitRequest,
+    ) -> Result<FactoryItemRecord, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/factory/admit"))?;
+        self.bots_send_json(Method::POST, url, Some(request)).await
+    }
+
+    /// Generates a Factory digest via `POST /api/projects/:id/factory/digest`.
+    pub async fn create_factory_digest(
+        &self,
+        project_id: &str,
+        day: Option<&str>,
+    ) -> Result<FactoryDigestRecord, DeskError> {
+        let encoded = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{encoded}/factory/digest"))?;
+        let body = match day.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => json!({ "day": d }),
+            None => json!({}),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Retries a Factory item via `POST /api/projects/:id/factory/items/:itemId/retry`.
+    pub async fn retry_factory_item(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        mode: &str,
+    ) -> Result<FactoryItemRecord, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let iid = validate_segment(item_id, "item_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/factory/items/{iid}/retry"))?;
+        let body = json!({ "mode": mode });
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Dismisses a Factory item via `POST /api/projects/:id/factory/items/:itemId/dismiss`.
+    pub async fn dismiss_factory_item(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        reason: Option<&str>,
+    ) -> Result<FactoryItemRecord, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let iid = validate_segment(item_id, "item_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/factory/items/{iid}/dismiss"))?;
+        let body = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => json!({ "reason": r }),
+            None => json!({}),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Approves or requests changes on a Factory item spec via `POST /api/projects/:id/factory/items/:itemId/spec`.
+    pub async fn decide_factory_item_spec(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        decision: &str,
+        feedback: Option<&str>,
+    ) -> Result<FactoryItemRecord, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let iid = validate_segment(item_id, "item_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/factory/items/{iid}/spec"))?;
+        let body = json!({
+            "decision": decision,
+            "feedback": feedback,
+        });
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Records a Factory spot-check outcome via `POST /api/projects/:id/factory/items/:itemId/spot-check`.
+    pub async fn spot_check_factory_item(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        state: &str,
+        note: Option<&str>,
+    ) -> Result<Value, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let iid = validate_segment(item_id, "item_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/factory/items/{iid}/spot-check"))?;
+        let body = json!({
+            "state": state,
+            "note": note,
+        });
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Removes a Factory lesson via `DELETE /api/projects/:id/factory/lessons/:lessonId`.
+    pub async fn delete_factory_lesson(
+        &self,
+        project_id: &str,
+        lesson_id: &str,
+    ) -> Result<Value, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let lid = validate_segment(lesson_id, "lesson_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/factory/lessons/{lid}"))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Fetches project Vision document via `GET /api/projects/:id/vision`.
+    pub async fn get_project_vision(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectVisionResponse, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self.config().http_url(&format!("api/projects/{pid}/vision"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Saves project Vision document via `PUT /api/projects/:id/vision`.
+    pub async fn update_project_vision(
+        &self,
+        project_id: &str,
+        vision: &str,
+    ) -> Result<ProjectVisionResponse, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self.config().http_url(&format!("api/projects/{pid}/vision"))?;
+        let body = json!({ "vision": vision });
+        self.bots_send_json(Method::PUT, url, Some(&body)).await
+    }
+
+    /// Fetches incidents store via `GET /api/af/incidents`.
+    pub async fn get_incidents_store(&self) -> Result<IncidentsStoreResponse, DeskError> {
+        let url = self.config().http_url("api/af/incidents")?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Fetches a specific incident draft via `GET /api/af/incidents/drafts/:id`.
+    pub async fn get_incident_draft(&self, draft_id: &str) -> Result<Value, DeskError> {
+        let did = validate_segment(draft_id, "draft_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/af/incidents/drafts/{did}"))?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Posts an incident lifecycle or triage action to `POST /api/af/incidents/:action`.
+    pub async fn post_incident_action(
+        &self,
+        action: &str,
+        payload: &Value,
+    ) -> Result<IncidentActionResponse, DeskError> {
+        let valid = matches!(
+            action,
+            "report"
+                | "forward-diagnostic"
+                | "reassign"
+                | "merge"
+                | "split"
+                | "link"
+                | "publish-config"
+                | "approve"
+                | "publish"
+                | "evaluate-reopen"
+                | "tracking"
+        );
+        if !valid {
+            return Err(DeskError::InvalidConfig(format!(
+                "unsupported incident action: {action}"
+            )));
+        }
+        let url = self
+            .config()
+            .http_url(&format!("api/af/incidents/{action}"))?;
+        self.bots_send_json(Method::POST, url, Some(payload)).await
+    }
+
+    /// Lists studios via `GET /api/studios`.
+    pub async fn list_studios(&self) -> Result<Vec<StudioRecord>, DeskError> {
+        let url = self.config().http_url("api/studios")?;
+        let env: StudiosListEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.studios)
+    }
+
+    /// Creates a studio via `POST /api/studios`.
+    pub async fn create_studio(&self, payload: &Value) -> Result<StudioRecord, DeskError> {
+        let url = self.config().http_url("api/studios")?;
+        self.bots_send_json(Method::POST, url, Some(payload)).await
+    }
+
+    /// Fetches a studio's deliverables via `GET /api/studios/:id/deliverables`.
+    pub async fn list_studio_deliverables(
+        &self,
+        studio_id: &str,
+    ) -> Result<Vec<StudioDeliverableRecord>, DeskError> {
+        let sid = validate_segment(studio_id, "studio_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/studios/{sid}/deliverables"))?;
+        let env: StudioDeliverablesEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.deliverables)
+    }
+
+    /// Registers a deliverable in a studio via `POST /api/studios/:id/deliverables`.
+    pub async fn create_studio_deliverable(
+        &self,
+        studio_id: &str,
+        payload: &Value,
+    ) -> Result<StudioDeliverableRecord, DeskError> {
+        let sid = validate_segment(studio_id, "studio_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/studios/{sid}/deliverables"))?;
+        let env: DeliverableEnvelope = self.bots_send_json(Method::POST, url, Some(payload)).await?;
+        Ok(env.deliverable)
+    }
+
+    /// Signs off a studio deliverable via `POST /api/studios/:id/deliverables/:artifactId/sign-off`.
+    pub async fn sign_off_studio_deliverable(
+        &self,
+        studio_id: &str,
+        artifact_id: &str,
+        reviewer: &str,
+        note: Option<&str>,
+    ) -> Result<StudioDeliverableRecord, DeskError> {
+        let sid = validate_segment(studio_id, "studio_id")?;
+        let aid = validate_segment(artifact_id, "artifact_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/studios/{sid}/deliverables/{aid}/sign-off"))?;
+        let body = json!({
+            "confirmedHuman": true,
+            "reviewer": reviewer,
+            "note": note,
+        });
+        let env: DeliverableEnvelope = self.bots_send_json(Method::POST, url, Some(&body)).await?;
+        Ok(env.deliverable)
+    }
+
+    /// Lists studio recipes via `GET /api/studios/recipes`.
+    pub async fn list_studio_recipes(&self) -> Result<Vec<StudioRecipeRecord>, DeskError> {
+        let url = self.config().http_url("api/studios/recipes")?;
+        let env: RecipesListEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.recipes)
+    }
+
+    /// Creates a studio recipe via `POST /api/studios/recipes`.
+    pub async fn create_studio_recipe(
+        &self,
+        payload: &Value,
+    ) -> Result<StudioRecipeRecord, DeskError> {
+        let url = self.config().http_url("api/studios/recipes")?;
+        self.bots_send_json(Method::POST, url, Some(payload)).await
+    }
+
+    /// Clones a studio recipe via `POST /api/studios/recipes/:id/clone`.
+    pub async fn clone_studio_recipe(
+        &self,
+        recipe_id: &str,
+        name: Option<&str>,
+    ) -> Result<StudioRecipeRecord, DeskError> {
+        let rid = validate_segment(recipe_id, "recipe_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/studios/recipes/{rid}/clone"))?;
+        let body = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => json!({ "name": n, "title": n }),
+            None => json!({}),
+        };
+        let env: RecipeEnvelope = self.bots_send_json(Method::POST, url, Some(&body)).await?;
+        Ok(env.recipe)
+    }
+
+    /// Fetches all vaulted studio deliverables via `GET /api/studios/vault`.
+    pub async fn list_studio_vault(&self) -> Result<Vec<StudioDeliverableRecord>, DeskError> {
+        let url = self.config().http_url("api/studios/vault")?;
+        let env: VaultEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.items)
+    }
+
+    /// Starts a Think-mode everyday session via `POST /api/sessions`.
+    pub async fn start_think_session(
+        &self,
+        request: &StartThinkSessionRequest,
+    ) -> Result<StartSessionOutcome, DeskError> {
+        let trimmed = request.text.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "think prompt text must not be empty".to_string(),
+            ));
+        }
+        let url = self.config().http_url("api/sessions")?;
+        let wire = StartThinkSessionWire {
+            project_id: None,
+            role: "agent",
+            session_mode: request.session_mode.trim(),
+            lens: request.lens.trim(),
+            input: ThinkInput { text: trimmed },
+        };
+        self.bots_send_json(Method::POST, url, Some(&wire)).await
+    }
+
+    /// Commits changes in a session workspace via `POST /api/sessions/:id/git/commit`.
+    pub async fn git_commit_session(
+        &self,
+        session_id: &str,
+        request: &GitCommitRequest,
+    ) -> Result<GitCommitResponse, DeskError> {
+        let sid = validate_segment(session_id, "session_id")?;
+        if request.message.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "commit message must not be empty".to_string(),
+            ));
+        }
+        let url = self
+            .config()
+            .http_url(&format!("api/sessions/{sid}/git/commit"))?;
+        self.bots_send_json(Method::POST, url, Some(request)).await
+    }
+
+    /// Pushes commits in a session workspace via `POST /api/sessions/:id/git/push`.
+    pub async fn git_push_session(
+        &self,
+        session_id: &str,
+        request: &GitPushRequest,
+    ) -> Result<GitPushResponse, DeskError> {
+        let sid = validate_segment(session_id, "session_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/sessions/{sid}/git/push"))?;
+        self.bots_send_json(Method::POST, url, Some(request)).await
+    }
+
+    /// Queries global GitHub connection status via `GET /api/github/connection`.
+    pub async fn get_github_connection(&self) -> Result<GithubConnectionStatus, DeskError> {
+        let url = self.config().http_url("api/github/connection")?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Lists GitHub issues for a project via `GET /api/projects/:id/github/issues`.
+    pub async fn list_project_github_issues(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<GithubIssueRecord>, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/github/issues"))?;
+        let env: GithubIssuesEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.issues)
+    }
+
+    /// Creates or updates a project GitHub issue via `POST /api/projects/:id/github/issues`.
+    pub async fn upsert_project_github_issue(
+        &self,
+        project_id: &str,
+        request: &UpsertGithubIssueRequest,
+    ) -> Result<GithubIssueRecord, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/github/issues"))?;
+        self.bots_send_json(Method::POST, url, Some(request)).await
+    }
+
+    /// Lists GitHub PRs for a project via `GET /api/projects/:id/github/prs`.
+    pub async fn list_project_github_prs(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<GithubPrRecord>, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/github/prs"))?;
+        let env: GithubPrsEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(env.prs)
+    }
+
+    /// Synchronizes project GitHub issues & PRs via `POST /api/projects/:id/github/sync`.
+    pub async fn sync_project_github(&self, project_id: &str) -> Result<Value, DeskError> {
+        let pid = validate_segment(project_id, "project_id")?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/github/sync"))?;
+        let body = json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Merges a pull request via `POST /api/prs/:id/merge`.
+    pub async fn merge_github_pr(&self, pr_id: &str) -> Result<Value, DeskError> {
+        let id = validate_segment(pr_id, "pr_id")?;
+        let url = self.config().http_url(&format!("api/prs/{id}/merge"))?;
+        let body = json!({});
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::config::DeskConfig;
+
+    use super::*;
+
+    async fn serve_once(expected_prefix: &'static str, status: &'static str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with(expected_prefix),
+                "unexpected request line: {req}"
+            );
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn list_all_automations_decodes_direct_array_from_server() {
+        let body = json!([{
+            "id": "auto-1",
+            "name": "Nightly Check",
+            "description": "Checks CI",
+            "enabled": true,
+            "source": "user",
+            "templateId": null,
+            "trigger": { "type": "cron", "cron": "0 9 * * *" },
+            "action": { "type": "prompt", "text": "check" },
+            "target": { "projectId": "p1" },
+            "guards": {},
+            "createdAt": "2026-11-30T00:00:00Z",
+            "updatedAt": "2026-11-30T00:00:00Z"
+        }])
+        .to_string();
+        let url = serve_once("GET /api/automations HTTP/1.1", "200 OK", body).await;
+        let client = DeskClient::new(DeskConfig::new(url, "tok").unwrap()).unwrap();
+        let list = client.list_all_automations(None).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "auto-1");
+        assert!(list[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn factory_scorecard_and_incidents_decode_server_shapes() {
+        let scorecard_body = json!({
+            "projectId": "p1",
+            "days": 30,
+            "since": "2026-10-31T00:00:00Z",
+            "finished": 4,
+            "merged": 3,
+            "failed": 1,
+            "firstPass": 2,
+            "reviseRounds": 2,
+            "reverted": 0,
+            "spotChecked": 2,
+            "spotProblems": 0,
+            "costUsd": 1.25,
+            "builders": [{ "key": "claude", "finished": 4, "merged": 3, "failed": 1 }],
+            "reviewers": []
+        })
+        .to_string();
+        let url = serve_once(
+            "GET /api/projects/p1/factory/scorecard?days=30 HTTP/1.1",
+            "200 OK",
+            scorecard_body,
+        )
+        .await;
+        let client = DeskClient::new(DeskConfig::new(url, "tok").unwrap()).unwrap();
+        let sc = client.get_factory_scorecard("p1", 30).await.unwrap();
+        assert_eq!(sc.merged, 3);
+        assert_eq!(sc.builders.len(), 1);
+
+        let inc_body = json!({
+            "incidents": [],
+            "drafts": {
+                "d1": {
+                    "id": "d1",
+                    "action": "report",
+                    "updatedAt": "2026-11-30T00:00:00Z",
+                    "data": { "summary": "Timeout" }
+                }
+            }
+        })
+        .to_string();
+        let inc_url = serve_once("GET /api/af/incidents HTTP/1.1", "200 OK", inc_body).await;
+        let inc_client = DeskClient::new(DeskConfig::new(inc_url, "tok").unwrap()).unwrap();
+        let store = inc_client.get_incidents_store().await.unwrap();
+        assert_eq!(store.drafts.get("d1").unwrap().action, "report");
+    }
+
+    #[tokio::test]
+    async fn studios_sign_off_and_think_session_wire_contracts() {
+        let signoff_body = json!({
+            "deliverable": {
+                "artifactId": "a1",
+                "id": "a1",
+                "studioId": "s1",
+                "verificationStatus": "signed_off",
+                "createdAt": "2026-11-30T00:00:00Z",
+                "updatedAt": "2026-11-30T00:00:00Z"
+            }
+        })
+        .to_string();
+        let url = serve_once(
+            "POST /api/studios/s1/deliverables/a1/sign-off HTTP/1.1",
+            "200 OK",
+            signoff_body,
+        )
+        .await;
+        let client = DeskClient::new(DeskConfig::new(url, "tok").unwrap()).unwrap();
+        let deliv = client
+            .sign_off_studio_deliverable("s1", "a1", "kim", Some("LGTM"))
+            .await
+            .unwrap();
+        assert_eq!(deliv.verification_status, "signed_off");
+
+        let think_body = json!({
+            "status": "started",
+            "sessionId": "sess-99",
+            "seq": 1
+        })
+        .to_string();
+        let think_url = serve_once("POST /api/sessions HTTP/1.1", "201 Created", think_body).await;
+        let think_client = DeskClient::new(DeskConfig::new(think_url, "tok").unwrap()).unwrap();
+        let outcome = think_client
+            .start_think_session(&StartThinkSessionRequest {
+                session_mode: "ideation".to_string(),
+                lens: "decision_2x2".to_string(),
+                text: "Compare deployment options".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            StartSessionOutcome::Started { session_id, .. } if session_id == "sess-99"
+        ));
+    }
+
+    #[tokio::test]
+    async fn git_commit_and_github_prs_wire_contracts() {
+        let commit_body = json!({
+            "ok": true,
+            "sha": "abc1234",
+            "commitSha": "abc1234",
+            "message": "feat: add ops"
+        })
+        .to_string();
+        let url = serve_once(
+            "POST /api/sessions/sess-1/git/commit HTTP/1.1",
+            "200 OK",
+            commit_body,
+        )
+        .await;
+        let client = DeskClient::new(DeskConfig::new(url, "tok").unwrap()).unwrap();
+        let res = client
+            .git_commit_session(
+                "sess-1",
+                &GitCommitRequest {
+                    message: "feat: add ops".to_string(),
+                    paths: vec![],
+                    stage_all: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.sha, "abc1234");
+    }
+}

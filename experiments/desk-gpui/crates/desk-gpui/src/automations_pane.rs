@@ -1,0 +1,2456 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::{
+    AutomationRecord, AutomationRunRecord, CreateAutomationRequest, DeskClient,
+    ProjectAutomationSettings, UpdateAutomationRequest,
+};
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled,
+    TextRun, UTF16Selection, UnderlineStyle, Window, div, prelude::*, px, rgb, rgba, size,
+};
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
+    primary_action_style, radius, status_pill, type_scale,
+};
+use crate::ui_components::render_block_scroll_viewport;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutomationsTab {
+    #[default]
+    List,
+    Runs,
+    ImportExport,
+}
+
+impl AutomationsTab {
+    pub const ALL: [Self; 3] = [Self::List, Self::Runs, Self::ImportExport];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::List => "자동화 목록",
+            Self::Runs => "실행 이력",
+            Self::ImportExport => "내보내기 · 가져오기",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TriggerKindFilter {
+    #[default]
+    All,
+    Cron,
+    Event,
+    Manual,
+}
+
+impl TriggerKindFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Cron, Self::Event, Self::Manual];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::All => "전체",
+            Self::Cron => "예약(Cron)",
+            Self::Event => "이벤트",
+            Self::Manual => "수동",
+        }
+    }
+
+    pub fn matches(self, trigger: &Value) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let kind = trigger
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("manual")
+            .to_ascii_lowercase();
+        match self {
+            Self::All => true,
+            Self::Cron => kind == "cron",
+            Self::Event => kind == "event",
+            Self::Manual => kind == "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunStatusFilter {
+    #[default]
+    All,
+    Running,
+    Queued,
+    Skipped,
+    Failed,
+}
+
+impl RunStatusFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Running,
+        Self::Queued,
+        Self::Skipped,
+        Self::Failed,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::All => "전체",
+            Self::Running => "실행 중",
+            Self::Queued => "대기 중",
+            Self::Skipped => "건너뜀",
+            Self::Failed => "실패",
+        }
+    }
+
+    pub fn matches(self, status: &str) -> bool {
+        let s = status.trim().to_ascii_lowercase();
+        match self {
+            Self::All => true,
+            Self::Running => s == "running",
+            Self::Queued => s == "queued",
+            Self::Skipped => s == "skipped",
+            Self::Failed => s == "failed" || s == "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoField {
+    Name,
+    Description,
+    Cron,
+    Prompt,
+    ImportJson,
+}
+
+fn set_composer(buf: &mut ComposerBuffer, value: &str) {
+    *buf = ComposerBuffer::new();
+    if !value.is_empty() {
+        buf.replace_text_in_range(None, value);
+    }
+}
+
+/// Parses an automation import JSON payload supporting single objects, arrays, or `{ automations: [...] }`.
+pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomationRequest>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("가져올 JSON을 입력해 주세요.".to_string());
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("JSON 구문 오류: {e}"))?;
+    let items: Vec<Value> = if let Some(arr) = val.as_array() {
+        arr.clone()
+    } else if let Some(arr) = val.get("automations").and_then(Value::as_array) {
+        arr.clone()
+    } else if val.is_object() {
+        vec![val]
+    } else {
+        return Err("JSON 객체 또는 배열 형식이어야 합니다.".to_string());
+    };
+    if items.is_empty() {
+        return Err("가져올 자동화 항목이 없습니다.".to_string());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "각 자동화에는 name 필드가 필요합니다.".to_string())?
+            .to_string();
+        out.push(CreateAutomationRequest {
+            name,
+            description: item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            trigger: item
+                .get("trigger")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "manual" })),
+            action: item.get("action").cloned().unwrap_or_else(|| json!({})),
+            target: item.get("target").cloned().unwrap_or_else(|| json!({})),
+            guards: item.get("guards").cloned().unwrap_or_else(|| json!({})),
+            work_key: item
+                .get("workKey")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        });
+    }
+    Ok(out)
+}
+
+/// Formats a trigger specification into a concise Korean summary badge string.
+pub fn format_trigger_summary(trigger: &Value) -> String {
+    let kind = trigger
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
+    match kind {
+        "cron" => {
+            let expr = trigger
+                .get("cron")
+                .or_else(|| trigger.get("expression"))
+                .and_then(Value::as_str)
+                .unwrap_or("* * * * *");
+            format!("예약 · {expr}")
+        }
+        "event" => {
+            let ev = trigger
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("event");
+            format!("이벤트 · {ev}")
+        }
+        _ => "수동 실행".to_string(),
+    }
+}
+
+/// Maps an automation run status to a Korean label and semantic [`StatusTone`].
+pub fn run_status_badge(status: &str) -> (&'static str, StatusTone) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "running" => ("실행 중", StatusTone::Running),
+        "queued" => ("대기 중", StatusTone::Needs),
+        "succeeded" | "completed" | "done" => ("완료", StatusTone::Done),
+        "skipped" => ("건너뜀", StatusTone::Refusal),
+        "cancelled" => ("취소됨", StatusTone::Idle),
+        "failed" | "error" => ("실패", StatusTone::Failed),
+        _ => ("대기", StatusTone::Idle),
+    }
+}
+
+/// Callbacks connecting [`AutomationsPane`] back to host navigation.
+#[derive(Clone)]
+pub struct AutomationsPaneCallbacks {
+    pub on_open_schedule: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// Native GPUI Automations management pane with CRUD, run history, JSON export/import, and project settings.
+pub struct AutomationsPane {
+    pub focus_handle: FocusHandle,
+    theme_mode: ThemeMode,
+    runtime: Arc<Runtime>,
+    client: Option<DeskClient>,
+    active_project_id: Option<String>,
+    active_project_name: Option<String>,
+    active_tab: AutomationsTab,
+    trigger_filter: TriggerKindFilter,
+    run_filter: RunStatusFilter,
+    automations: Vec<AutomationRecord>,
+    runs: Vec<AutomationRunRecord>,
+    project_settings: Option<ProjectAutomationSettings>,
+    export_json: String,
+    loading: bool,
+    busy: bool,
+    error_message: Option<String>,
+    status_message: Option<String>,
+    editor_open: bool,
+    editing_id: Option<String>,
+    draft_enabled: bool,
+    draft_trigger_type: TriggerKindFilter,
+    name_composer: ComposerBuffer,
+    desc_composer: ComposerBuffer,
+    cron_composer: ComposerBuffer,
+    prompt_composer: ComposerBuffer,
+    import_composer: ComposerBuffer,
+    active_field: Option<AutoField>,
+    cursor_blink: CursorBlink,
+    field_bounds: [Option<Bounds<Pixels>>; 5],
+    field_caret_x: [Option<Pixels>; 5],
+    main_scroll: ScrollHandle,
+    callbacks: AutomationsPaneCallbacks,
+}
+
+impl AutomationsPane {
+    /// Creates a new [`AutomationsPane`] bound to the shared Tokio runtime.
+    pub fn new(
+        cx: &mut Context<Self>,
+        runtime: Arc<Runtime>,
+        callbacks: AutomationsPaneCallbacks,
+    ) -> Self {
+        let mut cron_composer = ComposerBuffer::new();
+        cron_composer.replace_text_in_range(None, "0 9 * * 1-5");
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            runtime,
+            client: None,
+            active_project_id: None,
+            active_project_name: None,
+            active_tab: AutomationsTab::List,
+            trigger_filter: TriggerKindFilter::All,
+            run_filter: RunStatusFilter::All,
+            automations: Vec::new(),
+            runs: Vec::new(),
+            project_settings: None,
+            export_json: String::new(),
+            loading: false,
+            busy: false,
+            error_message: None,
+            status_message: None,
+            editor_open: false,
+            editing_id: None,
+            draft_enabled: true,
+            draft_trigger_type: TriggerKindFilter::Manual,
+            name_composer: ComposerBuffer::new(),
+            desc_composer: ComposerBuffer::new(),
+            cron_composer,
+            prompt_composer: ComposerBuffer::new(),
+            import_composer: ComposerBuffer::new(),
+            active_field: None,
+            cursor_blink: CursorBlink::default(),
+            field_bounds: [None, None, None, None, None],
+            field_caret_x: [None, None, None, None, None],
+            main_scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn set_context(
+        &mut self,
+        client: Option<DeskClient>,
+        project_id: Option<String>,
+        project_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.client = client;
+        self.active_project_id = project_id;
+        self.active_project_name = project_name;
+        self.reload(cx);
+    }
+
+    /// Seeds local fixture records for deterministic testing and layout measurement.
+    #[allow(dead_code)]
+    pub fn seed_fixtures(
+        &mut self,
+        automations: Vec<AutomationRecord>,
+        runs: Vec<AutomationRunRecord>,
+        project_settings: Option<ProjectAutomationSettings>,
+    ) {
+        self.automations = automations;
+        self.runs = runs;
+        self.project_settings = project_settings;
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let project_id = self.active_project_id.clone();
+        self.loading = true;
+        self.error_message = None;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let autos = client.list_all_automations(None).await;
+            let runs = client.list_automation_runs(100).await;
+            let settings = match project_id.as_deref() {
+                Some(pid) => Some(client.get_project_automation_settings(pid).await),
+                None => None,
+            };
+            let _ = tx.send((autos, runs, settings)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((autos, runs, settings)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.loading = false;
+                    match autos {
+                        Ok(list) => pane.automations = list,
+                        Err(err) => pane.error_message = Some(err.to_string()),
+                    }
+                    if let Ok(run_list) = runs {
+                        pane.runs = run_list;
+                    }
+                    if let Some(Ok(ps)) = settings {
+                        pane.project_settings = Some(ps);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn field_index(field: AutoField) -> usize {
+        match field {
+            AutoField::Name => 0,
+            AutoField::Description => 1,
+            AutoField::Cron => 2,
+            AutoField::Prompt => 3,
+            AutoField::ImportJson => 4,
+        }
+    }
+
+    fn composer_for(&self, field: AutoField) -> &ComposerBuffer {
+        match field {
+            AutoField::Name => &self.name_composer,
+            AutoField::Description => &self.desc_composer,
+            AutoField::Cron => &self.cron_composer,
+            AutoField::Prompt => &self.prompt_composer,
+            AutoField::ImportJson => &self.import_composer,
+        }
+    }
+
+    fn composer_for_mut(&mut self, field: AutoField) -> &mut ComposerBuffer {
+        match field {
+            AutoField::Name => &mut self.name_composer,
+            AutoField::Description => &mut self.desc_composer,
+            AutoField::Cron => &mut self.cron_composer,
+            AutoField::Prompt => &mut self.prompt_composer,
+            AutoField::ImportJson => &mut self.import_composer,
+        }
+    }
+
+    fn focus_field(&mut self, field: AutoField, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_field = Some(field);
+        self.focus_handle.focus(window);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn open_create_editor(&mut self, cx: &mut Context<Self>) {
+        self.editor_open = true;
+        self.editing_id = None;
+        self.draft_enabled = true;
+        self.draft_trigger_type = TriggerKindFilter::Manual;
+        set_composer(&mut self.name_composer, "");
+        set_composer(&mut self.desc_composer, "");
+        set_composer(&mut self.cron_composer, "0 9 * * 1-5");
+        set_composer(&mut self.prompt_composer, "");
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn open_edit_editor(&mut self, auto: &AutomationRecord, cx: &mut Context<Self>) {
+        self.editor_open = true;
+        self.editing_id = Some(auto.id.clone());
+        self.draft_enabled = auto.enabled;
+        let trig_type = auto
+            .trigger
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("manual");
+        self.draft_trigger_type = match trig_type {
+            "cron" => TriggerKindFilter::Cron,
+            "event" => TriggerKindFilter::Event,
+            _ => TriggerKindFilter::Manual,
+        };
+        set_composer(&mut self.name_composer, &auto.name);
+        set_composer(
+            &mut self.desc_composer,
+            auto.description.as_deref().unwrap_or(""),
+        );
+        let cron_str = auto
+            .trigger
+            .get("cron")
+            .or_else(|| auto.trigger.get("expression"))
+            .and_then(Value::as_str)
+            .unwrap_or("0 9 * * 1-5");
+        set_composer(&mut self.cron_composer, cron_str);
+        let prompt_str = auto
+            .action
+            .get("prompt")
+            .or_else(|| auto.action.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        set_composer(&mut self.prompt_composer, prompt_str);
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        let name = self.name_composer.text().trim().to_string();
+        if name.is_empty() {
+            self.error_message = Some("자동화 이름을 입력해 주세요.".to_string());
+            cx.notify();
+            return;
+        }
+        let desc_raw = self.desc_composer.text().trim().to_string();
+        let description = if desc_raw.is_empty() {
+            None
+        } else {
+            Some(desc_raw)
+        };
+        let trigger = match self.draft_trigger_type {
+            TriggerKindFilter::Cron => json!({
+                "type": "cron",
+                "cron": self.cron_composer.text().trim(),
+            }),
+            TriggerKindFilter::Event => json!({
+                "type": "event",
+                "event": "github.issue.opened",
+            }),
+            _ => json!({ "type": "manual" }),
+        };
+        let prompt = self.prompt_composer.text().trim().to_string();
+        let action = json!({
+            "type": "prompt",
+            "prompt": prompt,
+        });
+        let target = match self.active_project_id.as_deref() {
+            Some(pid) => json!({ "projectId": pid }),
+            None => json!({}),
+        };
+        let enabled = self.draft_enabled;
+        let editing_id = self.editing_id.clone();
+
+        self.busy = true;
+        self.error_message = None;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = if let Some(id) = editing_id {
+                client
+                    .update_automation(
+                        &id,
+                        &UpdateAutomationRequest {
+                            name: Some(name),
+                            description,
+                            enabled: Some(enabled),
+                            trigger: Some(trigger),
+                            action: Some(action),
+                            target: Some(target),
+                            guards: None,
+                        },
+                    )
+                    .await
+                    .map(|_| "자동화를 수정했습니다.".to_string())
+            } else {
+                client
+                    .create_automation(&CreateAutomationRequest {
+                        name,
+                        description,
+                        enabled,
+                        trigger,
+                        action,
+                        target,
+                        guards: json!({}),
+                        work_key: None,
+                    })
+                    .await
+                    .map(|_| "새 자동화를 만들었습니다.".to_string())
+            };
+            let _ = tx.send(res.map_err(|e| e.to_string())).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(msg) => {
+                            pane.editor_open = false;
+                            pane.editing_id = None;
+                            pane.status_message = Some(msg);
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_enabled(&mut self, id: String, next_enabled: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .toggle_automation_enabled(&id, next_enabled)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => pane.reload(cx),
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_now(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let pid = self.active_project_id.clone();
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .trigger_automation_run(&id, pid.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(run) => {
+                            pane.status_message = Some(format!("실행 시작됨 ({})", run.id));
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn duplicate_item(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .duplicate_automation(&id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(created) => {
+                            pane.status_message = Some(format!("복제됨: {}", created.name));
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_item(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .delete_automation(&id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some("자동화를 삭제했습니다.".to_string());
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .cancel_automation_run(&run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some("실행을 취소했습니다.".to_string());
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_project_setting(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .set_project_automation_settings(&pid, enabled)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(ps) => {
+                            pane.project_settings = Some(ps);
+                            pane.status_message = Some(if enabled {
+                                "이 프로젝트 자동화를 켰습니다.".to_string()
+                            } else {
+                                "이 프로젝트 자동화를 일시 중지했습니다.".to_string()
+                            });
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_export_json(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            let fallback = serde_json::to_string_pretty(&json!({
+                "automations": self.automations
+            }))
+            .unwrap_or_default();
+            self.export_json = fallback;
+            cx.notify();
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .export_automations()
+                .await
+                .map(|bundle| serde_json::to_string_pretty(&bundle).unwrap_or_default())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(pretty) => {
+                            pane.export_json = pretty;
+                            pane.status_message = Some("JSON 내보내기를 생성했습니다.".to_string());
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn execute_import_json(&mut self, cx: &mut Context<Self>) {
+        let parsed = match parse_import_automations_payload(self.import_composer.text()) {
+            Ok(v) => v,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        let raw_payload: Value =
+            serde_json::from_str(self.import_composer.text().trim()).unwrap_or_else(|_| json!({}));
+        self.busy = true;
+        self.error_message = None;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let _ = client.import_automations(&raw_payload).await;
+            let mut created = 0usize;
+            for req in parsed {
+                if let Err(err) = client.create_automation(&req).await {
+                    let _ = tx.send(Err(err.to_string())).await;
+                    return;
+                }
+                created += 1;
+            }
+            let _ = tx.send(Ok(created)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(count) => {
+                            set_composer(&mut pane.import_composer, "");
+                            pane.status_message = Some(format!("자동화 {count}개를 가져왔습니다."));
+                            pane.active_tab = AutomationsTab::List;
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control {
+            if ks.key.as_str() == "v"
+                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            {
+                self.composer_for_mut(field)
+                    .replace_text_in_range(None, &text);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let buf = self.composer_for_mut(field);
+        if buf.is_composing() {
+            return;
+        }
+        match ks.key.as_str() {
+            "backspace" => {
+                buf.backspace();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "delete" => {
+                buf.delete();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "left" => {
+                buf.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                buf.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                buf.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                buf.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_input_box(
+        &self,
+        id: &'static str,
+        field: AutoField,
+        placeholder: &'static str,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focused = self.active_field == Some(field) && self.focus_handle.is_focused(window);
+        let buf = self.composer_for(field);
+        div()
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .h(px(34.0))
+            .px(px(10.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(panel_border(palette, focused))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_field(field, window, cx);
+                }),
+            )
+            .child(AutoFieldHook {
+                pane: cx.entity().clone(),
+                field,
+                palette,
+                placeholder,
+                text: buf.text().to_string(),
+                selected: buf.selected_range(),
+                marked: buf.marked_range(),
+                focused,
+                caret_visible: focused && self.cursor_blink.sync_read_only(),
+            })
+    }
+
+    fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let on_schedule = self.callbacks.on_open_schedule.clone();
+        let mut tabs = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(2.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line));
+
+        for (ix, tab) in AutomationsTab::ALL.into_iter().enumerate() {
+            let active = self.active_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("auto-tab", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.surface_card)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab = tab;
+                        if tab == AutomationsTab::ImportExport && this.export_json.is_empty() {
+                            this.load_export_json(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(tab.label_ko()),
+            );
+        }
+
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(10.0))
+            .bg(rgb(palette.surface_card))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .child("자동화 관리"),
+                    )
+                    .child(tabs),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("auto-back-schedule-btn")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_schedule())
+                            .child("← 스케줄 달력"),
+                    )
+                    .child(
+                        div()
+                            .id("auto-refresh-btn")
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                            .child(icon_svg(
+                                IconName::Refresh,
+                                12.0,
+                                Hsla::from(rgb(palette.fg2)),
+                            ))
+                            .child("새로고침"),
+                    )
+                    .child(
+                        div()
+                            .id("auto-new-btn")
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(cta_bg)
+                            .text_color(cta_fg)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_tab = AutomationsTab::List;
+                                this.open_create_editor(cx);
+                            }))
+                            .child("+ 새 자동화"),
+                    ),
+            )
+    }
+
+    fn render_project_settings_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let project_label = self
+            .active_project_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("활성 프로젝트 없음");
+        let enabled = self
+            .project_settings
+            .as_ref()
+            .map(|s| s.enabled)
+            .unwrap_or(true);
+        let has_project = self.active_project_id.is_some();
+
+        div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("프로젝트 자동화 설정 · {project_label}")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(if !has_project {
+                                "프로젝트를 선택하면 이 프로젝트의 자동화 실행 스위치를 제어할 수 있습니다."
+                            } else if enabled {
+                                "이 프로젝트의 예약·이벤트 자동화가 활성화되어 있습니다."
+                            } else {
+                                "이 프로젝트의 모든 자동화가 일시 중지되어 있습니다."
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(
+                        status_pill(
+                            palette,
+                            if enabled { "●" } else { "○" },
+                            if enabled { "켜짐" } else { "멈춤" },
+                            if enabled {
+                                StatusTone::Done
+                            } else {
+                                StatusTone::Refusal
+                            },
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .when(has_project, |d| {
+                        d.child(
+                            div()
+                                .id("auto-project-toggle-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_project_setting(!enabled, cx);
+                                }))
+                                .child(if enabled {
+                                    "프로젝트 끄기"
+                                } else {
+                                    "프로젝트 켜기"
+                                }),
+                        )
+                    }),
+            )
+    }
+
+    fn render_editor_card(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let title = if self.editing_id.is_some() {
+            "자동화 수정"
+        } else {
+            "새 자동화 만들기"
+        };
+        let (save_bg, save_fg) = primary_action_style(palette, !self.busy);
+
+        let mut trig_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (ix, kind) in [
+            TriggerKindFilter::Manual,
+            TriggerKindFilter::Cron,
+            TriggerKindFilter::Event,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = self.draft_trigger_type == kind;
+            trig_row = trig_row.child(
+                div()
+                    .id(("auto-draft-trigger", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::PILL))
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.draft_trigger_type = kind;
+                        cx.notify();
+                    }))
+                    .child(kind.label_ko()),
+            );
+        }
+
+        let mut card = div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(palette.active_border())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("auto-draft-enabled")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.draft_enabled = !this.draft_enabled;
+                                cx.notify();
+                            }))
+                            .child(if self.draft_enabled {
+                                "생성 후 활성화: 켜짐"
+                            } else {
+                                "생성 후 활성화: 꺼짐"
+                            }),
+                    ),
+            )
+            .child(self.render_input_box(
+                "auto-field-name",
+                AutoField::Name,
+                "자동화 이름 (예: 야간 회귀 점검)",
+                window,
+                palette,
+                cx,
+            ))
+            .child(self.render_input_box(
+                "auto-field-desc",
+                AutoField::Description,
+                "설명 (선택)",
+                window,
+                palette,
+                cx,
+            ))
+            .child(trig_row);
+
+        if self.draft_trigger_type == TriggerKindFilter::Cron {
+            card = card.child(self.render_input_box(
+                "auto-field-cron",
+                AutoField::Cron,
+                "Cron 표현식 (예: 0 9 * * 1-5)",
+                window,
+                palette,
+                cx,
+            ));
+        }
+
+        card.child(self.render_input_box(
+            "auto-field-prompt",
+            AutoField::Prompt,
+            "실행 프롬프트 / 지시사항",
+            window,
+            palette,
+            cx,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("auto-editor-cancel")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor_open = false;
+                            cx.notify();
+                        }))
+                        .child("취소"),
+                )
+                .child(
+                    div()
+                        .id("auto-editor-save")
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(save_bg)
+                        .text_color(save_fg)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx)))
+                        .child("저장"),
+                ),
+        )
+    }
+
+    fn render_list_tab(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_project_settings_bar(palette, cx));
+
+        if self.editor_open {
+            col = col.child(self.render_editor_card(window, palette, cx));
+        }
+
+        let mut filter_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (ix, f) in TriggerKindFilter::ALL.into_iter().enumerate() {
+            let active = self.trigger_filter == f;
+            filter_row = filter_row.child(
+                div()
+                    .id(("auto-trig-filter", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trigger_filter = f;
+                        cx.notify();
+                    }))
+                    .child(f.label_ko()),
+            );
+        }
+        col = col.child(filter_row);
+
+        let visible: Vec<&AutomationRecord> = self
+            .automations
+            .iter()
+            .filter(|a| self.trigger_filter.matches(&a.trigger))
+            .collect();
+
+        if visible.is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .p(px(28.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("등록된 자동화가 없습니다."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("상단의 + 새 자동화 버튼으로 예약 또는 수동 자동화를 추가하세요."),
+                    ),
+            );
+            return col;
+        }
+
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        for (ix, auto) in visible.into_iter().enumerate() {
+            let id_toggle = auto.id.clone();
+            let id_run = auto.id.clone();
+            let id_dup = auto.id.clone();
+            let id_del = auto.id.clone();
+            let auto_edit = auto.clone();
+            let next_enabled = !auto.enabled;
+            let trig_summary = format_trigger_summary(&auto.trigger);
+            let desc = auto
+                .description
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("설명 없음")
+                .to_string();
+
+            col = col.child(
+                div()
+                    .id(("auto-row", ix))
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::UI))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(auto.name.clone()),
+                                    )
+                                    .child(
+                                        status_pill(
+                                            palette,
+                                            if auto.enabled { "●" } else { "○" },
+                                            if auto.enabled { "활성" } else { "비활성" },
+                                            if auto.enabled {
+                                                StatusTone::Done
+                                            } else {
+                                                StatusTone::Idle
+                                            },
+                                        )
+                                        .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(radius::PILL))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg3))
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .child(trig_summary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(("auto-run-now", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_now(id_run.clone(), cx);
+                                    }))
+                                    .child("지금 실행"),
+                            )
+                            .child(
+                                div()
+                                    .id(("auto-toggle", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_enabled(id_toggle.clone(), next_enabled, cx);
+                                    }))
+                                    .child(if auto.enabled { "끄기" } else { "켜기" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("auto-edit", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_edit_editor(&auto_edit, cx);
+                                    }))
+                                    .child("편집"),
+                            )
+                            .child(
+                                div()
+                                    .id(("auto-dup", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.duplicate_item(id_dup.clone(), cx);
+                                    }))
+                                    .child("복제"),
+                            )
+                            .child(
+                                div()
+                                    .id(("auto-del", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(danger_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_item(id_del.clone(), cx);
+                                    }))
+                                    .child("삭제"),
+                            ),
+                    ),
+            );
+        }
+        col
+    }
+
+    fn render_runs_tab(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut filter_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (ix, f) in RunStatusFilter::ALL.into_iter().enumerate() {
+            let active = self.run_filter == f;
+            filter_row = filter_row.child(
+                div()
+                    .id(("auto-run-filter", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_filter = f;
+                        cx.notify();
+                    }))
+                    .child(f.label_ko()),
+            );
+        }
+
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(filter_row);
+
+        let visible: Vec<&AutomationRunRecord> = self
+            .runs
+            .iter()
+            .filter(|r| self.run_filter.matches(&r.status))
+            .collect();
+
+        if visible.is_empty() {
+            return col.child(
+                div()
+                    .w_full()
+                    .p(px(28.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .text_center()
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg3))
+                    .child("표시할 실행 이력이 없습니다."),
+            );
+        }
+
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        for (ix, run) in visible.into_iter().enumerate() {
+            let (status_label, tone) = run_status_badge(&run.status);
+            let can_cancel = matches!(
+                run.status.trim().to_ascii_lowercase().as_str(),
+                "queued" | "running"
+            );
+            let run_id_cancel = run.id.clone();
+            let detail = run
+                .skip_reason
+                .as_deref()
+                .or_else(|| run.error.as_ref().and_then(|e| e.get("message")).and_then(Value::as_str))
+                .unwrap_or(&run.work_key)
+                .to_string();
+            let session_id = run.session_id.clone();
+            let open_session_cb = self.callbacks.on_open_session.clone();
+
+            col = col.child(
+                div()
+                    .id(("auto-run-row", ix))
+                    .w_full()
+                    .p(px(11.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_pill(palette, "•", status_label, tone).flex_shrink_0())
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::UI))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(run.purpose.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!(
+                                        "{} · {} · {}",
+                                        run.triggered_by, run.started_at, detail
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(session_id, |d, sid| {
+                                d.child(
+                                    div()
+                                        .id(("auto-run-open-session", ix))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| open_session_cb(sid.clone()))
+                                        .child("세션 열기 →"),
+                                )
+                            })
+                            .when(can_cancel, |d| {
+                                d.child(
+                                    div()
+                                        .id(("auto-run-cancel", ix))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(radius::SM))
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(danger_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_run(run_id_cancel.clone(), cx);
+                                        }))
+                                        .child("실행 취소"),
+                                )
+                            }),
+                    ),
+            );
+        }
+        col
+    }
+
+    fn render_import_export_tab(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let export_text = if self.export_json.is_empty() {
+            "내보내기 버튼을 눌러 현재 자동화 JSON을 생성하세요.".to_string()
+        } else {
+            self.export_json.clone()
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("자동화 JSON 내보내기"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("auto-export-fetch")
+                                            .px(px(10.0))
+                                            .py(px(4.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.load_export_json(cx);
+                                            }))
+                                            .child("JSON 생성"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("auto-export-copy")
+                                            .px(px(10.0))
+                                            .py(px(4.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.export_json.is_empty() {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            this.export_json.clone(),
+                                                        ),
+                                                    );
+                                                    this.status_message = Some(
+                                                        "클립보드에 복사했습니다.".to_string(),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("복사"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .max_h(px(160.0))
+                            .p(px(10.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .overflow_hidden()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(export_text),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("자동화 JSON 가져오기"),
+                    )
+                    .child(self.render_input_box(
+                        "auto-field-import",
+                        AutoField::ImportJson,
+                        r#"{"automations":[{"name":"...","trigger":{"type":"manual"}}]}"#,
+                        window,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("auto-import-paste-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(txt) =
+                                            cx.read_from_clipboard().and_then(|c| c.text())
+                                        {
+                                            set_composer(&mut this.import_composer, &txt);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("클립보드 붙여넣기"),
+                            )
+                            .child(
+                                div()
+                                    .id("auto-import-submit-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(cta_bg)
+                                    .text_color(cta_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.execute_import_json(cx);
+                                    }))
+                                    .child("가져오기 실행"),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl CursorBlink {
+    fn sync_read_only(&self) -> bool {
+        true
+    }
+}
+
+impl Focusable for AutomationsPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for AutomationsPane {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let field = self.active_field?;
+        self.composer_for_mut(field)
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let field = self.active_field?;
+        Some(UTF16Selection {
+            range: self.composer_for(field).selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let field = self.active_field?;
+        self.composer_for(field).marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field {
+            self.composer_for_mut(field).unmark_text();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        self.composer_for_mut(field)
+            .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        self.composer_for_mut(field).replace_and_mark_text_in_range(
+            range_utf16,
+            &new_text.replace('\n', " "),
+            new_selected_range,
+        );
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let ix = self.active_field.map(Self::field_index).unwrap_or(0);
+        let base = self.field_bounds[ix].unwrap_or(element_bounds);
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(4.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for AutomationsPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let body_content = match self.active_tab {
+            AutomationsTab::List => self.render_list_tab(window, palette, cx),
+            AutomationsTab::Runs => self.render_runs_tab(palette, cx),
+            AutomationsTab::ImportExport => self.render_import_export_tab(window, palette, cx),
+        };
+
+        let padded_body = div()
+            .w_full()
+            .max_w(px(960.0))
+            .mx_auto()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(body_content);
+
+        let mut root = div()
+            .id("automations-pane")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_top_bar(palette, cx));
+
+        if let Some(err) = &self.error_message {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        } else if let Some(msg) = &self.status_message {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(palette.tint_bg(palette.done))
+                    .border_b_1()
+                    .border_color(palette.tint_border(palette.done))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.done))
+                    .child(msg.clone()),
+            );
+        }
+
+        root.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(render_block_scroll_viewport(
+                    "automations-main-scroll",
+                    &self.main_scroll,
+                    padded_body,
+                )),
+        )
+    }
+}
+
+struct AutoFieldHook {
+    pane: Entity<AutomationsPane>,
+    field: AutoField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+    caret_visible: bool,
+}
+
+impl IntoElement for AutoFieldHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for AutoFieldHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(24.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let display: SharedString = if self.text.is_empty() {
+            self.placeholder.into()
+        } else {
+            self.text.replace('\n', " ").into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(type_scale::FONT_SANS);
+        let mut runs = Vec::new();
+        if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            if m_start > 0 {
+                runs.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                runs.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                runs.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        } else {
+            runs.push(TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        let ix = AutomationsPane::field_index(self.field);
+        self.pane.update(cx, |pane, _| {
+            pane.field_bounds[ix] = Some(bounds);
+            pane.field_caret_x[ix] = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.pane.read(cx).focus_handle.clone();
+        if self.focused {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(line) = prepaint.take() {
+                let origin = gpui::point(bounds.left(), bounds.top() + px(3.0));
+                let _ = line.paint(origin, px(18.0), window, cx);
+                if self.caret_visible {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        self.selected.end.min(self.text.len())
+                    };
+                    let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(caret_x, bounds.top() + px(2.0)),
+                            size(px(1.5), px(18.0)),
+                        ),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn parse_import_accepts_bundle_array_and_single_object() {
+        let bundle = r#"{"automations":[{"name":"Nightly","enabled":true,"trigger":{"type":"cron","cron":"0 9 * * *"}}]}"#;
+        let parsed = parse_import_automations_payload(bundle).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Nightly");
+        assert!(parsed[0].enabled);
+
+        let single = r#"{"name":"One","trigger":{"type":"manual"}}"#;
+        let single_parsed = parse_import_automations_payload(single).unwrap();
+        assert_eq!(single_parsed.len(), 1);
+        assert_eq!(single_parsed[0].name, "One");
+
+        assert!(parse_import_automations_payload("").is_err());
+        assert!(parse_import_automations_payload(r#"{"automations":[]}"#).is_err());
+    }
+
+    #[test]
+    fn trigger_and_run_filters_classify_variants_cleanly() {
+        assert!(TriggerKindFilter::Cron.matches(&json!({ "type": "cron", "cron": "* * * * *" })));
+        assert!(!TriggerKindFilter::Event.matches(&json!({ "type": "cron" })));
+        assert!(RunStatusFilter::Failed.matches("cancelled"));
+        assert!(RunStatusFilter::Running.matches("running"));
+        assert_eq!(run_status_badge("queued").0, "대기 중");
+    }
+}

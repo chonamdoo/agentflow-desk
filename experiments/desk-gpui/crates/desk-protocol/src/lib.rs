@@ -30,6 +30,7 @@ pub mod inbox;
 pub mod liveness;
 pub mod mcp;
 pub mod mcp_marketplace;
+pub mod ops_studios;
 pub mod provider_accounts;
 pub mod pty;
 pub mod qa;
@@ -160,6 +161,16 @@ pub use mcp_marketplace::{
     McpMarketplaceTestInstallResponse, McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest,
     McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, McpServerTestResult,
     McpTestTool,
+};
+pub use ops_studios::{
+    AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
+    FactoryAdmitRequest, FactoryDigestRecord, FactoryItemRecord, FactoryLessonRecord,
+    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, GitCommitRequest, GitCommitResponse,
+    GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubPrRecord,
+    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings,
+    ProjectVisionResponse, ScorecardParticipantRow, StartThinkSessionRequest,
+    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
+    UpsertGithubIssueRequest,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,

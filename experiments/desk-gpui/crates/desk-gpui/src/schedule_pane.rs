@@ -360,6 +360,7 @@ pub struct SchedulePaneCallbacks {
     pub on_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_toggle_pause: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_open_bot: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_open_automations: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Returns true only when an async calendar response matches the latest issued request generation.
@@ -532,6 +533,7 @@ impl SchedulePane {
         let tz_caption = format!("표준시 {}", self.timezone_label);
         let (cta_bg, cta_fg) = primary_action_style(palette, true);
         let on_new = self.callbacks.on_new_schedule.clone();
+        let on_automations = self.callbacks.on_open_automations.clone();
 
         let mut mode_switcher = div()
             .flex()
@@ -694,6 +696,28 @@ impl SchedulePane {
                             .child(tz_caption),
                     )
                     .child(mode_switcher)
+                    .child(
+                        div()
+                            .id("schedule-open-automations-btn")
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .items_center()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                on_automations();
+                            })
+                            .child("자동화 관리 →"),
+                    )
                     .child(
                         div()
                             .id("schedule-new-btn")

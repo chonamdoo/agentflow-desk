@@ -26,6 +26,7 @@ use crate::theme::{
     primary_action_style, radius, type_scale,
 };
 use crate::thread_pane::{MessageBlock, parse_message_blocks, render_inline_markdown};
+use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
 
 actions!(desk_diff, [DiffFilterPaste]);
 
@@ -34,6 +35,7 @@ pub enum InspectorTab {
     Files,
     Changes,
     Browser,
+    Workbench,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +48,7 @@ enum InspectorBody {
 impl InspectorTab {
     fn body(self, no_workspace: bool) -> InspectorBody {
         match self {
-            Self::Browser => InspectorBody::Browser,
+            Self::Browser | Self::Workbench => InspectorBody::Browser,
             _ if no_workspace => InspectorBody::Empty,
             _ => InspectorBody::Workspace,
         }
@@ -149,6 +151,8 @@ pub struct DiffPane {
     viewer_md_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
     browser: Entity<QaBrowserPanel>,
+    workbench_git: Entity<WorkbenchGitPane>,
+    workbench_client: Option<desk_protocol::DeskClient>,
     inspector_visible: bool,
     browser_project: Option<String>,
 }
@@ -157,9 +161,23 @@ impl DiffPane {
     pub fn new(
         cx: &mut Context<Self>,
         initial_scope: DiffScopeChoice,
+        runtime: Arc<tokio::runtime::Runtime>,
         callbacks: DiffPaneCallbacks,
     ) -> Self {
         let browser = cx.new(|cx| QaBrowserPanel::new(callbacks.on_browser_request.clone(), cx));
+        let on_refresh_cb = callbacks.on_refresh_all.clone();
+        let scope_for_cb = initial_scope;
+        let workbench_git = cx.new(|cx| {
+            WorkbenchGitPane::new(
+                cx,
+                runtime,
+                WorkbenchGitCallbacks {
+                    on_git_mutated: Some(Arc::new(move || {
+                        on_refresh_cb(scope_for_cb, None);
+                    })),
+                },
+            )
+        });
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -207,6 +225,8 @@ impl DiffPane {
             viewer_md_scroll: ScrollHandle::new(),
             callbacks,
             browser,
+            workbench_git,
+            workbench_client: None,
             inspector_visible: false,
             browser_project: None,
         }
@@ -451,6 +471,7 @@ impl DiffPane {
     pub fn set_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
         self.sync_browser(cx);
+        self.sync_workbench_git(cx);
         cx.notify();
     }
 
@@ -466,12 +487,22 @@ impl DiffPane {
         cx.notify();
     }
 
+    pub fn set_workbench_client(
+        &mut self,
+        client: Option<desk_protocol::DeskClient>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench_client = client;
+        self.sync_workbench_git(cx);
+    }
+
     pub fn set_inspector_context(&mut self, visible: bool, project: Option<&str>, cx: &mut Context<Self>) {
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
             self.browser_project = project.map(str::to_owned);
         }
         self.sync_browser(cx);
+        self.sync_workbench_git(cx);
     }
 
     pub fn apply_browser_update(&mut self, id: u64, result: Result<BrowserUpdate, String>, cx: &mut Context<Self>) {
@@ -486,6 +517,18 @@ impl DiffPane {
                 self.browser_project.as_deref(),
                 cx,
             );
+        });
+    }
+
+    fn sync_workbench_git(&self, cx: &mut Context<Self>) {
+        let theme = self.theme_mode;
+        let client = self.workbench_client.clone();
+        let project = self.browser_project.clone();
+        let session = self.session_id.clone();
+        let git_status = self.git_status.clone();
+        self.workbench_git.update(cx, |wb, cx| {
+            wb.set_theme(theme, cx);
+            wb.set_context(client, project, session, git_status, cx);
         });
     }
 
@@ -1618,6 +1661,7 @@ impl Render for DiffPane {
                 }
             }
             InspectorTab::Browser => root.child(self.browser.clone()),
+            InspectorTab::Workbench => root.child(self.workbench_git.clone()),
             InspectorTab::Changes => {
                 root.child(self.render_changes_tab(
                     palette,
@@ -1645,18 +1689,22 @@ impl DiffPane {
             (InspectorTab::Files, "inspector-tab-files", "폴더"),
             (InspectorTab::Changes, "inspector-tab-changes", "변경"),
             (InspectorTab::Browser, "inspector-tab-browser", "브라우저"),
+            (InspectorTab::Workbench, "inspector-tab-workbench", "Git · 터미널"),
         ].map(|(tab, id, label)| {
             let selected = self.active_tab == tab;
             div().id(id)
                 .flex_1()
+                .min_w_0()
                 .h(px(26.0))
+                .px_1()
                 .rounded(px(radius::SM))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1p5()
+                .gap_1()
                 .cursor_pointer()
-                .text_size(px(type_scale::UI))
+                .text_size(px(type_scale::XS2))
+                .whitespace_nowrap()
                 .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .bg(if selected { rgb(palette.s2) } else { crate::theme::transparent() })
                 .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
@@ -3467,6 +3515,8 @@ mod tests {
         let empty = has_no_workspace_state(false, false, false, false, false);
         assert_eq!(InspectorTab::Browser.body(empty), InspectorBody::Browser);
         assert_eq!(InspectorTab::Browser.body(!empty), InspectorBody::Browser);
+        assert_eq!(InspectorTab::Workbench.body(empty), InspectorBody::Browser);
+        assert_eq!(InspectorTab::Workbench.body(!empty), InspectorBody::Browser);
         for tab in [InspectorTab::Files, InspectorTab::Changes] {
             assert_eq!(tab.body(empty), InspectorBody::Empty);
             assert_eq!(tab.body(!empty), InspectorBody::Workspace);
