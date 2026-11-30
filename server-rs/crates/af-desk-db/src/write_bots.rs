@@ -15,8 +15,11 @@ use crate::bot_policy::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{
-    BotProviderPreference, REWRITE_AND_EXECUTE, SINGLE_PASS, bot_provider_preference_on_conn,
+    BotProviderPreference, BotSubagentConfig, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS,
+    SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
+    SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, bot_provider_preference_on_conn,
 };
+use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
@@ -904,11 +907,182 @@ fn update_bot_chat_message_on_conn(
     })
 }
 
+fn invalid_subagent_config(message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_subagent_config",
+        message: message.into(),
+    }
+}
+
+fn parse_optional_clean_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+    allow_newlines: bool,
+) -> Result<Option<String>, DbError> {
+    let Some(raw) = obj.get(key) else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.contains('\0')
+                || (!allow_newlines && trimmed.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                return Err(invalid_subagent_config(format!(
+                    "subAgents[].{key} contains invalid control characters"
+                )));
+            }
+            if trimmed.chars().count() > max_chars {
+                return Err(invalid_subagent_config(format!(
+                    "subAgents[].{key} exceeds {max_chars} characters"
+                )));
+            }
+            inspect_text_clean(trimmed)?;
+            Ok(Some(trimmed.to_string()))
+        }
+        _ => Err(invalid_subagent_config(format!(
+            "subAgents[].{key} must be a string or null"
+        ))),
+    }
+}
+
+fn parse_subagent_spec(item: &Value) -> Result<BotSubagentSpec, DbError> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| invalid_subagent_config("Each subAgents entry must be an object"))?;
+    let raw_harness = obj
+        .get("harness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid_subagent_config("subAgents[].harness is required"))?;
+    inspect_text_clean(raw_harness)?;
+    let lower_harness = raw_harness.to_ascii_lowercase();
+    let harness = normalize_provider_id(&lower_harness).to_string();
+    if !is_known_provider_id(&harness) {
+        return Err(invalid_subagent_config(format!(
+            "Unsupported subAgents[].harness: {raw_harness}"
+        )));
+    }
+    let model = parse_optional_clean_field(obj, "model", 160, false)?;
+    let account_id = parse_optional_clean_field(obj, "accountId", 160, false)?;
+    let role = parse_optional_clean_field(obj, "role", 240, true)?;
+    let effort = match parse_optional_clean_field(obj, "effort", 16, false)? {
+        Some(raw) => {
+            let norm = raw.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh") {
+                return Err(invalid_subagent_config(
+                    "subAgents[].effort must be low, medium, high, or xhigh",
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+    Ok(BotSubagentSpec {
+        harness,
+        model,
+        account_id,
+        role,
+        effort,
+    })
+}
+
+fn parse_bot_subagent_config_patch(
+    input: &Value,
+) -> Result<Option<Option<BotSubagentConfig>>, DbError> {
+    let Some(raw) = input.get("subagentConfig") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(Some(None));
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| invalid_subagent_config("subagentConfig must be an object or null"))?;
+    let mode = match obj.get("mode") {
+        None => SUBAGENT_MODE_AUTO.to_string(),
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                SUBAGENT_MODE_OFF | SUBAGENT_MODE_AUTO | SUBAGENT_MODE_MANUAL
+            ) {
+                return Err(invalid_subagent_config(
+                    "subagentConfig.mode must be off, auto, or manual",
+                ));
+            }
+            norm
+        }
+        Some(_) => {
+            return Err(invalid_subagent_config(
+                "subagentConfig.mode must be a string",
+            ));
+        }
+    };
+    let max_concurrency = match obj.get("maxConcurrency") {
+        None | Some(Value::Null) => SUBAGENT_DEFAULT_MAX_CONCURRENCY,
+        Some(Value::Number(num)) => {
+            let val = num.as_i64().ok_or_else(|| {
+                invalid_subagent_config("subagentConfig.maxConcurrency must be an integer")
+            })?;
+            val.clamp(1, SUBAGENT_MAX_SLOTS as i64) as u8
+        }
+        Some(_) => {
+            return Err(invalid_subagent_config(
+                "subagentConfig.maxConcurrency must be an integer",
+            ));
+        }
+    };
+    let failover_on_limit = match obj.get("failoverOnLimit") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid_subagent_config(
+                "subagentConfig.failoverOnLimit must be a boolean",
+            ));
+        }
+    };
+    let sub_agents = match obj.get("subAgents") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > SUBAGENT_MAX_SLOTS {
+                return Err(invalid_subagent_config(format!(
+                    "subagentConfig.subAgents supports at most {SUBAGENT_MAX_SLOTS} entries"
+                )));
+            }
+            items
+                .iter()
+                .map(parse_subagent_spec)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Some(_) => {
+            return Err(invalid_subagent_config(
+                "subagentConfig.subAgents must be an array",
+            ));
+        }
+    };
+    let config = BotSubagentConfig {
+        mode,
+        max_concurrency,
+        failover_on_limit,
+        sub_agents,
+    };
+    inspect_json_value_clean(&serde_json::to_value(&config)?)?;
+    Ok(Some(Some(config)))
+}
+
 struct BotChatSettingsPatch<'a> {
     instructions: Option<&'a str>,
     execution_mode: Option<&'a str>,
     harness: Option<Option<&'a str>>,
     model: Option<Option<&'a str>>,
+    subagent_config: Option<Option<BotSubagentConfig>>,
 }
 
 impl<'a> BotChatSettingsPatch<'a> {
@@ -941,11 +1115,13 @@ impl<'a> BotChatSettingsPatch<'a> {
         for value in [instructions, harness.flatten(), model.flatten()] {
             inspect_opt_text_clean(value)?;
         }
+        let subagent_config = parse_bot_subagent_config_patch(input)?;
         Ok(Self {
             instructions,
             execution_mode,
             harness,
             model,
+            subagent_config,
         })
     }
 
@@ -974,6 +1150,12 @@ impl<'a> BotChatSettingsPatch<'a> {
         }
         if let Some(mode) = self.execution_mode {
             write_flag("bot_exec_mode", mode)?;
+        }
+        if let Some(subagent_patch) = &self.subagent_config {
+            match subagent_patch {
+                None => delete_flag("bot_subagent_config")?,
+                Some(cfg) => write_flag("bot_subagent_config", &serde_json::to_string(cfg)?)?,
+            }
         }
         if self.harness.is_none() && self.model.is_none() {
             return Ok(());
@@ -6153,6 +6335,139 @@ mod bot_name_dedup_tests {
         assert_eq!(reloaded_events[1]["name"], "deep-drill");
 
         drop(reopened);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn subagent_config_round_trips_normalizes_and_validates() {
+        let (dir, db) = open_temp_db();
+
+        let created = db
+            .create_bot(&json!({
+                "botId": "sub-bot",
+                "slug": "sub-bot",
+                "displayName": "Sub Bot",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 9,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        {
+                            "harness": "claude-code",
+                            "model": "claude-sonnet-5-5",
+                            "accountId": "acc-claude-1",
+                            "role": "보조 조사·검증",
+                            "effort": "HIGH"
+                        },
+                        {
+                            "harness": "antigravity",
+                            "model": "gemini-4-neon",
+                            "accountId": null,
+                            "role": "교차 검증",
+                            "effort": "medium"
+                        }
+                    ]
+                }
+            }))
+            .expect("create bot with subagentConfig");
+        assert_eq!(created["subagentConfig"]["mode"], "manual");
+        assert_eq!(created["subagentConfig"]["maxConcurrency"], 3);
+        assert_eq!(created["subagentConfig"]["failoverOnLimit"], false);
+        assert_eq!(created["subagentConfig"]["subAgents"][0]["harness"], "claude");
+        assert_eq!(created["subagentConfig"]["subAgents"][0]["effort"], "high");
+        assert_eq!(created["subagentConfig"]["subAgents"][1]["harness"], "agy");
+
+        let detail = db
+            .get_bot_detail_payload("sub-bot")
+            .expect("detail payload");
+        assert_eq!(detail["subagentConfig"], created["subagentConfig"]);
+        assert_eq!(detail["bot"]["subagentConfig"], created["subagentConfig"]);
+        let listed = db.list_bots().expect("list bots");
+        assert_eq!(listed[0]["subagentConfig"], created["subagentConfig"]);
+
+        let updated_off = db
+            .update_bot(
+                "sub-bot",
+                &json!({
+                    "subagentConfig": {
+                        "mode": "off",
+                        "maxConcurrency": 0,
+                        "failoverOnLimit": true,
+                        "subAgents": []
+                    }
+                }),
+            )
+            .expect("update to off");
+        assert_eq!(updated_off["subagentConfig"]["mode"], "off");
+        assert_eq!(updated_off["subagentConfig"]["maxConcurrency"], 1);
+        assert_eq!(updated_off["subagentConfig"]["failoverOnLimit"], true);
+
+        let updated_auto = db
+            .update_bot(
+                "sub-bot",
+                &json!({
+                    "subagentConfig": {
+                        "mode": "auto",
+                        "subAgents": [
+                            { "harness": "codex", "model": "gpt-6.2-sol", "role": "보조 분석" }
+                        ]
+                    }
+                }),
+            )
+            .expect("update to auto");
+        assert_eq!(updated_auto["subagentConfig"]["mode"], "auto");
+        assert_eq!(updated_auto["subagentConfig"]["maxConcurrency"], 2);
+        assert_eq!(updated_auto["subagentConfig"]["failoverOnLimit"], true);
+        let parsed_cfg = db
+            .get_bot_subagent_config("sub-bot")
+            .expect("get subagent config")
+            .expect("some config");
+        assert_eq!(parsed_cfg.sub_agents.len(), 1);
+        assert_eq!(parsed_cfg.sub_agents[0].harness, "codex");
+
+        let cleared = db
+            .update_bot("sub-bot", &json!({ "subagentConfig": null }))
+            .expect("clear subagentConfig");
+        assert!(cleared["subagentConfig"].is_null());
+        assert!(
+            db.get_bot_subagent_config("sub-bot")
+                .expect("get cleared")
+                .is_none()
+        );
+
+        for bad_payload in [
+            json!({ "subagentConfig": { "mode": "swarm" } }),
+            json!({ "subagentConfig": { "mode": "auto", "maxConcurrency": "two" } }),
+            json!({ "subagentConfig": { "mode": "auto", "failoverOnLimit": "yes" } }),
+            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
+                { "harness": "codex" }, { "harness": "claude" }, { "harness": "agy" }, { "harness": "opencode" }
+            ] } }),
+            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
+                { "harness": "unknown-provider" }
+            ] } }),
+            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
+                { "harness": "codex", "effort": "turbo" }
+            ] } }),
+            json!({ "subagentConfig": { "mode": "manual", "subAgents": [
+                { "harness": "codex", "role": "sk-ant-api03-secret-token-value-1234567890" }
+            ] } }),
+        ] {
+            let err = db
+                .update_bot("sub-bot", &bad_payload)
+                .expect_err("invalid subagentConfig must fail");
+            assert!(
+                matches!(
+                    err,
+                    crate::DbError::InvalidInput {
+                        code: "invalid_subagent_config" | "secret_detected",
+                        ..
+                    }
+                ),
+                "unexpected error for {bad_payload}: {err:?}"
+            );
+        }
+
+        drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 }
