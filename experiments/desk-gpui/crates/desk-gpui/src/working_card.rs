@@ -1,12 +1,10 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Rgba, SharedString, Styled, Transformation, div, percentage, prelude::*, px,
-    rgb, rgba,
+    Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString,
+    Styled, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar};
@@ -616,19 +614,28 @@ pub fn room_stop_all_label_ko(active_count: usize) -> &'static str {
     }
 }
 
-fn render_spinner_ring(id: impl Into<ElementId>, size_px: f32, color_hex: u32) -> Div {
-    let spinner = icon_svg(IconName::Refresh, size_px, Hsla::from(rgb(color_hex))).with_animation(
-        id,
-        Animation::new(Duration::from_millis(900)).repeat(),
-        |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
-    );
+pub fn calm_status_glyph(visual_state: WorkingVisualState, stage: WorkingStage) -> &'static str {
+    match visual_state {
+        WorkingVisualState::Active => stage.glyph(),
+        WorkingVisualState::Late => "◉",
+        WorkingVisualState::Done => "✓",
+        WorkingVisualState::Stopped => "⏸",
+        WorkingVisualState::Failed => "✕",
+    }
+}
+
+fn render_calm_status_indicator(glyph: &'static str, size_px: f32, color_hex: u32) -> Div {
     div()
         .size(px(size_px))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(spinner)
+        .text_size(px(size_px - 1.5))
+        .line_height(px(size_px))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color_hex))
+        .child(glyph)
 }
 
 fn render_stop_square(color: Hsla) -> Div {
@@ -799,18 +806,14 @@ fn render_working_header(
     }
 
     let leading_status: gpui::AnyElement = match data.visual_state {
-        WorkingVisualState::Active | WorkingVisualState::Late => {
-            let spinner_hex = if data.visual_state == WorkingVisualState::Late {
-                palette.needs
-            } else {
-                data.stage.color_hex(palette)
-            };
-            render_spinner_ring(
-                SharedString::from(format!("wk-spinner-header-{}", data.id)),
-                14.0,
-                spinner_hex,
-            )
-            .into_any_element()
+        WorkingVisualState::Active => render_calm_status_indicator(
+            calm_status_glyph(data.visual_state, data.stage),
+            14.0,
+            data.stage.color_hex(palette),
+        )
+        .into_any_element(),
+        WorkingVisualState::Late => {
+            icon_svg(IconName::Alert, 14.0, Hsla::from(rgb(palette.needs))).into_any_element()
         }
         WorkingVisualState::Done => {
             icon_svg(IconName::Check, 14.0, Hsla::from(rgb(palette.done))).into_any_element()
@@ -860,8 +863,8 @@ fn render_working_header(
 }
 
 fn render_step_row(
-    card_id: &str,
-    step_ix: usize,
+    _card_id: &str,
+    _step_ix: usize,
     step: &WorkingStep,
     palette: &'static ThemePalette,
 ) -> Div {
@@ -870,12 +873,7 @@ fn render_step_row(
     let opacity = step.status.opacity();
 
     let leading: gpui::AnyElement = if step.status == WorkingStepStatus::Running {
-        render_spinner_ring(
-            SharedString::from(format!("wk-spinner-step-{card_id}-{step_ix}")),
-            14.0,
-            icon_color,
-        )
-        .into_any_element()
+        render_calm_status_indicator("◐", 14.0, icon_color).into_any_element()
     } else {
         icon_svg(step.kind.icon(), 15.0, Hsla::from(rgb(icon_color))).into_any_element()
     };
@@ -1382,11 +1380,7 @@ pub fn render_working_room_observed(
                 .text_color(rgb(palette.running))
                 .whitespace_nowrap()
                 .when(active_count > 0, |d| {
-                    d.child(render_spinner_ring(
-                        SharedString::from(format!("wk-spinner-room-{}", room.id)),
-                        12.0,
-                        palette.running,
-                    ))
+                    d.child(render_calm_status_indicator("◐", 12.0, palette.running))
                 })
                 .child(count_label),
         )
@@ -1952,5 +1946,49 @@ mod tests {
 
         card.visual_state = WorkingVisualState::Failed;
         assert_eq!(card.header_status_label(), "멈춤 — 명령이 실패했습니다");
+    }
+
+    #[test]
+    fn calm_in_progress_status_uses_steady_glyphs_without_spinner_animations() {
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Active, WorkingStage::Thinking),
+            "◐"
+        );
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Active, WorkingStage::UsingTools),
+            "▸"
+        );
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Active, WorkingStage::Writing),
+            "✎"
+        );
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Active, WorkingStage::Waiting),
+            "◌"
+        );
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Late, WorkingStage::Thinking),
+            "◉"
+        );
+        assert_eq!(
+            calm_status_glyph(WorkingVisualState::Done, WorkingStage::Done),
+            "✓"
+        );
+
+        let callbacks = WorkingCardCallbacks::default();
+        for stage in [
+            WorkingStage::Thinking,
+            WorkingStage::UsingTools,
+            WorkingStage::Writing,
+            WorkingStage::Waiting,
+        ] {
+            let active = sample_card(
+                sample_bot_header("자료 조사·모니터링 봇", 0),
+                stage,
+                WorkingVisualState::Active,
+            );
+            let _dark = render_working_card(&active, &callbacks, &DARK_PALETTE, false);
+            let _light = render_working_card(&active, &callbacks, &LIGHT_PALETTE, false);
+        }
     }
 }

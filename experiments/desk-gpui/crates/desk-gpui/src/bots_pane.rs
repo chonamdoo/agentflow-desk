@@ -5005,7 +5005,18 @@ fn merge_chat_snapshot(
             .iter_mut()
             .find(|message| message.message_id == live.message_id)
         {
-            persisted.content = live.content;
+            if !live.content.trim().is_empty() {
+                persisted.content = live.content;
+            }
+            if persisted.tool_events.is_empty() && !live.tool_events.is_empty() {
+                persisted.tool_events = live.tool_events;
+            }
+            if persisted.work_titles.is_empty() && !live.work_titles.is_empty() {
+                persisted.work_titles = live.work_titles;
+            }
+            if persisted.created_label.is_none() && live.created_label.is_some() {
+                persisted.created_label = live.created_label;
+            }
         } else {
             messages.push(live);
         }
@@ -7875,16 +7886,23 @@ impl BotsPane {
                 this.add_attachment_paths(paths.paths(), cx);
             }));
 
-        let has_bot_messages = self
-            .messages_by_bot
+        let mcp_servers = self
+            .mcp_preview_by_bot
             .get(&bot.bot_id)
-            .is_some_and(|msgs| !msgs.is_empty());
-        if !has_bot_messages
-            && let Some(servers) = self.mcp_preview_by_bot.get(&bot.bot_id)
-            && let Some(mcp_tray) =
-                render_mcp_preview_tray("bots-mcp-preview", servers, palette)
-        {
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(mcp_tray) = render_mcp_preview_tray("bots-mcp-preview", mcp_servers, palette) {
             card = card.child(mcp_tray);
+        }
+        let integrations = self
+            .integrations_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let browser_state = self.browser_state_by_bot.get(&bot.bot_id);
+        let extra_tools = collect_extra_enabled_bot_tools(integrations, browser_state, mcp_servers);
+        if let Some(extra_tray) = render_bot_enabled_tools_tray(&extra_tools, palette) {
+            card = card.child(extra_tray);
         }
 
         if let Some(chips) = render_attachment_chips(
@@ -10855,6 +10873,84 @@ pub fn collect_bot_activity_pill_items(
         .collect()
 }
 
+pub fn collect_extra_enabled_bot_tools(
+    integrations: &[BotIntegrationRecord],
+    browser_state: Option<&BotBrowserViewState>,
+    mcp_servers: &[McpPreviewServer],
+) -> Vec<(String, StatusTone)> {
+    let mcp_ids: HashSet<&str> = mcp_servers
+        .iter()
+        .flat_map(|s| [s.id.trim(), s.name.trim()])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    if let Some(browser) = browser_state
+        && browser.read_enabled
+    {
+        let label = if browser.interact_enabled {
+            "내장 브라우저 · 조작 가능"
+        } else {
+            "내장 브라우저 · 읽기 전용"
+        };
+        out.push((label.to_string(), StatusTone::Done));
+    }
+    for item in integrations {
+        let label = item.resolved_label().trim();
+        if label.is_empty()
+            || mcp_ids.contains(item.id.trim())
+            || mcp_ids.contains(label)
+        {
+            continue;
+        }
+        let tone = if item.connected || item.has_vault_ref {
+            StatusTone::Done
+        } else {
+            StatusTone::Idle
+        };
+        out.push((label.to_string(), tone));
+    }
+    out
+}
+
+pub fn render_bot_enabled_tools_tray(
+    tools: &[(String, StatusTone)],
+    palette: &'static ThemePalette,
+) -> Option<gpui::Div> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut row = div()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(4.0))
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("활성 도구"),
+        );
+    for (ix, (label, tone)) in tools.iter().take(6).enumerate() {
+        let glyph = match tone {
+            StatusTone::Done => "●",
+            StatusTone::Needs => "◉",
+            StatusTone::Failed => "✕",
+            _ => "○",
+        };
+        row = row.child(
+            div()
+                .id(("bots-enabled-tool", ix))
+                .child(status_pill(palette, glyph, label.clone(), *tone)),
+        );
+    }
+    Some(row)
+}
+
 pub fn render_bot_activity_pill_strip(
     items: &[(&str, &str, Option<&str>)],
     palette: &'static ThemePalette,
@@ -10869,12 +10965,12 @@ pub fn render_bot_activity_pill_strip(
         .flex_wrap()
         .items_center()
         .gap_1p5();
-    for (kind, name, _detail) in items {
+    for (kind, name, detail) in items {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let label = match *kind {
+        let base = match *kind {
             "skill" => format!("스킬 · {trimmed}"),
             "bot" => {
                 if trimmed.starts_with('@') {
@@ -10884,6 +10980,10 @@ pub fn render_bot_activity_pill_strip(
                 }
             }
             _ => format!("도구 · {trimmed}"),
+        };
+        let label = match detail.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => format!("{base} · {}", truncate_utf8_chars(d, 32)),
+            None => base,
         };
         strip = strip.child(
             div()
@@ -11063,6 +11163,7 @@ fn render_chat_message_bubble(
     let ctx_content = effective_prose.clone();
     let pane_for_ctx = pane_entity.clone();
 
+    let is_streaming_msg = msg.created_label.as_deref() == Some("응답 중");
     let mut body = div()
         .w_full()
         .min_w_0()
@@ -11099,10 +11200,12 @@ fn render_chat_message_bubble(
                                 .text_color(rgb(palette.fg))
                                 .child(bot_title.to_string()),
                         ),
-                ),
+                )
+                .when(is_streaming_msg, |d| {
+                    d.child(status_pill(palette, "◐", "응답 중", StatusTone::Running))
+                }),
         )
         .when(!effective_prose.is_empty(), |d| {
-            let is_streaming_msg = msg.created_label.as_deref() == Some("응답 중");
             let rendered_blocks = render_bot_assistant_markdown_blocks(
                 ix,
                 1,
@@ -14147,5 +14250,108 @@ mod tests {
                 ("tool", "WebSearch", Some("competitors")),
             ]
         );
+    }
+
+    #[test]
+    fn persisted_chat_refresh_retains_tool_events_and_non_empty_content_across_reload() {
+        let tool_ev = BotChatToolEventPayload {
+            tool: "WebSearch".to_string(),
+            action_class: Some("read_remote".to_string()),
+            status: "done".to_string(),
+            summary: None,
+            approval_id: None,
+            kind: Some("tool".to_string()),
+            name: Some("WebSearch".to_string()),
+            detail: Some("GPUI specs".to_string()),
+        };
+        let mut persisted_snapshot = vec![BotChatMessageView {
+            message_id: "m-persisted".to_string(),
+            role: "assistant".to_string(),
+            content: "저장된 최종 응답".to_string(),
+            created_label: Some("10:12".to_string()),
+            work_titles: vec!["조사 완료".to_string()],
+            tool_events: vec![tool_ev.clone()],
+        }];
+        let empty_live = vec![BotChatMessageView {
+            message_id: "m-persisted".to_string(),
+            role: "assistant".to_string(),
+            content: String::new(),
+            created_label: None,
+            work_titles: Vec::new(),
+            tool_events: Vec::new(),
+        }];
+        merge_chat_snapshot(&mut persisted_snapshot, empty_live.into_iter());
+        assert_eq!(persisted_snapshot[0].content, "저장된 최종 응답");
+        assert_eq!(persisted_snapshot[0].tool_events, vec![tool_ev.clone()]);
+        assert_eq!(
+            persisted_snapshot[0].work_titles,
+            vec!["조사 완료".to_string()]
+        );
+
+        let mut without_tools = vec![BotChatMessageView {
+            message_id: "m-live".to_string(),
+            role: "assistant".to_string(),
+            content: "초기 본문".to_string(),
+            created_label: None,
+            work_titles: Vec::new(),
+            tool_events: Vec::new(),
+        }];
+        let live_with_tools = vec![BotChatMessageView {
+            message_id: "m-live".to_string(),
+            role: "assistant".to_string(),
+            content: "갱신된 본문".to_string(),
+            created_label: Some("10:15".to_string()),
+            work_titles: Vec::new(),
+            tool_events: vec![tool_ev.clone()],
+        }];
+        merge_chat_snapshot(&mut without_tools, live_with_tools.into_iter());
+        assert_eq!(without_tools[0].content, "갱신된 본문");
+        assert_eq!(without_tools[0].tool_events, vec![tool_ev]);
+        assert_eq!(without_tools[0].created_label.as_deref(), Some("10:15"));
+    }
+
+    #[test]
+    fn enabled_bot_tools_tray_collects_integrations_and_browser_without_duplicating_mcp() {
+        use desk_protocol::{McpPreviewServer, McpPreviewStatus};
+
+        let mcp = vec![McpPreviewServer {
+            id: "srv-github".to_string(),
+            name: "GitHub MCP".to_string(),
+            transport: "stdio".to_string(),
+            status: McpPreviewStatus::Ready,
+            scope: Some("bot".to_string()),
+        }];
+        let integrations = vec![
+            BotIntegrationRecord {
+                id: "srv-github".to_string(),
+                name: Some("GitHub MCP".to_string()),
+                connected: true,
+                ..Default::default()
+            },
+            BotIntegrationRecord {
+                id: "conn-slack".to_string(),
+                display_name: Some("Slack 채널".to_string()),
+                connected: true,
+                ..Default::default()
+            },
+        ];
+        let browser = BotBrowserViewState {
+            read_enabled: true,
+            interact_enabled: true,
+            ..Default::default()
+        };
+        let extra = collect_extra_enabled_bot_tools(&integrations, Some(&browser), &mcp);
+        assert_eq!(
+            extra,
+            vec![
+                ("내장 브라우저 · 조작 가능".to_string(), StatusTone::Done),
+                ("Slack 채널".to_string(), StatusTone::Done),
+            ]
+        );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        assert!(render_bot_enabled_tools_tray(&extra, dark).is_some());
+        assert!(render_bot_enabled_tools_tray(&extra, light).is_some());
+        assert!(render_bot_enabled_tools_tray(&[], dark).is_none());
     }
 }

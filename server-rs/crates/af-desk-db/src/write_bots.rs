@@ -887,7 +887,7 @@ fn update_bot_chat_message_on_conn(
 ) -> Result<(String, String), DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
     if let Some(tools_json) = tool_events_json {
-        inspect_text_clean(tools_json)?;
+        inspect_json_str_clean(tools_json)?;
     }
     conn.query_row(
         "UPDATE bot_chat_messages
@@ -2202,6 +2202,17 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let initial_tool_events = body
+            .get("toolEvents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let initial_tool_events_json = (!initial_tool_events.is_empty())
+            .then(|| serde_json::to_string(&initial_tool_events))
+            .transpose()?;
+        if let Some(tools_json) = initial_tool_events_json.as_deref() {
+            inspect_json_str_clean(tools_json)?;
+        }
         inspect_text_clean(&conv_id)?;
         inspect_opt_text_clean(client_msg_id.as_deref())?;
         inspect_text_clean(&content)?;
@@ -2221,23 +2232,38 @@ impl DeskDb {
                         )
                         .optional()?;
                     if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
-                        let stored_reply: Option<(String, i64, String)> = tx
+                        let stored_reply: Option<(String, i64, String, Option<String>)> = tx
                             .query_row(
-                                "SELECT message_id, seq, content FROM bot_chat_messages \
+                                "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
                                  WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
                                  ORDER BY seq ASC LIMIT 1",
                                 params![stored_conv, user_seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                             )
                             .optional()?;
-                        let (reply_id, reply_seq, reply_content) = stored_reply
-                            .unwrap_or_else(|| (format!("{mid}-reply"), user_seq + 1, String::new()));
+                        let (reply_id, reply_seq, reply_content, tool_events) = match stored_reply {
+                            Some((id, seq, content, ev_raw)) => {
+                                let evs = ev_raw
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                                    .unwrap_or_default();
+                                (id, seq, content, evs)
+                            }
+                            None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+                        };
                         return Ok(json!({
                             "ok": true,
                             "conversationId": stored_conv,
                             "duplicate": true,
                             "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
-                            "assistantMessage": { "messageId": reply_id, "role": "assistant", "content": reply_content, "seq": reply_seq, "toolEvents": [] },
+                            "assistantMessage": {
+                                "messageId": reply_id,
+                                "role": "assistant",
+                                "content": reply_content,
+                                "seq": reply_seq,
+                                "toolEvents": tool_events
+                            },
+                            "toolEvents": tool_events,
                             "pendingApprovals": []
                         }));
                     }
@@ -2272,9 +2298,9 @@ impl DeskDb {
                     str::to_owned,
                 );
                 tx.execute(
-                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6)",
-                    params![assistant_mid, conv_id, bid, next_seq + 1, reply, now],
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7)",
+                    params![assistant_mid, conv_id, bid, next_seq + 1, reply, initial_tool_events_json, now],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -2287,9 +2313,15 @@ impl DeskDb {
                     "conversationId": conv_id,
                     "duplicate": false,
                     "userMessage": { "messageId": user_mid, "role": "user", "content": content, "seq": next_seq },
-                    "assistantMessage": { "messageId": assistant_mid, "role": "assistant", "content": reply, "seq": next_seq + 1, "toolEvents": [] },
+                    "assistantMessage": {
+                        "messageId": assistant_mid,
+                        "role": "assistant",
+                        "content": reply,
+                        "seq": next_seq + 1,
+                        "toolEvents": initial_tool_events
+                    },
                     "pendingApprovals": [],
-                    "toolEvents": []
+                    "toolEvents": initial_tool_events
                 }))
             })
         })
@@ -6030,6 +6062,97 @@ mod bot_name_dedup_tests {
         assert_eq!(ci_second["slug"], "CUSTOM-DRILL-2");
 
         drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_chat_tool_events_and_duplicate_lookup_persist_across_db_reopen() {
+        let (dir, db) = open_temp_db();
+        let db_path = dir.join("desk.sqlite");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "자료 조사 봇",
+                "slug": "research-tool-retain"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let turn = db
+            .upsert_bot_chat_turn(
+                &bot_id,
+                &json!({
+                    "conversationId": "conv-tools-1",
+                    "clientMessageId": "cmid-1",
+                    "content": "저장소를 검색해 주세요."
+                }),
+            )
+            .expect("upsert chat turn");
+        let assistant_mid = turn["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("assistant message id")
+            .to_string();
+
+        let tool_events = vec![
+            json!({
+                "kind": "tool",
+                "name": "WebSearch",
+                "tool": "WebSearch",
+                "status": "done",
+                "detail": "Rust GPUI layout"
+            }),
+            json!({
+                "kind": "skill",
+                "name": "deep-drill",
+                "detail": "Pass 1"
+            }),
+        ];
+        db.update_bot_chat_message_content_with_phase_and_tool_events(
+            &assistant_mid,
+            "검색을 마쳤습니다.",
+            "done",
+            &tool_events,
+        )
+        .expect("persist tool events");
+
+        db.update_bot_chat_message_content_with_phase(
+            &assistant_mid,
+            "검색을 마쳤습니다. (최종)",
+            "done",
+        )
+        .expect("empty follow-up phase preserves existing tool events");
+
+        let dup = db
+            .upsert_bot_chat_turn(
+                &bot_id,
+                &json!({
+                    "conversationId": "conv-tools-1",
+                    "clientMessageId": "cmid-1",
+                    "content": "저장소를 검색해 주세요."
+                }),
+            )
+            .expect("duplicate lookup preserves toolEvents");
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(dup["assistantMessage"]["toolEvents"].as_array().map(Vec::len), Some(2));
+        assert_eq!(dup["toolEvents"].as_array().map(Vec::len), Some(2));
+
+        drop(db);
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations)).expect("reopen db after restart");
+        let messages = reopened
+            .list_bot_chat_messages(&bot_id, Some("conv-tools-1"))
+            .expect("list messages after reopen");
+        assert_eq!(messages.len(), 2);
+        let reloaded_events = messages[1]["toolEvents"].as_array().expect("reloaded toolEvents");
+        assert_eq!(reloaded_events.len(), 2);
+        assert_eq!(reloaded_events[0]["name"], "WebSearch");
+        assert_eq!(reloaded_events[0]["detail"], "Rust GPUI layout");
+        assert_eq!(reloaded_events[1]["kind"], "skill");
+        assert_eq!(reloaded_events[1]["name"], "deep-drill");
+
+        drop(reopened);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 }
