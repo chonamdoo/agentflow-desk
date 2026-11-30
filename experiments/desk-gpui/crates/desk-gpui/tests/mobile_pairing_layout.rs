@@ -33,12 +33,22 @@ use gpui::{
 
 use crate::mobile_pairing_view::{
     IssuanceSource, MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
-    PairingIssuance,
+    PairingIssuance, parse_rfc3339_unix_secs,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
 
 const VIEWPORTS: [(f32, f32); 3] = [(900.0, 640.0), (1024.0, 700.0), (1280.0, 800.0)];
+const FIXED_EXPIRES_AT: &str = "2026-11-30T23:59:59.000Z";
+const GOLDEN_TS_PAIR_URI: &str = "agentflow://pair?host=https%3A%2F%2Fmacbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1&version=0.1.0&scope=mobile%3Astandard&expiresAt=1796083199000";
+
+fn fixed_live_now_secs() -> i64 {
+    parse_rfc3339_unix_secs(FIXED_EXPIRES_AT).expect("fixed expiry") - 60
+}
+
+fn fixed_expired_now_secs() -> i64 {
+    parse_rfc3339_unix_secs(FIXED_EXPIRES_AT).expect("fixed expiry") + 15
+}
 
 #[derive(Clone, Copy)]
 enum Scenario {
@@ -47,6 +57,7 @@ enum Scenario {
     TailscaleHttpsDisabledWarning,
     FullTailscaleAndQr,
     FullTailscaleGuideExpanded,
+    ExpiredTailscaleQr,
 }
 
 impl Scenario {
@@ -57,7 +68,15 @@ impl Scenario {
             Self::TailscaleHttpsDisabledWarning => "ts_https_disabled_warning",
             Self::FullTailscaleAndQr => "full_tailscale",
             Self::FullTailscaleGuideExpanded => "full_tailscale_guide_expanded",
+            Self::ExpiredTailscaleQr => "expired_tailscale_qr",
         }
+    }
+
+    fn shows_scannable_card(self) -> bool {
+        matches!(
+            self,
+            Self::FullTailscaleAndQr | Self::FullTailscaleGuideExpanded | Self::ExpiredTailscaleQr
+        )
     }
 }
 
@@ -115,6 +134,10 @@ fn build_view_for_scenario(
     cx.new(|cx| {
         let mut view = MobilePairingView::new(cx, noop_callbacks());
         view.theme_mode = theme_mode;
+        view.now_override_secs = Some(match scenario {
+            Scenario::ExpiredTailscaleQr => fixed_expired_now_secs(),
+            _ => fixed_live_now_secs(),
+        });
         view.layout_observer = Some(observer);
 
         match scenario {
@@ -190,7 +213,7 @@ fn build_view_for_scenario(
                         recommended_base_url: "http://127.0.0.1:4317".to_string(),
                         pair_uri: "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=afp_0123456789abcdef0123456789abcdef&env=env-local&version=0.7.10".to_string(),
                         code: "afp_0123456789abcdef0123456789abcdef".to_string(),
-                        expires_at: "2026-11-30T23:59:59.000Z".to_string(),
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
                         environment_id: "env-local".to_string(),
                         loopback_only: Some(true),
                         tailscale_https_enabled: Some(false),
@@ -256,7 +279,7 @@ fn build_view_for_scenario(
                         recommended_base_url: "http://127.0.0.1:4317".to_string(),
                         pair_uri: "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=afp_local_only&env=env-local&version=0.7.10".to_string(),
                         code: "afp_local_only".to_string(),
-                        expires_at: "2026-11-30T23:59:59.000Z".to_string(),
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
                         environment_id: "env-local".to_string(),
                         loopback_only: Some(true),
                         tailscale_https_enabled: Some(false),
@@ -271,10 +294,13 @@ fn build_view_for_scenario(
                 );
                 assert!(matches!(view.active_issuance, Some(PairingIssuance::LoopbackOnly(_))));
             }
-            Scenario::FullTailscaleAndQr | Scenario::FullTailscaleGuideExpanded => {
+            Scenario::FullTailscaleAndQr
+            | Scenario::FullTailscaleGuideExpanded
+            | Scenario::ExpiredTailscaleQr => {
                 if matches!(scenario, Scenario::FullTailscaleGuideExpanded) {
                     view.setup_guide_expanded_when_enabled = true;
                 }
+                let toggle_gen = view.begin_tailscale_toggle(true, cx);
                 view.apply_network_state(
                     NetworkStatus {
                         enabled: true,
@@ -315,11 +341,11 @@ fn build_view_for_scenario(
                         ok: Some(true),
                         state: TailscaleServeState::PairingOpen,
                         enabled: true,
-                        host: Some("agentflow.tailnet.ts.net".to_string()),
-                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
-                        magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        host: Some("macbookpro.tail64535c.ts.net".to_string()),
+                        dns_name: Some("macbookpro.tail64535c.ts.net".to_string()),
+                        magic_dns_name: Some("macbookpro.tail64535c.ts.net".to_string()),
                         serve_port: 443,
-                        base_url: Some("https://agentflow.tailnet.ts.net".to_string()),
+                        base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
                         ts_ingress_port: Some(4319),
                         tailscale_ips: vec!["100.101.102.103".to_string()],
                         https_serve_enabled: Some(true),
@@ -335,10 +361,10 @@ fn build_view_for_scenario(
                         connected: true,
                         running: Some(true),
                         available: Some(true),
-                        host: Some("agentflow.tailnet.ts.net".to_string()),
-                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        host: Some("macbookpro.tail64535c.ts.net".to_string()),
+                        dns_name: Some("macbookpro.tail64535c.ts.net".to_string()),
                         backend_state: "Running".to_string(),
-                        magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        magic_dns_name: Some("macbookpro.tail64535c.ts.net".to_string()),
                         tailscale_ipv4: Some("100.101.102.103".to_string()),
                         tailscale_ips: vec!["100.101.102.103".to_string()],
                         tailnet_name: Some("team.tailnet".to_string()),
@@ -351,20 +377,23 @@ fn build_view_for_scenario(
                     }),
                     cx,
                 );
-                view.apply_mobile_pair(
+                let local_gen = view.begin_local_pair_request(cx);
+                view.apply_mobile_pair_with_gen(
+                    local_gen,
+                    MobileScope::MobileStandard,
                     Ok(MobilePairResponse {
-                        recommended_base_url: "https://agentflow.tailnet.ts.net".to_string(),
-                        pair_uri: "agentflow://pair?host=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_main_qr&env=env-1&version=0.7.10".to_string(),
+                        recommended_base_url: "https://macbookpro.tail64535c.ts.net".to_string(),
+                        pair_uri: "agentflow://pair?host=https%3A%2F%2Fmacbookpro.tail64535c.ts.net&code=afp_ts_main_qr&env=env-test-1&version=0.1.0&scope=mobile%3Astandard&expiresAt=1796083199000".to_string(),
                         code: "afp_ts_main_qr".to_string(),
-                        expires_at: "2026-11-30T23:59:59.000Z".to_string(),
-                        environment_id: "env-1".to_string(),
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                        environment_id: "env-test-1".to_string(),
                         loopback_only: Some(false),
                         tailscale_https_enabled: Some(true),
-                        tailscale_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        tailscale_dns_name: Some("macbookpro.tail64535c.ts.net".to_string()),
                         candidates: vec![
                             MobilePairCandidate {
                                 kind: "tailscale_serve".to_string(),
-                                base_url: "https://agentflow.tailnet.ts.net".to_string(),
+                                base_url: "https://macbookpro.tail64535c.ts.net".to_string(),
                             },
                             MobilePairCandidate {
                                 kind: "local".to_string(),
@@ -382,16 +411,19 @@ fn build_view_for_scenario(
                     ),
                     "active https://*.ts.net mobile_pair must produce scannable QR"
                 );
-                view.apply_tailscale_pair(
+                let ts_gen = view.begin_tailscale_pair_request(cx);
+                assert!(ts_gen > toggle_gen);
+                view.apply_tailscale_pair_with_gen(
+                    ts_gen,
                     Ok(TailscalePairResponse {
                         pair_id: "pair-ts-1".to_string(),
-                        code: "afp_ts_qr_code".to_string(),
-                        qr_uri: "afdesk-pair://v1?url=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_qr_code&env=env-1&scope=mobile%3Astandard".to_string(),
-                        pair_uri: Some("agentflow://pair?host=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_qr_code&env=env-1&version=0.7.10".to_string()),
-                        base_url: Some("https://agentflow.tailnet.ts.net".to_string()),
+                        code: "afp_test_0123456789abcdef".to_string(),
+                        qr_uri: "afdesk-pair://v1?url=https%3A%2F%2Fmacbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile%3Astandard".to_string(),
+                        pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
+                        base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
                         scope: MobileScope::MobileStandard,
-                        host: "agentflow.tailnet.ts.net".to_string(),
-                        expires_at: "2026-11-30T23:59:59.000Z".to_string(),
+                        host: "macbookpro.tail64535c.ts.net".to_string(),
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
                         ok: Some(true),
                         enabled: Some(true),
                         ..TailscalePairResponse::default()
@@ -403,9 +435,11 @@ fn build_view_for_scenario(
                         &view.active_issuance,
                         Some(PairingIssuance::Scannable(active))
                             if active.source == IssuanceSource::Tailscale
-                                && active.pair_uri.contains("afp_ts_qr_code")
+                                && active.pair_uri == GOLDEN_TS_PAIR_URI
+                                && active.verification_code == "9ED \u{2014} CA4"
+                                && !active.is_expired(fixed_live_now_secs())
                     ),
-                    "Tailscale QR must replace the earlier local issuance instead of showing a second QR"
+                    "Tailscale QR must replace the earlier local issuance with the golden SAS code"
                 );
             }
         }
@@ -545,6 +579,53 @@ fn measure_case(
         ));
     }
 
+    if scenario.shows_scannable_card() {
+        if inner.sas_row_children.len() != 2 {
+            return Err(format!(
+                "{tag}: expected 2 SAS row children (label + 9ED — CA4), got {}",
+                inner.sas_row_children.len()
+            ));
+        }
+        for (ix, child) in inner.sas_row_children.iter().enumerate() {
+            let w = f32::from(child.size.width);
+            let h = f32::from(child.size.height);
+            let left = f32::from(child.left());
+            let right = f32::from(child.right());
+            if w < 28.0 || h <= 0.0 || h > 44.0 {
+                return Err(format!(
+                    "{tag}: SAS row child[{ix}] invalid/crushed box {w:.1}x{h:.1}"
+                ));
+            }
+            if left < body_left + 19.0 - 0.5 || right > body_right - 19.0 + 0.5 {
+                return Err(format!(
+                    "{tag}: SAS row child[{ix}] clipped [{left:.1}..{right:.1}] inside body [{body_left:.1}..{body_right:.1}]"
+                ));
+            }
+        }
+        if inner.issuance_action_buttons.len() != 3 {
+            return Err(format!(
+                "{tag}: expected 3 issuance action buttons, got {}",
+                inner.issuance_action_buttons.len()
+            ));
+        }
+        for (ix, btn) in inner.issuance_action_buttons.iter().enumerate() {
+            let w = f32::from(btn.size.width);
+            let h = f32::from(btn.size.height);
+            let left = f32::from(btn.left());
+            let right = f32::from(btn.right());
+            if w < 28.0 || !(16.0..=44.0).contains(&h) {
+                return Err(format!(
+                    "{tag}: issuance action button[{ix}] invalid box {w:.1}x{h:.1}"
+                ));
+            }
+            if left < body_left + 19.0 - 0.5 || right > body_right - 19.0 + 0.5 {
+                return Err(format!(
+                    "{tag}: issuance action button[{ix}] clipped [{left:.1}..{right:.1}] inside body [{body_left:.1}..{body_right:.1}]"
+                ));
+            }
+        }
+    }
+
     println!(
         "PASS {tag}: modal={modal_w:.0}x{modal_h:.0} header_h={:.0} vp_h={:.0} body_h={:.0} pad=({top_pad:.1}/{bottom_pad:.1}) sections={}",
         f32::from(header.size.height),
@@ -555,6 +636,87 @@ fn measure_case(
     Ok(())
 }
 
+fn verify_tailscale_enable_auto_issuance_and_scope_caption(cx: &mut App) -> Result<(), String> {
+    let view = cx.new(|cx| MobilePairingView::new(cx, noop_callbacks()));
+    view.update(cx, |view, cx| {
+        view.now_override_secs = Some(fixed_live_now_secs());
+        let req_gen = view.begin_tailscale_toggle(true, cx);
+        view.apply_tailscale_status_with_gen(
+            req_gen,
+            true,
+            Ok(TailscaleStatus {
+                feature_enabled: true,
+                available: Some(true),
+                ok: Some(true),
+                state: TailscaleServeState::ServeReady,
+                enabled: true,
+                base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
+                ..TailscaleStatus::default()
+            }),
+            cx,
+        );
+        view.apply_tailscale_pair_with_gen(
+            req_gen,
+            Ok(TailscalePairResponse {
+                pair_id: "pair-enable".to_string(),
+                code: "afp_test_0123456789abcdef".to_string(),
+                pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
+                scope: MobileScope::MobileStandard,
+                host: "macbookpro.tail64535c.ts.net".to_string(),
+                expires_at: FIXED_EXPIRES_AT.to_string(),
+                ok: Some(true),
+                enabled: Some(true),
+                ..TailscalePairResponse::default()
+            }),
+            cx,
+        );
+    });
+    let accepted = view.read(cx);
+    match &accepted.active_issuance {
+        Some(PairingIssuance::Scannable(active)) => {
+            if active.source != IssuanceSource::Tailscale
+                || active.verification_code != "9ED \u{2014} CA4"
+                || active.pair_uri != GOLDEN_TS_PAIR_URI
+            {
+                return Err("Tailscale enable auto-issuance payload mismatch".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "Tailscale enable must accept auto-issued QR, got {other:?}"
+            ));
+        }
+    }
+
+    let readonly_uri = GOLDEN_TS_PAIR_URI.replace("mobile%3Astandard", "mobile%3Areadonly");
+    view.update(cx, |view, cx| {
+        let req_gen = view.begin_tailscale_pair_request(cx);
+        view.apply_tailscale_pair_with_gen(
+            req_gen,
+            Ok(TailscalePairResponse {
+                pair_id: "pair-ro".to_string(),
+                code: "afp_test_0123456789abcdef".to_string(),
+                pair_uri: Some(readonly_uri),
+                scope: MobileScope::MobileReadonly,
+                host: "macbookpro.tail64535c.ts.net".to_string(),
+                expires_at: FIXED_EXPIRES_AT.to_string(),
+                ok: Some(true),
+                enabled: Some(true),
+                ..TailscalePairResponse::default()
+            }),
+            cx,
+        );
+    });
+    let ro_state = view.read(cx);
+    if !matches!(
+        &ro_state.active_issuance,
+        Some(PairingIssuance::Scannable(active)) if active.scope == MobileScope::MobileReadonly
+    ) {
+        return Err("readonly pair_uri must decode to MobileReadonly".to_string());
+    }
+    Ok(())
+}
+
 fn run_viewport_checks(
     viewport_w: f32,
     viewport_h: f32,
@@ -562,6 +724,9 @@ fn run_viewport_checks(
     cx: &mut App,
 ) -> Vec<String> {
     let mut failures = Vec::new();
+    if let Err(err) = verify_tailscale_enable_auto_issuance_and_scope_caption(cx) {
+        failures.push(err);
+    }
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let scenarios = [
         Scenario::Empty,
@@ -569,6 +734,7 @@ fn run_viewport_checks(
         Scenario::TailscaleHttpsDisabledWarning,
         Scenario::FullTailscaleAndQr,
         Scenario::FullTailscaleGuideExpanded,
+        Scenario::ExpiredTailscaleQr,
     ];
     for mode in themes {
         for scenario in scenarios {
@@ -613,7 +779,7 @@ impl Render for ProbeRoot {
                 if *left == 0 {
                     let failures = all_failures.borrow();
                     if failures.is_empty() {
-                        println!("mobile_pairing_layout: all 30 CoreText/Taffy checks passed");
+                        println!("mobile_pairing_layout: all 36 CoreText/Taffy checks passed");
                         std::process::exit(0);
                     } else {
                         for failure in failures.iter() {

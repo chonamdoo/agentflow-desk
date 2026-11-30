@@ -2583,7 +2583,7 @@ impl BotsPane {
     ) {
         if let Some(cfg) = config {
             self.subagent_configs_by_bot
-                .insert(bot_id.to_string(), cfg.normalized());
+                .insert(bot_id.to_string(), normalize_subagent_config_for_mode(&cfg));
         } else {
             self.subagent_configs_by_bot.remove(bot_id);
         }
@@ -2621,7 +2621,7 @@ impl BotsPane {
             .entry(bot_id.to_string())
             .or_default();
         f(entry, &providers);
-        let updated = entry.normalized();
+        let updated = normalize_subagent_config_for_mode(entry);
         *entry = updated.clone();
         if let Some(save) = &self.on_save_subagent_config {
             save(bot_id.to_string(), updated);
@@ -8288,13 +8288,16 @@ impl BotsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let config = self
-            .subagent_configs_by_bot
-            .get(&bot.bot_id)
-            .cloned()
-            .unwrap_or_default();
+        let config = normalize_subagent_config_for_mode(
+            &self
+                .subagent_configs_by_bot
+                .get(&bot.bot_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
         let editor_open = self.subagent_editor_open_by_bot.contains(&bot.bot_id);
-        let providers = self.effective_subagent_providers();
+        let providers =
+            filter_subagent_providers_for_mode(&self.effective_subagent_providers(), &config.mode);
         let mode_label = match config.mode.as_str() {
             "off" => "끄기",
             "manual" => "직접 지정",
@@ -8794,8 +8797,9 @@ impl BotsPane {
                             if cfg.sub_agents.len() >= 3 {
                                 return;
                             }
+                            let eligible = filter_subagent_providers_for_mode(catalog, &cfg.mode);
                             let next_ix = cfg.sub_agents.len();
-                            let prov = catalog.get(next_ix % catalog.len().max(1));
+                            let prov = eligible.get(next_ix % eligible.len().max(1));
                             let harness = prov
                                 .map(|p| p.id.clone())
                                 .unwrap_or_else(|| "claude".to_string());
@@ -11463,6 +11467,37 @@ fn render_bot_assistant_markdown_blocks(
     }
 
     container
+}
+
+fn is_auto_poolable_subagent_harness(harness: &str) -> bool {
+    !matches!(
+        harness.trim().to_ascii_lowercase().as_str(),
+        "agy" | "antigravity"
+    )
+}
+
+fn normalize_subagent_config_for_mode(config: &BotSubagentConfig) -> BotSubagentConfig {
+    let mut normalized = config.normalized();
+    if normalized.mode == "auto" {
+        normalized
+            .sub_agents
+            .retain(|spec| is_auto_poolable_subagent_harness(&spec.harness));
+    }
+    normalized
+}
+
+fn filter_subagent_providers_for_mode(
+    providers: &[PickerProvider],
+    mode: &str,
+) -> Vec<PickerProvider> {
+    if mode.trim().eq_ignore_ascii_case("manual") {
+        return providers.to_vec();
+    }
+    providers
+        .iter()
+        .filter(|provider| is_auto_poolable_subagent_harness(&provider.id))
+        .cloned()
+        .collect()
 }
 
 fn switch_subagent_slot_harness(
@@ -15586,5 +15621,55 @@ mod tests {
         assert!(render_bot_subagent_event_strip(&sub_items, dark).is_some());
         assert!(render_bot_subagent_event_strip(&sub_items, light).is_some());
         assert!(render_bot_subagent_event_strip(&[], dark).is_none());
+    }
+
+    #[test]
+    fn subagent_auto_mode_prunes_and_excludes_agy_while_manual_preserves_it() {
+        let manual_with_agy = BotSubagentConfig {
+            mode: "manual".to_string(),
+            max_concurrency: 2,
+            failover_on_limit: true,
+            sub_agents: vec![
+                BotSubagentSpec {
+                    harness: "agy".to_string(),
+                    model: Some("gemini-3-pro".to_string()),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: "codex".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: " AntiGravity ".to_string(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let preserved = normalize_subagent_config_for_mode(&manual_with_agy);
+        assert_eq!(preserved.mode, "manual");
+        assert_eq!(preserved.sub_agents.len(), 3);
+
+        let mut switched_to_auto = preserved;
+        switched_to_auto.mode = "auto".to_string();
+        let pruned = normalize_subagent_config_for_mode(&switched_to_auto);
+        assert_eq!(pruned.mode, "auto");
+        assert_eq!(pruned.sub_agents.len(), 1);
+        assert_eq!(pruned.sub_agents[0].harness, "codex");
+
+        let mut catalog = default_bots_pane_provider_catalog();
+        catalog.push(PickerProvider {
+            id: "agy".to_string(),
+            display_name: "Antigravity".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: Vec::new(),
+        });
+        let auto_providers = filter_subagent_providers_for_mode(&catalog, "auto");
+        assert!(auto_providers.iter().all(|p| p.id != "agy"));
+        assert!(auto_providers.iter().any(|p| p.id == "codex"));
+        let manual_providers = filter_subagent_providers_for_mode(&catalog, "manual");
+        assert!(manual_providers.iter().any(|p| p.id == "agy"));
     }
 }

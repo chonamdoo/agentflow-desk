@@ -1216,6 +1216,8 @@ pub struct MobilePairingMeasuredBounds {
     pub modal_children: Vec<Bounds<Pixels>>,
     pub scroll_children: Vec<Bounds<Pixels>>,
     pub body_sections: Vec<Bounds<Pixels>>,
+    pub sas_row_children: Vec<Bounds<Pixels>>,
+    pub issuance_action_buttons: Vec<Bounds<Pixels>>,
 }
 
 /// Observer callback invoked after prepaint when layout measurement probes are attached.
@@ -1247,6 +1249,7 @@ pub struct MobilePairingView {
     pub active_issuance: Option<PairingIssuance>,
     requested_issuance: Option<IssuanceSource>,
     expiry_tick_task: Option<Task<()>>,
+    pub now_override_secs: Option<i64>,
     pub loading: bool,
     pub pair_busy: bool,
     pub tailscale_busy: bool,
@@ -1293,6 +1296,7 @@ impl MobilePairingView {
             active_issuance: None,
             requested_issuance: None,
             expiry_tick_task: None,
+            now_override_secs: None,
             loading: false,
             pair_busy: false,
             tailscale_busy: false,
@@ -1345,6 +1349,10 @@ impl MobilePairingView {
         self.expiry_tick_task = needs_ticker.then(|| Self::spawn_expiry_ticker(cx));
     }
 
+    fn current_unix_secs(&self) -> i64 {
+        self.now_override_secs.unwrap_or_else(now_unix_secs)
+    }
+
     fn spawn_expiry_ticker(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
@@ -1352,7 +1360,7 @@ impl MobilePairingView {
                 let still_live = this
                     .update(cx, |view, cx| {
                         cx.notify();
-                        view.has_live_scannable_issuance(now_unix_secs())
+                        view.has_live_scannable_issuance(view.current_unix_secs())
                     })
                     .unwrap_or(false);
                 if !still_live {
@@ -1373,10 +1381,50 @@ impl MobilePairingView {
         request_gen == 0 || self.requested_issuance == Some(source)
     }
 
+    /// Transitions view state for a local pairing QR request and returns its generation token.
+    pub fn begin_local_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
+        let req_gen = self.next_mobile_pair_request_gen();
+        self.requested_issuance = Some(IssuanceSource::Local);
+        self.pair_busy = true;
+        self.error_message = None;
+        cx.notify();
+        req_gen
+    }
+
+    /// Transitions view state for toggling Tailscale Serve and returns its generation token.
+    pub fn begin_tailscale_toggle(&mut self, enable: bool, cx: &mut Context<Self>) -> u64 {
+        let req_gen = self.next_tailscale_request_gen();
+        self.requested_issuance = enable.then_some(IssuanceSource::Tailscale);
+        self.tailscale_busy = true;
+        self.error_message = None;
+        self.tailscale_error = None;
+        cx.notify();
+        req_gen
+    }
+
+    /// Transitions view state for a Tailscale pairing QR request and returns its generation token.
+    pub fn begin_tailscale_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
+        let req_gen = self.next_tailscale_request_gen();
+        self.requested_issuance = Some(IssuanceSource::Tailscale);
+        self.tailscale_busy = true;
+        self.error_message = None;
+        self.tailscale_error = None;
+        cx.notify();
+        req_gen
+    }
+
     fn hide_active_issuance(&mut self, cx: &mut Context<Self>) {
         self.clear_active_issuance();
         self.requested_issuance = None;
         cx.notify();
+    }
+
+    fn active_scope_description(&self) -> &'static str {
+        let scope = match self.active_issuance.as_ref() {
+            Some(PairingIssuance::Scannable(active)) => active.scope,
+            _ => ISSUED_PAIR_SCOPE,
+        };
+        scope.description_ko()
     }
 
     /// Clears issued pairing QR codes and advances request generations on connection change.
@@ -1686,9 +1734,11 @@ impl MobilePairingView {
     }
 
     fn copy_active_issuance(&mut self, target: IssuanceCopyTarget, cx: &mut Context<Self>) {
-        let Some(text) =
-            copyable_issuance_text(self.active_issuance.as_ref(), target, now_unix_secs())
-        else {
+        let Some(text) = copyable_issuance_text(
+            self.active_issuance.as_ref(),
+            target,
+            self.current_unix_secs(),
+        ) else {
             self.status_banner = None;
             self.error_message = Some(ISSUANCE_EXPIRED_NOTICE.to_string());
             cx.notify();
@@ -1735,6 +1785,7 @@ impl MobilePairingView {
         palette: &'static ThemePalette,
         now_secs: i64,
         issuance: &ScannableIssuance,
+        measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let expired = issuance.is_expired(now_secs);
@@ -1746,7 +1797,7 @@ impl MobilePairingView {
         };
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let comparison_row = div()
+        let mut comparison_row = div()
             .w_full()
             .min_w_0()
             .px(px(12.0))
@@ -1784,6 +1835,13 @@ impl MobilePairingView {
                     .child(issuance.verification_code.clone()),
             );
 
+        if let Some(slot) = measure_slot {
+            let slot_sas = Rc::clone(slot);
+            comparison_row = comparison_row.on_children_prepainted(move |children, _, _| {
+                slot_sas.borrow_mut().sas_row_children = children;
+            });
+        }
+
         let guidance = if expired {
             div()
                 .w_full()
@@ -1805,6 +1863,46 @@ impl MobilePairingView {
                 .text_color(rgb(palette.fg3))
                 .child("휴대폰에 나온 코드가 같을 때만 연결을 승인하세요.")
         };
+
+        let mut action_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(Self::render_pill_button(
+                SharedString::from("pair-copy-link"),
+                "연결 링크 복사",
+                !expired,
+                palette,
+                |this, cx| this.copy_active_issuance(IssuanceCopyTarget::Link, cx),
+                cx,
+            ))
+            .child(Self::render_pill_button(
+                SharedString::from("pair-copy-code"),
+                "수동 교환 코드 복사",
+                !expired,
+                palette,
+                |this, cx| {
+                    this.copy_active_issuance(IssuanceCopyTarget::ManualCode, cx)
+                },
+                cx,
+            ))
+            .child(Self::render_pill_button(
+                SharedString::from("pair-hide-qr"),
+                "숨기기",
+                true,
+                palette,
+                |this, cx| this.hide_active_issuance(cx),
+                cx,
+            ));
+        if let Some(slot) = measure_slot {
+            let slot_btns = Rc::clone(slot);
+            action_row = action_row.on_children_prepainted(move |children, _, _| {
+                slot_btns.borrow_mut().issuance_action_buttons = children;
+            });
+        }
 
         div()
             .w_full()
@@ -1863,44 +1961,10 @@ impl MobilePairingView {
                                 .min_w_0()
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.fg2))
-                                .child(issuance.scope.description_ko()),
+                                .child(issuance.scope.label_ko()),
                         )
                     })
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(Self::render_pill_button(
-                                SharedString::from("pair-copy-link"),
-                                "연결 링크 복사",
-                                !expired,
-                                palette,
-                                |this, cx| this.copy_active_issuance(IssuanceCopyTarget::Link, cx),
-                                cx,
-                            ))
-                            .child(Self::render_pill_button(
-                                SharedString::from("pair-copy-code"),
-                                "수동 교환 코드 복사",
-                                !expired,
-                                palette,
-                                |this, cx| {
-                                    this.copy_active_issuance(IssuanceCopyTarget::ManualCode, cx)
-                                },
-                                cx,
-                            ))
-                            .child(Self::render_pill_button(
-                                SharedString::from("pair-hide-qr"),
-                                "숨기기",
-                                true,
-                                palette,
-                                |this, cx| this.hide_active_issuance(cx),
-                                cx,
-                            )),
-                    ),
+                    .child(action_row),
             )
     }
 
@@ -1908,6 +1972,7 @@ impl MobilePairingView {
         &self,
         palette: &'static ThemePalette,
         now_secs: i64,
+        measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
@@ -1994,23 +2059,14 @@ impl MobilePairingView {
                             .when(!is_busy, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                     if ts_enabled {
-                                        let req_gen = this.next_mobile_pair_request_gen();
-                                        this.requested_issuance = Some(IssuanceSource::Local);
-                                        this.pair_busy = true;
-                                        this.error_message = None;
-                                        cx.notify();
+                                        let req_gen = this.begin_local_pair_request(cx);
                                         if let Some(cb) = on_issue_gen.as_ref() {
                                             cb(ISSUED_PAIR_SCOPE, req_gen);
                                         } else {
                                             on_issue(ISSUED_PAIR_SCOPE);
                                         }
                                     } else {
-                                        let req_gen = this.next_tailscale_request_gen();
-                                        this.requested_issuance = Some(IssuanceSource::Tailscale);
-                                        this.tailscale_busy = true;
-                                        this.error_message = None;
-                                        this.tailscale_error = None;
-                                        cx.notify();
+                                        let req_gen = this.begin_tailscale_toggle(true, cx);
                                         if let Some(cb) = on_toggle_ts_scoped.as_ref() {
                                             cb(true, ISSUED_PAIR_SCOPE, req_gen);
                                         } else {
@@ -2030,7 +2086,7 @@ impl MobilePairingView {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
-                    .child(ISSUED_PAIR_SCOPE.description_ko()),
+                    .child(self.active_scope_description()),
             );
 
         match self.active_issuance.as_ref() {
@@ -2132,7 +2188,13 @@ impl MobilePairingView {
                 );
             }
             Some(PairingIssuance::Scannable(active)) => {
-                section = section.child(self.render_issuance_card(palette, now_secs, active, cx));
+                section = section.child(self.render_issuance_card(
+                    palette,
+                    now_secs,
+                    active,
+                    measure_slot,
+                    cx,
+                ));
             }
             _ => {
                 let empty_hint = if ts_enabled {
@@ -2289,11 +2351,7 @@ impl MobilePairingView {
                             toggle_enabled,
                             palette,
                             move |this, cx| {
-                                let req_gen = this.next_tailscale_request_gen();
-                                this.tailscale_busy = true;
-                                this.error_message = None;
-                                this.tailscale_error = None;
-                                cx.notify();
+                                let req_gen = this.begin_tailscale_toggle(!ts_enabled, cx);
                                 if let Some(cb) = on_toggle_scoped.as_ref() {
                                     cb(!ts_enabled, ISSUED_PAIR_SCOPE, req_gen);
                                 } else {
@@ -2309,12 +2367,7 @@ impl MobilePairingView {
                                 !self.tailscale_busy,
                                 palette,
                                 move |this, cx| {
-                                    let req_gen = this.next_tailscale_request_gen();
-                                    this.requested_issuance = Some(IssuanceSource::Tailscale);
-                                    this.tailscale_busy = true;
-                                    this.error_message = None;
-                                    this.tailscale_error = None;
-                                    cx.notify();
+                                    let req_gen = this.begin_tailscale_pair_request(cx);
                                     if let Some(cb) = on_ts_pair_gen.as_ref() {
                                         cb(ISSUED_PAIR_SCOPE, req_gen);
                                     } else {
@@ -3089,7 +3142,7 @@ impl Render for MobilePairingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let max_modal_h = (window.viewport_size().height - px(48.0)).max(px(240.0));
-        let now_secs = now_unix_secs();
+        let now_secs = self.current_unix_secs();
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_close = self.callbacks.on_close.clone();
 
@@ -3255,17 +3308,17 @@ impl Render for MobilePairingView {
             );
         }
 
-        body_col = body_col
-            .child(self.render_local_pairing_section(palette, now_secs, cx))
-            .child(self.render_tailscale_section(palette, cx))
-            .child(self.render_setup_guide_card(palette, cx))
-            .child(self.render_network_addresses_section(palette, cx))
-            .child(self.render_devices_section(palette, now_secs, cx));
-
         let shared_measure = self
             .layout_observer
             .as_ref()
             .map(|_| Rc::new(std::cell::RefCell::new(MobilePairingMeasuredBounds::default())));
+
+        body_col = body_col
+            .child(self.render_local_pairing_section(palette, now_secs, shared_measure.as_ref(), cx))
+            .child(self.render_tailscale_section(palette, cx))
+            .child(self.render_setup_guide_card(palette, cx))
+            .child(self.render_network_addresses_section(palette, cx))
+            .child(self.render_devices_section(palette, now_secs, cx));
 
         if let Some(ref slot) = shared_measure {
             let slot_sections = Rc::clone(slot);
@@ -3790,5 +3843,30 @@ mod tests {
         );
         let other = "http error 400: {\"error\":{\"code\":\"invalid_scope\",\"message\":\"bad\"}}";
         assert_eq!(format_pairing_issue_error_ko(other), other);
+    }
+
+    #[test]
+    fn mobile_pairing_scope_description_matches_active_issuance_scope() {
+        let standard = scannable(
+            issuance_from_tailscale_pair(&golden_tailscale_pair()).expect("standard issuance"),
+        );
+        assert_eq!(
+            standard.scope.description_ko(),
+            "이 휴대폰에서 조회·승인할 수 있어요"
+        );
+        let readonly_pair = TailscalePairResponse {
+            pair_uri: Some(GOLDEN_PAIR_URI.replace("mobile%3Astandard", "mobile%3Areadonly")),
+            ..golden_tailscale_pair()
+        };
+        let readonly =
+            scannable(issuance_from_tailscale_pair(&readonly_pair).expect("readonly issuance"));
+        assert_eq!(
+            readonly.scope.description_ko(),
+            "이 휴대폰에서 조회만 할 수 있어요"
+        );
+        assert_ne!(
+            readonly.scope.description_ko(),
+            ISSUED_PAIR_SCOPE.description_ko()
+        );
     }
 }
