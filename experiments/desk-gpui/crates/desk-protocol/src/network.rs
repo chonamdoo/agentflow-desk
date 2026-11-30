@@ -241,6 +241,12 @@ pub struct MobilePairResponse {
     #[serde(default)]
     pub environment_id: String,
     #[serde(default)]
+    pub loopback_only: Option<bool>,
+    #[serde(default)]
+    pub tailscale_https_enabled: Option<bool>,
+    #[serde(default)]
+    pub tailscale_dns_name: Option<String>,
+    #[serde(default)]
     pub candidates: Vec<MobilePairCandidate>,
 }
 
@@ -252,6 +258,9 @@ impl fmt::Debug for MobilePairResponse {
             .field("code", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .field("environment_id", &self.environment_id)
+            .field("loopback_only", &self.loopback_only)
+            .field("tailscale_https_enabled", &self.tailscale_https_enabled)
+            .field("tailscale_dns_name", &self.tailscale_dns_name)
             .field("candidates", &self.candidates)
             .finish()
     }
@@ -324,6 +333,10 @@ pub struct TailscaleStatus {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    #[serde(default)]
     pub magic_dns_name: Option<String>,
     #[serde(default = "default_serve_port")]
     pub serve_port: u16,
@@ -332,11 +345,19 @@ pub struct TailscaleStatus {
     #[serde(default)]
     pub ts_ingress_port: Option<u16>,
     #[serde(default)]
+    pub tailscale_ips: Vec<String>,
+    #[serde(default)]
+    pub https_serve_enabled: Option<bool>,
+    #[serde(default)]
     pub active_pairing: Option<TailscaleActivePairing>,
     #[serde(default)]
     pub paired_device_count: u32,
     #[serde(default)]
     pub last_error: Option<TailscaleLastError>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 impl TailscaleStatus {
@@ -355,15 +376,21 @@ pub struct TailscaleVpnProbe {
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
+    pub running: Option<bool>,
+    #[serde(default)]
     pub available: Option<bool>,
     #[serde(default)]
     pub host: Option<String>,
+    #[serde(default)]
+    pub dns_name: Option<String>,
     #[serde(default)]
     pub backend_state: String,
     #[serde(default)]
     pub magic_dns_name: Option<String>,
     #[serde(default)]
     pub tailscale_ipv4: Option<String>,
+    #[serde(default)]
+    pub tailscale_ips: Vec<String>,
     #[serde(default)]
     pub tailnet_name: Option<String>,
     #[serde(default)]
@@ -374,6 +401,10 @@ pub struct TailscaleVpnProbe {
     pub online_peer_count: u32,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 /// Request payload for `POST /api/network/tailscale/enable`.
@@ -404,6 +435,10 @@ pub struct TailscalePairResponse {
     #[serde(default)]
     pub qr_uri: String,
     #[serde(default)]
+    pub pair_uri: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
     pub scope: MobileScope,
     #[serde(default)]
     pub host: String,
@@ -421,6 +456,8 @@ impl fmt::Debug for TailscalePairResponse {
             .field("pair_id", &self.pair_id)
             .field("code", &"[REDACTED]")
             .field("qr_uri", &"[REDACTED]")
+            .field("pair_uri", &self.pair_uri.as_ref().map(|_| "[REDACTED]"))
+            .field("base_url", &self.base_url)
             .field("scope", &self.scope)
             .field("host", &self.host)
             .field("expires_at", &self.expires_at)
@@ -694,10 +731,14 @@ mod tests {
             "featureEnabled": true,
             "state": "pairing_open",
             "enabled": true,
+            "host": "desk.tailnet.ts.net",
+            "dnsName": "desk.tailnet.ts.net",
             "magicDnsName": "desk.tailnet.ts.net",
             "servePort": 443,
             "baseUrl": "https://desk.tailnet.ts.net",
             "tsIngressPort": 4319,
+            "tailscaleIps": ["100.64.0.9"],
+            "httpsServeEnabled": true,
             "activePairing": {
                 "pairId": "pair-1",
                 "scope": "mobile:readonly",
@@ -709,6 +750,10 @@ mod tests {
         let ts: TailscaleStatus = serde_json::from_value(ts_raw).expect("parse tailscale status");
         assert!(ts.is_available());
         assert_eq!(ts.state, TailscaleServeState::PairingOpen);
+        assert_eq!(ts.host.as_deref(), Some("desk.tailnet.ts.net"));
+        assert_eq!(ts.dns_name.as_deref(), Some("desk.tailnet.ts.net"));
+        assert_eq!(ts.https_serve_enabled, Some(true));
+        assert_eq!(ts.tailscale_ips, vec!["100.64.0.9".to_string()]);
         assert_eq!(
             ts.active_pairing.as_ref().map(|p| p.scope),
             Some(MobileScope::MobileReadonly)
@@ -716,13 +761,36 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_af_desk_server_tailscale_stub_and_mobile_pair_response() {
+    fn deserializes_af_desk_server_tailscale_stub_probe_and_mobile_pair_response() {
         let ts_stub: TailscaleStatus =
             serde_json::from_value(json!({ "enabled": false, "available": false }))
                 .expect("parse af-desk-server tailscale stub");
         assert!(!ts_stub.enabled);
         assert!(!ts_stub.is_available());
         assert_eq!(ts_stub.serve_port, 443);
+        assert_eq!(ts_stub.https_serve_enabled, None);
+
+        let probe_raw = json!({
+            "available": true,
+            "running": false,
+            "dnsName": "desk.tailnet.ts.net",
+            "host": "desk.tailnet.ts.net",
+            "tailscaleIps": ["100.64.0.9"],
+            "httpsServeEnabled": false,
+            "errorCode": "tailscale_https_disabled",
+            "errorMessage": "HTTPS certificates disabled"
+        });
+        let probe: TailscaleVpnProbe =
+            serde_json::from_value(probe_raw).expect("parse tailscale probe");
+        assert_eq!(probe.available, Some(true));
+        assert_eq!(probe.running, Some(false));
+        assert_eq!(probe.dns_name.as_deref(), Some("desk.tailnet.ts.net"));
+        assert!(!probe.https_serve_enabled);
+        assert_eq!(probe.error_code.as_deref(), Some("tailscale_https_disabled"));
+        assert_eq!(
+            probe.error_message.as_deref(),
+            Some("HTTPS certificates disabled")
+        );
 
         let pair_raw = json!({
             "recommendedBaseUrl": "http://127.0.0.1:4317",
@@ -730,12 +798,21 @@ mod tests {
             "code": "afp_secret",
             "expiresAt": "2026-11-30T00:05:00.000Z",
             "environmentId": "env-1",
+            "loopbackOnly": true,
+            "tailscaleHttpsEnabled": false,
+            "tailscaleDnsName": "desk.tailnet.ts.net",
             "candidates": [{ "kind": "local", "baseUrl": "http://127.0.0.1:4317" }]
         });
         let pair: MobilePairResponse =
             serde_json::from_value(pair_raw).expect("parse mobile pair response");
         assert_eq!(pair.recommended_base_url, "http://127.0.0.1:4317");
         assert_eq!(pair.environment_id, "env-1");
+        assert_eq!(pair.loopback_only, Some(true));
+        assert_eq!(pair.tailscale_https_enabled, Some(false));
+        assert_eq!(
+            pair.tailscale_dns_name.as_deref(),
+            Some("desk.tailnet.ts.net")
+        );
         assert_eq!(pair.candidates.len(), 1);
         let debug_str = format!("{pair:?}");
         assert!(!debug_str.contains("afp_secret"));
@@ -749,6 +826,8 @@ mod tests {
             code: "afp_abc".to_string(),
             qr_uri: "afdesk-pair://v1?url=https%3A%2F%2Fdesk.ts.net&code=afp_abc&env=env-9"
                 .to_string(),
+            pair_uri: Some("agentflow://pair?host=https%3A%2F%2Fdesk.ts.net&code=afp_abc".to_string()),
+            base_url: Some("https://desk.ts.net".to_string()),
             scope: MobileScope::MobileStandard,
             host: "desk.ts.net".to_string(),
             expires_at: "2026-11-30T00:05:00.000Z".to_string(),

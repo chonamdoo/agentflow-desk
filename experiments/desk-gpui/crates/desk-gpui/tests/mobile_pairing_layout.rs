@@ -42,16 +42,20 @@ const VIEWPORTS: [(f32, f32); 3] = [(900.0, 640.0), (1024.0, 700.0), (1280.0, 80
 #[derive(Clone, Copy)]
 enum Scenario {
     Empty,
-    LocalQrAndDevices,
+    LocalLoopbackWarning,
+    TailscaleHttpsDisabledWarning,
     FullTailscaleAndQr,
+    FullTailscaleGuideExpanded,
 }
 
 impl Scenario {
     fn label(self) -> &'static str {
         match self {
             Self::Empty => "empty",
-            Self::LocalQrAndDevices => "local_qr",
+            Self::LocalLoopbackWarning => "local_loopback_warning",
+            Self::TailscaleHttpsDisabledWarning => "ts_https_disabled_warning",
             Self::FullTailscaleAndQr => "full_tailscale",
+            Self::FullTailscaleGuideExpanded => "full_tailscale_guide_expanded",
         }
     }
 }
@@ -136,7 +140,7 @@ fn build_view_for_scenario(
                     cx,
                 );
             }
-            Scenario::LocalQrAndDevices => {
+            Scenario::LocalLoopbackWarning => {
                 view.apply_network_state(
                     NetworkStatus {
                         enabled: true,
@@ -165,12 +169,19 @@ fn build_view_for_scenario(
                         remote: false,
                     },
                     Some(TailscaleStatus {
-                        feature_enabled: false,
+                        feature_enabled: true,
                         available: Some(false),
                         ..TailscaleStatus::default()
                     }),
                     None,
-                    None,
+                    Some(TailscaleVpnProbe {
+                        installed: false,
+                        connected: false,
+                        running: Some(false),
+                        available: Some(false),
+                        backend_state: "NotInstalled".to_string(),
+                        ..TailscaleVpnProbe::default()
+                    }),
                     cx,
                 );
                 view.apply_mobile_pair(
@@ -180,6 +191,9 @@ fn build_view_for_scenario(
                         code: "afp_0123456789abcdef0123456789abcdef".to_string(),
                         expires_at: "2026-11-30T23:59:59.000Z".to_string(),
                         environment_id: "env-local".to_string(),
+                        loopback_only: Some(true),
+                        tailscale_https_enabled: Some(false),
+                        tailscale_dns_name: None,
                         candidates: vec![MobilePairCandidate {
                             kind: "local".to_string(),
                             base_url: "http://127.0.0.1:4317".to_string(),
@@ -187,8 +201,77 @@ fn build_view_for_scenario(
                     }),
                     cx,
                 );
+                assert!(
+                    view.mobile_qr.is_none(),
+                    "loopback mobile_pair must not produce a scannable phone QR"
+                );
             }
-            Scenario::FullTailscaleAndQr => {
+            Scenario::TailscaleHttpsDisabledWarning => {
+                view.apply_network_state(
+                    NetworkStatus {
+                        enabled: false,
+                        password_set: false,
+                        password_set_at: None,
+                        listening: NetworkListeningMode::Loopback,
+                        port: 4317,
+                        addresses: Vec::new(),
+                        candidates: Vec::new(),
+                        devices: Vec::new(),
+                        remote: false,
+                    },
+                    Some(TailscaleStatus {
+                        feature_enabled: true,
+                        available: Some(true),
+                        enabled: false,
+                        host: Some("agentflow.tailnet.ts.net".to_string()),
+                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        https_serve_enabled: Some(false),
+                        ..TailscaleStatus::default()
+                    }),
+                    None,
+                    Some(TailscaleVpnProbe {
+                        installed: true,
+                        connected: true,
+                        running: Some(true),
+                        available: Some(true),
+                        host: Some("agentflow.tailnet.ts.net".to_string()),
+                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        backend_state: "Running".to_string(),
+                        magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        tailscale_ipv4: Some("100.101.102.103".to_string()),
+                        tailscale_ips: vec!["100.101.102.103".to_string()],
+                        tailnet_name: Some("team.tailnet".to_string()),
+                        https_serve_enabled: false,
+                        peer_count: 2,
+                        online_peer_count: 1,
+                        ..TailscaleVpnProbe::default()
+                    }),
+                    cx,
+                );
+                view.apply_mobile_pair(
+                    Ok(MobilePairResponse {
+                        recommended_base_url: "http://127.0.0.1:4317".to_string(),
+                        pair_uri: "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=afp_local_only&env=env-local&version=0.7.10".to_string(),
+                        code: "afp_local_only".to_string(),
+                        expires_at: "2026-11-30T23:59:59.000Z".to_string(),
+                        environment_id: "env-local".to_string(),
+                        loopback_only: Some(true),
+                        tailscale_https_enabled: Some(false),
+                        tailscale_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        candidates: vec![MobilePairCandidate {
+                            kind: "local".to_string(),
+                            base_url: "http://127.0.0.1:4317".to_string(),
+                        }],
+                    }),
+                    cx,
+                );
+                assert!(view.mobile_qr.is_none());
+            }
+            Scenario::FullTailscaleAndQr | Scenario::FullTailscaleGuideExpanded => {
+                if matches!(scenario, Scenario::FullTailscaleGuideExpanded) {
+                    view.setup_guide_expanded_when_enabled = true;
+                }
                 view.apply_network_state(
                     NetworkStatus {
                         enabled: true,
@@ -229,50 +312,76 @@ fn build_view_for_scenario(
                         ok: Some(true),
                         state: TailscaleServeState::PairingOpen,
                         enabled: true,
+                        host: Some("agentflow.tailnet.ts.net".to_string()),
+                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
                         magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
                         serve_port: 443,
                         base_url: Some("https://agentflow.tailnet.ts.net".to_string()),
                         ts_ingress_port: Some(4319),
+                        tailscale_ips: vec!["100.101.102.103".to_string()],
+                        https_serve_enabled: Some(true),
                         active_pairing: None,
                         paired_device_count: 1,
                         last_error: None,
+                        error_code: None,
+                        error_message: None,
                     }),
                     None,
                     Some(TailscaleVpnProbe {
                         installed: true,
                         connected: true,
+                        running: Some(true),
                         available: Some(true),
                         host: Some("agentflow.tailnet.ts.net".to_string()),
+                        dns_name: Some("agentflow.tailnet.ts.net".to_string()),
                         backend_state: "Running".to_string(),
                         magic_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
                         tailscale_ipv4: Some("100.101.102.103".to_string()),
+                        tailscale_ips: vec!["100.101.102.103".to_string()],
                         tailnet_name: Some("team.tailnet".to_string()),
                         https_serve_enabled: true,
                         peer_count: 5,
                         online_peer_count: 3,
                         error: None,
+                        error_code: None,
+                        error_message: None,
                     }),
                     cx,
                 );
                 view.apply_mobile_pair(
                     Ok(MobilePairResponse {
-                        recommended_base_url: "http://127.0.0.1:4317".to_string(),
-                        pair_uri: "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=afp_local_qr_code&env=env-1&version=0.7.10".to_string(),
-                        code: "afp_local_qr_code".to_string(),
+                        recommended_base_url: "https://agentflow.tailnet.ts.net".to_string(),
+                        pair_uri: "agentflow://pair?host=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_main_qr&env=env-1&version=0.7.10".to_string(),
+                        code: "afp_ts_main_qr".to_string(),
                         expires_at: "2026-11-30T23:59:59.000Z".to_string(),
                         environment_id: "env-1".to_string(),
-                        candidates: vec![MobilePairCandidate {
-                            kind: "local".to_string(),
-                            base_url: "http://127.0.0.1:4317".to_string(),
-                        }],
+                        loopback_only: Some(false),
+                        tailscale_https_enabled: Some(true),
+                        tailscale_dns_name: Some("agentflow.tailnet.ts.net".to_string()),
+                        candidates: vec![
+                            MobilePairCandidate {
+                                kind: "tailscale_serve".to_string(),
+                                base_url: "https://agentflow.tailnet.ts.net".to_string(),
+                            },
+                            MobilePairCandidate {
+                                kind: "local".to_string(),
+                                base_url: "http://127.0.0.1:4317".to_string(),
+                            },
+                        ],
                     }),
                     cx,
+                );
+                assert!(
+                    view.mobile_qr.is_some(),
+                    "active https://*.ts.net mobile_pair must produce scannable QR"
                 );
                 view.apply_tailscale_pair(
                     Ok(TailscalePairResponse {
                         pair_id: "pair-ts-1".to_string(),
                         code: "afp_ts_qr_code".to_string(),
                         qr_uri: "afdesk-pair://v1?url=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_qr_code&env=env-1&scope=mobile%3Astandard".to_string(),
+                        pair_uri: Some("agentflow://pair?host=https%3A%2F%2Fagentflow.tailnet.ts.net&code=afp_ts_qr_code&env=env-1&version=0.7.10".to_string()),
+                        base_url: Some("https://agentflow.tailnet.ts.net".to_string()),
                         scope: MobileScope::MobileStandard,
                         host: "agentflow.tailnet.ts.net".to_string(),
                         expires_at: "2026-11-30T23:59:59.000Z".to_string(),
@@ -281,6 +390,7 @@ fn build_view_for_scenario(
                     }),
                     cx,
                 );
+                assert!(view.tailscale_qr.is_some());
             }
         }
         view
@@ -439,8 +549,10 @@ fn run_viewport_checks(
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let scenarios = [
         Scenario::Empty,
-        Scenario::LocalQrAndDevices,
+        Scenario::LocalLoopbackWarning,
+        Scenario::TailscaleHttpsDisabledWarning,
         Scenario::FullTailscaleAndQr,
+        Scenario::FullTailscaleGuideExpanded,
     ];
     for mode in themes {
         for scenario in scenarios {
@@ -485,7 +597,7 @@ impl Render for ProbeRoot {
                 if *left == 0 {
                     let failures = all_failures.borrow();
                     if failures.is_empty() {
-                        println!("mobile_pairing_layout: all 18 CoreText/Taffy checks passed");
+                        println!("mobile_pairing_layout: all 30 CoreText/Taffy checks passed");
                         std::process::exit(0);
                     } else {
                         for failure in failures.iter() {

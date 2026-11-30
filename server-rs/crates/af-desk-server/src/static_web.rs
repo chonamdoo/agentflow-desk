@@ -34,6 +34,7 @@ pub struct WellKnownContext<'a> {
     pub data_dir: Option<&'a Path>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
+    pub tailscale_ingress: bool,
 }
 
 #[derive(Serialize)]
@@ -135,14 +136,18 @@ pub fn try_handle_well_known(
     let body = EnvironmentInfo {
         ok: true,
         schema: 1,
-        mode: "loopback",
+        mode: if ctx.tailscale_ingress {
+            "tailscale"
+        } else {
+            "loopback"
+        },
         host_mode: ctx.host_mode,
         version: ctx.version,
         server_version: env!("CARGO_PKG_VERSION"),
         instance_id: ctx.instance_id,
         environment_id: resolve_environment_id(ctx.data_dir, ctx.instance_id),
         af_version: read_af_version(ctx.data_dir),
-        tailscale_ingress: false,
+        tailscale_ingress: ctx.tailscale_ingress,
     };
     Some(json_response_opts(
         StatusCode::OK,

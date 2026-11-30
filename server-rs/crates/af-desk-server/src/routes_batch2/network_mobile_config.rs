@@ -12,11 +12,12 @@ use url::Url;
 
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, PairExchangeError, PairExchangeInput, SCOPE_MOBILE_STANDARD,
+    Batch2Context, PairExchangeError, PairExchangeInput, SCOPE_MOBILE_STANDARD, hosts_match,
     is_valid_mobile_scope, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::static_web::resolve_environment_id;
+use crate::tailscale_serve::DEFAULT_TAILSCALE_SERVE_PORT;
 
 pub async fn handle(
     method: &Method,
@@ -113,36 +114,23 @@ pub async fn handle(
     }
 
     if path == "/network/mobile-pair" {
-        return handle_mobile_pair(method, ctx);
+        return handle_mobile_pair(method, ctx).await;
     }
 
     if path == "/network/tailscale" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "enabled": false, "available": false }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(handle_tailscale_status(ctx).await);
     }
     if path == "/network/tailscale/probe" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "available": false, "host": Value::Null }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(handle_tailscale_probe(ctx).await);
     }
-    if matches!(
-        path,
-        "/network/tailscale/enable" | "/network/tailscale/disable" | "/network/tailscale/pair"
-    ) && *method == Method::POST
-    {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "enabled": false }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+    if path == "/network/tailscale/enable" && *method == Method::POST {
+        return Some(handle_tailscale_enable(ctx).await);
+    }
+    if path == "/network/tailscale/disable" && *method == Method::POST {
+        return Some(handle_tailscale_disable(ctx).await);
+    }
+    if path == "/network/tailscale/pair" && *method == Method::POST {
+        return Some(handle_tailscale_pair(ctx));
     }
 
     if path == "/network/devices" && *method == Method::DELETE {
@@ -167,9 +155,20 @@ pub async fn handle(
     }
 
     if path == "/auth/status" && *method == Method::GET {
+        let payload = if ctx.tailscale_ingress_host.is_some() {
+            json!({
+                "authenticated": ctx.tailscale_authenticated,
+                "signedIn": ctx.tailscale_authenticated,
+                "remote": true,
+                "mode": "tailscale",
+                "networkEnabled": true,
+            })
+        } else {
+            json!({ "authenticated": true, "mode": "loopback" })
+        };
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "authenticated": true, "mode": "loopback" }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -698,7 +697,235 @@ async fn handle_mcp_marketplace(
     None
 }
 
-fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+fn build_pair_uri(
+    base_url: &str,
+    code: &str,
+    env_id: &str,
+    server_version: &str,
+    scope: &str,
+) -> Result<String, ()> {
+    let mut uri = Url::parse("agentflow://pair").map_err(|_| ())?;
+    {
+        let mut pairs = uri.query_pairs_mut();
+        pairs
+            .append_pair("host", base_url)
+            .append_pair("code", code)
+            .append_pair("env", env_id)
+            .append_pair("version", server_version);
+        if scope != SCOPE_MOBILE_STANDARD {
+            pairs.append_pair("scope", scope);
+        }
+    }
+    Ok(uri.to_string())
+}
+
+fn build_afdesk_qr_uri(base_url: &str, code: &str, env_id: &str, scope: &str) -> Result<String, ()> {
+    let mut uri = Url::parse("afdesk-pair://v1").map_err(|_| ())?;
+    {
+        let mut pairs = uri.query_pairs_mut();
+        pairs
+            .append_pair("url", base_url)
+            .append_pair("code", code)
+            .append_pair("env", env_id)
+            .append_pair("scope", scope);
+    }
+    Ok(uri.to_string())
+}
+
+fn parse_scope_str(
+    scope_opt: Option<String>,
+    ctx: &Batch2Context<'_>,
+) -> Result<String, Box<Response<Full<Bytes>>>> {
+    match scope_opt {
+        Some(s) if is_valid_mobile_scope(&s) => Ok(s),
+        Some(_) => Err(Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "Scope must be mobile:standard or mobile:readonly",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))),
+        None => Ok(SCOPE_MOBILE_STANDARD.to_string()),
+    }
+}
+
+async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let Some(manager) = ctx.tailscale_serve else {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let paired_count = ctx.state.mobile_session_count();
+    let has_active_pairing = ctx.state.active_pair_code_count() > 0;
+    let status = manager.status(paired_count, has_active_pairing).await;
+    json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
+}
+
+async fn handle_tailscale_probe(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let Some(manager) = ctx.tailscale_serve else {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let probe = manager.probe().await;
+    json_response_opts(StatusCode::OK, &probe, ctx.csp_host, ctx.skip_csp)
+}
+
+async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let (Some(manager), Some(server_state)) = (ctx.tailscale_serve, ctx.server_state.clone()) else {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let serve_port = match body.get("servePort") {
+        None | Some(Value::Null) => DEFAULT_TAILSCALE_SERVE_PORT,
+        Some(val) => match val.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&p| p > 0) {
+            Some(p) => p,
+            None => {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_serve_port",
+                    "servePort must be an integer between 1 and 65535.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        },
+    };
+    let paired_count = ctx.state.mobile_session_count();
+    match manager.enable(server_state, serve_port, paired_count).await {
+        Ok(status) => json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp),
+        Err(err) => json_error_opts(
+            err.status,
+            err.code,
+            &err.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
+async fn handle_tailscale_disable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let Some(manager) = ctx.tailscale_serve else {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let paired_count = ctx.state.mobile_session_count();
+    match manager.disable(paired_count).await {
+        Ok(status) => json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp),
+        Err(err) => json_error_opts(
+            err.status,
+            err.code,
+            &err.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
+fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let Some(manager) = ctx.tailscale_serve else {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tailscale_unavailable",
+            "Tailscale Serve manager is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let scope_opt = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let scope = match parse_scope_str(scope_opt, ctx) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+
+    let (Some(magic_dns_host), Some(base_url)) = (manager.active_host(), manager.active_base_url())
+    else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "tailscale_not_enabled",
+            "Enable Tailscale Serve before creating a pairing code.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    let env_id = resolve_environment_id(Some(ctx.data_dir), "");
+    let server_version = env!("CARGO_PKG_VERSION");
+    let issued = ctx
+        .state
+        .issue_pair_code(magic_dns_host.clone(), env_id.clone(), scope.clone());
+    let pair_id = af_desk_db::write::new_uuid();
+
+    let Ok(qr_uri) = build_afdesk_qr_uri(&base_url, &issued.code, &env_id, &scope) else {
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Failed to construct pairing QR URI",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Ok(pair_uri) = build_pair_uri(&base_url, &issued.code, &env_id, server_version, &scope) else {
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Failed to construct pairing URI",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "pairId": pair_id,
+            "code": issued.code,
+            "host": magic_dns_host,
+            "baseUrl": base_url,
+            "scope": scope,
+            "expiresAt": issued.expires_at,
+            "qrUri": qr_uri,
+            "pairUri": pair_uri,
+            "ok": true,
+            "enabled": true,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
     if !matches!(*method, Method::GET | Method::POST) {
         return None;
     }
@@ -718,29 +945,64 @@ fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Respon
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let scope = match scope_opt {
-        Some(s) if is_valid_mobile_scope(&s) => s,
-        Some(_) => {
+    let scope = match parse_scope_str(scope_opt, ctx) {
+        Ok(s) => s,
+        Err(resp) => return Some(*resp),
+    };
+
+    let env_id = resolve_environment_id(Some(ctx.data_dir), "");
+    let server_version = env!("CARGO_PKG_VERSION");
+    let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
+
+    if let Some(manager) = ctx.tailscale_serve
+        && let (Some(ts_host), Some(ts_base_url)) = (manager.active_host(), manager.active_base_url())
+    {
+        let ts_dns = manager.active_dns_name();
+        let issued = ctx
+            .state
+            .issue_pair_code(ts_host, env_id.clone(), scope.clone());
+        let Ok(pair_uri) = build_pair_uri(&ts_base_url, &issued.code, &env_id, server_version, &scope)
+        else {
             return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_scope",
-                "Scope must be mobile:standard or mobile:readonly",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Failed to construct pairing URI",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
-        None => SCOPE_MOBILE_STANDARD.to_string(),
-    };
+        };
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "recommendedBaseUrl": ts_base_url,
+                "pairUri": pair_uri,
+                "code": issued.code,
+                "expiresAt": issued.expires_at,
+                "environmentId": env_id,
+                "loopbackOnly": false,
+                "tailscaleHttpsEnabled": true,
+                "tailscaleDnsName": ts_dns,
+                "candidates": [
+                    { "kind": "tailscale_serve", "baseUrl": ts_base_url },
+                    { "kind": "local", "baseUrl": local_base_url },
+                ],
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
 
+    let probe = match ctx.tailscale_serve {
+        Some(manager) => Some(manager.probe().await),
+        None => None,
+    };
     let bound_host = format!("127.0.0.1:{}", ctx.port);
-    let base_url = format!("http://{bound_host}");
-    let env_id = resolve_environment_id(Some(ctx.data_dir), "");
-    let server_version = env!("CARGO_PKG_VERSION");
     let issued = ctx
         .state
         .issue_pair_code(bound_host, env_id.clone(), scope.clone());
 
-    let Ok(mut uri) = Url::parse("agentflow://pair") else {
+    let Ok(pair_uri) = build_pair_uri(&local_base_url, &issued.code, &env_id, server_version, &scope)
+    else {
         return Some(json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -749,27 +1011,19 @@ fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Respon
             ctx.skip_csp,
         ));
     };
-    {
-        let mut pairs = uri.query_pairs_mut();
-        pairs
-            .append_pair("host", &base_url)
-            .append_pair("code", &issued.code)
-            .append_pair("env", &env_id)
-            .append_pair("version", server_version);
-        if scope != SCOPE_MOBILE_STANDARD {
-            pairs.append_pair("scope", &scope);
-        }
-    }
 
     Some(json_response_opts(
         StatusCode::OK,
         &json!({
-            "recommendedBaseUrl": base_url,
-            "pairUri": uri.to_string(),
+            "recommendedBaseUrl": local_base_url,
+            "pairUri": pair_uri,
             "code": issued.code,
             "expiresAt": issued.expires_at,
             "environmentId": env_id,
-            "candidates": [{ "kind": "local", "baseUrl": base_url }],
+            "loopbackOnly": true,
+            "tailscaleHttpsEnabled": probe.as_ref().map(|p| p.https_serve_enabled),
+            "tailscaleDnsName": probe.as_ref().and_then(|p| p.dns_name.clone()),
+            "candidates": [{ "kind": "local", "baseUrl": local_base_url }],
         }),
         ctx.csp_host,
         ctx.skip_csp,
@@ -835,12 +1089,28 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let host = body
+    let body_host = body
         .get("host")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let host = match (ctx.tailscale_ingress_host, body_host) {
+        (Some(ts_host), Some(ref req_host)) => {
+            if !hosts_match(ts_host, req_host) {
+                return json_error_opts(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_pair_code",
+                    "Invalid or expired pairing code.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+            Some(ts_host.to_string())
+        }
+        (Some(ts_host), None) => Some(ts_host.to_string()),
+        (None, other) => other,
+    };
     let biometric_public_key = body
         .get("biometricPublicKey")
         .and_then(Value::as_str)

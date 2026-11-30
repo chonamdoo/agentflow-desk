@@ -868,6 +868,30 @@ pub fn parse_device_display_name(raw: &str) -> String {
     }
 }
 
+/// Returns whether a base URL targets a loopback host that phones cannot reach directly.
+pub fn is_loopback_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed.as_str());
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .map(|end| &authority[..=end])
+            .unwrap_or(authority)
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next().unwrap_or(authority)
+    } else {
+        authority
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
 /// Maps a [`TailscaleServeState`] to its design-system [`StatusTone`].
 pub fn tailscale_state_tone(state: TailscaleServeState) -> StatusTone {
     match state {
@@ -933,6 +957,7 @@ pub struct MobilePairingView {
     pub devices_busy: bool,
     pub error_message: Option<String>,
     pub status_banner: Option<String>,
+    pub setup_guide_expanded_when_enabled: bool,
     scroll: ScrollHandle,
     callbacks: MobilePairingCallbacks,
     pub layout_observer: Option<MobilePairingBoundsObserver>,
@@ -942,6 +967,15 @@ impl Focusable for MobilePairingView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+struct SetupGuideStepSpec {
+    title: &'static str,
+    pill_glyph: &'static str,
+    pill_label: &'static str,
+    pill_tone: StatusTone,
+    description: &'static str,
+    actions: Vec<gpui::Stateful<gpui::Div>>,
 }
 
 impl MobilePairingView {
@@ -966,6 +1000,7 @@ impl MobilePairingView {
             devices_busy: false,
             error_message: None,
             status_banner: None,
+            setup_guide_expanded_when_enabled: false,
             scroll: ScrollHandle::new(),
             callbacks,
             layout_observer: None,
@@ -1000,18 +1035,31 @@ impl MobilePairingView {
         self.pair_busy = false;
         match res {
             Ok(pair) => {
-                match encode_byte_qr(pair.pair_uri.as_bytes()) {
-                    Ok(qr) => {
-                        self.mobile_qr = Some(qr);
-                        self.error_message = None;
-                        self.status_banner = Some(
-                            "모바일 페어링 QR 코드를 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하세요."
-                                .to_string(),
-                        );
-                    }
-                    Err(err) => {
-                        self.mobile_qr = None;
-                        self.error_message = Some(format!("QR 코드 생성 실패: {err}"));
+                let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+                let is_loopback = pair
+                    .loopback_only
+                    .unwrap_or_else(|| is_loopback_base_url(&pair.recommended_base_url));
+                if is_loopback && !ts_enabled {
+                    self.mobile_qr = None;
+                    self.error_message = None;
+                    self.status_banner = Some(
+                        "현재 로컬 전용(127.0.0.1) 주소입니다. 휴대폰 연결을 위해 Tailscale Serve를 켜주세요."
+                            .to_string(),
+                    );
+                } else {
+                    match encode_byte_qr(pair.pair_uri.as_bytes()) {
+                        Ok(qr) => {
+                            self.mobile_qr = Some(qr);
+                            self.error_message = None;
+                            self.status_banner = Some(
+                                "모바일 페어링 QR 코드를 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하세요."
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.mobile_qr = None;
+                            self.error_message = Some(format!("QR 코드 생성 실패: {err}"));
+                        }
                     }
                 }
                 self.mobile_pair = Some(pair);
@@ -1039,7 +1087,7 @@ impl MobilePairingView {
                 let banner = if status.enabled {
                     "Tailscale 모바일 페어링이 켜졌습니다.".to_string()
                 } else if !status.is_available() {
-                    "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다 (AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 필요)."
+                    "Tailscale 앱이 아직 확인되지 않았습니다. 아래 1단계 안내에 따라 설치 후 다시 확인해 주세요."
                         .to_string()
                 } else {
                     "Tailscale 모바일 페어링이 꺼졌습니다.".to_string()
@@ -1065,15 +1113,26 @@ impl MobilePairingView {
         self.tailscale_busy = false;
         match res {
             Ok(pair) => {
-                if pair.qr_uri.trim().is_empty() {
+                let base_url = pair
+                    .base_url
+                    .as_deref()
+                    .or_else(|| self.tailscale.as_ref().and_then(|s| s.base_url.as_deref()));
+                let qr_payload = pair
+                    .pair_uri
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| build_mobile_pair_deeplink(&pair, base_url, &self.server_version))
+                    .unwrap_or_else(|| pair.qr_uri.clone());
+                if qr_payload.trim().is_empty() {
                     self.tailscale_pair = None;
                     self.tailscale_qr = None;
                     self.status_banner = Some(
-                        "현재 서버에서 Tailscale 원격 페어링이 비활성화되어 있습니다. 위 로컬 QR 페어링을 사용하세요."
+                        "Tailscale 연결이 꺼져 있습니다. 먼저 'Tailscale 켜기'를 눌러 주세요."
                             .to_string(),
                     );
                 } else {
-                    match encode_byte_qr(pair.qr_uri.as_bytes()) {
+                    match encode_byte_qr(qr_payload.as_bytes()) {
                         Ok(qr) => {
                             self.tailscale_qr = Some(qr);
                             self.error_message = None;
@@ -1470,23 +1529,125 @@ impl MobilePairingView {
                     .child(self.render_scope_chip(MobileScope::MobileReadonly, palette, cx)),
             );
 
-        if let (Some(pair), Some(qr)) = (self.mobile_pair.as_ref(), self.mobile_qr.as_ref()) {
-            section = section.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(14.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.ember))
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(14.0))
-                    .child(render_qr_canvas(qr, 168.0, palette))
-                    .child(self.render_qr_card_details(palette, now_secs, pair, cx)),
-            );
+        if let Some(pair) = self.mobile_pair.as_ref() {
+            let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+            let is_loopback = pair
+                .loopback_only
+                .unwrap_or_else(|| is_loopback_base_url(&pair.recommended_base_url));
+            if is_loopback && !ts_enabled {
+                let has_dns = pair
+                    .tailscale_dns_name
+                    .as_deref()
+                    .or_else(|| {
+                        self.vpn_probe.as_ref().and_then(|p| {
+                            p.dns_name
+                                .as_deref()
+                                .or(p.magic_dns_name.as_deref())
+                                .or(p.host.as_deref())
+                        })
+                    })
+                    .or_else(|| {
+                        self.tailscale.as_ref().and_then(|t| {
+                            t.dns_name
+                                .as_deref()
+                                .or(t.magic_dns_name.as_deref())
+                                .or(t.host.as_deref())
+                        })
+                    })
+                    .is_some_and(|s| !s.trim().is_empty());
+                let https_disabled = pair.tailscale_https_enabled == Some(false)
+                    || self
+                        .tailscale
+                        .as_ref()
+                        .and_then(|t| t.https_serve_enabled)
+                        == Some(false)
+                    || self
+                        .vpn_probe
+                        .as_ref()
+                        .is_some_and(|p| p.connected && !p.https_serve_enabled);
+                let warning_text = if has_dns && https_disabled {
+                    "Tailscale에 연결돼 있지만 HTTPS 인증서가 꺼져 있습니다. Tailscale Admin → DNS에서 HTTPS Certificates를 켠 뒤 'Tailscale Serve 켜기'를 눌러주세요."
+                } else {
+                    "현재 로컬 전용(127.0.0.1)이라 휴대폰에서 연결할 수 없습니다. 위 'Tailscale Serve 켜기'를 눌러 https://*.ts.net QR을 생성해 주세요."
+                };
+                let sim_uri = pair.pair_uri.clone();
+                section = section.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.0))
+                        .rounded(px(radius::LG))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border_1()
+                        .border_color(palette.needs_rim_border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(status_pill(
+                                    palette,
+                                    "!",
+                                    "휴대폰 연결 불가 · 로컬 전용",
+                                    StatusTone::Needs,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.fg))
+                                .child(warning_text),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(Self::render_pill_button(
+                                    SharedString::from("mobile-copy-sim-link"),
+                                    "시뮬레이터용 로컬 링크 복사",
+                                    true,
+                                    palette,
+                                    move |this, cx| {
+                                        this.copy_text(
+                                            sim_uri.clone(),
+                                            "시뮬레이터용 로컬 링크를",
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        ),
+                );
+            } else if let Some(qr) = self.mobile_qr.as_ref() {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.ember))
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(14.0))
+                        .child(render_qr_canvas(qr, 168.0, palette))
+                        .child(self.render_qr_card_details(palette, now_secs, pair, cx)),
+                );
+            }
         } else {
             section = section.child(
                 div()
@@ -1559,12 +1720,12 @@ impl MobilePairingView {
                 .base_url
                 .as_deref()
                 .map(|url| format!("{url} 에서 안전하게 제공 중"))
-                .unwrap_or_else(|| "Tailscale Serve HTTPS 인그레스가 켜져 있습니다.".to_string()),
+                .unwrap_or_else(|| "Tailscale 보안 연결이 켜져 있습니다.".to_string()),
             Some(s) if !s.is_available() => {
-                "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다 (AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile로 시작하세요)."
+                "Tailscale 앱이 아직 확인되지 않았습니다. 아래 3단계 가이드를 확인하세요."
                     .to_string()
             }
-            Some(_) => "기본값은 꺼짐입니다. 본인 tailnet에서만 Tailscale Serve를 사용합니다.".to_string(),
+            Some(_) => "기본값은 꺼짐입니다. 본인 tailnet에서만 안전하게 연결합니다.".to_string(),
             None => self
                 .tailscale_error
                 .clone()
@@ -1667,15 +1828,15 @@ impl MobilePairingView {
                     "연결됨{tailnet} · 피어 {}/{}대 온라인",
                     probe.online_peer_count, probe.peer_count
                 )
-            } else if probe.installed {
+            } else if probe.installed || probe.available == Some(true) {
                 let st = if probe.backend_state.trim().is_empty() {
-                    "disconnected"
+                    "연결 대기 중"
                 } else {
                     probe.backend_state.as_str()
                 };
                 format!("Tailscale 상태: {st}")
             } else {
-                "이 호스트에서 Tailscale CLI를 찾을 수 없습니다.".to_string()
+                "이 Mac에서 Tailscale 앱이 아직 확인되지 않았습니다.".to_string()
             };
 
             section = section.child(
@@ -1898,6 +2059,268 @@ impl MobilePairingView {
         }
 
         section
+    }
+
+    fn render_setup_guide_step(
+        spec: SetupGuideStepSpec,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let mut step = div()
+            .w_full()
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(spec.title),
+                    )
+                    .child(status_pill(
+                        palette,
+                        spec.pill_glyph,
+                        spec.pill_label,
+                        spec.pill_tone,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg2))
+                    .child(spec.description),
+            );
+
+        if !spec.actions.is_empty() {
+            let mut row = div()
+                .w_full()
+                .min_w_0()
+                .pt(px(2.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+            for action in spec.actions {
+                row = row.child(action);
+            }
+            step = step.child(row);
+        }
+
+        step
+    }
+
+    fn render_setup_guide_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let expanded = !ts_enabled || self.setup_guide_expanded_when_enabled;
+
+        let step1_done = ts_enabled
+            || self.vpn_probe.as_ref().is_some_and(|p| {
+                p.running
+                    .unwrap_or_else(|| p.connected || p.available == Some(true))
+                    || p.connected
+            });
+        let step2_done = ts_enabled
+            || self
+                .tailscale
+                .as_ref()
+                .and_then(|s| s.https_serve_enabled)
+                == Some(true)
+            || self
+                .vpn_probe
+                .as_ref()
+                .is_some_and(|p| p.https_serve_enabled);
+
+        let on_refresh = self.callbacks.on_refresh.clone();
+
+        let mut header_right = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0));
+        if ts_enabled {
+            header_right = header_right
+                .child(status_pill(palette, "✓", "연결 준비됨", StatusTone::Done))
+                .child(Self::render_pill_button(
+                    SharedString::from("mobile-setup-guide-toggle"),
+                    if self.setup_guide_expanded_when_enabled {
+                        "가이드 접기"
+                    } else {
+                        "설정 가이드 보기"
+                    },
+                    true,
+                    palette,
+                    |this, cx| {
+                        this.setup_guide_expanded_when_enabled =
+                            !this.setup_guide_expanded_when_enabled;
+                        cx.notify();
+                    },
+                    cx,
+                ));
+        } else {
+            header_right =
+                header_right.child(status_pill(palette, "●", "3단계 안내", StatusTone::Running));
+        }
+
+        let mut card = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("휴대폰 연결 준비 가이드"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("처음 연결할 때 아래 3단계를 순서대로 확인해 주세요."),
+                            ),
+                    )
+                    .child(header_right),
+            );
+
+        if expanded {
+            let step1_actions = vec![Self::render_pill_button(
+                SharedString::from("mobile-guide-download-ts"),
+                "Tailscale 다운로드 열기",
+                true,
+                palette,
+                |_, cx| {
+                    cx.open_url("https://tailscale.com/download");
+                },
+                cx,
+            )];
+            let step2_actions = vec![
+                Self::render_pill_button(
+                    SharedString::from("mobile-guide-open-dns"),
+                    "Tailscale DNS 설정 열기",
+                    true,
+                    palette,
+                    |_, cx| {
+                        cx.open_url("https://login.tailscale.com/admin/dns");
+                    },
+                    cx,
+                ),
+                Self::render_pill_button(
+                    SharedString::from("mobile-guide-recheck"),
+                    if self.loading { "확인 중…" } else { "다시 확인" },
+                    !self.loading,
+                    palette,
+                    move |this, cx| {
+                        this.loading = true;
+                        cx.notify();
+                        on_refresh();
+                    },
+                    cx,
+                ),
+            ];
+
+            card = card
+                .child(Self::render_setup_guide_step(
+                    SetupGuideStepSpec {
+                        title: "1단계 · Tailscale 설치 및 로그인",
+                        pill_glyph: if step1_done { "✓" } else { "●" },
+                        pill_label: if step1_done { "완료" } else { "필요" },
+                        pill_tone: if step1_done {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Needs
+                        },
+                        description: "Mac과 휴대폰에 Tailscale 앱을 설치하고 같은 계정으로 로그인하세요.",
+                        actions: step1_actions,
+                    },
+                    palette,
+                ))
+                .child(Self::render_setup_guide_step(
+                    SetupGuideStepSpec {
+                        title: "2단계 · Tailscale 관리 페이지에서 HTTPS 켜기 (최초 1회)",
+                        pill_glyph: if step2_done { "✓" } else { "●" },
+                        pill_label: if step2_done { "완료" } else { "설정 필요" },
+                        pill_tone: if step2_done {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Needs
+                        },
+                        description: "Tailscale 관리 콘솔 → DNS 메뉴에서 'MagicDNS'와 'HTTPS Certificates'를 켜세요. (무료·최초 1회)",
+                        actions: step2_actions,
+                    },
+                    palette,
+                ))
+                .child(Self::render_setup_guide_step(
+                    SetupGuideStepSpec {
+                        title: "3단계 · Tailscale 켜기 → QR 스캔",
+                        pill_glyph: if ts_enabled { "✓" } else { "●" },
+                        pill_label: if ts_enabled {
+                            "연결 준비됨"
+                        } else {
+                            "대기 중"
+                        },
+                        pill_tone: if ts_enabled {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Idle
+                        },
+                        description: "'Tailscale 켜기'를 누르면 https://*.ts.net 보안 QR 코드가 만들어집니다. 휴대폰의 AgentFlow 앱으로 스캔하세요.",
+                        actions: Vec::new(),
+                    },
+                    palette,
+                ));
+        }
+
+        card
     }
 
     fn render_network_addresses_section(
@@ -2464,6 +2887,7 @@ impl Render for MobilePairingView {
         body_col = body_col
             .child(self.render_local_pairing_section(palette, now_secs, cx))
             .child(self.render_tailscale_section(palette, now_secs, cx))
+            .child(self.render_setup_guide_card(palette, cx))
             .child(self.render_network_addresses_section(palette, cx))
             .child(self.render_devices_section(palette, now_secs, cx));
 
@@ -2630,5 +3054,9 @@ mod tests {
             "iPhone · Safari"
         );
         assert_eq!(parse_device_display_name("My Pixel 9"), "My Pixel 9");
+        assert!(is_loopback_base_url("http://127.0.0.1:4317"));
+        assert!(is_loopback_base_url("http://localhost:4317"));
+        assert!(is_loopback_base_url("http://[::1]:4317"));
+        assert!(!is_loopback_base_url("https://desk-mac.tailnet.ts.net"));
     }
 }

@@ -23,3 +23,4 @@ pub mod session_runner;
 pub mod shadow_log;
 pub mod ssh_config;
 pub mod static_web;
+pub mod tailscale_serve;

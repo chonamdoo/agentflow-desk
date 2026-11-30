@@ -23,8 +23,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, AuthVerifiers, authorize_request, authorize_request_with_verifiers,
-    decode_hono_path, first_host_header, forbidden_network_response, has_upgrade_header,
+    AuthConfig, AuthDecision, AuthVerifiers, IngressMode, authorize_request_with_mode,
+    authorize_request_with_verifiers_and_mode, decode_hono_path, first_host_header,
+    forbidden_network_response, has_upgrade_header, has_valid_cds_bearer_for_host,
     is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
@@ -58,6 +59,7 @@ use crate::routes_wave0::{
 };
 use crate::shadow_log::ShadowLogger;
 use crate::static_web::{WellKnownContext, try_handle_static_web, try_handle_well_known};
+use crate::tailscale_serve::TailscaleServeManager;
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,6 +83,7 @@ pub struct ServerState {
     pub batch3_state: Arc<Batch3State>,
     pub batch4_state: Arc<Batch4State>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
+    pub tailscale_serve: Arc<TailscaleServeManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -141,6 +144,7 @@ impl ServerState {
         let batch3_state = Arc::new(Batch3State::default());
         let batch4_state = Arc::new(Batch4State::default());
         let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
+        let tailscale_serve = Arc::new(TailscaleServeManager::new());
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
@@ -222,6 +226,7 @@ impl ServerState {
             batch3_state,
             batch4_state,
             model_discovery,
+            tailscale_serve,
             qa_browser,
             shutdown_tx,
             resume_deadline_tx,
@@ -367,6 +372,10 @@ impl RunningServer {
         if let Some(manager) = &self.state.qa_browser {
             manager.set_test_binary(bin).await;
         }
+    }
+
+    pub fn set_test_tailscale_bin(&self, bin: Option<PathBuf>) {
+        self.state.tailscale_serve.set_test_binary(bin);
     }
 
     pub fn url(&self) -> String {
@@ -553,8 +562,64 @@ where
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;
     }
+    state.tailscale_serve.shutdown().await;
     state.release_lock();
     Ok(())
+}
+
+pub async fn serve_tailscale_ingress(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    ingress_mode: IngressMode,
+    max_connections: usize,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut server_shutdown_rx = state.shutdown_tx.subscribe();
+    let (conn_stop_tx, _) = watch::channel(false);
+    let mut join_set = JoinSet::new();
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    loop {
+        if *stop_rx.borrow() || *server_shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            changed = server_shutdown_rx.changed() => {
+                if changed.is_err() || *server_shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                dispatch_accepted_stream_with_mode(
+                    stream,
+                    peer_addr.ip(),
+                    &state,
+                    &conn_semaphore,
+                    &mut join_set,
+                    conn_stop_tx.subscribe(),
+                    ingress_mode.clone(),
+                );
+            }
+        }
+    }
+    let _ = conn_stop_tx.send(true);
+    let drain_res = tokio::time::timeout(DRAIN_CONNECTIONS_TIMEOUT, async {
+        while join_set.join_next().await.is_some() {}
+    })
+    .await;
+    if drain_res.is_err() {
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+    }
 }
 
 pub fn dispatch_accepted_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -563,6 +628,26 @@ pub fn dispatch_accepted_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     state: &Arc<ServerState>,
     conn_semaphore: &Arc<tokio::sync::Semaphore>,
     join_set: &mut JoinSet<()>,
+) {
+    dispatch_accepted_stream_with_mode(
+        stream,
+        peer_ip,
+        state,
+        conn_semaphore,
+        join_set,
+        state.shutdown_tx.subscribe(),
+        IngressMode::Local,
+    );
+}
+
+pub fn dispatch_accepted_stream_with_mode<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: &Arc<ServerState>,
+    conn_semaphore: &Arc<tokio::sync::Semaphore>,
+    join_set: &mut JoinSet<()>,
+    conn_shutdown: watch::Receiver<bool>,
+    ingress_mode: IngressMode,
 ) {
     let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
         drop(stream);
@@ -576,10 +661,10 @@ pub fn dispatch_accepted_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
         return;
     }
     let conn_state = Arc::clone(state);
-    let conn_shutdown = state.shutdown_tx.subscribe();
     join_set.spawn(async move {
         let _permit = permit;
-        handle_connection(stream, peer_ip, conn_state, conn_shutdown).await;
+        handle_connection_with_mode(stream, peer_ip, conn_state, conn_shutdown, ingress_mode)
+            .await;
     });
 }
 
@@ -1087,6 +1172,8 @@ struct LifecycleCall {
     proxy_only: bool,
     csp_host: Option<String>,
     skip_csp: bool,
+    ingress_mode: IngressMode,
+    tailscale_authenticated: bool,
     is_resume_call: bool,
     is_shutdown_call: bool,
     reply_tx: oneshot::Sender<Result<Response<BoxBody>, std::io::Error>>,
@@ -1094,7 +1181,7 @@ struct LifecycleCall {
 
 async fn run_lifecycle_call(
     call: LifecycleCall,
-    state: &ServerState,
+    state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let csp_host_ref = call.csp_host.as_deref();
     let body_bytes = match read_bounded_body(
@@ -1135,6 +1222,8 @@ async fn run_lifecycle_call(
         proxy_only: call.proxy_only,
         csp_host: call.csp_host,
         skip_csp: call.skip_csp,
+        ingress_mode: call.ingress_mode,
+        tailscale_authenticated: call.tailscale_authenticated,
         is_resume_call: call.is_resume_call,
         is_shutdown_call: call.is_shutdown_call,
         peer_closed: None,
@@ -1145,6 +1234,7 @@ async fn run_lifecycle_call(
 struct ConnCtx {
     state: Arc<ServerState>,
     peer_ip: IpAddr,
+    ingress_mode: IngressMode,
     peer_closed: watch::Receiver<bool>,
     chunk_watch: ChunkSizeWatch,
     framing_active: Arc<AtomicBool>,
@@ -1171,7 +1261,17 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     stream: S,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    handle_connection_with_mode(stream, peer_ip, state, shutdown_rx, IngressMode::Local).await;
+}
+
+pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    ingress_mode: IngressMode,
 ) {
     if !is_loopback_ip(peer_ip) {
         write_forbidden_network_and_shutdown(stream).await;
@@ -1207,6 +1307,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         let ctx = ConnCtx {
             state: Arc::clone(&service_state),
             peer_ip,
+            ingress_mode: ingress_mode.clone(),
             peer_closed: peer_closed.clone(),
             chunk_watch: chunk_watch.clone(),
             framing_active: Arc::clone(&framing_active),
@@ -1358,11 +1459,12 @@ fn dispatch_service_request(
     }
     let raw_host = joined_host_header(&parts.headers);
     let skip_csp = has_upgrade_header(&parts);
-    let auth_parts = match authorize_request(
+    let auth_parts = match authorize_request_with_mode(
         &parts,
         ctx.peer_ip,
         &ctx.state.auth,
         ctx.state.upstream.is_some(),
+        &ctx.ingress_mode,
     ) {
         AuthDecision::Allow {
             set_cookie,
@@ -1436,6 +1538,8 @@ fn dispatch_service_request(
         proxy_only: auth_parts.proxy_only,
         csp_host: raw_host,
         skip_csp,
+        ingress_mode: ctx.ingress_mode,
+        tailscale_authenticated: false,
         is_resume_call,
         is_shutdown_call,
         reply_tx,
@@ -1486,6 +1590,7 @@ async fn handle_http_request(
         return Ok(with_close_header(finalize_local_response(resp, is_head)));
     }
 
+    let ingress_mode = ctx.ingress_mode;
     let ticket_check = |ticket: &str| state.batch2_state.take_ws_ticket(ticket);
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
@@ -1498,12 +1603,19 @@ async fn handle_http_request(
     } else {
         AuthVerifiers::default()
     };
-    let auth_parts = match authorize_request_with_verifiers(
+    let tailscale_authenticated = match &ingress_mode {
+        IngressMode::TailscaleServe { host } if state.upstream.is_none() && state.db.is_some() => {
+            has_valid_cds_bearer_for_host(&parts, host, &cds_check)
+        }
+        _ => false,
+    };
+    let auth_parts = match authorize_request_with_verifiers_and_mode(
         &parts,
         peer_ip,
         &state.auth,
         state.upstream.is_some(),
         verifiers,
+        &ingress_mode,
     ) {
         AuthDecision::Allow {
             set_cookie,
@@ -1648,6 +1760,8 @@ async fn handle_http_request(
                 proxy_only: auth_parts.proxy_only,
                 csp_host: raw_host,
                 skip_csp,
+                ingress_mode,
+                tailscale_authenticated,
                 is_resume_call,
                 is_shutdown_call,
                 reply_tx,
@@ -1818,6 +1932,8 @@ async fn handle_http_request(
         proxy_only: auth_parts.proxy_only,
         csp_host: raw_host,
         skip_csp,
+        ingress_mode,
+        tailscale_authenticated,
         is_resume_call,
         is_shutdown_call,
         peer_closed: cancel_on_disconnect.then_some(ctx.peer_closed),
@@ -1835,6 +1951,8 @@ struct OwnedDispatchArgs {
     proxy_only: bool,
     csp_host: Option<String>,
     skip_csp: bool,
+    ingress_mode: IngressMode,
+    tailscale_authenticated: bool,
     is_resume_call: bool,
     is_shutdown_call: bool,
     peer_closed: Option<watch::Receiver<bool>>,
@@ -1842,7 +1960,7 @@ struct OwnedDispatchArgs {
 
 async fn dispatch_and_apply_lifecycle(
     args: OwnedDispatchArgs,
-    state: &ServerState,
+    state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
@@ -1886,7 +2004,7 @@ fn is_native_wave0_path(method: &Method, decoded_path: &str) -> bool {
 
 async fn dispatch_authenticated(
     args: OwnedDispatchArgs,
-    state: &ServerState,
+    state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let OwnedDispatchArgs {
         parts,
@@ -1897,10 +2015,16 @@ async fn dispatch_authenticated(
         proxy_only,
         csp_host,
         skip_csp,
+        ingress_mode,
+        tailscale_authenticated,
         peer_closed,
         ..
     } = args;
     let csp_host_ref = csp_host.as_deref();
+    let tailscale_ingress_host = match &ingress_mode {
+        IngressMode::TailscaleServe { host } => Some(host.as_str()),
+        IngressMode::Local => None,
+    };
 
     if is_boot_hold_blocked(state, &parts.method, &decoded_path, proxy_only) {
         return Ok(boxed_response(attach_cookie(
@@ -1960,6 +2084,7 @@ async fn dispatch_authenticated(
                 data_dir: state.data_dir.as_deref(),
                 csp_host: csp_host_ref,
                 skip_csp,
+                tailscale_ingress: tailscale_ingress_host.is_some(),
             },
         )
     {
@@ -2040,6 +2165,10 @@ async fn dispatch_authenticated(
         let batch2_ctx = Batch2Context {
             db,
             state: &state.batch2_state,
+            server_state: Some(Arc::clone(state)),
+            tailscale_serve: Some(&state.tailscale_serve),
+            tailscale_ingress_host,
+            tailscale_authenticated,
             data_dir,
             host_state: &state.host_state,
             model_discovery: Some(&state.model_discovery),

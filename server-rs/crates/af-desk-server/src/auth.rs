@@ -193,6 +193,15 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum IngressMode {
+    #[default]
+    Local,
+    TailscaleServe {
+        host: String,
+    },
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct AuthVerifiers<'a> {
     pub ws_ticket: Option<WsTicketVerifier<'a>>,
@@ -205,12 +214,29 @@ pub fn authorize_request(
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
-    authorize_request_with_verifiers(
+    authorize_request_with_mode(
+        parts,
+        peer_ip,
+        config,
+        has_upstream,
+        &IngressMode::Local,
+    )
+}
+
+pub fn authorize_request_with_mode(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+    ingress_mode: &IngressMode,
+) -> AuthDecision {
+    authorize_request_with_verifiers_and_mode(
         parts,
         peer_ip,
         config,
         has_upstream,
         AuthVerifiers::default(),
+        ingress_mode,
     )
 }
 
@@ -240,6 +266,24 @@ pub fn authorize_request_with_verifiers(
     has_upstream: bool,
     verifiers: AuthVerifiers<'_>,
 ) -> AuthDecision {
+    authorize_request_with_verifiers_and_mode(
+        parts,
+        peer_ip,
+        config,
+        has_upstream,
+        verifiers,
+        &IngressMode::Local,
+    )
+}
+
+pub fn authorize_request_with_verifiers_and_mode(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+    verifiers: AuthVerifiers<'_>,
+    ingress_mode: &IngressMode,
+) -> AuthDecision {
     let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
     let raw_host_owned = if is_ws_upgrade {
         first_host_header(&parts.headers)
@@ -258,28 +302,48 @@ pub fn authorize_request_with_verifiers(
         ));
     }
 
-    for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
-        if parts.headers.contains_key(*name) {
-            return AuthDecision::Respond(text_response(
-                StatusCode::FORBIDDEN,
-                "Forbidden proxy header",
-                raw_host_header,
-                skip_csp,
-            ));
+    if matches!(ingress_mode, IngressMode::Local) {
+        for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
+            if parts.headers.contains_key(*name) {
+                return AuthDecision::Respond(text_response(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden proxy header",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
         }
     }
 
     let raw_host = raw_host_header.unwrap_or("");
-    let normalized_host = normalize_host_header(raw_host);
-    let host_name = hostname_of(&normalized_host);
-    if normalized_host.is_empty() || !is_loopback_host(&host_name) {
-        return AuthDecision::Respond(text_response(
-            StatusCode::FORBIDDEN,
-            "Forbidden host",
-            raw_host_header,
-            skip_csp,
-        ));
-    }
+    let normalized_host = match ingress_mode {
+        IngressMode::Local => {
+            let norm = normalize_host_header(raw_host);
+            let host_name = hostname_of(&norm);
+            if norm.is_empty() || !is_loopback_host(&host_name) {
+                return AuthDecision::Respond(text_response(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden host",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+            norm
+        }
+        IngressMode::TailscaleServe { host: expected_host } => {
+            let norm = normalize_host_header_with_default_port(raw_host, 443);
+            let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
+            if norm.is_empty() || norm_expected.is_empty() || norm != norm_expected {
+                return AuthDecision::Respond(text_response(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden host",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+            norm
+        }
+    };
 
     let mut origin_values = Vec::new();
     for origin_val in parts.headers.get_all(ORIGIN) {
@@ -295,13 +359,29 @@ pub fn authorize_request_with_verifiers(
     }
     if !origin_values.is_empty() {
         let joined = origin_values.join(", ");
-        if !joined.is_empty() && !config.allowed_origins.contains(&joined) {
-            return AuthDecision::Respond(text_response(
-                StatusCode::FORBIDDEN,
-                "Forbidden origin",
-                raw_host_header,
-                skip_csp,
-            ));
+        match ingress_mode {
+            IngressMode::Local => {
+                if !joined.is_empty() && !config.allowed_origins.contains(&joined) {
+                    return AuthDecision::Respond(text_response(
+                        StatusCode::FORBIDDEN,
+                        "Forbidden origin",
+                        raw_host_header,
+                        skip_csp,
+                    ));
+                }
+            }
+            IngressMode::TailscaleServe { host: expected_host } => {
+                let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
+                let expected_origin = format!("https://{norm_expected}");
+                if !joined.eq_ignore_ascii_case(&expected_origin) {
+                    return AuthDecision::Respond(text_response(
+                        StatusCode::FORBIDDEN,
+                        "Forbidden origin",
+                        raw_host_header,
+                        skip_csp,
+                    ));
+                }
+            }
         }
     }
 
@@ -341,10 +421,22 @@ pub fn authorize_request_with_verifiers(
         ));
     }
 
-    if PUBLIC_PATHS.contains(&decoded_path.as_str())
-        || PWA_FILES.contains(&decoded_path.as_str())
-        || AUTH_PATHS.contains(&decoded_path.as_str())
-    {
+    let is_unauth_allowed_path = match ingress_mode {
+        IngressMode::Local => {
+            PUBLIC_PATHS.contains(&decoded_path.as_str())
+                || PWA_FILES.contains(&decoded_path.as_str())
+                || AUTH_PATHS.contains(&decoded_path.as_str())
+        }
+        IngressMode::TailscaleServe { .. } => {
+            PUBLIC_PATHS.contains(&decoded_path.as_str())
+                || matches!(
+                    decoded_path.as_str(),
+                    "/api/auth/pair/exchange" | "/api/auth/status"
+                )
+        }
+    };
+
+    if is_unauth_allowed_path {
         if is_cds_bearer && has_upstream {
             return AuthDecision::ProxyOnly {
                 strip_query_token: has_query_token,
@@ -359,7 +451,9 @@ pub fn authorize_request_with_verifiers(
         };
     }
 
-    if let Some(query_token) = extract_query_param(parts.uri.query(), "token") {
+    if matches!(ingress_mode, IngressMode::Local)
+        && let Some(query_token) = extract_query_param(parts.uri.query(), "token")
+    {
         if !tokens_equal(&query_token, &config.token) {
             return AuthDecision::Respond(text_response(
                 StatusCode::UNAUTHORIZED,
@@ -432,6 +526,10 @@ pub fn authorize_request_with_verifiers(
                 decoded_path,
             };
         }
+        return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
+    }
+
+    if matches!(ingress_mode, IngressMode::TailscaleServe { .. }) {
         return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
     }
 
@@ -523,7 +621,27 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+pub fn has_valid_cds_bearer_for_host(
+    parts: &Parts,
+    expected_host: &str,
+    verify: &dyn Fn(&str, &str) -> Option<String>,
+) -> bool {
+    let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
+    let BearerHeader::Present(Some(bearer)) = extract_bearer_header(parts, is_ws_upgrade) else {
+        return false;
+    };
+    if !bearer.starts_with("cds_") {
+        return false;
+    }
+    let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
+    !norm_expected.is_empty() && verify(&bearer, &norm_expected).is_some()
+}
+
 fn normalize_host_header(raw: &str) -> String {
+    normalize_host_header_with_default_port(raw, 80)
+}
+
+pub fn normalize_host_header_with_default_port(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return String::new();
@@ -553,7 +671,7 @@ fn normalize_host_header(raw: &str) -> String {
         }
     };
 
-    if port_part == "80" {
+    if port_part == default_port.to_string() {
         port_part.clear();
     }
 
