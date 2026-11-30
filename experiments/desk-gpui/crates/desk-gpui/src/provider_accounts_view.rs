@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
@@ -6,16 +7,28 @@ use desk_protocol::{
     ProviderInfo, RateLimitWindow, Snapshot,
 };
 use gpui::{
-    Div, FontWeight, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px, rgb,
-    rgba,
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
+    px, rgb, rgba,
 };
 use serde_json::{Value, json};
 
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusBarQuotaWindow {
+    pub window_id: String,
+    pub window_label_ko: String,
+    pub remaining_percent: i64,
+    pub resets_at_short: Option<String>,
+    pub severity_label_ko: Option<String>,
+    pub is_warning: bool,
+    pub is_limited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatusBarQuotaMeter {
     pub account_key: String,
     pub provider_kind: String,
@@ -24,6 +37,44 @@ pub struct StatusBarQuotaMeter {
     pub status_label_ko: Option<String>,
     pub is_warning: bool,
     pub is_limited: bool,
+    pub primary_window: Option<StatusBarQuotaWindow>,
+    pub windows: Vec<StatusBarQuotaWindow>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderAccountSearchState {
+    pub search_query: String,
+}
+
+#[allow(dead_code)]
+impl ProviderAccountSearchState {
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.search_query = query.into();
+    }
+
+    pub fn clear(&mut self) {
+        self.search_query.clear();
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    pub fn filter_accounts<'a>(
+        &self,
+        state: &'a ProviderAccountsViewState,
+    ) -> Vec<(usize, &'a ProviderAccountWithStatus)> {
+        state.filter_accounts(&self.search_query)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderAccountSearchAction {
+    FocusSearch,
+    SetQuery(String),
+    ClearQuery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,33 +281,129 @@ impl ProviderAccountsViewState {
             .collect()
     }
 
+    pub fn active_account_ids_by_provider(&self) -> HashMap<String, String> {
+        let mut selected: HashMap<String, (u8, String)> = HashMap::new();
+        for item in &self.accounts {
+            if !item.account.enabled
+                || item.account.archived_at.is_some()
+                || self.is_provider_disabled(&item.account.provider_kind)
+            {
+                continue;
+            }
+            let tier = match item.status.auth_state {
+                AccountAuthState::Ready => 0,
+                AccountAuthState::Expiring => 1,
+                AccountAuthState::Unknown
+                    if item.account.auth_mode == ProviderAccountAuthMode::LocalNone =>
+                {
+                    2
+                }
+                _ => continue,
+            };
+            let provider_key = normalize_provider_id(&item.account.provider_kind).to_string();
+            let replace = match selected.get(&provider_key) {
+                None => true,
+                Some((best_tier, _)) => tier < *best_tier,
+            };
+            if replace {
+                selected.insert(provider_key, (tier, item.account.id.clone()));
+            }
+        }
+        selected
+            .into_iter()
+            .map(|(provider, (_, id))| (provider, id))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active_account(&self, account_id: &str) -> bool {
+        self.active_account_ids_by_provider()
+            .values()
+            .any(|id| id == account_id)
+    }
+
+    pub fn account_matches_query(item: &ProviderAccountWithStatus, query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let acct = &item.account;
+        let status = &item.status;
+        let provider_norm = normalize_provider_id(&acct.provider_kind);
+        let provider_display = display_provider_name(&acct.provider_kind);
+        let provider_norm_display = display_provider_name(provider_norm);
+        let (auth_ko, _) = auth_state_badge(status.auth_state);
+        let auth_wire = auth_state_search_key(status.auth_state);
+        let auth_mode_ko = auth_mode_text(acct.auth_mode);
+        let enabled_text = if acct.enabled { "활성 사용중" } else { "비활성" };
+
+        let haystack = [
+            acct.label.as_str(),
+            acct.provider_kind.as_str(),
+            provider_norm,
+            provider_display,
+            provider_norm_display,
+            acct.id.as_str(),
+            status.account_email.as_deref().unwrap_or(""),
+            auth_ko,
+            auth_wire,
+            auth_mode_ko,
+            enabled_text,
+        ];
+
+        trimmed.split_whitespace().all(|token| {
+            let needle = token.to_lowercase();
+            let norm_needle = normalize_provider_id(&needle);
+            haystack.iter().any(|field| {
+                if field.is_empty() {
+                    return false;
+                }
+                let lower = field.to_lowercase();
+                lower.contains(&needle) || (norm_needle != needle && lower.contains(norm_needle))
+            })
+        })
+    }
+
+    pub fn filter_accounts(&self, query: &str) -> Vec<(usize, &ProviderAccountWithStatus)> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| Self::account_matches_query(item, query))
+            .collect()
+    }
+
     pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
-        let mut worst_by_account: HashMap<String, &RateLimitWindow> = HashMap::new();
+        self.status_bar_meters_with_tz_offset(local_tz_offset_minutes())
+    }
+
+    pub fn status_bar_meters_with_tz_offset(
+        &self,
+        tz_offset_minutes: i32,
+    ) -> Vec<StatusBarQuotaMeter> {
+        let mut windows_by_account: HashMap<String, Vec<&RateLimitWindow>> = HashMap::new();
         let mut window_order: Vec<String> = Vec::new();
         for w in &self.windows {
-            if w.stale {
+            if is_window_inactive(w) {
                 continue;
             }
             let key = w
                 .account_id
                 .clone()
                 .unwrap_or_else(|| format!("default:{}", w.provider));
-            let next_used = w
-                .used_percent
-                .unwrap_or(if w.status == "limited" { 100.0 } else { -1.0 });
-            match worst_by_account.get(&key) {
-                None => {
-                    window_order.push(key.clone());
-                    worst_by_account.insert(key, w);
+            let entry = windows_by_account.entry(key.clone()).or_insert_with(|| {
+                window_order.push(key);
+                Vec::new()
+            });
+            let norm_id = normalize_window_id(&w.window_id);
+            if let Some(pos) = entry
+                .iter()
+                .position(|prev| normalize_window_id(&prev.window_id) == norm_id)
+            {
+                if window_used_score(w) > window_used_score(entry[pos]) {
+                    entry[pos] = w;
                 }
-                Some(prev) => {
-                    let prev_used = prev
-                        .used_percent
-                        .unwrap_or(if prev.status == "limited" { 100.0 } else { -1.0 });
-                    if next_used > prev_used {
-                        worst_by_account.insert(key, w);
-                    }
-                }
+            } else {
+                entry.push(w);
             }
         }
 
@@ -272,7 +419,13 @@ impl ProviderAccountsViewState {
                 if !item.account.enabled || item.account.archived_at.is_some() {
                     return false;
                 }
-                let has_active_window = worst_by_account.contains_key(&item.account.id);
+                let has_active_window = windows_by_account.contains_key(&item.account.id)
+                    || item
+                        .status
+                        .quota_snapshot
+                        .windows
+                        .iter()
+                        .any(|w| !is_window_inactive(w));
                 let is_connected_state = matches!(
                     item.status.auth_state,
                     AccountAuthState::Ready | AccountAuthState::Expiring
@@ -297,8 +450,10 @@ impl ProviderAccountsViewState {
                 .or_insert(0) += 1;
         }
         for key in &orphan_keys {
-            if let Some(w) = worst_by_account.get(key) {
-                *provider_counts.entry(w.provider.as_str()).or_insert(0) += 1;
+            if let Some(ws) = windows_by_account.get(key)
+                && let Some(first) = ws.first()
+            {
+                *provider_counts.entry(first.provider.as_str()).or_insert(0) += 1;
             }
         }
 
@@ -314,27 +469,39 @@ impl ProviderAccountsViewState {
                 base_name.to_string()
             };
 
-            if let Some(w) = worst_by_account.get(&item.account.id)
-                && let Some(remaining) = window_remaining_percent(w)
-            {
-                let is_limited = w.status == "limited" || remaining == 0;
-                let is_warning = !is_limited && (w.status == "warning" || remaining <= 20);
+            let raw_windows: Vec<&RateLimitWindow> = windows_by_account
+                .get(&item.account.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    item.status
+                        .quota_snapshot
+                        .windows
+                        .iter()
+                        .filter(|w| !is_window_inactive(w))
+                        .collect()
+                });
+            let (windows, primary_window) =
+                collect_sorted_windows(&raw_windows, tz_offset_minutes);
+
+            if let Some(primary) = &primary_window {
                 meters.push(StatusBarQuotaMeter {
                     account_key: item.account.id.clone(),
                     provider_kind: provider_kind.clone(),
                     label,
-                    remaining_percent: Some(remaining),
+                    remaining_percent: Some(primary.remaining_percent.clamp(0, 100) as u8),
                     status_label_ko: None,
-                    is_warning,
-                    is_limited,
+                    is_warning: primary.is_warning,
+                    is_limited: primary.is_limited,
+                    primary_window,
+                    windows,
                 });
                 continue;
             }
 
             let (status_text, auth_warning) = status_bar_auth_copy(item.status.auth_state);
-            let window_warning = worst_by_account
-                .get(&item.account.id)
-                .is_some_and(|w| w.status == "warning");
+            let window_warning = raw_windows
+                .iter()
+                .any(|w| w.status.trim().eq_ignore_ascii_case("warning"));
             meters.push(StatusBarQuotaMeter {
                 account_key: item.account.id.clone(),
                 provider_kind: provider_kind.clone(),
@@ -343,26 +510,58 @@ impl ProviderAccountsViewState {
                 status_label_ko: Some(status_text.to_string()),
                 is_warning: auth_warning || window_warning,
                 is_limited: false,
+                primary_window: None,
+                windows: Vec::new(),
             });
         }
 
         for key in orphan_keys {
-            let Some(w) = worst_by_account.get(&key) else {
+            let Some(raw_windows) = windows_by_account.get(&key) else {
                 continue;
             };
-            let remaining = window_remaining_percent(w);
-            let is_limited = w.status == "limited" || remaining == Some(0);
-            let is_warning =
-                !is_limited && (w.status == "warning" || remaining.is_some_and(|pct| pct <= 20));
-            let multi = provider_counts.get(w.provider.as_str()).copied().unwrap_or(0) > 1;
-            let base_name = display_provider_name(&w.provider);
-            let label = match w.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(first) = raw_windows.first() else {
+                continue;
+            };
+            let (windows, primary_window) =
+                collect_sorted_windows(raw_windows, tz_offset_minutes);
+            let multi = provider_counts
+                .get(first.provider.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let base_name = display_provider_name(&first.provider);
+            let label = match first
+                .account_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(acct) if multi => format!("{base_name} · {acct}"),
                 _ => base_name.to_string(),
             };
+            let remaining = primary_window
+                .as_ref()
+                .map(|w| w.remaining_percent.clamp(0, 100) as u8);
+            let is_limited = primary_window
+                .as_ref()
+                .map(|w| w.is_limited)
+                .unwrap_or_else(|| {
+                    raw_windows
+                        .iter()
+                        .any(|w| w.status.trim().eq_ignore_ascii_case("limited"))
+                });
+            let is_warning = primary_window
+                .as_ref()
+                .map(|w| w.is_warning)
+                .unwrap_or_else(|| {
+                    !is_limited
+                        && raw_windows
+                            .iter()
+                            .any(|w| w.status.trim().eq_ignore_ascii_case("warning"))
+                });
             meters.push(StatusBarQuotaMeter {
                 account_key: key,
-                provider_kind: w.provider.clone(),
+                provider_kind: first.provider.clone(),
                 label,
                 remaining_percent: remaining,
                 status_label_ko: if remaining.is_none() {
@@ -372,6 +571,8 @@ impl ProviderAccountsViewState {
                 },
                 is_warning,
                 is_limited,
+                primary_window,
+                windows,
             });
         }
 
@@ -449,15 +650,309 @@ pub fn display_provider_name(kind: &str) -> &str {
     }
 }
 
+fn is_window_inactive(w: &RateLimitWindow) -> bool {
+    w.stale || w.status.trim().eq_ignore_ascii_case("expired")
+}
+
+fn normalize_window_id(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "five_hour" | "5hour" | "5h" => "5h".to_string(),
+        "seven_day" | "7d" | "week" | "weekly" => "weekly".to_string(),
+        "seven_day_opus" | "weekly_opus" | "weekly-opus" => "weekly-opus".to_string(),
+        "seven_day_sonnet" | "weekly_sonnet" | "weekly-sonnet" => "weekly-sonnet".to_string(),
+        "1d" | "24h" | "daily" => "daily".to_string(),
+        "30d" | "monthly" => "monthly".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn window_sort_rank(window_id: &str) -> u8 {
+    match normalize_window_id(window_id).as_str() {
+        "5h" | "session" => 0,
+        "daily" => 1,
+        "weekly" => 2,
+        "weekly-opus" => 3,
+        "weekly-sonnet" => 4,
+        "monthly" => 5,
+        _ => 6,
+    }
+}
+
+pub fn format_window_label_ko(window_id: &str, label: &str) -> String {
+    match normalize_window_id(window_id).as_str() {
+        "5h" | "5시간" => return "5시간 남음".to_string(),
+        "weekly" | "주간" => return "주간 남음".to_string(),
+        "weekly-opus" => return "주간(Opus) 남음".to_string(),
+        "weekly-sonnet" => return "주간(Sonnet) 남음".to_string(),
+        "daily" | "일간" => return "일간 남음".to_string(),
+        "monthly" | "월간" => return "월간 남음".to_string(),
+        "session" => return "세션 남음".to_string(),
+        "rpm" => return "분당 요청 남음".to_string(),
+        "tpm" => return "분당 토큰 남음".to_string(),
+        _ => {}
+    }
+    let norm_label = normalize_window_id(label);
+    match norm_label.as_str() {
+        "5h" | "5시간" => return "5시간 남음".to_string(),
+        "weekly" | "주간" => return "주간 남음".to_string(),
+        "weekly-opus" => return "주간(Opus) 남음".to_string(),
+        "weekly-sonnet" => return "주간(Sonnet) 남음".to_string(),
+        "daily" | "일간" => return "일간 남음".to_string(),
+        "monthly" | "월간" => return "월간 남음".to_string(),
+        _ => {}
+    }
+    let base = if !label.trim().is_empty() {
+        label.trim()
+    } else {
+        window_id.trim()
+    };
+    if base.is_empty() {
+        "한도 남음".to_string()
+    } else if base.ends_with("남음") {
+        base.to_string()
+    } else {
+        format!("{base} 남음")
+    }
+}
+
+fn window_used_score(w: &RateLimitWindow) -> f64 {
+    w.used_percent.unwrap_or(if w.status.trim().eq_ignore_ascii_case("limited") {
+        100.0
+    } else {
+        -1.0
+    })
+}
+
 fn window_remaining_percent(w: &RateLimitWindow) -> Option<u8> {
     let used = w.used_percent.map(|u| u.round().clamp(0.0, 100.0) as u8).or(
-        if w.status == "limited" {
+        if w.status.trim().eq_ignore_ascii_case("limited") {
             Some(100)
         } else {
             None
         },
     );
     used.map(|u| 100u8.saturating_sub(u))
+}
+
+fn build_status_bar_window(
+    w: &RateLimitWindow,
+    tz_offset_minutes: i32,
+) -> Option<StatusBarQuotaWindow> {
+    let remaining = window_remaining_percent(w)?;
+    let is_limited = w.status.trim().eq_ignore_ascii_case("limited") || remaining == 0;
+    let is_warning =
+        !is_limited && (w.status.trim().eq_ignore_ascii_case("warning") || remaining <= 20);
+    let severity_label_ko = if is_limited {
+        Some("없음".to_string())
+    } else if is_warning {
+        Some("적음".to_string())
+    } else {
+        None
+    };
+    let resets_at_short = w
+        .resets_at
+        .as_deref()
+        .and_then(|raw| format_resets_at_short_with_offset(raw, tz_offset_minutes));
+    Some(StatusBarQuotaWindow {
+        window_id: w.window_id.clone(),
+        window_label_ko: format_window_label_ko(&w.window_id, &w.label),
+        remaining_percent: i64::from(remaining),
+        resets_at_short,
+        severity_label_ko,
+        is_warning,
+        is_limited,
+    })
+}
+
+fn collect_sorted_windows(
+    raw_windows: &[&RateLimitWindow],
+    tz_offset_minutes: i32,
+) -> (Vec<StatusBarQuotaWindow>, Option<StatusBarQuotaWindow>) {
+    let mut windows: Vec<StatusBarQuotaWindow> = raw_windows
+        .iter()
+        .filter_map(|w| build_status_bar_window(w, tz_offset_minutes))
+        .collect();
+    windows.sort_by_key(|w| window_sort_rank(&w.window_id));
+    let primary_window = windows
+        .iter()
+        .max_by_key(|w| (w.is_limited, w.is_warning, std::cmp::Reverse(w.remaining_percent)))
+        .cloned();
+    (windows, primary_window)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m as u8, d as u8)
+}
+
+fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let sign = match trimmed.as_bytes().first().copied() {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
+    };
+    let digits = &trimmed[1..];
+    let (hours, minutes): (i32, i32) = if let Some((h, m)) = digits.split_once(':') {
+        if h.len() != 2 || m.len() != 2 {
+            return None;
+        }
+        (h.parse().ok()?, m.parse().ok()?)
+    } else if digits.len() == 4 {
+        (digits[..2].parse().ok()?, digits[2..4].parse().ok()?)
+    } else if digits.len() == 2 {
+        (digits.parse().ok()?, 0)
+    } else {
+        return None;
+    };
+    if hours > 14 || minutes >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
+}
+
+fn local_tz_offset_minutes() -> i32 {
+    static OFFSET: OnceLock<i32> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|s| parse_utc_offset_minutes(&s))
+            .unwrap_or(540)
+    })
+}
+
+#[allow(dead_code)]
+pub fn format_resets_at_short(raw: &str) -> Option<String> {
+    format_resets_at_short_with_offset(raw, local_tz_offset_minutes())
+}
+
+pub fn format_resets_at_short_with_offset(raw: &str, tz_offset_minutes: i32) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        let year: i64 = s[0..4].parse().ok()?;
+        let month: i64 = s[5..7].parse().ok()?;
+        let day: i64 = s[8..10].parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+            return None;
+        }
+        return Some(format!("{month}/{day}"));
+    }
+    if s.len() < 16 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+    {
+        return None;
+    }
+    let mut rest = &s[16..];
+    let mut second: i64 = 0;
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let sec_str = after_colon.get(..2)?;
+        if !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        second = sec_str.parse().ok()?;
+        if !(0..=60).contains(&second) {
+            return None;
+        }
+        rest = &after_colon[2..];
+    }
+    if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    let tz = rest.trim();
+    let (local_month, local_day, local_hour, local_minute) = if tz.is_empty() {
+        (month as u8, day as u8, hour, minute)
+    } else {
+        let src_offset_mins = parse_utc_offset_minutes(tz)?;
+        let utc_secs = days_from_civil(year, month, day) * 86_400
+            + hour * 3600
+            + minute * 60
+            + second
+            - i64::from(src_offset_mins) * 60;
+        let local_secs = utc_secs + i64::from(tz_offset_minutes) * 60;
+        let local_days = local_secs.div_euclid(86_400);
+        let sec_of_day = local_secs.rem_euclid(86_400);
+        let (_, m, d) = civil_from_days(local_days);
+        (m, d, sec_of_day / 3600, (sec_of_day % 3600) / 60)
+    };
+    if local_hour == 0 && local_minute == 0 {
+        Some(format!("{local_month}/{local_day}"))
+    } else {
+        Some(format!(
+            "{local_month}/{local_day} {local_hour:02}:{local_minute:02}"
+        ))
+    }
 }
 
 fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
@@ -469,6 +964,18 @@ fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
         AccountAuthState::Ready | AccountAuthState::Expiring | AccountAuthState::Unknown => {
             ("—", false)
         }
+    }
+}
+
+fn auth_state_search_key(state: AccountAuthState) -> &'static str {
+    match state {
+        AccountAuthState::Ready => "ready",
+        AccountAuthState::NotConnected => "not_connected",
+        AccountAuthState::NeedsLogin => "needs_login",
+        AccountAuthState::MissingKey => "missing_key",
+        AccountAuthState::Expiring => "expiring",
+        AccountAuthState::Error => "error",
+        AccountAuthState::Unknown => "unknown",
     }
 }
 
@@ -506,8 +1013,62 @@ pub fn render_provider_accounts_settings_observed(
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
     probe: Option<crate::bots_pane::LayoutProbe>,
 ) -> Div {
+    render_provider_accounts_settings_observed_internal(state, "", palette, on_action, None, probe)
+}
+
+#[allow(dead_code)]
+pub fn render_provider_accounts_settings_with_search(
+    state: &ProviderAccountsViewState,
+    search_query: &str,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+    on_search: impl Fn(ProviderAccountSearchAction) + Clone + 'static,
+) -> Div {
+    render_provider_accounts_settings_observed_with_search(
+        state,
+        search_query,
+        palette,
+        on_action,
+        on_search,
+        None,
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_provider_accounts_settings_observed_with_search(
+    state: &ProviderAccountsViewState,
+    search_query: &str,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+    on_search: impl Fn(ProviderAccountSearchAction) + Clone + 'static,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
+    render_provider_accounts_settings_observed_internal(
+        state,
+        search_query,
+        palette,
+        on_action,
+        Some(std::sync::Arc::new(on_search)),
+        probe,
+    )
+}
+
+type SearchCallback = Option<std::sync::Arc<dyn Fn(ProviderAccountSearchAction) + 'static>>;
+
+fn render_provider_accounts_settings_observed_internal(
+    state: &ProviderAccountsViewState,
+    search_query: &str,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+    on_search: SearchCallback,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let is_filtering = !search_query.trim().is_empty();
+    let filtered_accounts = state.filter_accounts(search_query);
+    let active_by_provider = state.active_account_ids_by_provider();
+    let active_ids: HashSet<&str> = active_by_provider.values().map(String::as_str).collect();
 
     let mut accounts_card = div()
         .relative()
@@ -609,6 +1170,99 @@ pub fn render_provider_accounts_settings_observed(
         );
     }
 
+    if !state.accounts.is_empty() && (on_search.is_some() || is_filtering) {
+        let count_text = if is_filtering {
+            format!("{}/{}개", filtered_accounts.len(), state.accounts.len())
+        } else {
+            format!("{}개", state.accounts.len())
+        };
+        let search_click = on_search.clone();
+        let mut search_bar = div()
+            .id("provider-accounts-search-bar")
+            .w_full()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(if is_filtering {
+                palette.tint_border(palette.running)
+            } else {
+                rgba(palette.line2)
+            })
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .when_some(search_click, |el, cb| {
+                el.cursor_text().on_click(move |_, _, _| {
+                    cb(ProviderAccountSearchAction::FocusSearch);
+                })
+            })
+            .child(
+                div()
+                    .min_w(px(160.0))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon_svg(
+                        IconName::Search,
+                        13.0,
+                        Hsla::from(rgb(palette.text_tertiary)),
+                    ))
+                    .child(
+                        div()
+                            .min_w(px(100.0))
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(rgb(if is_filtering {
+                                palette.text_primary
+                            } else {
+                                palette.text_tertiary
+                            }))
+                            .child(if is_filtering {
+                                search_query.to_string()
+                            } else {
+                                "계정 이름, 제공자, 이메일 또는 상태 검색…".to_string()
+                            }),
+                    ),
+            );
+
+        let mut search_meta = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s3))
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(count_text),
+            );
+
+        if is_filtering && let Some(clear_cb) = on_search.clone() {
+            search_meta = search_meta.child(small_btn(
+                palette,
+                "provider-accounts-search-clear",
+                "초기화",
+                move || clear_cb(ProviderAccountSearchAction::ClearQuery),
+            ));
+        }
+
+        search_bar = search_bar.child(search_meta);
+        accounts_card = accounts_card.child(search_bar);
+    }
+
     if state.accounts.is_empty() {
         accounts_card = accounts_card.child(
             div()
@@ -616,10 +1270,42 @@ pub fn render_provider_accounts_settings_observed(
                 .text_color(rgb(palette.text_tertiary))
                 .child("등록된 AI 제공자 계정이 없습니다."),
         );
+    } else if filtered_accounts.is_empty() {
+        let mut empty_row = div()
+            .w_full()
+            .min_w_0()
+            .p(px(12.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .min_w(px(160.0))
+                    .flex_1()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("검색 조건에 맞는 계정이 없습니다."),
+            );
+        if let Some(clear_cb) = on_search.clone() {
+            empty_row = empty_row.child(small_btn(
+                palette,
+                "provider-accounts-search-empty-clear",
+                "검색 초기화",
+                move || clear_cb(ProviderAccountSearchAction::ClearQuery),
+            ));
+        }
+        accounts_card = accounts_card.child(empty_row);
     } else {
-        for (idx, item) in state.accounts.iter().enumerate() {
+        for (visible_pos, (idx, item)) in filtered_accounts.into_iter().enumerate() {
             let acct = &item.account;
             let status = &item.status;
+            let is_active_account = active_ids.contains(acct.id.as_str());
             let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
             let quota_copy = if status.auth_state == AccountAuthState::NotConnected {
                 "연결되지 않음".to_string()
@@ -631,7 +1317,7 @@ pub fn render_provider_accounts_settings_observed(
                     .unwrap_or_else(|| "한도 미수집".to_string())
             };
             let mut row = div()
-                .when(idx == 0, |el| {
+                .when(visible_pos == 0, |el| {
                     el.when_some(probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -652,7 +1338,11 @@ pub fn render_provider_accounts_settings_observed(
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
-                .border_color(rgba(palette.line))
+                .border_color(if is_active_account {
+                    palette.tint_border(palette.running)
+                } else {
+                    rgba(palette.line)
+                })
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -700,7 +1390,15 @@ pub fn render_provider_accounts_settings_observed(
                                             auth_mode_text(acct.auth_mode)
                                         )),
                                 )
-                                .child(status_pill(palette, "●", badge_label, badge_tone)),
+                                .child(status_pill(palette, "●", badge_label, badge_tone))
+                                .when(is_active_account, |badges| {
+                                    badges.child(status_pill(
+                                        palette,
+                                        "★",
+                                        "사용 중",
+                                        StatusTone::Running,
+                                    ))
+                                }),
                         )
                         .child(
                             div()
@@ -723,7 +1421,9 @@ pub fn render_provider_accounts_settings_observed(
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0));
-            if let Some(reordered) = state.reorder_accounts_ids(idx, -1) {
+            if !is_filtering
+                && let Some(reordered) = state.reorder_accounts_ids(idx, -1)
+            {
                 let cb = on_action.clone();
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -732,7 +1432,9 @@ pub fn render_provider_accounts_settings_observed(
                     move || cb(ProviderSettingsAction::ReorderAccounts(reordered.clone())),
                 ));
             }
-            if let Some(reordered) = state.reorder_accounts_ids(idx, 1) {
+            if !is_filtering
+                && let Some(reordered) = state.reorder_accounts_ids(idx, 1)
+            {
                 let cb = on_action.clone();
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -770,7 +1472,7 @@ pub fn render_provider_accounts_settings_observed(
                 let cb = on_action.clone();
                 let id = acct.id.clone();
                 let next_enabled = !acct.enabled;
-                let toggle_label = if acct.enabled { "사용 중" } else { "비활성" };
+                let toggle_label = if acct.enabled { "활성" } else { "비활성" };
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-toggle", idx),
@@ -1677,5 +2379,359 @@ mod tests {
             .map(|c| c.account.id.as_str())
             .collect();
         assert_eq!(eligible, vec!["a-codex"]);
+    }
+
+    #[test]
+    fn search_filtering_matches_label_provider_email_id_and_auth_status() {
+        let mut a1 = mk_acct("acct-work", "claude", "Claude 업무", AccountAuthState::Ready, true);
+        a1.status.account_email = Some("dev@acme.test".to_string());
+        let mut a2 = mk_acct(
+            "acct-agy",
+            "agy",
+            "AGY 보조",
+            AccountAuthState::NeedsLogin,
+            true,
+        );
+        a2.status.account_email = Some("alt@acme.test".to_string());
+        let a3 = mk_acct("acct-codex", "codex", "Codex CLI", AccountAuthState::Error, false);
+
+        let state = ProviderAccountsViewState {
+            accounts: vec![a1, a2, a3],
+            ..Default::default()
+        };
+
+        let mut search = ProviderAccountSearchState::default();
+        assert!(!search.is_active());
+        assert_eq!(search.filter_accounts(&state).len(), 3);
+
+        search.set_query("업무");
+        assert!(search.is_active());
+        let by_label: Vec<&str> = search
+            .filter_accounts(&state)
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_label, vec!["acct-work"]);
+
+        let by_provider_display: Vec<&str> = state
+            .filter_accounts("antigravity")
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_provider_display, vec!["acct-agy"]);
+
+        let by_email: Vec<&str> = state
+            .filter_accounts("dev@acme.test")
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_email, vec!["acct-work"]);
+
+        let by_id: Vec<&str> = state
+            .filter_accounts("acct-codex")
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_id, vec!["acct-codex"]);
+
+        let by_auth_ko: Vec<&str> = state
+            .filter_accounts("로그인 필요")
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_auth_ko, vec!["acct-agy"]);
+
+        let by_multi_token: Vec<&str> = state
+            .filter_accounts("claude-code ready")
+            .into_iter()
+            .map(|(_, item)| item.account.id.as_str())
+            .collect();
+        assert_eq!(by_multi_token, vec!["acct-work"]);
+
+        assert!(state.filter_accounts("nonexistent-token").is_empty());
+
+        search.clear();
+        assert!(!search.is_active());
+        assert_eq!(search.filter_accounts(&state).len(), 3);
+    }
+
+    #[test]
+    fn active_account_detection_highlights_first_enabled_ready_per_provider() {
+        let mut archived = mk_acct(
+            "claude-archived",
+            "claude",
+            "Claude Archived",
+            AccountAuthState::Ready,
+            true,
+        );
+        archived.account.archived_at = Some("2026-11-28T00:00:00Z".to_string());
+
+        let state = ProviderAccountsViewState {
+            disabled_providers: vec!["gemini".to_string()],
+            accounts: vec![
+                archived,
+                mk_acct(
+                    "claude-disabled",
+                    "claude",
+                    "Claude Disabled",
+                    AccountAuthState::Ready,
+                    false,
+                ),
+                mk_acct(
+                    "claude-login",
+                    "claude",
+                    "Claude Needs Login",
+                    AccountAuthState::NeedsLogin,
+                    true,
+                ),
+                mk_acct(
+                    "claude-first-ready",
+                    "claude-code",
+                    "Claude First",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "claude-second-ready",
+                    "claude",
+                    "Claude Second",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "codex-expiring",
+                    "codex",
+                    "Codex Expiring",
+                    AccountAuthState::Expiring,
+                    true,
+                ),
+                mk_acct(
+                    "codex-ready",
+                    "codex",
+                    "Codex Ready",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "agy-expiring-only",
+                    "agy",
+                    "AGY Expiring",
+                    AccountAuthState::Expiring,
+                    true,
+                ),
+                mk_acct(
+                    "gemini-disabled-provider",
+                    "gemini",
+                    "Gemini Disabled",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let active = state.active_account_ids_by_provider();
+        assert_eq!(active.get("claude").map(String::as_str), Some("claude-first-ready"));
+        assert_eq!(active.get("codex").map(String::as_str), Some("codex-ready"));
+        assert_eq!(active.get("agy").map(String::as_str), Some("agy-expiring-only"));
+        assert!(!active.contains_key("gemini"));
+
+        assert!(state.is_active_account("claude-first-ready"));
+        assert!(state.is_active_account("codex-ready"));
+        assert!(state.is_active_account("agy-expiring-only"));
+        assert!(!state.is_active_account("claude-second-ready"));
+        assert!(!state.is_active_account("claude-login"));
+        assert!(!state.is_active_account("codex-expiring"));
+        assert!(!state.is_active_account("gemini-disabled-provider"));
+    }
+
+    #[test]
+    fn local_reset_time_formatting_handles_offsets_rollovers_and_midnight() {
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-01T04:00:00Z", 540).as_deref(),
+            Some("12/1 13:00")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-03T06:52:00.123Z", 540).as_deref(),
+            Some("12/3 15:52")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-11-30T04:30:00Z", 540).as_deref(),
+            Some("11/30 13:30")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-02T15:00:00Z", 540).as_deref(),
+            Some("12/3")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-03", 540).as_deref(),
+            Some("12/3")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-11-30T23:30:00Z", 540).as_deref(),
+            Some("12/1 08:30")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-01T01:30:00Z", -300).as_deref(),
+            Some("11/30 20:30")
+        );
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-12-31T20:00:00Z", 540).as_deref(),
+            Some("1/1 05:00")
+        );
+        assert_eq!(format_resets_at_short_with_offset("", 540), None);
+        assert_eq!(format_resets_at_short_with_offset("not-a-timestamp", 540), None);
+        assert_eq!(
+            format_resets_at_short_with_offset("2026-02-30T10:00:00Z", 540),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_window_status_bar_meters_sort_windows_format_resets_and_skip_expired() {
+        let state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct("c1", "claude", "Claude", AccountAuthState::Ready, true),
+                mk_acct("x1", "codex", "Codex", AccountAuthState::Ready, true),
+                mk_acct("g1", "gemini", "Gemini", AccountAuthState::Ready, true),
+            ],
+            windows: vec![
+                RateLimitWindow {
+                    provider: "claude".to_string(),
+                    account_id: Some("c1".to_string()),
+                    account_label: Some("Claude".to_string()),
+                    window_id: "seven_day".to_string(),
+                    status: "limited".to_string(),
+                    used_percent: Some(100.0),
+                    resets_at: Some("2026-12-01T04:00:00Z".to_string()),
+                    observed_at: "2026-11-30T00:00:00Z".to_string(),
+                    label: "weekly".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "claude".to_string(),
+                    account_id: Some("c1".to_string()),
+                    account_label: Some("Claude".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "expired".to_string(),
+                    used_percent: Some(90.0),
+                    resets_at: Some("2026-11-30T01:00:00Z".to_string()),
+                    observed_at: "2026-11-29T20:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "codex".to_string(),
+                    account_id: Some("x1".to_string()),
+                    account_label: Some("Codex".to_string()),
+                    window_id: "weekly".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(55.0),
+                    resets_at: Some("2026-12-03T06:52:00Z".to_string()),
+                    observed_at: "2026-11-30T00:00:00Z".to_string(),
+                    label: "weekly".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "gemini".to_string(),
+                    account_id: Some("g1".to_string()),
+                    account_label: Some("Gemini".to_string()),
+                    window_id: "weekly".to_string(),
+                    status: "warning".to_string(),
+                    used_percent: Some(79.0),
+                    resets_at: Some("2026-12-02T15:00:00Z".to_string()),
+                    observed_at: "2026-11-30T00:00:00Z".to_string(),
+                    label: "weekly".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "gemini".to_string(),
+                    account_id: Some("g1".to_string()),
+                    account_label: Some("Gemini".to_string()),
+                    window_id: "five_hour".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(26.0),
+                    resets_at: Some("2026-11-30T04:30:00Z".to_string()),
+                    observed_at: "2026-11-30T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "grok".to_string(),
+                    account_id: Some("orphan-expired".to_string()),
+                    account_label: Some("Grok".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "expired".to_string(),
+                    used_percent: Some(100.0),
+                    resets_at: None,
+                    observed_at: "2026-11-29T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let meters = state.status_bar_meters_with_tz_offset(540);
+        assert_eq!(meters.len(), 3);
+
+        assert_eq!(meters[0].label, "Claude");
+        assert_eq!(meters[0].windows.len(), 1);
+        let claude_p = meters[0].primary_window.as_ref().expect("claude primary");
+        assert_eq!(claude_p.window_id, "seven_day");
+        assert_eq!(claude_p.window_label_ko, "주간 남음");
+        assert_eq!(claude_p.remaining_percent, 0);
+        assert_eq!(claude_p.severity_label_ko.as_deref(), Some("없음"));
+        assert_eq!(claude_p.resets_at_short.as_deref(), Some("12/1 13:00"));
+        assert!(claude_p.is_limited);
+        assert!(!claude_p.is_warning);
+
+        assert_eq!(meters[1].label, "Codex");
+        let codex_p = meters[1].primary_window.as_ref().expect("codex primary");
+        assert_eq!(codex_p.window_label_ko, "주간 남음");
+        assert_eq!(codex_p.remaining_percent, 45);
+        assert_eq!(codex_p.severity_label_ko, None);
+        assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52"));
+
+        assert_eq!(meters[2].label, "Gemini");
+        assert_eq!(meters[2].windows.len(), 2);
+        assert_eq!(meters[2].windows[0].window_label_ko, "5시간 남음");
+        assert_eq!(meters[2].windows[0].remaining_percent, 74);
+        assert_eq!(
+            meters[2].windows[0].resets_at_short.as_deref(),
+            Some("11/30 13:30")
+        );
+        assert_eq!(meters[2].windows[0].severity_label_ko, None);
+
+        assert_eq!(meters[2].windows[1].window_label_ko, "주간 남음");
+        assert_eq!(meters[2].windows[1].remaining_percent, 21);
+        assert_eq!(meters[2].windows[1].severity_label_ko.as_deref(), Some("적음"));
+        assert_eq!(meters[2].windows[1].resets_at_short.as_deref(), Some("12/3"));
+        assert!(meters[2].windows[1].is_warning);
+
+        let gemini_p = meters[2].primary_window.as_ref().expect("gemini primary");
+        assert_eq!(gemini_p.remaining_percent, 21);
+        assert_eq!(meters[2].remaining_percent, Some(21));
+        assert!(meters[2].is_warning);
+
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let _ = render_provider_accounts_settings_observed_with_search(
+                &state,
+                "gemini",
+                palette,
+                |_| {},
+                |_| {},
+                None,
+            );
+            let _ = render_provider_accounts_settings_observed_with_search(
+                &state,
+                "no-such-account",
+                palette,
+                |_| {},
+                |_| {},
+                None,
+            );
+        }
     }
 }
