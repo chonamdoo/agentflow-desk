@@ -71,7 +71,6 @@ import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
 import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
 import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
-import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
@@ -84,7 +83,10 @@ import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
+import okio.BufferedSink
 import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
@@ -109,8 +111,21 @@ interface UnauthenticatedAgentFlowApiService {
     @POST
     suspend fun exchangePairingCode(
         @Url fullUrl: String,
-        @Body request: PairExchangeRequestDto,
+        @Body request: RequestBody,
     ): Response<PairExchangeResponseDto>
+}
+
+class OneShotJsonRequestBody(private val payload: ByteArray) : RequestBody() {
+    override fun contentType() = JSON_MEDIA_TYPE
+    override fun contentLength() = payload.size.toLong()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) {
+        sink.write(payload)
+    }
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
 }
 
 interface AgentFlowApiService {

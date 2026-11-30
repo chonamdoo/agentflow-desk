@@ -146,8 +146,12 @@ public final class AppStores {
                     } catch {
                         dispatch(.devicesFailed(error.localizedDescription))
                     }
-                case .fetchHostEnvironment(let url):
-                    do { dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url))) } catch { dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe))) }
+                case .fetchHostEnvironment(let url, let attemptId):
+                    do {
+                        dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url), attemptId: attemptId))
+                    } catch {
+                        dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe), attemptId: attemptId))
+                    }
                 case .registerPendingPush:
                     if let token = PushTokenCenter.shared.currentToken {
                         do {

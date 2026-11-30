@@ -39,6 +39,8 @@ class PairingFlowReducerTest {
     fun goldenComparisonCodeIsShownForTheGoldenQr() {
         val pending = PendingPairingConfirmation(rawPayload = "agentflow://pair", payload = payload)
         assertEquals("9ED \u2014 CA4", pending.comparisonCode)
+        assertNull(PendingPairingConfirmation(rawPayload = "agentflow://pair", payload = payload.copy(environmentId = null)).comparisonCode)
+        assertNull(PendingPairingConfirmation(rawPayload = "agentflow://pair", payload = payload.copy(environmentId = "  ")).comparisonCode)
     }
 
     @Test
@@ -55,6 +57,8 @@ class PairingFlowReducerTest {
         assertNull(PairingFailure.from(lost, payload).retryPayload)
         val rejected = PairingFailedException(PairingFailureReason.CODE_REJECTED, "HTTP 401 · invalid_pair_code", exchangeRequestSent = true)
         assertNull(PairingFailure.from(rejected, payload).retryPayload)
+        val envMismatch = PairingFailedException(PairingFailureReason.ENVIRONMENT_MISMATCH, "mismatch", exchangeRequestSent = false)
+        assertNull(PairingFailure.from(envMismatch, payload).retryPayload)
         val expired = PairingFailedException(PairingFailureReason.TICKET_EXPIRED, "expired")
         assertNull(PairingFailure.from(expired, payload).retryPayload)
         assertNull(PairingFailure.from(IllegalArgumentException("bad template"), payload).retryPayload)

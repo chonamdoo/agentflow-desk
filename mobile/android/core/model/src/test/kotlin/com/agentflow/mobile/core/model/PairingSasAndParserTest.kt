@@ -30,6 +30,12 @@ class PairingSasAndParserTest {
         }
         assertEquals("http://100.64.0.7", PairingSas.normalizeHost("http://100.64.0.7:80/"))
         assertEquals("https://desk.tail1.ts.net:8443", PairingSas.normalizeHost("https://desk.tail1.ts.net:8443/"))
+        assertEquals("http://[::1]:4317", PairingSas.normalizeHost("http://[::1]:4317/"))
+        assertEquals("https://macbookpro.tail64535c.ts.net.", PairingSas.normalizeHost("https://macbookpro.tail64535c.ts.net./"))
+        assertEquals(
+            "6CE \u2014 283",
+            PairingSas.verificationCode(goldenCode, "https://macbookpro.tail64535c.ts.net.", "env-test-1", "mobile:standard"),
+        )
     }
 
     @Test

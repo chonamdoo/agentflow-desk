@@ -140,7 +140,7 @@ private actor StubConnectionRepository: ConnectionRepository {
     }
 
     func fetchHostEnvironment(baseURL: URL) async throws -> HostEnvironment {
-        HostEnvironment(environmentId: "env-1", serverVersion: "0.7.10", afVersion: "1.97.0")
+        HostEnvironment(environmentId: baseURL.host == "box.tail.ts.net" ? "env-2" : "env-1", serverVersion: "0.7.10", afVersion: "1.97.0")
     }
 }
 

@@ -7,7 +7,6 @@ import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.HealthResponseDto
-import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -25,6 +24,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import okhttp3.RequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,7 +75,7 @@ class HostConnectionRepositoryImplTest {
 
         override suspend fun exchangePairingCode(
             fullUrl: String,
-            request: PairExchangeRequestDto,
+            request: RequestBody,
         ): Response<PairExchangeResponseDto> = throw UnsupportedOperationException()
     }
 

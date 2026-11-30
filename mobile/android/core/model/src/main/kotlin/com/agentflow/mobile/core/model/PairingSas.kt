@@ -37,7 +37,7 @@ object PairingSas {
         if (trimmed.isEmpty()) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase() ?: return null
-        val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
+        val host = uri.host?.lowercase() ?: return null
         val isDefaultPort = uri.port == -1 ||
             (scheme == "https" && uri.port == 443) ||
             (scheme == "http" && uri.port == 80)

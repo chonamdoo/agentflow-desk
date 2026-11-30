@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.HealthResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
@@ -28,7 +29,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import okhttp3.RequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -64,8 +69,10 @@ class HostConnectionPairingTest {
             Response.success(PairExchangeResponseDto(sessionId = "s1", sessionToken = "cds_session", scope = "mobile:readonly", hostId = "env-probed"))
         },
     ) : UnauthenticatedAgentFlowApiService {
+        private val json = NetworkModule.provideJson()
         val calls = mutableListOf<String>()
         val exchangeRequests = mutableListOf<PairExchangeRequestDto>()
+        val requestOneShotFlags = mutableListOf<Boolean>()
 
         override suspend fun probeHealth(fullUrl: String): Response<HealthResponseDto> =
             Response.success(HealthResponseDto(ok = true, version = "0.1.0"))
@@ -75,10 +82,14 @@ class HostConnectionPairingTest {
             return environment()
         }
 
-        override suspend fun exchangePairingCode(fullUrl: String, request: PairExchangeRequestDto): Response<PairExchangeResponseDto> {
+        override suspend fun exchangePairingCode(fullUrl: String, request: RequestBody): Response<PairExchangeResponseDto> {
             calls += "POST $fullUrl"
-            exchangeRequests += request
-            return exchange(request)
+            requestOneShotFlags += request.isOneShot()
+            val buffer = Buffer()
+            request.writeTo(buffer)
+            val decoded = json.decodeFromString(PairExchangeRequestDto.serializer(), buffer.readUtf8())
+            exchangeRequests += decoded
+            return exchange(decoded)
         }
     }
 
@@ -87,7 +98,7 @@ class HostConnectionPairingTest {
         tailscaleHost = "https://macbookpro.tail64535c.ts.net",
         lanHost = null,
         pairingCodeOrToken = "afp_test_0123456789abcdef",
-        environmentId = "env-from-qr",
+        environmentId = "env-probed",
         scope = "mobile:standard",
         serverVersion = "0.1.0",
         agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
@@ -96,25 +107,28 @@ class HostConnectionPairingTest {
         expiresAtEpochMs = 100_000L,
     )
 
-    private fun TestScope.repository(api: ScriptedApi, store: MemoryStore = MemoryStore(), nowMs: Long = 1_000L) =
-        HostConnectionRepositoryImpl(
-            store = store,
-            activeHostRegistry = ActiveHostRegistry(),
-            unauthenticatedApiService = api,
-            vpnMonitor = FakeVpn(),
-            apiService = StubApiService(),
-            biometricKeys = object : BiometricKeyProvider {
-                override fun publicKeyBase64(): String? = null
-            },
-            scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
-            clockMs = { nowMs },
-        )
+    private fun TestScope.repository(
+        api: UnauthenticatedAgentFlowApiService,
+        store: MemoryStore = MemoryStore(),
+        nowMs: Long = 1_000L,
+    ) = HostConnectionRepositoryImpl(
+        store = store,
+        activeHostRegistry = ActiveHostRegistry(),
+        unauthenticatedApiService = api,
+        vpnMonitor = FakeVpn(),
+        apiService = StubApiService(),
+        biometricKeys = object : BiometricKeyProvider {
+            override fun publicKeyBase64(): String? = null
+        },
+        scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+        clockMs = { nowMs },
+    )
 
     private fun Result<HostProfile>.pairingFailure(): PairingFailedException =
         exceptionOrNull() as? PairingFailedException ?: error("expected PairingFailedException, got ${exceptionOrNull()}")
 
     @Test
-    fun environmentIsProbedBeforeTheExchangeAndItsIdIsAuthoritative() = runTest {
+    fun matchingQrAndProbedEnvironmentSucceedsWithOneShotExchangeBody() = runTest {
         val api = ScriptedApi()
         val store = MemoryStore()
         val result = repository(api, store).pairFromPayload(payload, "Pixel")
@@ -127,15 +141,35 @@ class HostConnectionPairingTest {
             ),
             api.calls,
         )
+        assertEquals(listOf(true), api.requestOneShotFlags)
         assertEquals("env-probed", api.exchangeRequests.single().env)
         assertEquals("mobile:readonly", result.getOrThrow().scope)
         assertEquals("cds_session", store.tokens.values.single())
     }
 
     @Test
+    fun qrWithoutEnvironmentUsesProbedEnvironmentId() = runTest {
+        val api = ScriptedApi()
+        val result = repository(api).pairFromPayload(payload.copy(environmentId = null), "Pixel")
+        assertTrue(result.isSuccess)
+        assertEquals("env-probed", api.exchangeRequests.single().env)
+    }
+
+    @Test
+    fun mismatchedQrAndProbedEnvironmentAbortsBeforeExchangePost() = runTest {
+        val api = ScriptedApi(environment = { Response.success(EnvironmentInfoDto(environmentId = "env-other-mac")) })
+        val failure = repository(api).pairFromPayload(payload.copy(environmentId = "env-from-qr"), "Pixel").pairingFailure()
+
+        assertEquals(PairingFailureReason.ENVIRONMENT_MISMATCH, failure.reason)
+        assertFalse(failure.exchangeRequestSent)
+        assertEquals(listOf("GET https://macbookpro.tail64535c.ts.net/.well-known/afdesk/environment"), api.calls)
+        assertTrue(api.exchangeRequests.isEmpty())
+    }
+
+    @Test
     fun qrEnvironmentIsTheFallbackWhenTheProbeHasNoId() = runTest {
         val api = ScriptedApi(environment = { Response.error(404, "".toResponseBody()) })
-        repository(api).pairFromPayload(payload, "Pixel")
+        repository(api).pairFromPayload(payload.copy(environmentId = "env-from-qr"), "Pixel")
         assertEquals("env-from-qr", api.exchangeRequests.single().env)
     }
 
@@ -180,6 +214,14 @@ class HostConnectionPairingTest {
         assertEquals(PairingFailureReason.CODE_REJECTED, failure.reason)
         assertTrue(failure.exchangeRequestSent)
         assertTrue(failure.message.orEmpty().contains("invalid_pair_code"))
+    }
+
+    @Test
+    fun bodyless2xxExchangeResponseIsResponseLostAndNotServerRejected() = runTest {
+        val api = ScriptedApi(exchange = { Response.success(204, null as PairExchangeResponseDto?) })
+        val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+        assertEquals(PairingFailureReason.RESPONSE_LOST, failure.reason)
+        assertTrue(failure.exchangeRequestSent)
     }
 
     @Test
@@ -258,5 +300,71 @@ class HostConnectionPairingTest {
         assertEquals("https://macbookpro.tail64535c.ts.net", built.primaryBaseUrl)
         assertTrue(built.isExchangeCode)
         assertNull(built.environmentId)
+    }
+
+    @Test
+    fun mockWebServerHttp408NeverReplaysExchangePost() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"environmentId":"env-probed"}"""))
+            server.enqueue(MockResponse().setResponseCode(408).setBody("""{"error":{"code":"request_timeout","message":"timeout"}}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"sessionId":"s","sessionToken":"cds_dup","scope":"mobile:standard","hostId":"env-probed"}"""))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+            val localPayload = payload.copy(primaryBaseUrl = baseUrl, tailscaleHost = null, transportKind = TailscaleTransportKind.LAN_FALLBACK)
+
+            val failure = repo.pairFromPayload(localPayload, "Pixel").pairingFailure()
+
+            assertEquals(PairingFailureReason.SERVER_REJECTED, failure.reason)
+            assertTrue(failure.exchangeRequestSent)
+            assertEquals(2, server.requestCount)
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("POST", server.takeRequest().method)
+        }
+    }
+
+    @Test
+    fun mockWebServerRedirectDoesNotReplayExchangePost() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"environmentId":"env-probed"}"""))
+            server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/api/auth/pair/exchange"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"sessionId":"s","sessionToken":"cds_dup","scope":"mobile:standard","hostId":"env-probed"}"""))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+            val localPayload = payload.copy(primaryBaseUrl = baseUrl, tailscaleHost = null, transportKind = TailscaleTransportKind.LAN_FALLBACK)
+
+            val failure = repo.pairFromPayload(localPayload, "Pixel").pairingFailure()
+
+            assertEquals(PairingFailureReason.SERVER_REJECTED, failure.reason)
+            assertTrue(failure.exchangeRequestSent)
+            assertEquals(2, server.requestCount)
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("POST", server.takeRequest().method)
+        }
+    }
+
+    @Test
+    fun mockWebServerEmpty200ExchangeResponseIsResponseLost() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"environmentId":"env-probed"}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+            val localPayload = payload.copy(primaryBaseUrl = baseUrl, tailscaleHost = null, transportKind = TailscaleTransportKind.LAN_FALLBACK)
+
+            val failure = repo.pairFromPayload(localPayload, "Pixel").pairingFailure()
+
+            assertEquals(PairingFailureReason.RESPONSE_LOST, failure.reason)
+            assertTrue(failure.exchangeRequestSent)
+            assertEquals(2, server.requestCount)
+        }
     }
 }

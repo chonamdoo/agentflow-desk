@@ -32,10 +32,14 @@ public enum PairingSas {
 
     /// The code for what the QR carried, which is exactly what the desktop hashed.
     public static func verificationCode(for payload: PairingPayload) -> String? {
-        verificationCode(
+        guard let environmentId = payload.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !environmentId.isEmpty else {
+            return nil
+        }
+        return verificationCode(
             code: payload.pairingCode,
             host: payload.primaryURL.absoluteString,
-            environmentId: payload.environmentId,
+            environmentId: environmentId,
             scope: payload.scope.rawValue
         )
     }

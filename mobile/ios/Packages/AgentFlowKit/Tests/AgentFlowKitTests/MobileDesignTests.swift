@@ -352,10 +352,10 @@ final class MobileDesignTests: XCTestCase {
         let confirmed = reducer.reduce(state: state, intent: .confirmPendingPairing)
         XCTAssertEqual(confirmed.state.stage, .hostCheck)
         XCTAssertEqual(confirmed.state.hostEnvironment, .loading)
-        XCTAssertEqual(confirmed.effects, [.fetchHostEnvironment(payload.primaryURL)])
+        XCTAssertEqual(confirmed.effects, [.fetchHostEnvironment(payload.primaryURL, attemptId: confirmed.state.pairingAttemptId)])
 
         let env = HostEnvironment(environmentId: "env-1", serverVersion: "0.7.10", afVersion: "1.97.0")
-        state = reducer.reduce(state: confirmed.state, intent: .hostEnvironmentLoaded(env)).state
+        state = reducer.reduce(state: confirmed.state, intent: .hostEnvironmentLoaded(env, attemptId: confirmed.state.pairingAttemptId)).state
         XCTAssertEqual(state.hostEnvironment, .loaded(env))
 
         let directory = DeviceDirectory(

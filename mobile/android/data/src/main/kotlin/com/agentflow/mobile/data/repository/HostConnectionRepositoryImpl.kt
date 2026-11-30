@@ -7,7 +7,9 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.api.OneShotJsonRequestBody
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 
 @Singleton
 class HostConnectionRepositoryImpl internal constructor(
@@ -40,6 +43,7 @@ class HostConnectionRepositoryImpl internal constructor(
     private val biometricKeys: BiometricKeyProvider,
     private val scope: CoroutineScope,
     private val clockMs: () -> Long,
+    private val json: Json = NetworkModule.provideJson(),
 ) : HostConnectionRepository {
 
     @Inject
@@ -50,6 +54,7 @@ class HostConnectionRepositoryImpl internal constructor(
         vpnMonitor: AndroidVpnTransportMonitor,
         apiService: AgentFlowApiService,
         biometricKeys: BiometricKeyProvider,
+        json: Json,
     ) : this(
         store = store,
         activeHostRegistry = activeHostRegistry,
@@ -59,6 +64,7 @@ class HostConnectionRepositoryImpl internal constructor(
         biometricKeys = biometricKeys,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         clockMs = { System.currentTimeMillis() },
+        json = json,
     )
 
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
@@ -171,15 +177,19 @@ class HostConnectionRepositoryImpl internal constructor(
         deviceLabel: String,
     ): Result<PairedSession> {
         val envId = resolveEnvironmentId(baseUrl, payload.environmentId).getOrElse { return Result.failure(it) }
+        val requestPayload = json.encodeToString(
+            PairExchangeRequestDto.serializer(),
+            PairExchangeRequestDto(
+                code = payload.pairingCodeOrToken.trim(),
+                deviceLabel = deviceLabel.ifBlank { "Android" },
+                env = envId,
+                biometricPublicKey = biometricKeys.publicKeyBase64(),
+            ),
+        ).toByteArray(Charsets.UTF_8)
         val exchangeResponse = try {
             unauthenticatedApiService.exchangePairingCode(
                 fullUrl = "$baseUrl/api/auth/pair/exchange",
-                request = PairExchangeRequestDto(
-                    code = payload.pairingCodeOrToken.trim(),
-                    deviceLabel = deviceLabel.ifBlank { "Android" },
-                    env = envId,
-                    biometricPublicKey = biometricKeys.publicKeyBase64(),
-                ),
+                request = OneShotJsonRequestBody(requestPayload),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -191,11 +201,18 @@ class HostConnectionRepositoryImpl internal constructor(
             )
         }
 
-        val body = exchangeResponse.body()
-        if (!exchangeResponse.isSuccessful || body == null) {
+        if (!exchangeResponse.isSuccessful) {
             val rawError = runCatching { exchangeResponse.errorBody()?.string() }.getOrNull()
             return Result.failure(PairingTransportFailures.fromHttpError(exchangeResponse.code(), rawError))
         }
+        val body = exchangeResponse.body()
+            ?: return Result.failure(
+                PairingFailedException(
+                    PairingFailureReason.RESPONSE_LOST,
+                    "연결 응답이 비어 있습니다 (HTTP ${exchangeResponse.code()})",
+                    exchangeRequestSent = true,
+                ),
+            )
         return Result.success(
             PairedSession(
                 bearerToken = body.sessionToken,
@@ -206,6 +223,7 @@ class HostConnectionRepositoryImpl internal constructor(
     }
 
     private suspend fun resolveEnvironmentId(baseUrl: String, qrEnvironmentId: String?): Result<String> {
+        val qrEnv = qrEnvironmentId?.trim()?.takeIf { it.isNotEmpty() }
         val probedEnvironmentId = try {
             val response = unauthenticatedApiService.getEnvironmentInfo("$baseUrl/.well-known/afdesk/environment")
             response.body()?.environmentId?.trim()?.takeIf { response.isSuccessful && it.isNotEmpty() }
@@ -216,8 +234,17 @@ class HostConnectionRepositoryImpl internal constructor(
         } catch (error: Exception) {
             null
         }
-        val envId = probedEnvironmentId
-            ?: qrEnvironmentId?.trim()?.takeIf { it.isNotEmpty() }
+        if (qrEnv != null && probedEnvironmentId != null && qrEnv != probedEnvironmentId) {
+            return Result.failure(
+                PairingFailedException(
+                    PairingFailureReason.ENVIRONMENT_MISMATCH,
+                    "QR 환경 ID($qrEnv)가 호스트 환경 ID($probedEnvironmentId)와 다릅니다 (environment_mismatch)",
+                    exchangeRequestSent = false,
+                ),
+            )
+        }
+        val envId = qrEnv
+            ?: probedEnvironmentId
             ?: return Result.failure(
                 PairingFailedException(PairingFailureReason.OTHER, "Mac의 환경 ID를 확인하지 못했습니다"),
             )

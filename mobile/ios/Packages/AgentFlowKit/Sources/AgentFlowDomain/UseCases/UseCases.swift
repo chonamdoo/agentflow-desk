@@ -144,16 +144,19 @@ public struct PairRemoteHostUseCase: Sendable {
             }
             return qrEnvironment
         }
-        if !probed.isEmpty {
-            return probed
+        if !qrEnvironment.isEmpty {
+            if !probed.isEmpty, probed != qrEnvironment {
+                throw PairingError(reason: .environmentMismatch, exchangeSent: false)
+            }
+            return qrEnvironment
         }
-        guard !qrEnvironment.isEmpty else {
+        guard !probed.isEmpty else {
             throw PairingError(
                 reason: .other("Mac이 환경 ID를 알려 주지 않아 연결할 수 없어요."),
                 exchangeSent: false
             )
         }
-        return qrEnvironment
+        return probed
     }
 }
 

@@ -108,15 +108,8 @@ public struct PairingFlowView: View {
     }
 
     private func startManualPairing() {
-        do {
-            let uri = try PairingUriParser.buildManualPairingURI(
-                host: manualHost,
-                credential: manualCredential
-            )
-            startPairing(uri)
-        } catch {
-            manualError = error.localizedDescription
-        }
+        manualError = nil
+        connection.send(.startManualPairing(host: manualHost, credential: manualCredential))
     }
 
     private func scanStep(palette: AgentFlowPalette) -> some View {

@@ -29,6 +29,7 @@ public enum PairingFailureReason: Sendable, Equatable, Hashable {
     case codeRejected
     case ticketExpired
     case codeMismatch
+    case environmentMismatch
     case responseLost
     case serverRejected(code: String, message: String)
     case other(String)
@@ -42,6 +43,7 @@ public enum PairingFailureReason: Sendable, Equatable, Hashable {
         case .codeRejected: return "연결 코드가 만료됐거나 이미 사용됐어요"
         case .ticketExpired: return "QR 유효 시간이 지났어요"
         case .codeMismatch: return "코드가 달라 연결을 중단했어요"
+        case .environmentMismatch: return "QR과 호스트의 환경이 달라 연결을 중단했어요"
         case .responseLost: return "Mac의 응답을 받지 못했어요"
         case .serverRejected: return "Mac이 연결을 거절했어요"
         case .other: return "연결하지 못했어요"
@@ -62,6 +64,8 @@ public enum PairingFailureReason: Sendable, Equatable, Hashable {
             return "데스크톱에서 새 QR을 띄운 뒤 다시 읽어 주세요."
         case .codeMismatch:
             return "다른 기기가 같은 QR을 읽었을 수 있어요. 데스크톱에서 새 QR을 띄워 처음부터 다시 시작해 주세요."
+        case .environmentMismatch:
+            return "QR 코드의 환경 정보와 응답한 호스트가 일치하지 않아 연결 코드를 보내지 않았습니다. 데스크톱에서 새 QR을 띄운 뒤 다시 읽어 주세요."
         case .responseLost:
             return "연결 요청은 보냈지만 응답이 끊겼어요. 이미 사용된 코드일 수 있으니 데스크톱에서 새 QR을 띄워 다시 읽어 주세요."
         case .serverRejected(let code, let message):
@@ -73,7 +77,7 @@ public enum PairingFailureReason: Sendable, Equatable, Hashable {
 
     var forbidsRetryWithSameQr: Bool {
         switch self {
-        case .codeRejected, .ticketExpired, .codeMismatch, .responseLost:
+        case .codeRejected, .ticketExpired, .codeMismatch, .environmentMismatch, .responseLost:
             return true
         case .hostNotFound, .hostUnreachable, .tlsFailed, .timedOut, .serverRejected, .other:
             return false

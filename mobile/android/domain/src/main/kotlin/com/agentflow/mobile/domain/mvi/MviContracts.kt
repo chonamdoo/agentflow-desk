@@ -493,15 +493,15 @@ data class PendingPairingConfirmation(
 
     /** `af-pair-sas-v1` comparison code (`9ED — CA4`) derived from the QR facts the desktop also used. */
     val comparisonCode: String?
-        get() = if (payload.isExchangeCode) {
-            PairingSas.verificationCode(
+        get() {
+            val env = payload.environmentId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!payload.isExchangeCode) return null
+            return PairingSas.verificationCode(
                 code = payload.pairingCodeOrToken,
                 host = payload.primaryBaseUrl,
-                environmentId = payload.environmentId,
+                environmentId = env,
                 scope = payload.scope,
             )
-        } else {
-            null
         }
 }
 
@@ -528,6 +528,7 @@ data class PairingFailure(
             PairingFailureReason.TICKET_EXPIRED,
             PairingFailureReason.CODE_REJECTED,
             PairingFailureReason.CODE_MISMATCH,
+            PairingFailureReason.ENVIRONMENT_MISMATCH,
         )
 
         fun from(error: Throwable, payload: PairingPayload): PairingFailure {
@@ -574,6 +575,10 @@ data class PairingFailureCopy(val title: String, val body: String) {
             PairingFailureReason.CODE_MISMATCH -> PairingFailureCopy(
                 "코드가 달라 연결을 중단했어요",
                 "다른 기기가 같은 QR을 읽었을 수 있어요. 데스크톱에서 새 QR을 띄워 처음부터 다시 시작해 주세요.",
+            )
+            PairingFailureReason.ENVIRONMENT_MISMATCH -> PairingFailureCopy(
+                "QR과 호스트의 환경이 달라 연결을 중단했어요",
+                "QR 코드의 환경 정보와 응답한 호스트가 일치하지 않아 연결 코드를 보내지 않았습니다. 데스크톱에서 새 QR을 띄운 뒤 다시 읽어 주세요.",
             )
             PairingFailureReason.RESPONSE_LOST -> PairingFailureCopy(
                 "Mac의 응답을 받지 못했어요",

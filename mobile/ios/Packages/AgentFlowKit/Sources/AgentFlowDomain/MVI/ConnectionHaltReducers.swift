@@ -41,6 +41,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var stage: PairingStage
     /// Set only after a failure that left the same QR safe to use again.
     public var pairingRetry: PairingRetry?
+    public var pairingAttemptId: UInt64
     public var biometricRegistered: Bool
     public var notificationsAllowed: Bool?
     public var devices: [PairedDevice]
@@ -67,6 +68,7 @@ public struct ConnectionState: Sendable, Equatable {
         pendingConfirmation: PendingPairingConfirmation? = nil,
         stage: PairingStage = .idle,
         pairingRetry: PairingRetry? = nil,
+        pairingAttemptId: UInt64 = 0,
         biometricRegistered: Bool = false,
         notificationsAllowed: Bool? = nil,
         devices: [PairedDevice] = [],
@@ -87,6 +89,7 @@ public struct ConnectionState: Sendable, Equatable {
         self.pendingConfirmation = pendingConfirmation
         self.stage = stage
         self.pairingRetry = pairingRetry
+        self.pairingAttemptId = pairingAttemptId
         self.biometricRegistered = biometricRegistered
         self.notificationsAllowed = notificationsAllowed
         self.devices = devices
@@ -119,6 +122,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case updatePairingInput(String)
     case receiveDeepLinkURI(String)
     case submitPairingURI(String)
+    case startManualPairing(host: String, credential: String)
     case confirmPendingPairing
     case hostCodeMatches
     case qrSummaryConfirmed
@@ -142,8 +146,8 @@ public enum ConnectionIntent: Sendable, Equatable {
     case loadDevices
     case devicesLoaded(DeviceDirectory)
     case devicesFailed(String)
-    case hostEnvironmentLoaded(HostEnvironment)
-    case hostEnvironmentFailed(PairingError)
+    case hostEnvironmentLoaded(HostEnvironment, attemptId: UInt64)
+    case hostEnvironmentFailed(PairingError, attemptId: UInt64)
     case pushRegistration(PushRegistrationStatus)
     case sessionUnauthorized
     case disconnectThisDevice
@@ -157,7 +161,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case removeProfile(String)
     case probeHealth(RemoteHostProfile)
     case fetchDevices
-    case fetchHostEnvironment(URL)
+    case fetchHostEnvironment(URL, attemptId: UInt64)
     case registerPendingPush
     case disconnectCurrent(profileId: String)
 }
@@ -190,6 +194,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .receiveDeepLinkURI(let rawURI):
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.pairingAttemptId &+= 1
             next.pairingInput = trimmed
             next.errorMessage = nil
             guard !trimmed.isEmpty else {
@@ -204,6 +209,7 @@ public struct ConnectionReducer: MviReducer {
                     payload: payload,
                     existingProfile: existing
                 )
+                next.hostEnvironment = .idle
                 next.stage = .scanned
             } catch {
                 next.pendingConfirmation = nil
@@ -213,6 +219,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .submitPairingURI(let uri):
             let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.pairingAttemptId &+= 1
             guard !trimmed.isEmpty else {
                 next.errorMessage = "agentflow://pair 주소를 입력하세요."
                 return ReduceResult(state: next)
@@ -224,6 +231,7 @@ public struct ConnectionReducer: MviReducer {
                     payload: payload,
                     existingProfile: matchingProfile(for: payload, in: next.profiles)
                 )
+                next.hostEnvironment = .idle
                 next.stage = .scanned
                 next.errorMessage = nil
             } catch {
@@ -231,14 +239,36 @@ public struct ConnectionReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
+        case .startManualPairing(let host, let credential):
+            next.pairingAttemptId &+= 1
+            do {
+                let uri = try PairingUriParser.buildManualPairingURI(host: host, credential: credential)
+                let payload = try PairingUriParser.parse(uri)
+                next.pendingConfirmation = PendingPairingConfirmation(
+                    rawURI: uri,
+                    payload: payload,
+                    existingProfile: matchingProfile(for: payload, in: next.profiles)
+                )
+                next.pairingRetry = nil
+                next.hostEnvironment = .idle
+                next.errorMessage = nil
+                next.stage = .connecting
+                next.isPairing = true
+                return ReduceResult(state: next, effects: [.pairURI(uri)])
+            } catch {
+                next.errorMessage = error.localizedDescription
+                return ReduceResult(state: next)
+            }
+
         case .confirmPendingPairing:
             guard next.pendingConfirmation != nil, next.stage == .scanned else {
                 return ReduceResult(state: next)
             }
+            next.pairingAttemptId &+= 1
             next.stage = .hostCheck
             if let url = next.pendingConfirmation?.payload.primaryURL {
                 next.hostEnvironment = .loading
-                return ReduceResult(state: next, effects: [.fetchHostEnvironment(url)])
+                return ReduceResult(state: next, effects: [.fetchHostEnvironment(url, attemptId: next.pairingAttemptId)])
             }
             return ReduceResult(state: next)
 
@@ -282,6 +312,7 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.pairURI(pending.rawURI)])
 
         case .cancelPendingPairing:
+            next.pairingAttemptId &+= 1
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.hostEnvironment = .idle
@@ -289,13 +320,16 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .dismissPairingResult:
+            next.pairingAttemptId &+= 1
             next.pendingConfirmation = nil
             next.pairingRetry = nil
+            next.hostEnvironment = .idle
             next.stage = .idle
             next.errorMessage = nil
             return ReduceResult(state: next)
 
         case .pairingSucceeded(let profile):
+            next.pairingAttemptId &+= 1
             next.isPairing = false
             next.pairingInput = ""
             next.pendingConfirmation = nil
@@ -313,6 +347,7 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.probeHealth(profile), .fetchDevices, .registerPendingPush])
 
         case .pairingFailed(let failure):
+            next.pairingAttemptId &+= 1
             next.isPairing = false
             next.pairingRetry = failure.canRetrySameQr ? next.pendingConfirmation.map(PairingRetry.exchange) : nil
             next.pendingConfirmation = nil
@@ -324,6 +359,7 @@ public struct ConnectionReducer: MviReducer {
             guard case .failed = next.stage, let retry = next.pairingRetry else {
                 return ReduceResult(state: next)
             }
+            next.pairingAttemptId &+= 1
             next.pairingRetry = nil
             let confirmation = retry.confirmation
             guard !confirmation.payload.isExpired(at: now) else {
@@ -336,7 +372,7 @@ public struct ConnectionReducer: MviReducer {
             case .recheckHost:
                 next.stage = .hostCheck
                 next.hostEnvironment = .loading
-                return ReduceResult(state: next, effects: [.fetchHostEnvironment(confirmation.payload.primaryURL)])
+                return ReduceResult(state: next, effects: [.fetchHostEnvironment(confirmation.payload.primaryURL, attemptId: next.pairingAttemptId)])
             case .exchange:
                 next.stage = .connecting
                 next.isPairing = true
@@ -400,11 +436,17 @@ public struct ConnectionReducer: MviReducer {
             next.devicesError = nil
             return ReduceResult(state: next)
 
-        case .hostEnvironmentLoaded(let environment):
+        case .hostEnvironmentLoaded(let environment, let attemptId):
+            guard attemptId == next.pairingAttemptId else {
+                return ReduceResult(state: next)
+            }
             next.hostEnvironment = .loaded(environment)
             return ReduceResult(state: next)
 
-        case .hostEnvironmentFailed(let failure):
+        case .hostEnvironmentFailed(let failure, let attemptId):
+            guard attemptId == next.pairingAttemptId else {
+                return ReduceResult(state: next)
+            }
             next.hostEnvironment = .failed(failure.reason.titleKo)
             guard failure.reason.isHostReachabilityFailure,
                   Self.stagesBeforeExchange.contains(next.stage),

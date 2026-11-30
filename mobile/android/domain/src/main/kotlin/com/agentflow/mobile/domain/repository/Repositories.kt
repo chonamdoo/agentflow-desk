@@ -71,6 +71,7 @@ enum class PairingFailureReason {
     CODE_REJECTED,
     TICKET_EXPIRED,
     CODE_MISMATCH,
+    ENVIRONMENT_MISMATCH,
     RESPONSE_LOST,
     SERVER_REJECTED,
     OTHER,

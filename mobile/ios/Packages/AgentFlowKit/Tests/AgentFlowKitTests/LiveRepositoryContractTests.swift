@@ -1141,7 +1141,7 @@ extension LiveRepositoryContractTests {
         XCTAssertNotEqual(token, "afp_manual_1", "the exchange code is never stored as a session token")
     }
 
-    func testHostEnvironmentWinsOverQrEnvironmentAndDefaultIsNeverSent() async throws {
+    func testQrWithoutEnvironmentUsesProbedEnvironmentAndDefaultIsNeverSent() async throws {
         let (useCase, _) = makePairingUseCase()
         MockDeskURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
@@ -1154,10 +1154,47 @@ extension LiveRepositoryContractTests {
             return (try self.response(url), Data(Self.exchangeOkJson.utf8))
         }
         _ = try await useCase.execute(
-            rawURI: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_1&env=env-from-qr",
+            rawURI: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_1",
             deviceLabel: "iPhone"
         )
         XCTAssertEqual(recordedPaths(), [Self.environmentPath, Self.exchangePath])
+    }
+
+    func testMatchingQrAndHostEnvironmentSucceeds() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-real"}"#.utf8))
+            }
+            let env = try self.jsonBody(request)["env"] as? String
+            XCTAssertEqual(env, "env-real")
+            return (try self.response(url), Data(Self.exchangeOkJson.utf8))
+        }
+        _ = try await useCase.execute(
+            rawURI: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_1&env=env-real",
+            deviceLabel: "iPhone"
+        )
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath, Self.exchangePath])
+    }
+
+    func testMismatchedQrAndHostEnvironmentAbortsBeforeExchangePost() async throws {
+        let (useCase, _) = makePairingUseCase()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-other-mac"}"#.utf8))
+            }
+            XCTFail("exchange POST must not fire when environment IDs disagree")
+            throw URLError(.badURL)
+        }
+        let failure = await pairingError(
+            useCase,
+            uri: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_qr_mismatch&env=env-from-qr"
+        )
+        XCTAssertEqual(failure, PairingError(reason: .environmentMismatch, exchangeSent: false))
+        XCTAssertEqual(failure?.canRetrySameQr, false)
+        XCTAssertEqual(recordedPaths(), [Self.environmentPath])
     }
 
     func testDnsFailureIsHostNotFoundBeforeAnyExchangeAndSafeToRetry() async throws {

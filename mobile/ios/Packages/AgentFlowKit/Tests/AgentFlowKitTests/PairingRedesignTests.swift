@@ -47,6 +47,11 @@ final class PairingRedesignTests: XCTestCase {
         )
         XCTAssertEqual(PairingSas.normalizedHost("http://127.0.0.1:80/"), "http://127.0.0.1")
         XCTAssertEqual(PairingSas.normalizedHost("http://[::1]:4317"), "http://[::1]:4317")
+        XCTAssertEqual(PairingSas.normalizedHost("https://macbookpro.tail64535c.ts.net./"), "https://macbookpro.tail64535c.ts.net.")
+        XCTAssertEqual(
+            PairingSas.verificationCode(code: "afp_test_0123456789abcdef", host: "https://macbookpro.tail64535c.ts.net.", environmentId: "env-test-1", scope: "mobile:standard"),
+            "6CE \u{2014} 283"
+        )
         XCTAssertNil(PairingSas.verificationCode(code: nil, host: goldenHost, environmentId: "env", scope: "mobile:standard"))
         XCTAssertNil(PairingSas.verificationCode(code: "   ", host: goldenHost, environmentId: "env", scope: "mobile:standard"))
     }
@@ -213,7 +218,7 @@ final class PairingRedesignTests: XCTestCase {
 
         let failed = reducer.reduce(
             state: hostCheck,
-            intent: .hostEnvironmentFailed(PairingError(reason: .hostNotFound, exchangeSent: false))
+            intent: .hostEnvironmentFailed(PairingError(reason: .hostNotFound, exchangeSent: false), attemptId: hostCheck.pairingAttemptId)
         )
         XCTAssertEqual(failed.state.stage, .failed(.hostNotFound))
         XCTAssertEqual(failed.state.pairingRetry, .recheckHost(PendingPairingConfirmation(rawURI: uri, payload: payload, existingProfile: nil)))
@@ -221,14 +226,75 @@ final class PairingRedesignTests: XCTestCase {
         let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
         XCTAssertEqual(retried.state.stage, .hostCheck)
         XCTAssertEqual(retried.state.hostEnvironment, .loading)
-        XCTAssertEqual(retried.effects, [.fetchHostEnvironment(payload.primaryURL)])
+        XCTAssertEqual(retried.effects, [.fetchHostEnvironment(payload.primaryURL, attemptId: retried.state.pairingAttemptId)])
 
         let oldServer = reducer.reduce(
             state: hostCheck,
-            intent: .hostEnvironmentFailed(PairingError(reason: .serverRejected(code: "http_404", message: "not found"), exchangeSent: false))
+            intent: .hostEnvironmentFailed(PairingError(reason: .serverRejected(code: "http_404", message: "not found"), exchangeSent: false), attemptId: hostCheck.pairingAttemptId)
         )
         XCTAssertEqual(oldServer.state.stage, .hostCheck, "a host that answered keeps the flow going")
         XCTAssertNil(oldServer.state.pairingRetry)
+    }
+
+    func testManualAfpSkipsSasConfirmationWhileFullQrKeepsIt() throws {
+        let reducer = ConnectionReducer()
+        let manualUri = try PairingUriParser.buildManualPairingURI(host: goldenHost, credential: "afp_manual_1")
+        let manualPayload = try PairingUriParser.parse(manualUri)
+        XCTAssertNil(PairingVerification.comparison(for: manualPayload))
+
+        let started = reducer.reduce(state: ConnectionState(), intent: .startManualPairing(host: goldenHost, credential: "afp_manual_1"))
+        XCTAssertEqual(started.state.stage, .connecting)
+        XCTAssertTrue(started.state.isPairing)
+        XCTAssertEqual(started.effects, [.pairURI(manualUri)])
+
+        let failed = reducer.reduce(state: started.state, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
+        XCTAssertNotNil(failed.state.pairingRetry)
+        let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
+        XCTAssertEqual(retried.state.stage, .connecting)
+        XCTAssertEqual(retried.effects, [.pairURI(manualUri)])
+
+        let fullUri = "agentflow://pair?host=\(goldenHost)&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile:standard"
+        let scanned = reducer.reduce(state: ConnectionState(), intent: .submitPairingURI(fullUri))
+        let hostCheck = reducer.reduce(state: scanned.state, intent: .confirmPendingPairing)
+        XCTAssertEqual(hostCheck.state.stage, .hostCheck)
+        let pending = try XCTUnwrap(hostCheck.state.pendingConfirmation)
+        XCTAssertEqual(PairingVerification.comparison(for: pending.payload), "9ED \u{2014} CA4")
+    }
+
+    func testStaleProbeCompletionFromPreviousAttemptIsIgnored() throws {
+        let reducer = ConnectionReducer()
+        let uri1 = "agentflow://pair?host=https://one.tail.ts.net&code=afp_1&env=env-1"
+        let uri2 = "agentflow://pair?host=https://two.tail.ts.net&code=afp_2&env=env-2"
+
+        let scan1 = reducer.reduce(state: ConnectionState(), intent: .submitPairingURI(uri1)).state
+        let check1 = reducer.reduce(state: scan1, intent: .confirmPendingPairing).state
+        let attempt1 = check1.pairingAttemptId
+
+        let scan2 = reducer.reduce(state: check1, intent: .submitPairingURI(uri2)).state
+        let check2 = reducer.reduce(state: scan2, intent: .confirmPendingPairing).state
+        let attempt2 = check2.pairingAttemptId
+        XCTAssertNotEqual(attempt1, attempt2)
+
+        let staleFailure = reducer.reduce(
+            state: check2,
+            intent: .hostEnvironmentFailed(PairingError(reason: .hostNotFound, exchangeSent: false), attemptId: attempt1)
+        )
+        XCTAssertEqual(staleFailure.state.stage, .hostCheck)
+        XCTAssertEqual(staleFailure.state.hostEnvironment, .loading)
+        XCTAssertEqual(staleFailure.state.pendingConfirmation?.rawURI, uri2)
+
+        let staleLoaded = reducer.reduce(
+            state: staleFailure.state,
+            intent: .hostEnvironmentLoaded(HostEnvironment(environmentId: "env-1", serverVersion: nil, afVersion: nil), attemptId: attempt1)
+        )
+        XCTAssertEqual(staleLoaded.state.hostEnvironment, .loading)
+
+        let freshEnv = HostEnvironment(environmentId: "env-2", serverVersion: "0.7.10", afVersion: "1.97.0")
+        let freshLoaded = reducer.reduce(
+            state: staleLoaded.state,
+            intent: .hostEnvironmentLoaded(freshEnv, attemptId: attempt2)
+        )
+        XCTAssertEqual(freshLoaded.state.hostEnvironment, .loaded(freshEnv))
     }
 
     func testCodeMismatchIsTerminalAndOffersNoRetry() throws {
