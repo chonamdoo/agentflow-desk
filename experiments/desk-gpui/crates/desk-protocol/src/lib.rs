@@ -48,6 +48,7 @@ pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
 pub mod types;
+pub mod usage;
 pub mod workflows;
 
 pub use a2ui::{
@@ -261,6 +262,14 @@ pub use types::{
     Project, ProviderInfo, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
     RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot,
     SnapshotFeatures, WsClientMessage, WsServerMessage,
+};
+pub use usage::{
+    ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
+    TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

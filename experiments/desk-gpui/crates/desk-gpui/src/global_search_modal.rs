@@ -1,0 +1,1788 @@
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use desk_protocol::{
+    KNOWN_PROVIDER_IDS, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
+    ServerTranscriptSearchResponse, highlight_snippet_parts,
+};
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, ScrollHandle, SharedString, Stateful, Styled, StyledText, Task, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
+    kbd_chip, neutral_chip, primary_action_style, radius, status_pill, type_scale,
+};
+use crate::ui_components::{
+    render_block_scroll_viewport, truncate_utf8_chars, truncate_utf8_preview,
+};
+
+actions!(desk_global_search, [GlobalSearchPaste]);
+
+const SEARCH_DEBOUNCE_MS: u64 = 220;
+const SEARCH_PAGE_LIMIT: u32 = 50;
+const MODAL_MAX_WIDTH_PX: f32 = 760.0;
+const MODAL_MAX_HEIGHT_PX: f32 = 580.0;
+const SNIPPET_MAX_CHARS: usize = 180;
+
+/// Project metadata passed to [`GlobalSearchModal`] for filter chips and hit enrichment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchProjectOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// Session metadata passed to [`GlobalSearchModal`] for provider filtering and hit labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSessionMeta {
+    pub id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub role: String,
+    pub status: String,
+    pub archived: bool,
+}
+
+/// Callbacks triggered by [`GlobalSearchModal`] into the host application.
+#[derive(Clone)]
+pub struct GlobalSearchCallbacks {
+    pub on_search: Arc<dyn Fn(u64, ServerTranscriptSearchQuery, bool) + Send + Sync>,
+    pub on_jump: Arc<dyn Fn(String, String, String) + Send + Sync>,
+    pub on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Maps a raw hit `kind` and optional `tool_kind` to a plain Korean location label.
+pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
+    if kind.eq_ignore_ascii_case("tool_call")
+        && let Some(tk) = tool_kind
+    {
+        return match tk.trim().to_ascii_lowercase().as_str() {
+            "command" => "명령",
+            "file_edit" | "file_read" => "파일",
+            "search" => "검색",
+            "subagent" => "하위 작업",
+            "mcp" => "MCP",
+            "web" => "웹",
+            _ => "도구",
+        };
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "user_message" => "메시지",
+        "assistant_message" => "답변",
+        "plan" => "계획",
+        "approval" => "승인",
+        "question" => "질문",
+        "tool_call" => "도구",
+        "reasoning" => "추론",
+        "error" => "오류",
+        _ => "기록",
+    }
+}
+
+/// Maps a session role string to a concise Korean label.
+pub fn role_label_ko(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => "홈",
+        "pm" => "PM",
+        _ => "에이전트",
+    }
+}
+
+/// Maps a provider identifier to its canonical display name.
+pub fn provider_display_name(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        "cursor" => "Cursor",
+        "agy" => "Antigravity",
+        _ => "기타",
+    }
+}
+
+/// Formats a search hit timestamp into a short readable date/time string.
+pub fn format_hit_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 16 && trimmed.as_bytes()[10] == b'T' {
+        return format!("{} {}", &trimmed[..10], &trimmed[11..16]);
+    }
+    if trimmed.len() >= 10 {
+        return trimmed[..10].to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Builds bounded UTF-8 text and GPUI highlight ranges for a search hit snippet.
+pub fn build_highlighted_snippet(
+    hit: &ServerTranscriptSearchHit,
+    query: &str,
+    palette: &ThemePalette,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let parts = if hit.snippet_parts.is_empty() {
+        highlight_snippet_parts(&hit.snippet, query)
+    } else {
+        hit.snippet_parts.clone()
+    };
+    let highlight_style = HighlightStyle {
+        background_color: Some(palette.selection_bg().into()),
+        color: Some(rgb(palette.fg).into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+
+    let mut text = String::new();
+    let mut ranges = Vec::new();
+    let mut char_budget = SNIPPET_MAX_CHARS;
+
+    for part in parts {
+        if char_budget == 0 {
+            text.push('…');
+            break;
+        }
+        let clipped = truncate_utf8_chars(&part.text, char_budget);
+        let used_chars = clipped.chars().count();
+        let was_truncated = clipped.len() < part.text.len();
+        let start = text.len();
+        text.push_str(clipped);
+        let end = text.len();
+        if part.is_match && end > start {
+            ranges.push((start..end, highlight_style));
+        }
+        char_budget = char_budget.saturating_sub(used_chars);
+        if was_truncated {
+            text.push('…');
+            break;
+        }
+    }
+
+    if text.is_empty() {
+        text.push_str(&truncate_utf8_preview(&hit.snippet, SNIPPET_MAX_CHARS, "…"));
+    }
+    (text, ranges)
+}
+
+/// Checks whether a search query is long enough to submit (`>= 1` non-whitespace char).
+pub fn can_submit_search_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    let count = trimmed.chars().count();
+    (1..=200).contains(&count)
+}
+
+/// Filters hits by active provider and location kind without mutating the underlying results.
+pub fn filter_search_hits<'a>(
+    hits: &'a [ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    kind_filter: Option<&str>,
+) -> Vec<&'a ServerTranscriptSearchHit> {
+    hits.iter()
+        .filter(|hit| {
+            if let Some(provider) = provider_filter
+                && !provider.is_empty()
+            {
+                let hit_provider = sessions
+                    .get(&hit.session_id)
+                    .map(|s| s.provider.as_str())
+                    .unwrap_or("");
+                if !hit_provider.eq_ignore_ascii_case(provider) {
+                    return false;
+                }
+            }
+            if let Some(kind_label) = kind_filter
+                && !kind_label.is_empty()
+                && hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref()) != kind_label
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+/// Counts visible location categories across hits matching the current provider filter.
+pub fn collect_location_counts(
+    hits: &[ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+) -> Vec<(&'static str, usize)> {
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for hit in filter_search_hits(hits, sessions, provider_filter, None) {
+        let label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
+        *counts.entry(label).or_insert(0) += 1;
+    }
+    counts.into_iter().collect()
+}
+
+/// Determines whether a search response matches the latest issued request generation.
+pub fn should_apply_search_response(active_gen: u64, response_gen: u64) -> bool {
+    active_gen > 0 && active_gen == response_gen
+}
+
+/// Modal dialog for searching across all session transcripts with project, provider, and kind filters.
+pub struct GlobalSearchModal {
+    pub focus_handle: FocusHandle,
+    cursor_blink: CursorBlink,
+    scroll_handle: ScrollHandle,
+    query_buffer: ComposerBuffer,
+    input_bounds: Option<Bounds<Pixels>>,
+    caret_x: Option<Pixels>,
+    theme_mode: ThemeMode,
+    projects: Vec<SearchProjectOption>,
+    sessions: HashMap<String, SearchSessionMeta>,
+    project_filter: Option<String>,
+    provider_filter: Option<String>,
+    kind_filter: Option<String>,
+    hits: Vec<ServerTranscriptSearchHit>,
+    executed_query: String,
+    next_cursor: Option<String>,
+    loading: bool,
+    loading_more: bool,
+    error: Option<String>,
+    selected_index: usize,
+    request_gen: u64,
+    debounce_task: Option<Task<()>>,
+    callbacks: GlobalSearchCallbacks,
+}
+
+impl GlobalSearchModal {
+    /// Creates a new [`GlobalSearchModal`] instance with focus and scroll handles.
+    pub fn new(cx: &mut Context<Self>, callbacks: GlobalSearchCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            cursor_blink: CursorBlink::default(),
+            scroll_handle: ScrollHandle::new(),
+            query_buffer: ComposerBuffer::new(),
+            input_bounds: None,
+            caret_x: None,
+            theme_mode: ThemeMode::Dark,
+            projects: Vec::new(),
+            sessions: HashMap::new(),
+            project_filter: None,
+            provider_filter: None,
+            kind_filter: None,
+            hits: Vec::new(),
+            executed_query: String::new(),
+            next_cursor: None,
+            loading: false,
+            loading_more: false,
+            error: None,
+            selected_index: 0,
+            request_gen: 0,
+            debounce_task: None,
+            callbacks,
+        }
+    }
+
+    /// Updates theme palette mode when the host window switches between Dark and Light.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Synchronizes snapshot projects and sessions for filters and hit metadata display.
+    pub fn set_snapshot_context(
+        &mut self,
+        projects: Vec<SearchProjectOption>,
+        sessions: HashMap<String, SearchSessionMeta>,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects = projects;
+        self.sessions = sessions;
+        if let Some(pid) = self.project_filter.as_deref()
+            && !self.projects.iter().any(|p| p.id == pid)
+        {
+            self.project_filter = None;
+        }
+        cx.notify();
+    }
+
+    /// Resets transient selection state and focuses the query input when opening the modal.
+    pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.selected_index = 0;
+        self.focus_handle.focus(window);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    /// Applies an incoming transcript search result when its generation matches the active query.
+    pub fn apply_search_result(
+        &mut self,
+        request_gen: u64,
+        append: bool,
+        result: Result<ServerTranscriptSearchResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_apply_search_response(self.request_gen, request_gen) {
+            return;
+        }
+        self.loading = false;
+        self.loading_more = false;
+        match result {
+            Ok(resp) => {
+                self.error = None;
+                self.executed_query = resp.query;
+                self.next_cursor = resp.next_cursor;
+                if append {
+                    self.hits.extend(resp.hits);
+                } else {
+                    self.hits = resp.hits;
+                    self.selected_index = 0;
+                    self.kind_filter = None;
+                }
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
+        self.debounce_task = None;
+        let query_text = self.query_buffer.text().to_string();
+        if !can_submit_search_query(&query_text) {
+            self.request_gen = self.request_gen.wrapping_add(1);
+            self.hits.clear();
+            self.executed_query.clear();
+            self.next_cursor = None;
+            self.loading = false;
+            self.loading_more = false;
+            self.error = None;
+            self.selected_index = 0;
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.trigger_search(None, false, cx);
+            });
+        });
+        self.debounce_task = Some(task);
+    }
+
+    fn trigger_search(&mut self, cursor: Option<String>, append: bool, cx: &mut Context<Self>) {
+        let q = self.query_buffer.text().trim().to_string();
+        if !can_submit_search_query(&q) {
+            return;
+        }
+        self.request_gen = self.request_gen.wrapping_add(1);
+        let request_gen = self.request_gen;
+        if append {
+            self.loading_more = true;
+        } else {
+            self.loading = true;
+            self.loading_more = false;
+        }
+        self.error = None;
+        let query = ServerTranscriptSearchQuery {
+            q,
+            project_id: self.project_filter.clone(),
+            session_id: None,
+            limit: Some(SEARCH_PAGE_LIMIT),
+            cursor,
+        };
+        (self.callbacks.on_search)(request_gen, query, append);
+        cx.notify();
+    }
+
+    fn visible_hits(&self) -> Vec<&ServerTranscriptSearchHit> {
+        filter_search_hits(
+            &self.hits,
+            &self.sessions,
+            self.provider_filter.as_deref(),
+            self.kind_filter.as_deref(),
+        )
+    }
+
+    fn jump_to_hit(&self, hit: &ServerTranscriptSearchHit) {
+        (self.callbacks.on_jump)(
+            hit.session_id.clone(),
+            hit.thread_id.clone(),
+            hit.anchor_item_id.clone(),
+        );
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.visible_hits().len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let current = self.selected_index.min(len.saturating_sub(1)) as isize;
+        let next = (current + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+        if next != self.selected_index {
+            self.selected_index = next;
+            cx.notify();
+        }
+    }
+
+    fn handle_paste(&mut self, _: &GlobalSearchPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean = text.replace(['\r', '\n'], " ");
+            self.query_buffer.replace_text_in_range(None, &clean);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            self.schedule_debounced_search(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = is_primary_shortcut_modifier(mods);
+
+        if key == "escape" {
+            self.query_buffer.unmark_text();
+            (self.callbacks.on_close)();
+            cx.stop_propagation();
+            return;
+        }
+        if self.query_buffer.is_composing() {
+            return;
+        }
+        if primary && key == "a" {
+            self.query_buffer.select_all();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key == "c" {
+            if let Some(selected) = self.query_buffer.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key == "x" {
+            if let Some(selected) = self.query_buffer.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.query_buffer.replace_text_in_range(None, "");
+                self.schedule_debounced_search(cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        match key {
+            "up" => {
+                self.move_selection(-1, cx);
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.move_selection(1, cx);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                let current_trimmed = self.query_buffer.text().trim();
+                let visible = self.visible_hits();
+                if !visible.is_empty() && current_trimmed == self.executed_query.trim() {
+                    let idx = self.selected_index.min(visible.len().saturating_sub(1));
+                    let hit = visible[idx].clone();
+                    self.jump_to_hit(&hit);
+                } else {
+                    self.debounce_task = None;
+                    self.trigger_search(None, false, cx);
+                }
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                if self.query_buffer.backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    self.schedule_debounced_search(cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if self.query_buffer.delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    self.schedule_debounced_search(cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.query_buffer.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.query_buffer.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.query_buffer.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.query_buffer.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn available_providers(&self) -> Vec<String> {
+        let mut set: Vec<String> = Vec::new();
+        for s in self.sessions.values() {
+            let p = s.provider.trim();
+            if !p.is_empty() && !set.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                set.push(p.to_string());
+            }
+        }
+        if set.is_empty() {
+            for p in KNOWN_PROVIDER_IDS {
+                set.push((*p).to_string());
+            }
+        }
+        set.sort();
+        set
+    }
+}
+
+impl Focusable for GlobalSearchModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for GlobalSearchModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.query_buffer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.query_buffer.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.query_buffer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.query_buffer.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = text.replace(['\r', '\n'], " ");
+        self.query_buffer.replace_text_in_range(range_utf16, &clean);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.schedule_debounced_search(cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = new_text.replace(['\r', '\n'], " ");
+        self.query_buffer
+            .replace_and_mark_text_in_range(range_utf16, &clean, new_selected_range);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let base = self.input_bounds.unwrap_or(element_bounds);
+        let x = self.caret_x.unwrap_or_else(|| base.left() + px(4.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(6.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct SearchQueryInputHook {
+    modal: Option<Entity<GlobalSearchModal>>,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+    blink_visible: bool,
+}
+
+impl IntoElement for SearchQueryInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for SearchQueryInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(gpui::ShapedLine, Pixels)>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(32.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let shown = self.text.replace('\n', " ");
+        let display: SharedString = if shown.is_empty() {
+            self.placeholder.into()
+        } else {
+            shown.into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(type_scale::FONT_SANS);
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(13.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let raw_caret_x = shaped.x_for_index(cursor_utf8);
+        let max_visible_w = (bounds.size.width - px(8.0)).max(px(1.0));
+        let scroll_x = if raw_caret_x > max_visible_w {
+            raw_caret_x - max_visible_w
+        } else {
+            px(0.0)
+        };
+        let caret_x = bounds.left() + px(2.0) + raw_caret_x - scroll_x;
+        if let Some(modal) = &self.modal {
+            modal.update(cx, |m, _| {
+                m.input_bounds = Some(bounds);
+                m.caret_x = Some(caret_x);
+            });
+        }
+        Some((shaped, scroll_x))
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(modal) = &self.modal {
+            let focus_handle = modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, modal.clone()),
+                cx,
+            );
+        }
+        if let Some((line, scroll_x)) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(2.0) - scroll_x, bounds.top() + px(6.0));
+            if !self.text.is_empty() && !self.selected.is_empty() {
+                let s_start = self.selected.start.min(line.len());
+                let s_end = self.selected.end.min(line.len());
+                if s_end > s_start {
+                    let x0 = (origin.x + line.x_for_index(s_start)).max(bounds.left());
+                    let x1 = (origin.x + line.x_for_index(s_end)).min(bounds.right());
+                    if x1 > x0 {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(gpui::point(x0, origin.y), size(x1 - x0, px(19.0))),
+                            rgba(self.palette.text_selection_bg),
+                        ));
+                    }
+                }
+            }
+            let _ = line.paint(origin, px(20.0), window, cx);
+            if self.focused && self.blink_visible {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(line.len())
+                };
+                let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
+                    .clamp(bounds.left(), bounds.right() - px(2.0));
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y + px(1.0)), size(px(2.0), px(18.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+fn render_filter_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let (fg, bg, border) = if active {
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        (action_fg, action_bg, rgba(palette.line2))
+    } else {
+        (rgb(palette.fg2), rgb(palette.s2), rgba(palette.line))
+    };
+    div()
+        .id(id)
+        .px(px(9.0))
+        .py(px(3.5))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(!active, |d| d.hover(|s| s.bg(rgb(palette.s3))))
+        .child(label.into())
+}
+
+/// Snapshot input shared between live [`GlobalSearchModal`] rendering and layout probes.
+pub struct GlobalSearchRenderSnapshot<'a> {
+    pub query: &'a str,
+    pub executed_query: &'a str,
+    pub projects: &'a [SearchProjectOption],
+    pub providers: &'a [String],
+    pub sessions: &'a HashMap<String, SearchSessionMeta>,
+    pub project_filter: Option<&'a str>,
+    pub provider_filter: Option<&'a str>,
+    pub kind_filter: Option<&'a str>,
+    pub hits: &'a [ServerTranscriptSearchHit],
+    pub selected_index: usize,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub next_cursor: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+/// Builds the [`GlobalSearchModal`] card shell and input container for measurement tests.
+pub fn build_global_search_card_shell(
+    palette: &'static ThemePalette,
+    header_input_row: impl IntoElement,
+    filter_bar: impl IntoElement,
+    body_viewport: impl IntoElement,
+    footer_bar: impl IntoElement,
+) -> Div {
+    div()
+        .w_full()
+        .max_w(px(MODAL_MAX_WIDTH_PX))
+        .h_full()
+        .max_h(px(MODAL_MAX_HEIGHT_PX))
+        .min_h(px(260.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_3())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(icon_svg(IconName::Search, 15.0, Hsla::from(rgb(palette.fg3))))
+                .child(header_input_row),
+        )
+        .child(filter_bar)
+        .child(body_viewport)
+        .child(footer_bar)
+}
+
+/// Renders the [`GlobalSearchModal`] card tree for both live modal rendering and CoreText/Taffy layout verification.
+pub fn render_global_search_surface(
+    snap: &GlobalSearchRenderSnapshot<'_>,
+    scroll_handle: &ScrollHandle,
+    interactive: Option<(Entity<GlobalSearchModal>, AnyElement)>,
+    palette: &'static ThemePalette,
+) -> Div {
+    let modal_entity = interactive.as_ref().map(|(e, _)| e.clone());
+    let input_el = match interactive {
+        Some((_, el)) => el,
+        None => div()
+            .w_full()
+            .h(px(32.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(13.5))
+            .text_color(rgb(palette.fg))
+            .child(if snap.query.is_empty() {
+                "전체 대화·도구·명령·파일 검색…".to_string()
+            } else {
+                snap.query.to_string()
+            })
+            .into_any_element(),
+    };
+
+    let clear_btn = (!snap.query.is_empty()).then(|| {
+        let mut btn = div()
+            .id("global-search-clear-btn")
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .text_size(px(11.0))
+            .text_color(rgb(palette.fg3))
+            .cursor_pointer()
+            .child("지우기");
+        if let Some(m) = modal_entity.clone() {
+            btn = btn.on_click(move |_, _, app| {
+                m.update(app, |this, cx| {
+                    this.query_buffer.clear();
+                    this.schedule_debounced_search(cx);
+                    cx.notify();
+                });
+            });
+        }
+        btn
+    });
+
+    let mut close_btn = div()
+        .id("global-search-close-btn")
+        .size(px(26.0))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .child(icon_svg(IconName::Close, 13.0, Hsla::from(rgb(palette.fg2))));
+    if let Some(m) = modal_entity.clone() {
+        close_btn = close_btn.on_click(move |_, _, app| {
+            m.update(app, |this, _| {
+                (this.callbacks.on_close)();
+            });
+        });
+    }
+
+    let header_input_row = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(div().flex_1().min_w_0().overflow_hidden().child(input_el))
+        .when_some(clear_btn, |d, btn| d.child(btn))
+        .child(close_btn);
+
+    let mut filter_rows = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    let mut proj_all_pill = render_filter_pill(
+        "global-search-proj-all",
+        "전체",
+        snap.project_filter.is_none(),
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        proj_all_pill = proj_all_pill.on_click(move |_, _, app| {
+            m.update(app, |this, cx| {
+                this.project_filter = None;
+                this.trigger_search(None, false, cx);
+            });
+        });
+    }
+    let mut project_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child("프로젝트"),
+        )
+        .child(proj_all_pill);
+    for (ix, proj) in snap.projects.iter().enumerate() {
+        let pid = proj.id.clone();
+        let mut pill = render_filter_pill(
+            ("global-search-proj", ix),
+            proj.name.clone(),
+            snap.project_filter == Some(pid.as_str()),
+            palette,
+        );
+        if let Some(m) = modal_entity.clone() {
+            pill = pill.on_click(move |_, _, app| {
+                let pid = pid.clone();
+                m.update(app, |this, cx| {
+                    this.project_filter = Some(pid);
+                    this.trigger_search(None, false, cx);
+                });
+            });
+        }
+        project_row = project_row.child(pill);
+    }
+
+    let mut prov_all_pill = render_filter_pill(
+        "global-search-prov-all",
+        "전체",
+        snap.provider_filter.is_none(),
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        prov_all_pill = prov_all_pill.on_click(move |_, _, app| {
+            m.update(app, |this, cx| {
+                this.provider_filter = None;
+                this.selected_index = 0;
+                cx.notify();
+            });
+        });
+    }
+    let mut provider_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child("프로바이더"),
+        )
+        .child(prov_all_pill);
+    for (ix, prov) in snap.providers.iter().enumerate() {
+        let prov_owned = prov.clone();
+        let mut pill = render_filter_pill(
+            ("global-search-prov", ix),
+            provider_display_name(prov),
+            snap.provider_filter
+                .is_some_and(|p| p.eq_ignore_ascii_case(&prov_owned)),
+            palette,
+        );
+        if let Some(m) = modal_entity.clone() {
+            pill = pill.on_click(move |_, _, app| {
+                let prov_owned = prov_owned.clone();
+                m.update(app, |this, cx| {
+                    this.provider_filter = Some(prov_owned);
+                    this.selected_index = 0;
+                    cx.notify();
+                });
+            });
+        }
+        provider_row = provider_row.child(pill);
+    }
+
+    filter_rows = filter_rows.child(project_row).child(provider_row);
+
+    let location_counts =
+        collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
+    if !location_counts.is_empty() {
+        let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
+        let mut kind_all = render_filter_pill(
+            "global-search-kind-all",
+            format!("전체 · {total_loc}"),
+            snap.kind_filter.is_none(),
+            palette,
+        );
+        if let Some(m) = modal_entity.clone() {
+            kind_all = kind_all.on_click(move |_, _, app| {
+                m.update(app, |this, cx| {
+                    this.kind_filter = None;
+                    this.selected_index = 0;
+                    cx.notify();
+                });
+            });
+        }
+        let mut kind_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .child(kind_all);
+        for (ix, (label, count)) in location_counts.iter().enumerate() {
+            let target_label = (*label).to_string();
+            let mut pill = render_filter_pill(
+                ("global-search-kind", ix),
+                format!("{label} · {count}"),
+                snap.kind_filter == Some(*label),
+                palette,
+            );
+            if let Some(m) = modal_entity.clone() {
+                pill = pill.on_click(move |_, _, app| {
+                    let target_label = target_label.clone();
+                    m.update(app, |this, cx| {
+                        this.kind_filter = Some(target_label);
+                        this.selected_index = 0;
+                        cx.notify();
+                    });
+                });
+            }
+            kind_row = kind_row.child(pill);
+        }
+        filter_rows = filter_rows.child(kind_row);
+    }
+
+    let visible = filter_search_hits(
+        snap.hits,
+        snap.sessions,
+        snap.provider_filter,
+        snap.kind_filter,
+    );
+    let clamped_selected = snap.selected_index.min(visible.len().saturating_sub(1));
+    let mut results_col = div()
+        .w_full()
+        .min_w_0()
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
+
+    if let Some(err) = snap.error {
+        results_col = results_col.child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(radius::MD))
+                .bg(palette.danger_bg())
+                .border_1()
+                .border_color(palette.danger_border())
+                .text_size(px(12.0))
+                .text_color(rgb(palette.failed))
+                .child(format!("검색 오류: {err}")),
+        );
+    } else if !can_submit_search_query(snap.query) {
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_wrap()
+            .gap(px(6.0));
+        for label in ["메시지", "답변", "명령", "파일", "도구", "계획", "승인", "질문"] {
+            chips = chips.child(neutral_chip(palette, label));
+        }
+        results_col = results_col.child(
+            div()
+                .w_full()
+                .py(px(36.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("전체 대화 기록 검색"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("모든 프로젝트와 세션의 메시지, 명령, 파일 변경, 승인 기록을 찾습니다."),
+                )
+                .child(chips),
+        );
+    } else if snap.loading && visible.is_empty() {
+        results_col = results_col.child(
+            div()
+                .w_full()
+                .py(px(36.0))
+                .flex()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(rgb(palette.fg3))
+                .child("검색 중…"),
+        );
+    } else if visible.is_empty() {
+        results_col = results_col.child(
+            div()
+                .w_full()
+                .py(px(36.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("일치하는 대화 기록이 없습니다"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("검색어나 프로젝트·프로바이더 필터를 바꿔 다시 확인해 보세요."),
+                ),
+        );
+    } else {
+        for (ix, hit) in visible.iter().enumerate() {
+            let hit_owned = (*hit).clone();
+            let mut card = render_hit_card(
+                ix,
+                hit,
+                snap.sessions.get(&hit.session_id),
+                snap.projects,
+                snap.executed_query,
+                ix == clamped_selected,
+                palette,
+            );
+            if let Some(m) = modal_entity.clone() {
+                card = card.on_click(move |_, _, app| {
+                    let hit_owned = hit_owned.clone();
+                    m.update(app, |this, _| {
+                        this.jump_to_hit(&hit_owned);
+                    });
+                });
+            }
+            results_col = results_col.child(card);
+        }
+        if let Some(cursor) = snap.next_cursor {
+            let cursor_owned = cursor.to_string();
+            let loading_more = snap.loading_more;
+            let mut more_btn = div()
+                .id("global-search-load-more")
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .cursor_pointer()
+                .child(if loading_more {
+                    "불러오는 중…"
+                } else {
+                    "더 불러오기"
+                });
+            if let Some(m) = modal_entity {
+                more_btn = more_btn.on_click(move |_, _, app| {
+                    let cursor_owned = cursor_owned.clone();
+                    m.update(app, |this, cx| {
+                        if !this.loading_more {
+                            this.trigger_search(Some(cursor_owned), true, cx);
+                        }
+                    });
+                });
+            }
+            results_col = results_col.child(
+                div()
+                    .w_full()
+                    .pt(px(4.0))
+                    .flex()
+                    .justify_center()
+                    .child(more_btn),
+            );
+        }
+    }
+
+    let viewport = render_block_scroll_viewport(
+        "global-search-results-scroll",
+        scroll_handle,
+        results_col,
+    );
+    let footer = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child(if visible.is_empty() {
+                    "전역 검색".to_string()
+                } else {
+                    format!("결과 {}건", visible.len())
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(kbd_chip(palette, "↑↓ 이동"))
+                .child(kbd_chip(palette, "Enter 열기"))
+                .child(kbd_chip(palette, "Esc 닫기")),
+        );
+
+    build_global_search_card_shell(palette, header_input_row, filter_rows, viewport, footer)
+}
+
+fn render_hit_card(
+    ix: usize,
+    hit: &ServerTranscriptSearchHit,
+    session: Option<&SearchSessionMeta>,
+    projects: &[SearchProjectOption],
+    query: &str,
+    selected: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let session_title = session
+        .map(|s| s.title.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("대화 세션");
+    let project_name = session
+        .and_then(|s| s.project_id.as_deref())
+        .and_then(|pid| projects.iter().find(|p| p.id == pid))
+        .map(|p| p.name.as_str());
+    let role_label = session
+        .map(|s| role_label_ko(&s.role))
+        .unwrap_or("에이전트");
+    let provider_label = session.map(|s| provider_display_name(&s.provider));
+    let kind_label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
+    let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
+    let ts_label = format_hit_timestamp(&hit.created_at);
+
+    let mut header = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(truncate_utf8_preview(session_title, 48, "…")),
+        );
+
+    if let Some(pname) = project_name {
+        header = header.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(10.0))
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child(pname.to_string()),
+        );
+    }
+    if let Some(prov) = provider_label {
+        header = header.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .text_size(px(10.0))
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child(prov),
+        );
+    }
+    header = header.child(
+        div()
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded(px(radius::PILL))
+            .bg(rgb(palette.s2))
+            .text_size(px(10.0))
+            .text_color(rgb(palette.fg3))
+            .whitespace_nowrap()
+            .child(role_label),
+    );
+    if session.is_some_and(|s| s.archived) {
+        header = header.child(status_pill(palette, "•", "보관됨", StatusTone::Idle));
+    }
+    header = header.child(
+        div()
+            .ml_auto()
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(10.0))
+            .text_color(rgb(palette.fg4))
+            .whitespace_nowrap()
+            .child(ts_label),
+    );
+
+    let snippet_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(radius::XS))
+                .bg(palette.tint_bg(palette.running))
+                .border_1()
+                .border_color(palette.tint_border(palette.running))
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.running))
+                .whitespace_nowrap()
+                .child(kind_label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(11.5))
+                .line_height(px(17.0))
+                .text_color(rgb(palette.fg2))
+                .child(StyledText::new(snippet_text).with_highlights(highlights)),
+        );
+
+    div()
+        .id(("global-search-hit", ix))
+        .w_full()
+        .min_w_0()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(radius::LG))
+        .bg(if selected {
+            rgb(palette.s2)
+        } else {
+            rgb(palette.s1)
+        })
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .border_1()
+        .border_color(if selected {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(header)
+        .child(snippet_row)
+}
+
+impl Render for GlobalSearchModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let is_focused = self.focus_handle.is_focused(window);
+        let blink_visible = CursorBlink::sync(self, |v| &mut v.cursor_blink, is_focused, cx);
+        let query_text = self.query_buffer.text().to_string();
+        let selected = self.query_buffer.selected_range();
+        let marked = self.query_buffer.marked_range();
+        let providers = self.available_providers();
+
+        let input_hook = SearchQueryInputHook {
+            modal: Some(cx.entity().clone()),
+            palette,
+            placeholder: "전체 대화·도구·명령·파일 검색…",
+            text: query_text.clone(),
+            selected,
+            marked,
+            focused: is_focused,
+            blink_visible,
+        };
+
+        let snap = GlobalSearchRenderSnapshot {
+            query: &query_text,
+            executed_query: &self.executed_query,
+            projects: &self.projects,
+            providers: &providers,
+            sessions: &self.sessions,
+            project_filter: self.project_filter.as_deref(),
+            provider_filter: self.provider_filter.as_deref(),
+            kind_filter: self.kind_filter.as_deref(),
+            hits: &self.hits,
+            selected_index: self.selected_index,
+            loading: self.loading,
+            loading_more: self.loading_more,
+            next_cursor: self.next_cursor.as_deref(),
+            error: self.error.as_deref(),
+        };
+
+        render_global_search_surface(
+            &snap,
+            &self.scroll_handle,
+            Some((cx.entity().clone(), input_hook.into_any_element())),
+            palette,
+        )
+        .id("global-search-modal")
+        .key_context("GlobalSearchModal")
+        .track_focus(&self.focus_handle)
+        .on_action(cx.listener(Self::handle_paste))
+        .on_key_down(cx.listener(Self::handle_key_down))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.focus_handle.focus(window);
+                CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use desk_protocol::SnippetPart;
+
+    use super::*;
+
+    fn sample_hits() -> Vec<ServerTranscriptSearchHit> {
+        vec![
+            ServerTranscriptSearchHit {
+                session_id: "s-1".to_string(),
+                thread_id: "t-1".to_string(),
+                item_id: "i-1".to_string(),
+                anchor_item_id: "a-1".to_string(),
+                kind: "tool_call".to_string(),
+                tool_kind: Some("command".to_string()),
+                snippet: "cargo test --workspace 실행 완료".to_string(),
+                snippet_parts: vec![
+                    SnippetPart {
+                        text: "cargo ".to_string(),
+                        is_match: false,
+                    },
+                    SnippetPart {
+                        text: "test".to_string(),
+                        is_match: true,
+                    },
+                    SnippetPart {
+                        text: " --workspace 실행 완료".to_string(),
+                        is_match: false,
+                    },
+                ],
+                created_at: "2026-11-30T08:15:00Z".to_string(),
+            },
+            ServerTranscriptSearchHit {
+                session_id: "s-2".to_string(),
+                thread_id: "t-2".to_string(),
+                item_id: "i-2".to_string(),
+                anchor_item_id: "a-2".to_string(),
+                kind: "assistant_message".to_string(),
+                tool_kind: None,
+                snippet: "예산 초과 알림을 확인했습니다.".to_string(),
+                snippet_parts: Vec::new(),
+                created_at: "2026-11-29T19:00:00Z".to_string(),
+            },
+        ]
+    }
+
+    fn sample_sessions() -> HashMap<String, SearchSessionMeta> {
+        let mut map = HashMap::new();
+        map.insert(
+            "s-1".to_string(),
+            SearchSessionMeta {
+                id: "s-1".to_string(),
+                title: "워크스페이스 테스트 검증".to_string(),
+                project_id: Some("p-1".to_string()),
+                provider: "claude".to_string(),
+                role: "agent".to_string(),
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        map.insert(
+            "s-2".to_string(),
+            SearchSessionMeta {
+                id: "s-2".to_string(),
+                title: "비용 예산 검토".to_string(),
+                project_id: Some("p-2".to_string()),
+                provider: "codex".to_string(),
+                role: "pm".to_string(),
+                status: "completed".to_string(),
+                archived: true,
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn filters_hits_by_provider_and_location_kind_accurately() {
+        let hits = sample_hits();
+        let sessions = sample_sessions();
+
+        let all = filter_search_hits(&hits, &sessions, None, None);
+        assert_eq!(all.len(), 2);
+
+        let claude_only = filter_search_hits(&hits, &sessions, Some("claude"), None);
+        assert_eq!(claude_only.len(), 1);
+        assert_eq!(claude_only[0].session_id, "s-1");
+
+        let reply_only = filter_search_hits(&hits, &sessions, None, Some("답변"));
+        assert_eq!(reply_only.len(), 1);
+        assert_eq!(reply_only[0].session_id, "s-2");
+
+        let counts = collect_location_counts(&hits, &sessions, None);
+        assert_eq!(counts, vec![("답변", 1), ("명령", 1)]);
+    }
+
+    #[test]
+    fn highlighted_snippet_preserves_utf8_boundaries_and_match_ranges() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let hits = sample_hits();
+        let (text, ranges) = build_highlighted_snippet(&hits[0], "test", palette);
+        assert_eq!(text, "cargo test --workspace 실행 완료");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&text[ranges[0].0.clone()], "test");
+
+        let (text2, ranges2) = build_highlighted_snippet(&hits[1], "예산", palette);
+        assert_eq!(ranges2.len(), 1);
+        assert_eq!(&text2[ranges2[0].0.clone()], "예산");
+    }
+
+    #[test]
+    fn search_card_shell_and_input_enforce_overflow_hidden_and_no_raw_hex() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let hits = sample_hits();
+            let sessions = sample_sessions();
+            let projects = vec![SearchProjectOption {
+                id: "p-1".to_string(),
+                name: "Alpha".to_string(),
+            }];
+            let snap = GlobalSearchRenderSnapshot {
+                query: "매우 긴 한국어 검색어 입력이 모달 너비를 넘지 않아야 합니다",
+                executed_query: "test",
+                projects: &projects,
+                providers: &["claude".to_string(), "codex".to_string()],
+                sessions: &sessions,
+                project_filter: None,
+                provider_filter: None,
+                kind_filter: None,
+                hits: &hits,
+                selected_index: 0,
+                loading: false,
+                loading_more: false,
+                next_cursor: Some("50"),
+                error: None,
+            };
+            let scroll = ScrollHandle::new();
+            let mut card = render_global_search_surface(&snap, &scroll, None, palette);
+            let style = card.style();
+            assert_eq!(style.max_size.width, Some(px(MODAL_MAX_WIDTH_PX).into()));
+            assert_eq!(style.max_size.height, Some(px(MODAL_MAX_HEIGHT_PX).into()));
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+
+        let prod_source = include_str!("global_search_modal.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(!prod_source.contains(concat!("rgb", "(0x")));
+        assert!(!prod_source.contains(concat!("rgba", "(0x")));
+        for token in [
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+            concat!("code", "den"),
+            concat!("open", "design"),
+        ] {
+            assert!(!prod_source.contains(token));
+        }
+    }
+
+    #[test]
+    fn request_generation_and_query_bounds_behave_deterministically() {
+        assert!(!can_submit_search_query("   "));
+        assert!(can_submit_search_query("a"));
+        assert!(!can_submit_search_query(&"x".repeat(201)));
+        assert!(!should_apply_search_response(0, 0));
+        assert!(!should_apply_search_response(4, 3));
+        assert!(should_apply_search_response(4, 4));
+    }
+}

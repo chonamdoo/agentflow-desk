@@ -41,3 +41,7 @@ harness = false
 [[test]]
 name = "settings_pane_layout"
 harness = false
+
+[[test]]
+name = "search_reports_layout"
+harness = false

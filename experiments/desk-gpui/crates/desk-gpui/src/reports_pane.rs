@@ -1,0 +1,3029 @@
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+};
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
+    SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    prelude::*, px, rgb, rgba, size,
+};
+
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::global_search_modal::provider_display_name;
+use crate::icons::{IconName, icon_svg};
+use crate::schedule_pane::{CivilDate, add_days, local_date_time_from_utc_ms};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
+    neutral_chip, primary_action_style, radius, status_pill,
+};
+use crate::ui_components::{render_block_scroll_viewport, truncate_utf8_preview};
+
+actions!(desk_reports, [ReportsPaste]);
+
+const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
+const DEFAULT_TZ_OFFSET_MINUTES: i32 = 540;
+const MS_PER_SECOND: i64 = 1_000;
+
+/// Preset date range windows matching Web reports range picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportRangePreset {
+    Today,
+    SevenDays,
+    #[default]
+    ThirtyDays,
+    NinetyDays,
+}
+
+impl ReportRangePreset {
+    /// All selectable preset ranges in display order.
+    pub const ALL: [Self; 4] = [
+        Self::Today,
+        Self::SevenDays,
+        Self::ThirtyDays,
+        Self::NinetyDays,
+    ];
+
+    /// Korean button label for the range preset.
+    pub const fn label_ko(self) -> &'static str {
+        match self {
+            Self::Today => "오늘",
+            Self::SevenDays => "7일",
+            Self::ThirtyDays => "30일",
+            Self::NinetyDays => "90일",
+        }
+    }
+
+    /// Number of inclusive calendar days covered by this preset.
+    pub const fn days(self) -> i64 {
+        match self {
+            Self::Today => 1,
+            Self::SevenDays => 7,
+            Self::ThirtyDays => 30,
+            Self::NinetyDays => 90,
+        }
+    }
+}
+
+/// Primary metric shown in the daily chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportChartMetric {
+    #[default]
+    Cost,
+    Tokens,
+}
+
+impl ReportChartMetric {
+    /// Korean toggle label for the chart metric.
+    pub const fn label_ko(self) -> &'static str {
+        match self {
+            Self::Cost => "비용 ($)",
+            Self::Tokens => "토큰",
+        }
+    }
+}
+
+/// Active numeric input field inside the budget/settings editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BudgetInputField {
+    #[default]
+    LimitUsd,
+    WarnPercent,
+    RateLimitWarnPercent,
+}
+
+/// Project metadata summary passed from snapshot into [`ReportsPane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportProjectOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// Session metadata summary passed from snapshot into [`ReportsPane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSessionOption {
+    pub id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+}
+
+/// Async action callbacks triggered by [`ReportsPane`].
+#[derive(Clone)]
+pub struct ReportsPaneCallbacks {
+    pub on_load_report: Arc<dyn Fn(u64, UsageReportQuery) + Send + Sync>,
+    pub on_load_breakdown: Arc<dyn Fn(u64, UsageBreakdownRequest) + Send + Sync>,
+    pub on_load_limits: Arc<dyn Fn() + Send + Sync>,
+    pub on_load_budgets: Arc<dyn Fn() + Send + Sync>,
+    pub on_load_settings: Arc<dyn Fn() + Send + Sync>,
+    pub on_save_settings: Arc<dyn Fn(UsageSettings) + Send + Sync>,
+    pub on_load_session: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_load_project: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
+    pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_back_to_settings: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Returns today's local civil date using the system clock and local UTC offset.
+pub fn local_today_civil() -> CivilDate {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (date, _, _) =
+        local_date_time_from_utc_ms(now_secs.saturating_mul(MS_PER_SECOND), DEFAULT_TZ_OFFSET_MINUTES);
+    date
+}
+
+/// Formats a [`CivilDate`] as `YYYY-MM-DD`.
+pub fn format_ymd(date: CivilDate) -> String {
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
+/// Computes `(from, to)` `YYYY-MM-DD` strings for a preset relative to `today`.
+pub fn preset_date_range(preset: ReportRangePreset, today: CivilDate) -> (String, String) {
+    let start = add_days(today, -(preset.days() - 1));
+    (format_ymd(start), format_ymd(today))
+}
+
+/// Formats USD currency values cleanly (`$0.00`, `$0.042`, `$1,284.50`).
+pub fn format_usd(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        return "$0.00".to_string();
+    }
+    if amount < 0.01 {
+        return format!("${amount:.4}");
+    }
+    if amount < 0.1 {
+        return format!("${amount:.3}");
+    }
+    if amount < 1000.0 {
+        return format!("${amount:.2}");
+    }
+    let rounded = amount.round() as i64;
+    format!("${}", format_grouped_int(rounded))
+}
+
+/// Formats large integers with comma grouping.
+pub fn format_grouped_int(value: i64) -> String {
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (ix, ch) in digits.chars().rev().enumerate() {
+        if ix > 0 && ix % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if neg {
+        out.push('-');
+    }
+    out.chars().rev().collect()
+}
+
+/// Formats token counts compactly (`12.4M`, `860k`, `42`).
+pub fn format_tokens_compact(tokens: i64) -> String {
+    let v = tokens.max(0) as f64;
+    if v >= 1e9 {
+        format!("{:.1}B", v / 1e9)
+    } else if v >= 1e6 {
+        if v >= 1e7 {
+            format!("{:.0}M", v / 1e6)
+        } else {
+            format!("{:.1}M", v / 1e6)
+        }
+    } else if v >= 1e3 {
+        format!("{:.0}k", v / 1e3)
+    } else {
+        tokens.max(0).to_string()
+    }
+}
+
+/// Formats a `0.0..=1.0` ratio as a human-readable percentage (`—`, `<1%`, `64%`).
+pub fn format_fraction_percent(fraction: Option<f64>) -> String {
+    let Some(f) = fraction.filter(|v| v.is_finite()) else {
+        return "—".to_string();
+    };
+    let pct = (f * 100.0).clamp(0.0, 999.0);
+    if pct > 0.0 && pct < 1.0 {
+        "<1%".to_string()
+    } else {
+        format!("{}%", pct.round() as i64)
+    }
+}
+
+/// Formats a `YYYY-MM-DD` date string as `MM/DD`.
+pub fn format_short_day(ymd: &str) -> String {
+    let trimmed = ymd.trim();
+    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+        return format!("{}/{}", &trimmed[5..7], &trimmed[8..10]);
+    }
+    trimmed.to_string()
+}
+
+/// Computes effective budget spend, percentage, and status tone from server entry or report totals.
+pub fn evaluate_budget_progress(
+    entry: &UsageBudgetEntry,
+    report: Option<&UsageReportResponse>,
+) -> (f64, f64, &'static str, StatusTone) {
+    let spent = entry.spent_usd.unwrap_or_else(|| {
+        let Some(rep) = report else {
+            return 0.0;
+        };
+        if let Some(pid) = entry.budget.project_id.as_deref() {
+            rep.by_project
+                .iter()
+                .find(|b| b.key == pid)
+                .map(|b| b.totals.cost_usd)
+                .unwrap_or(0.0)
+        } else {
+            rep.totals.cost_usd
+        }
+    });
+    let limit = entry.budget.limit_usd;
+    let percent = entry.percent.unwrap_or_else(|| {
+        if limit > 0.0 {
+            (spent / limit) * 100.0
+        } else {
+            0.0
+        }
+    });
+    let state = entry.state.as_deref().unwrap_or(if percent >= 100.0 {
+        "exceeded"
+    } else if percent >= entry.budget.warn_at_percent as f64 {
+        "warning"
+    } else {
+        "ok"
+    });
+    match state {
+        "exceeded" => (spent, percent, "한도 초과", StatusTone::Failed),
+        "warning" => (spent, percent, "주의 도달", StatusTone::Needs),
+        _ => (spent, percent, "정상", StatusTone::Done),
+    }
+}
+
+/// Maps a rate-limit window record to `(label, tone)`.
+pub fn rate_limit_status_spec(
+    window: &UsageRateLimitWindowRecord,
+    warn_percent: i64,
+) -> (&'static str, StatusTone) {
+    let pct = window.used_percent.unwrap_or(0.0);
+    if window.status.eq_ignore_ascii_case("limited") || pct >= 100.0 {
+        ("한도 도달", StatusTone::Failed)
+    } else if window.status.eq_ignore_ascii_case("warning") || pct >= warn_percent as f64 {
+        ("주의", StatusTone::Needs)
+    } else {
+        ("정상", StatusTone::Done)
+    }
+}
+
+/// Selects a palette accent hex token for chart/breakdown series index without raw hex literals.
+pub fn series_color_hex(palette: &ThemePalette, ix: usize) -> u32 {
+    let tokens = [
+        palette.running,
+        palette.done,
+        palette.needs,
+        palette.sealed,
+        palette.merged,
+        palette.human,
+        palette.ember,
+    ];
+    tokens[ix % tokens.len()]
+}
+
+/// Checks if a breakdown/report generation matches the latest issued request.
+pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool {
+    active_gen > 0 && active_gen == response_gen
+}
+
+fn render_segmented_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let (fg, bg, border) = if active {
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        (action_fg, action_bg, rgba(palette.line2))
+    } else {
+        (rgb(palette.fg2), rgb(palette.s2), rgba(palette.line))
+    };
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(radius::MD))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(!active, |d| d.hover(|s| s.bg(rgb(palette.s3))))
+        .child(label.into())
+}
+
+/// Native GPUI Usage, Spend Reports, Rate Limits, Drilldown, and Budgets pane.
+pub struct ReportsPane {
+    pub focus_handle: FocusHandle,
+    cursor_blink: CursorBlink,
+    scroll_handle: ScrollHandle,
+    theme_mode: ThemeMode,
+    preset: ReportRangePreset,
+    from_date: String,
+    to_date: String,
+    projects: Vec<ReportProjectOption>,
+    sessions: Vec<ReportSessionOption>,
+    selected_project_id: Option<String>,
+    dimension: UsageBreakdownDimension,
+    metric: ReportChartMetric,
+    selected_day: Option<String>,
+    report: Option<UsageReportResponse>,
+    report_loading: bool,
+    report_error: Option<String>,
+    report_gen: u64,
+    breakdown: Option<UsageBreakdownResponse>,
+    breakdown_gen: u64,
+    limits: Option<UsageLimitsResponse>,
+    budgets: Option<UsageBudgetsResponse>,
+    settings_resp: Option<UsageSettingsResponse>,
+    selected_session_id: Option<String>,
+    session_usage: Option<UsageSessionSummary>,
+    session_loading: bool,
+    project_usage: Option<UsageProjectSummary>,
+    adding_budget: bool,
+    draft_budget_project_id: Option<String>,
+    draft_budget_period: String,
+    limit_input: ComposerBuffer,
+    warn_input: ComposerBuffer,
+    rate_warn_input: ComposerBuffer,
+    active_input: BudgetInputField,
+    input_bounds: [Option<Bounds<Pixels>>; 3],
+    caret_xs: [Option<Pixels>; 3],
+    saving_settings: bool,
+    show_prices_panel: bool,
+    exporting_csv: bool,
+    notice: Option<(String, bool)>,
+    callbacks: ReportsPaneCallbacks,
+}
+
+impl ReportsPane {
+    /// Creates a new [`ReportsPane`] initialized to the last 30 days.
+    pub fn new(cx: &mut Context<Self>, callbacks: ReportsPaneCallbacks) -> Self {
+        let today = local_today_civil();
+        let (from_date, to_date) = preset_date_range(ReportRangePreset::ThirtyDays, today);
+        let mut limit_input = ComposerBuffer::new();
+        limit_input.replace_text_in_range(None, "25");
+        let mut warn_input = ComposerBuffer::new();
+        warn_input.replace_text_in_range(None, "80");
+        let mut rate_warn_input = ComposerBuffer::new();
+        rate_warn_input.replace_text_in_range(None, "85");
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            cursor_blink: CursorBlink::default(),
+            scroll_handle: ScrollHandle::new(),
+            theme_mode: ThemeMode::Dark,
+            preset: ReportRangePreset::ThirtyDays,
+            from_date,
+            to_date,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            selected_project_id: None,
+            dimension: UsageBreakdownDimension::Provider,
+            metric: ReportChartMetric::Cost,
+            selected_day: None,
+            report: None,
+            report_loading: false,
+            report_error: None,
+            report_gen: 0,
+            breakdown: None,
+            breakdown_gen: 0,
+            limits: None,
+            budgets: None,
+            settings_resp: None,
+            selected_session_id: None,
+            session_usage: None,
+            session_loading: false,
+            project_usage: None,
+            adding_budget: false,
+            draft_budget_project_id: None,
+            draft_budget_period: "daily".to_string(),
+            limit_input,
+            warn_input,
+            rate_warn_input,
+            active_input: BudgetInputField::LimitUsd,
+            input_bounds: [None, None, None],
+            caret_xs: [None, None, None],
+            saving_settings: false,
+            show_prices_panel: false,
+            exporting_csv: false,
+            notice: None,
+            callbacks,
+        }
+    }
+
+    /// Synchronizes Dark/Light theme mode with the main window.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Updates project and session lists from the latest snapshot.
+    pub fn set_snapshot_context(
+        &mut self,
+        projects: Vec<ReportProjectOption>,
+        sessions: Vec<ReportSessionOption>,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects = projects;
+        self.sessions = sessions;
+        if let Some(pid) = self.selected_project_id.as_deref()
+            && !self.projects.iter().any(|p| p.id == pid)
+        {
+            self.selected_project_id = None;
+            self.project_usage = None;
+        }
+        if self.selected_session_id.is_none()
+            && let Some(first) = self.sessions.first()
+        {
+            self.selected_session_id = Some(first.id.clone());
+        }
+        cx.notify();
+    }
+
+    /// Loads report, breakdown, rate limits, budgets, and usage settings from `server-rs`.
+    pub fn reload_all(&mut self, cx: &mut Context<Self>) {
+        self.reload_report_and_breakdown(cx);
+        (self.callbacks.on_load_limits)();
+        (self.callbacks.on_load_budgets)();
+        (self.callbacks.on_load_settings)();
+        if let Some(pid) = self.selected_project_id.clone() {
+            (self.callbacks.on_load_project)(pid);
+        }
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.session_loading = true;
+            (self.callbacks.on_load_session)(sid);
+        }
+        cx.notify();
+    }
+
+    fn reload_report_and_breakdown(&mut self, cx: &mut Context<Self>) {
+        self.report_gen = self.report_gen.wrapping_add(1);
+        self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
+        self.report_loading = true;
+        self.report_error = None;
+        self.selected_day = None;
+
+        let query = self.current_query();
+        (self.callbacks.on_load_report)(self.report_gen, query);
+        (self.callbacks.on_load_breakdown)(
+            self.breakdown_gen,
+            UsageBreakdownRequest {
+                group_by: Some(self.dimension.as_str().to_string()),
+                from: Some(self.from_date.clone()),
+                to: Some(self.to_date.clone()),
+                project_id: self.selected_project_id.clone(),
+            },
+        );
+        cx.notify();
+    }
+
+    fn current_query(&self) -> UsageReportQuery {
+        UsageReportQuery {
+            from: Some(self.from_date.clone()),
+            to: Some(self.to_date.clone()),
+            project_id: self.selected_project_id.clone(),
+        }
+    }
+
+    /// Applies a completed `GET /api/usage/report` response.
+    pub fn apply_report_result(
+        &mut self,
+        request_gen: u64,
+        result: Result<UsageReportResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_apply_report_response(self.report_gen, request_gen) {
+            return;
+        }
+        self.report_loading = false;
+        match result {
+            Ok(report) => {
+                self.report_error = None;
+                self.report = Some(report);
+            }
+            Err(err) => {
+                self.report_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies a completed `POST /api/usage/breakdown` response.
+    pub fn apply_breakdown_result(
+        &mut self,
+        request_gen: u64,
+        result: Result<UsageBreakdownResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_apply_report_response(self.breakdown_gen, request_gen) {
+            return;
+        }
+        if let Ok(resp) = result {
+            self.breakdown = Some(resp);
+            cx.notify();
+        }
+    }
+
+    /// Applies a completed `GET /api/usage/limits` response.
+    pub fn apply_limits_result(
+        &mut self,
+        result: Result<UsageLimitsResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(limits) = result {
+            self.limits = Some(limits);
+            cx.notify();
+        }
+    }
+
+    /// Applies a completed `GET /api/usage/budgets` response.
+    pub fn apply_budgets_result(
+        &mut self,
+        result: Result<UsageBudgetsResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(budgets) = result {
+            self.budgets = Some(budgets);
+            cx.notify();
+        }
+    }
+
+    /// Applies a completed `GET /api/usage/settings` or `PUT /api/usage/settings` response.
+    pub fn apply_settings_result(
+        &mut self,
+        result: Result<UsageSettingsResponse, String>,
+        saved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving_settings = false;
+        match result {
+            Ok(mut resp) => {
+                if resp.bundled_prices.is_empty()
+                    && let Some(prev) = &self.settings_resp
+                {
+                    resp.bundled_prices = prev.bundled_prices.clone();
+                }
+                self.rate_warn_input.clear();
+                self.rate_warn_input.replace_text_in_range(
+                    None,
+                    &resp.settings.rate_limit_warn_percent.to_string(),
+                );
+                self.settings_resp = Some(resp);
+                if saved {
+                    self.notice = Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
+                    (self.callbacks.on_load_budgets)();
+                }
+            }
+            Err(err) => {
+                if saved {
+                    self.notice = Some((format!("설정 저장 실패: {err}"), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies a completed `GET /api/usage/sessions/{id}` response.
+    pub fn apply_session_usage_result(
+        &mut self,
+        result: Result<UsageSessionSummary, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_loading = false;
+        if let Ok(summary) = result {
+            self.session_usage = Some(summary);
+            cx.notify();
+        }
+    }
+
+    /// Applies a completed `GET /api/usage/projects/{id}` response.
+    pub fn apply_project_usage_result(
+        &mut self,
+        result: Result<UsageProjectSummary, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(summary) = result {
+            self.project_usage = Some(summary);
+            cx.notify();
+        }
+    }
+
+    /// Applies the outcome of saving `GET /api/usage/export.csv` to disk.
+    pub fn apply_csv_export_result(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.exporting_csv = false;
+        match result {
+            Ok(path) => {
+                self.notice = Some((format!("CSV 저장 완료: {path}"), false));
+            }
+            Err(err) => {
+                self.notice = Some((format!("CSV 내보내기 실패: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn active_buffer_mut(&mut self) -> &mut ComposerBuffer {
+        match self.active_input {
+            BudgetInputField::LimitUsd => &mut self.limit_input,
+            BudgetInputField::WarnPercent => &mut self.warn_input,
+            BudgetInputField::RateLimitWarnPercent => &mut self.rate_warn_input,
+        }
+    }
+
+    fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+        let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
+        if !limit.is_finite() || limit <= 0.0 {
+            self.notice = Some(("예산 한도는 0보다 큰 달러 금액으로 입력해 주세요.".to_string(), true));
+            cx.notify();
+            return;
+        }
+        let warn: i64 = self
+            .warn_input
+            .text()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(80)
+            .clamp(1, 100);
+        let rate_warn: i64 = self
+            .rate_warn_input
+            .text()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(85)
+            .clamp(1, 100);
+
+        let mut next = self
+            .settings_resp
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_default();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        next.budgets.push(UsageBudget {
+            id: format!("budget-{now_ms:x}"),
+            project_id: self.draft_budget_project_id.clone(),
+            period: self.draft_budget_period.clone(),
+            limit_usd: limit,
+            warn_at_percent: warn,
+            enabled: true,
+        });
+        next.rate_limit_warn_percent = rate_warn;
+        self.adding_budget = false;
+        self.saving_settings = true;
+        self.notice = None;
+        (self.callbacks.on_save_settings)(next);
+        cx.notify();
+    }
+
+    fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+        let mut next = self
+            .settings_resp
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_default();
+        next.budgets.retain(|b| b.id != budget_id);
+        self.saving_settings = true;
+        (self.callbacks.on_save_settings)(next);
+        cx.notify();
+    }
+
+    fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
+        let rate_warn: i64 = self
+            .rate_warn_input
+            .text()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(85)
+            .clamp(1, 100);
+        let mut next = self
+            .settings_resp
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_default();
+        next.rate_limit_warn_percent = rate_warn;
+        self.saving_settings = true;
+        (self.callbacks.on_save_settings)(next);
+        cx.notify();
+    }
+
+    fn active_buckets(&self) -> &[UsageBucket] {
+        if let Some(bd) = &self.breakdown
+            && bd.group_by == self.dimension.as_str()
+        {
+            return &bd.buckets;
+        }
+        let Some(rep) = &self.report else {
+            return &[];
+        };
+        match self.dimension {
+            UsageBreakdownDimension::Provider => &rep.by_provider,
+            UsageBreakdownDimension::Model => &rep.by_model,
+            UsageBreakdownDimension::Project => &rep.by_project,
+            UsageBreakdownDimension::Day => &rep.by_day,
+        }
+    }
+
+    fn handle_paste(&mut self, _: &ReportsPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean: String = text
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            self.active_buffer_mut().replace_text_in_range(None, &clean);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = is_primary_shortcut_modifier(mods);
+        if self.active_buffer_mut().is_composing() {
+            return;
+        }
+        if primary && key == "a" {
+            self.active_buffer_mut().select_all();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key == "c" {
+            if let Some(selected) = self.active_buffer_mut().selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
+            cx.stop_propagation();
+            return;
+        }
+        match key {
+            "backspace" => {
+                if self.active_buffer_mut().backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if self.active_buffer_mut().delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.active_buffer_mut().move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.active_buffer_mut().move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" if self.adding_budget => {
+                self.save_new_budget(cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for ReportsPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for ReportsPane {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.active_buffer_mut()
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.active_buffer_mut().selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        match self.active_input {
+            BudgetInputField::LimitUsd => self.limit_input.marked_text_range_utf16(),
+            BudgetInputField::WarnPercent => self.warn_input.marked_text_range_utf16(),
+            BudgetInputField::RateLimitWarnPercent => self.rate_warn_input.marked_text_range_utf16(),
+        }
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.active_buffer_mut().unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean: String = text
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        self.active_buffer_mut()
+            .replace_text_in_range(range_utf16, &clean);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_buffer_mut().replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+        );
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let idx = match self.active_input {
+            BudgetInputField::LimitUsd => 0,
+            BudgetInputField::WarnPercent => 1,
+            BudgetInputField::RateLimitWarnPercent => 2,
+        };
+        let base = self.input_bounds[idx].unwrap_or(element_bounds);
+        let x = self.caret_xs[idx].unwrap_or_else(|| base.left() + px(8.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(6.0)),
+            size(px(10.0), px(18.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct NumericInputHook {
+    pane: Entity<ReportsPane>,
+    field: BudgetInputField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    focused: bool,
+    blink_visible: bool,
+}
+
+impl IntoElement for NumericInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for NumericInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(30.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let display: SharedString = if self.text.is_empty() {
+            self.placeholder.into()
+        } else {
+            self.text.clone().into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(MONO_FONT_FAMILY);
+        let runs = vec![TextRun {
+            len: display.len(),
+            font,
+            color,
+            background_color: None,
+            underline: self.marked.as_ref().map(|_| UnderlineStyle {
+                color: Some(rgb(self.palette.term_cursor).into()),
+                thickness: px(1.5),
+                wavy: false,
+            }),
+            strikethrough: None,
+        }];
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        let idx = match self.field {
+            BudgetInputField::LimitUsd => 0,
+            BudgetInputField::WarnPercent => 1,
+            BudgetInputField::RateLimitWarnPercent => 2,
+        };
+        self.pane.update(cx, |p, _| {
+            p.input_bounds[idx] = Some(bounds);
+            p.caret_xs[idx] = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.pane.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(7.0));
+            let _ = line.paint(origin, px(18.0), window, cx);
+            if self.is_active && self.focused && self.blink_visible {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(line.len())
+                };
+                let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
+                    .clamp(bounds.left(), bounds.right() - px(2.0));
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+fn render_kpi_tile(
+    label: &'static str,
+    value: String,
+    sub: String,
+    palette: &'static ThemePalette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(150.0))
+        .p(px(14.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(20.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(value),
+        )
+        .child(
+            div()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(10.5))
+                .text_color(rgb(palette.fg4))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(sub),
+        )
+}
+
+fn render_kpi_row(totals: &TokenCountsSummary, day_count: usize, palette: &'static ThemePalette) -> Div {
+    let avg_day = totals.cost_usd / (day_count.max(1) as f64);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(render_kpi_tile(
+            "총 비용",
+            format_usd(totals.cost_usd),
+            format!("일 평균 {}", format_usd(avg_day)),
+            palette,
+        ))
+        .child(render_kpi_tile(
+            "총 토큰",
+            format_tokens_compact(totals.total_tokens),
+            format!(
+                "입력 {} · 출력 {} · 캐시 {}",
+                format_tokens_compact(totals.input_tokens),
+                format_tokens_compact(totals.output_tokens),
+                format_tokens_compact(totals.cache_read_tokens),
+            ),
+            palette,
+        ))
+        .child(render_kpi_tile(
+            "캐시 적중률",
+            format_fraction_percent(totals.cache_hit_rate()),
+            format!(
+                "쓰기 {} · 추론 {}",
+                format_tokens_compact(totals.cache_write_tokens),
+                format_tokens_compact(totals.reasoning_tokens),
+            ),
+            palette,
+        ))
+        .child(render_kpi_tile(
+            "누적 턴",
+            format_grouped_int(totals.turns),
+            format!("{day_count}일 기준 집계"),
+            palette,
+        ))
+}
+
+fn render_daily_bar_chart(
+    by_day: &[UsageBucket],
+    metric: ReportChartMetric,
+    selected_day: Option<&str>,
+    palette: &'static ThemePalette,
+) -> Div {
+    if by_day.is_empty() {
+        return div()
+            .w_full()
+            .py(px(28.0))
+            .flex()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(rgb(palette.fg3))
+            .child("선택한 기간의 일별 사용량 기록이 없습니다.");
+    }
+
+    let max_val = by_day
+        .iter()
+        .map(|b| match metric {
+            ReportChartMetric::Cost => b.totals.cost_usd,
+            ReportChartMetric::Tokens => b.totals.total_tokens.max(0) as f64,
+        })
+        .fold(0.0_f64, f64::max);
+
+    let bar_max_h = 112.0_f32;
+    let visible_days = if by_day.len() > 31 {
+        &by_day[by_day.len() - 31..]
+    } else {
+        by_day
+    };
+
+    let mut bars_row = div()
+        .w_full()
+        .h(px(bar_max_h + 18.0))
+        .flex()
+        .items_end()
+        .gap(px(4.0));
+
+    let stride = if visible_days.len() > 14 {
+        (visible_days.len() / 6).max(1)
+    } else if visible_days.len() > 7 {
+        2
+    } else {
+        1
+    };
+
+    for (ix, bucket) in visible_days.iter().enumerate() {
+        let val = match metric {
+            ReportChartMetric::Cost => bucket.totals.cost_usd,
+            ReportChartMetric::Tokens => bucket.totals.total_tokens.max(0) as f64,
+        };
+        let ratio = if max_val > 0.0 {
+            (val / max_val) as f32
+        } else {
+            0.0
+        };
+        let h_px = if val > 0.0 {
+            (ratio * bar_max_h).max(4.0)
+        } else {
+            2.0
+        };
+        let is_selected = selected_day == Some(bucket.key.as_str());
+        let bar_color = if is_selected {
+            palette.ember
+        } else if val > 0.0 {
+            palette.running
+        } else {
+            palette.line2
+        };
+        let tick = if ix == 0 || ix + 1 == visible_days.len() || ix % stride == 0 {
+            format_short_day(&bucket.key)
+        } else {
+            String::new()
+        };
+
+        bars_row = bars_row.child(
+            div()
+                .flex_1()
+                .min_w(px(4.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(h_px))
+                        .rounded_t(px(3.0))
+                        .bg(rgb(bar_color)),
+                )
+                .child(
+                    div()
+                        .h(px(14.0))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(9.5))
+                        .text_color(rgb(palette.fg4))
+                        .whitespace_nowrap()
+                        .child(tick),
+                ),
+        );
+    }
+
+    bars_row
+}
+
+fn render_breakdown_rows(
+    buckets: &[UsageBucket],
+    total_cost: f64,
+    total_tokens: i64,
+    metric: ReportChartMetric,
+    palette: &'static ThemePalette,
+) -> Div {
+    if buckets.is_empty() {
+        return div()
+            .w_full()
+            .py(px(20.0))
+            .flex()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(rgb(palette.fg3))
+            .child("세부 분류 항목이 없습니다.");
+    }
+
+    let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
+    for (ix, bucket) in buckets.iter().enumerate() {
+        let share = match metric {
+            ReportChartMetric::Cost => {
+                if total_cost > 0.0 {
+                    (bucket.totals.cost_usd / total_cost).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            ReportChartMetric::Tokens => {
+                if total_tokens > 0 {
+                    (bucket.totals.total_tokens as f64 / total_tokens as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+        };
+        let fill_pct = (share * 100.0) as f32;
+        let color = series_color_hex(palette, ix);
+        let label = if bucket.label.trim().is_empty() {
+            bucket.key.as_str()
+        } else {
+            bucket.label.as_str()
+        };
+        list = list.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .min_w(px(110.0))
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.fg))
+                                .child(truncate_utf8_preview(label, 34, "…")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(96.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(rgb(palette.s2))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative((fill_pct / 100.0).max(if share > 0.0 {
+                                            0.03
+                                        } else {
+                                            0.0
+                                        })))
+                                        .rounded_full()
+                                        .bg(rgb(color)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg3))
+                                .whitespace_nowrap()
+                                .child(format_fraction_percent(Some(share))),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .child(format_usd(bucket.totals.cost_usd)),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(format!(
+                            "{} · {}턴",
+                            format_tokens_compact(bucket.totals.total_tokens),
+                            bucket.totals.turns
+                        )),
+                ),
+        );
+    }
+    list
+}
+
+fn render_rate_limits_section(
+    windows: &[UsageRateLimitWindowRecord],
+    warn_percent: i64,
+    palette: &'static ThemePalette,
+) -> Div {
+    let card = div()
+        .w_full()
+        .min_w_0()
+        .p(px(16.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("구독 · 호출 한도 (Rate Limits)"),
+                )
+                .child(neutral_chip(palette, format!("경고 기준 {warn_percent}%"))),
+        );
+
+    if windows.is_empty() {
+        return card.child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg3))
+                .child("아직 수집된 한도 창 기록이 없습니다. 프로바이더 세션 실행 시 자동으로 업데이트됩니다."),
+        );
+    }
+
+    let mut by_provider: BTreeMap<String, Vec<&UsageRateLimitWindowRecord>> = BTreeMap::new();
+    for w in windows {
+        by_provider.entry(w.provider.clone()).or_default().push(w);
+    }
+
+    let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(10.0));
+    for (prov, items) in by_provider {
+        let mut p_card = div()
+            .flex_1()
+            .min_w(px(240.0))
+            .p(px(12.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(provider_display_name(&prov)),
+            );
+
+        for w in items {
+            let (label, tone) = rate_limit_status_spec(w, warn_percent);
+            let pct = w.used_percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+            let bar_hex = palette.tone_hex(tone);
+            p_card = p_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!("{} · {}", w.window_id, w.account_id)),
+                            )
+                            .child(status_pill(
+                                palette,
+                                "•",
+                                match w.used_percent {
+                                    Some(p) => format!("{label} ({}%)", p.round() as i64),
+                                    None => label.to_string(),
+                                },
+                                tone,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(rgb(palette.s2))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(pct / 100.0))
+                                    .rounded_full()
+                                    .bg(rgb(bar_hex)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(10.0))
+                            .text_color(rgb(palette.fg4))
+                            .child(match w.resets_at.as_deref() {
+                                Some(r) => format!("초기화: {r}"),
+                                None => format!("관측: {}", w.observed_at),
+                            }),
+                    ),
+            );
+        }
+        grid = grid.child(p_card);
+    }
+
+    card.child(grid)
+}
+
+/// Snapshot input shared between live [`ReportsPane`] rendering and CoreText/Taffy layout verification.
+pub struct ReportsRenderSnapshot<'a> {
+    pub from_date: &'a str,
+    pub to_date: &'a str,
+    pub preset: ReportRangePreset,
+    pub dimension: UsageBreakdownDimension,
+    pub metric: ReportChartMetric,
+    pub projects: &'a [ReportProjectOption],
+    pub selected_project_id: Option<&'a str>,
+    pub report: &'a UsageReportResponse,
+    pub buckets: &'a [UsageBucket],
+    pub limits: &'a [UsageRateLimitWindowRecord],
+    pub budgets: &'a [UsageBudgetEntry],
+    pub bundled_prices: &'a [UsageModelPrice],
+    pub rate_limit_warn_percent: i64,
+}
+
+/// Optional live interaction state attached by [`ReportsPane::render`].
+pub struct ReportsLiveControls<'a> {
+    pub pane: Entity<ReportsPane>,
+    pub sessions: &'a [ReportSessionOption],
+    pub selected_session_id: Option<&'a str>,
+    pub session_usage: Option<&'a UsageSessionSummary>,
+    pub session_loading: bool,
+    pub project_usage: Option<&'a UsageProjectSummary>,
+    pub report_loading: bool,
+    pub report_error: Option<&'a str>,
+    pub notice: Option<&'a (String, bool)>,
+    pub exporting_csv: bool,
+    pub saving_settings: bool,
+    pub show_prices_panel: bool,
+    pub adding_budget: bool,
+    pub draft_budget_project_id: Option<&'a str>,
+    pub draft_budget_period: &'a str,
+    pub limit_box: Option<AnyElement>,
+    pub warn_box: Option<AnyElement>,
+    pub rate_warn_box: Option<AnyElement>,
+}
+
+/// Renders the inner vertical stack of [`ReportsPane`] sections for both live UI and layout verification.
+pub fn render_reports_inner(
+    snap: &ReportsRenderSnapshot<'_>,
+    mut live: Option<ReportsLiveControls<'_>>,
+    palette: &'static ThemePalette,
+) -> Div {
+    let today = local_today_civil();
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let pane_entity = live.as_ref().map(|l| l.pane.clone());
+
+    let mut preset_row = div().flex().items_center().flex_wrap().gap(px(5.0));
+    for (ix, p) in ReportRangePreset::ALL.iter().enumerate() {
+        let preset_val = *p;
+        let mut chip =
+            render_segmented_chip(("reports-preset", ix), p.label_ko(), *p == snap.preset, palette);
+        if let Some(pane) = pane_entity.clone() {
+            chip = chip.on_click(move |_, _, app| {
+                pane.update(app, |this, cx| {
+                    this.preset = preset_val;
+                    let (from, to) = preset_date_range(preset_val, today);
+                    this.from_date = from;
+                    this.to_date = to;
+                    this.reload_report_and_breakdown(cx);
+                });
+            });
+        }
+        preset_row = preset_row.child(chip);
+    }
+
+    let exporting = live.as_ref().is_some_and(|l| l.exporting_csv);
+    let mut export_btn = render_segmented_chip(
+        "reports-export-csv-btn",
+        if exporting {
+            "CSV 내보내는 중…"
+        } else {
+            "CSV 내보내기"
+        },
+        false,
+        palette,
+    );
+    if let Some(pane) = pane_entity.clone() {
+        export_btn = export_btn.on_click(move |_, _, app| {
+            pane.update(app, |this, cx| {
+                if !this.exporting_csv {
+                    this.exporting_csv = true;
+                    this.notice = None;
+                    (this.callbacks.on_export_csv)(this.current_query());
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    let mut right_actions = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(preset_row)
+        .child(export_btn);
+
+    if let Some(pane) = pane_entity.clone() {
+        right_actions = right_actions.child(
+            div()
+                .id("reports-refresh-btn")
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    pane.update(app, |this, cx| {
+                        this.reload_all(cx);
+                    });
+                })
+                .child(icon_svg(IconName::Refresh, 12.0, Hsla::from(rgb(palette.fg2))))
+                .child("새로고침"),
+        );
+    }
+
+    let mut title_left = div().flex().items_center().flex_wrap().gap(px(8.0));
+    if let Some(pane) = pane_entity.clone() {
+        title_left = title_left.child(
+            div()
+                .id("reports-back-settings-btn")
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg2))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    pane.update(app, |this, _| {
+                        (this.callbacks.on_back_to_settings)();
+                    });
+                })
+                .child("← 설정"),
+        );
+    }
+    title_left = title_left
+        .child(
+            div()
+                .text_size(px(16.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child("사용량 · 리포트"),
+        )
+        .child(neutral_chip(
+            palette,
+            format!("{} – {}", snap.from_date, snap.to_date),
+        ));
+
+    let header_controls = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(title_left)
+        .child(right_actions);
+
+    let mut proj_all_chip = render_segmented_chip(
+        "reports-proj-all",
+        "전체 프로젝트",
+        snap.selected_project_id.is_none(),
+        palette,
+    );
+    if let Some(pane) = pane_entity.clone() {
+        proj_all_chip = proj_all_chip.on_click(move |_, _, app| {
+            pane.update(app, |this, cx| {
+                this.selected_project_id = None;
+                this.project_usage = None;
+                this.reload_report_and_breakdown(cx);
+            });
+        });
+    }
+    let mut project_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
+                .child("프로젝트"),
+        )
+        .child(proj_all_chip);
+    for (ix, proj) in snap.projects.iter().enumerate() {
+        let pid = proj.id.clone();
+        let mut chip = render_segmented_chip(
+            ("reports-proj", ix),
+            proj.name.clone(),
+            snap.selected_project_id == Some(pid.as_str()),
+            palette,
+        );
+        if let Some(pane) = pane_entity.clone() {
+            chip = chip.on_click(move |_, _, app| {
+                let pid = pid.clone();
+                pane.update(app, |this, cx| {
+                    this.selected_project_id = Some(pid.clone());
+                    (this.callbacks.on_load_project)(pid);
+                    this.reload_report_and_breakdown(cx);
+                });
+            });
+        }
+        project_row = project_row.child(chip);
+    }
+
+    let mut dim_row = div().flex().items_center().flex_wrap().gap(px(5.0));
+    for (ix, d) in UsageBreakdownDimension::ALL.iter().enumerate() {
+        let dim = *d;
+        let mut chip =
+            render_segmented_chip(("reports-dim", ix), d.label_ko(), dim == snap.dimension, palette);
+        if let Some(pane) = pane_entity.clone() {
+            chip = chip.on_click(move |_, _, app| {
+                pane.update(app, |this, cx| {
+                    this.dimension = dim;
+                    this.breakdown_gen = this.breakdown_gen.wrapping_add(1);
+                    (this.callbacks.on_load_breakdown)(
+                        this.breakdown_gen,
+                        UsageBreakdownRequest {
+                            group_by: Some(dim.as_str().to_string()),
+                            from: Some(this.from_date.clone()),
+                            to: Some(this.to_date.clone()),
+                            project_id: this.selected_project_id.clone(),
+                        },
+                    );
+                    cx.notify();
+                });
+            });
+        }
+        dim_row = dim_row.child(chip);
+    }
+
+    let mut cost_chip = render_segmented_chip(
+        "reports-metric-cost",
+        ReportChartMetric::Cost.label_ko(),
+        snap.metric == ReportChartMetric::Cost,
+        palette,
+    );
+    let mut tok_chip = render_segmented_chip(
+        "reports-metric-tokens",
+        ReportChartMetric::Tokens.label_ko(),
+        snap.metric == ReportChartMetric::Tokens,
+        palette,
+    );
+    if let Some(pane) = pane_entity.clone() {
+        let p_cost = pane.clone();
+        cost_chip = cost_chip.on_click(move |_, _, app| {
+            p_cost.update(app, |this, cx| {
+                this.metric = ReportChartMetric::Cost;
+                cx.notify();
+            });
+        });
+        tok_chip = tok_chip.on_click(move |_, _, app| {
+            pane.update(app, |this, cx| {
+                this.metric = ReportChartMetric::Tokens;
+                cx.notify();
+            });
+        });
+    }
+
+    let report_loading = live.as_ref().is_some_and(|l| l.report_loading);
+    let spend_card = div()
+        .w_full()
+        .min_w_0()
+        .p(px(16.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(if report_loading {
+                            "일별 추이 및 세부 내역 (불러오는 중…)"
+                        } else {
+                            "일별 추이 및 세부 내역"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(dim_row)
+                        .child(div().flex().items_center().gap(px(5.0)).child(cost_chip).child(tok_chip)),
+                ),
+        )
+        .child(render_daily_bar_chart(
+            &snap.report.by_day,
+            snap.metric,
+            None,
+            palette,
+        ))
+        .child(render_breakdown_rows(
+            snap.buckets,
+            snap.report.totals.cost_usd,
+            snap.report.totals.total_tokens,
+            snap.metric,
+            palette,
+        ));
+
+    let adding_budget = live.as_ref().is_some_and(|l| l.adding_budget);
+    let saving_settings = live.as_ref().is_some_and(|l| l.saving_settings);
+    let mut budgets_header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child("예산 · 알림"),
+        );
+    if !adding_budget
+        && let Some(pane) = pane_entity.clone()
+    {
+        budgets_header = budgets_header.child(
+            div()
+                .id("reports-add-budget-btn")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(radius::SM))
+                .bg(action_bg)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(action_fg)
+                .cursor_pointer()
+                .on_click(move |_, window, app| {
+                    pane.update(app, |this, cx| {
+                        this.adding_budget = true;
+                        this.active_input = BudgetInputField::LimitUsd;
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    });
+                })
+                .child("+ 예산 추가"),
+        );
+    }
+
+    let mut budgets_card = div()
+        .flex_1()
+        .min_w(px(260.0))
+        .p(px(16.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(budgets_header);
+
+    if snap.budgets.is_empty() && !adding_budget {
+        budgets_card = budgets_card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg3))
+                .child("설정된 예산 한도가 없습니다."),
+        );
+    }
+
+    for (ix, entry) in snap.budgets.iter().enumerate() {
+        let (spent, pct, state_label, tone) = evaluate_budget_progress(entry, Some(snap.report));
+        let scope_name = match entry.budget.project_id.as_deref() {
+            None => "전체 프로젝트".to_string(),
+            Some(pid) => snap
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pid.to_string()),
+        };
+        let period_label = if entry.budget.period == "monthly" {
+            "월간"
+        } else {
+            "일간"
+        };
+        let fill_ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        let bar_hex = palette.tone_hex(tone);
+        let bid = entry.budget.id.clone();
+
+        let mut right_meta = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_pill(
+                palette,
+                "•",
+                format!("{state_label} ({}%)", pct.round() as i64),
+                tone,
+            ));
+        if let Some(pane) = pane_entity.clone() {
+            right_meta = right_meta.child(
+                div()
+                    .id(("reports-del-budget", ix))
+                    .size(px(22.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        let bid = bid.clone();
+                        pane.update(app, |this, cx| {
+                            this.delete_budget(&bid, cx);
+                        });
+                    })
+                    .child(icon_svg(IconName::Trash, 11.0, Hsla::from(rgb(palette.fg3)))),
+            );
+        }
+
+        budgets_card = budgets_card.child(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!(
+                                    "{scope_name} · {period_label} · 경고 {}%",
+                                    entry.budget.warn_at_percent
+                                )),
+                        )
+                        .child(right_meta),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(rgb(palette.s2))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(fill_ratio))
+                                .rounded_full()
+                                .bg(rgb(bar_hex)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg4))
+                        .child(format!(
+                            "{} / {}",
+                            format_usd(spent),
+                            format_usd(entry.budget.limit_usd)
+                        )),
+                ),
+        );
+    }
+
+    if let Some(live_ref) = live.as_mut()
+        && live_ref.adding_budget
+        && let Some(pane) = pane_entity.clone()
+    {
+        let mut scope_all = render_segmented_chip(
+            "budget-scope-all",
+            "전체",
+            live_ref.draft_budget_project_id.is_none(),
+            palette,
+        );
+        let p_all = pane.clone();
+        scope_all = scope_all.on_click(move |_, _, app| {
+            p_all.update(app, |this, cx| {
+                this.draft_budget_project_id = None;
+                cx.notify();
+            });
+        });
+        let mut scope_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .child(scope_all);
+        for (ix, proj) in snap.projects.iter().enumerate() {
+            let pid = proj.id.clone();
+            let active = live_ref.draft_budget_project_id == Some(pid.as_str());
+            let p_proj = pane.clone();
+            scope_row = scope_row.child(
+                render_segmented_chip(("budget-scope", ix), proj.name.clone(), active, palette)
+                    .on_click(move |_, _, app| {
+                        let pid = pid.clone();
+                        p_proj.update(app, |this, cx| {
+                            this.draft_budget_project_id = Some(pid);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        let p_daily = pane.clone();
+        let p_monthly = pane.clone();
+        let period_row = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                render_segmented_chip(
+                    "budget-period-daily",
+                    "일간",
+                    live_ref.draft_budget_period == "daily",
+                    palette,
+                )
+                .on_click(move |_, _, app| {
+                    p_daily.update(app, |this, cx| {
+                        this.draft_budget_period = "daily".to_string();
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                render_segmented_chip(
+                    "budget-period-monthly",
+                    "월간",
+                    live_ref.draft_budget_period == "monthly",
+                    palette,
+                )
+                .on_click(move |_, _, app| {
+                    p_monthly.update(app, |this, cx| {
+                        this.draft_budget_period = "monthly".to_string();
+                        cx.notify();
+                    });
+                }),
+            );
+
+        let p_cancel = pane.clone();
+        let p_save = pane;
+        let mut form_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0));
+        if let Some(el) = live_ref.limit_box.take() {
+            form_row = form_row.child(el);
+        }
+        if let Some(el) = live_ref.warn_box.take() {
+            form_row = form_row.child(el);
+        }
+        form_row = form_row
+            .child(
+                div()
+                    .id("budget-cancel-btn")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        p_cancel.update(app, |this, cx| {
+                            this.adding_budget = false;
+                            cx.notify();
+                        });
+                    })
+                    .child("취소"),
+            )
+            .child(
+                div()
+                    .id("budget-save-btn")
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(action_bg)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(action_fg)
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        p_save.update(app, |this, cx| {
+                            if !this.saving_settings {
+                                this.save_new_budget(cx);
+                            }
+                        });
+                    })
+                    .child(if saving_settings { "저장 중…" } else { "저장" }),
+            );
+
+        budgets_card = budgets_card.child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(scope_row)
+                .child(period_row)
+                .child(form_row),
+        );
+    }
+
+    if let Some(live_ref) = live.as_mut()
+        && let Some(rate_box) = live_ref.rate_warn_box.take()
+        && let Some(pane) = pane_entity.clone()
+    {
+        budgets_card = budgets_card.child(
+            div()
+                .w_full()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.fg2))
+                        .child("호출 한도 경고 임계치 (%)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(rate_box)
+                        .child(
+                            div()
+                                .id("rate-warn-save-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(move |_, _, app| {
+                                    pane.update(app, |this, cx| {
+                                        if !this.saving_settings {
+                                            this.save_rate_limit_warn_percent(cx);
+                                        }
+                                    });
+                                })
+                                .child("적용"),
+                        ),
+                ),
+        );
+    }
+
+    let bottom_row = if let Some(live_ref) = live.as_ref() {
+        let mut session_chips = div().w_full().flex().items_center().flex_wrap().gap(px(5.0));
+        for (ix, sess) in live_ref.sessions.iter().take(8).enumerate() {
+            let sid = sess.id.clone();
+            let active = live_ref.selected_session_id == Some(sid.as_str());
+            let label = if sess.title.trim().is_empty() {
+                sess.id.as_str()
+            } else {
+                sess.title.as_str()
+            };
+            let mut chip = render_segmented_chip(
+                ("reports-sess", ix),
+                truncate_utf8_preview(label, 28, "…"),
+                active,
+                palette,
+            );
+            if let Some(pane) = pane_entity.clone() {
+                chip = chip.on_click(move |_, _, app| {
+                    let sid = sid.clone();
+                    pane.update(app, |this, cx| {
+                        this.selected_session_id = Some(sid.clone());
+                        this.session_loading = true;
+                        (this.callbacks.on_load_session)(sid);
+                        cx.notify();
+                    });
+                });
+            }
+            session_chips = session_chips.child(chip);
+        }
+
+        let mut session_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("세션별 사용량 상세"),
+            );
+        if let Some(sid) = live_ref.selected_session_id
+            && let Some(pane) = pane_entity.clone()
+        {
+            let sid_owned = sid.to_string();
+            session_header = session_header.child(
+                div()
+                    .id("reports-open-session-btn")
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(move |_, _, app| {
+                        let sid_owned = sid_owned.clone();
+                        pane.update(app, |this, _| {
+                            (this.callbacks.on_open_session)(sid_owned);
+                        });
+                    })
+                    .child("대화 열기 →"),
+            );
+        }
+
+        let mut session_card = div()
+            .flex_1()
+            .min_w(px(260.0))
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(session_header)
+            .child(session_chips);
+
+        if let Some(su) = live_ref.session_usage {
+            session_card = session_card.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(format_usd(su.totals.cost_usd)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("{}턴", su.turns)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(format!(
+                                "입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 추론 {}",
+                                format_tokens_compact(su.totals.input_tokens),
+                                format_tokens_compact(su.totals.output_tokens),
+                                format_tokens_compact(su.totals.cache_read_tokens),
+                                format_tokens_compact(su.totals.cache_write_tokens),
+                                format_tokens_compact(su.totals.reasoning_tokens),
+                            )),
+                    ),
+            );
+        } else {
+            session_card = session_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(if live_ref.session_loading {
+                        "세션 사용량을 불러오는 중…"
+                    } else {
+                        "세션을 선택하면 턴·토큰·비용 세부 내역을 확인할 수 있습니다."
+                    }),
+            );
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(14.0))
+            .child(session_card)
+            .child(budgets_card)
+    } else {
+        div().w_full().min_w_0().flex().child(budgets_card)
+    };
+
+    let show_prices = live.as_ref().is_none_or(|l| l.show_prices_panel);
+    let mut prices_header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!("모델 단가표 ({}개)", snap.bundled_prices.len())),
+        );
+    if let Some(pane) = pane_entity {
+        prices_header = prices_header.child(
+            div()
+                .id("reports-toggle-prices-btn")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    pane.update(app, |this, cx| {
+                        this.show_prices_panel = !this.show_prices_panel;
+                        cx.notify();
+                    });
+                })
+                .child(if show_prices { "접기" } else { "단가 보기" }),
+        );
+    }
+
+    let mut prices_card = div()
+        .w_full()
+        .min_w_0()
+        .p(px(16.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(prices_header);
+    if show_prices {
+        if snap.bundled_prices.is_empty() {
+            prices_card = prices_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("등록된 기준 단가 정보가 없습니다."),
+            );
+        } else {
+            let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for p in snap.bundled_prices {
+                chips = chips.child(neutral_chip(
+                    palette,
+                    format!(
+                        "{} · {} ${:.2}/${:.2} ({})",
+                        provider_display_name(&p.provider),
+                        p.label.as_deref().unwrap_or(&p.model),
+                        p.input_per_m_tok,
+                        p.output_per_m_tok,
+                        p.as_of
+                    ),
+                ));
+            }
+            prices_card = prices_card.child(chips);
+        }
+    }
+
+    let mut root = div()
+        .w_full()
+        .max_w(px(REPORTS_MAX_WIDTH_PX))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(header_controls)
+        .child(project_row);
+
+    if let Some(live_ref) = live.as_ref() {
+        if let Some((msg, is_err)) = live_ref.notice {
+            let (bg, border, fg) = if *is_err {
+                (
+                    palette.danger_bg(),
+                    palette.danger_border(),
+                    rgb(palette.failed),
+                )
+            } else {
+                (
+                    palette.tint_bg(palette.done),
+                    palette.tint_border(palette.done),
+                    rgb(palette.done),
+                )
+            };
+            root = root.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(11.5))
+                    .text_color(fg)
+                    .child(msg.clone()),
+            );
+        }
+        if let Some(err) = live_ref.report_error {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(palette.danger_bg())
+                    .border_1()
+                    .border_color(palette.danger_border())
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.failed))
+                    .child(format!("리포트를 불러오지 못했습니다: {err}")),
+            );
+        }
+        if let Some(proj_summary) = live_ref.project_usage {
+            let proj_name = snap
+                .projects
+                .iter()
+                .find(|p| p.id == proj_summary.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(proj_summary.project_id.as_str());
+            root = root.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("프로젝트 누적: {proj_name}")),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!(
+                                "{} · {} · {}턴",
+                                format_usd(proj_summary.totals.cost_usd),
+                                format_tokens_compact(proj_summary.totals.total_tokens),
+                                proj_summary.turns
+                            )),
+                    ),
+            );
+        }
+    }
+
+    root.child(render_kpi_row(
+        &snap.report.totals,
+        snap.report.by_day.len(),
+        palette,
+    ))
+    .child(spend_card)
+    .child(render_rate_limits_section(
+        snap.limits,
+        snap.rate_limit_warn_percent,
+        palette,
+    ))
+    .child(bottom_row)
+    .child(prices_card)
+}
+
+/// Renders the [`ReportsPane`] viewport wrapper shared between live UI and CoreText/Taffy layout checks.
+pub fn render_reports_surface(
+    snap: &ReportsRenderSnapshot<'_>,
+    scroll_handle: &ScrollHandle,
+    live: Option<ReportsLiveControls<'_>>,
+    palette: &'static ThemePalette,
+) -> Div {
+    let inner = render_reports_inner(snap, live, palette);
+    let body_row = div()
+        .w_full()
+        .min_w_0()
+        .px(px(20.0))
+        .py(px(20.0))
+        .flex()
+        .justify_center()
+        .child(inner);
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(rgb(palette.bg))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(render_block_scroll_viewport(
+            "reports-pane-scroll",
+            scroll_handle,
+            body_row,
+        ))
+}
+
+impl Render for ReportsPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let is_focused = self.focus_handle.is_focused(window);
+        let blink_visible = CursorBlink::sync(self, |v| &mut v.cursor_blink, is_focused, cx);
+        let pane_entity = cx.entity().clone();
+
+        let limit_box = div()
+            .id("budget-limit-input")
+            .flex_1()
+            .min_w(px(90.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(if self.active_input == BudgetInputField::LimitUsd {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.active_input = BudgetInputField::LimitUsd;
+                    this.focus_handle.focus(window);
+                    CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }),
+            )
+            .child(NumericInputHook {
+                pane: pane_entity.clone(),
+                field: BudgetInputField::LimitUsd,
+                palette,
+                placeholder: "한도 USD",
+                text: self.limit_input.text().to_string(),
+                selected: self.limit_input.selected_range(),
+                marked: self.limit_input.marked_range(),
+                is_active: self.active_input == BudgetInputField::LimitUsd,
+                focused: is_focused,
+                blink_visible,
+            })
+            .into_any_element();
+
+        let warn_box = div()
+            .id("budget-warn-input")
+            .flex_1()
+            .min_w(px(80.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(if self.active_input == BudgetInputField::WarnPercent {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.active_input = BudgetInputField::WarnPercent;
+                    this.focus_handle.focus(window);
+                    CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }),
+            )
+            .child(NumericInputHook {
+                pane: pane_entity.clone(),
+                field: BudgetInputField::WarnPercent,
+                palette,
+                placeholder: "경고 %",
+                text: self.warn_input.text().to_string(),
+                selected: self.warn_input.selected_range(),
+                marked: self.warn_input.marked_range(),
+                is_active: self.active_input == BudgetInputField::WarnPercent,
+                focused: is_focused,
+                blink_visible,
+            })
+            .into_any_element();
+
+        let rate_warn_box = div()
+            .id("rate-warn-input")
+            .w(px(72.0))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(if self.active_input == BudgetInputField::RateLimitWarnPercent {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.active_input = BudgetInputField::RateLimitWarnPercent;
+                    this.focus_handle.focus(window);
+                    CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }),
+            )
+            .child(NumericInputHook {
+                pane: pane_entity.clone(),
+                field: BudgetInputField::RateLimitWarnPercent,
+                palette,
+                placeholder: "85",
+                text: self.rate_warn_input.text().to_string(),
+                selected: self.rate_warn_input.selected_range(),
+                marked: self.rate_warn_input.marked_range(),
+                is_active: self.active_input == BudgetInputField::RateLimitWarnPercent,
+                focused: is_focused,
+                blink_visible,
+            })
+            .into_any_element();
+
+        let empty_report = UsageReportResponse::default();
+        let report_ref = self.report.as_ref().unwrap_or(&empty_report);
+        let buckets = self.active_buckets();
+        let limit_windows = self
+            .limits
+            .as_ref()
+            .map(|l| l.windows.as_slice())
+            .unwrap_or(&[]);
+        let budget_entries = self
+            .budgets
+            .as_ref()
+            .map(|b| b.budgets.as_slice())
+            .unwrap_or(&[]);
+        let bundled_prices = self
+            .settings_resp
+            .as_ref()
+            .map(|s| s.bundled_prices.as_slice())
+            .unwrap_or(&[]);
+        let rate_limit_warn_percent = self
+            .settings_resp
+            .as_ref()
+            .map(|s| s.settings.rate_limit_warn_percent)
+            .unwrap_or(85);
+
+        let snap = ReportsRenderSnapshot {
+            from_date: &self.from_date,
+            to_date: &self.to_date,
+            preset: self.preset,
+            dimension: self.dimension,
+            metric: self.metric,
+            projects: &self.projects,
+            selected_project_id: self.selected_project_id.as_deref(),
+            report: report_ref,
+            buckets,
+            limits: limit_windows,
+            budgets: budget_entries,
+            bundled_prices,
+            rate_limit_warn_percent,
+        };
+
+        let live = ReportsLiveControls {
+            pane: pane_entity,
+            sessions: &self.sessions,
+            selected_session_id: self.selected_session_id.as_deref(),
+            session_usage: self.session_usage.as_ref(),
+            session_loading: self.session_loading,
+            project_usage: self.project_usage.as_ref(),
+            report_loading: self.report_loading,
+            report_error: self.report_error.as_deref(),
+            notice: self.notice.as_ref(),
+            exporting_csv: self.exporting_csv,
+            saving_settings: self.saving_settings,
+            show_prices_panel: self.show_prices_panel,
+            adding_budget: self.adding_budget,
+            draft_budget_project_id: self.draft_budget_project_id.as_deref(),
+            draft_budget_period: &self.draft_budget_period,
+            limit_box: Some(limit_box),
+            warn_box: Some(warn_box),
+            rate_warn_box: Some(rate_warn_box),
+        };
+
+        render_reports_surface(&snap, &self.scroll_handle, Some(live), palette)
+            .id("reports-pane")
+            .key_context("ReportsPane")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_paste))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window);
+                    CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn currency_tokens_and_percent_formatting_match_spec() {
+        assert_eq!(format_usd(0.0), "$0.00");
+        assert_eq!(format_usd(0.0042), "$0.0042");
+        assert_eq!(format_usd(0.045), "$0.045");
+        assert_eq!(format_usd(12.345), "$12.35");
+        assert_eq!(format_usd(1284.4), "$1,284");
+
+        assert_eq!(format_tokens_compact(42), "42");
+        assert_eq!(format_tokens_compact(860_000), "860k");
+        assert_eq!(format_tokens_compact(2_450_000), "2.5M");
+        assert_eq!(format_tokens_compact(12_400_000), "12M");
+        assert_eq!(format_tokens_compact(1_500_000_000), "1.5B");
+
+        assert_eq!(format_fraction_percent(None), "—");
+        assert_eq!(format_fraction_percent(Some(0.004)), "<1%");
+        assert_eq!(format_fraction_percent(Some(0.642)), "64%");
+        assert_eq!(format_short_day("2026-11-30"), "11/30");
+    }
+
+    #[test]
+    fn preset_date_range_computes_exact_inclusive_window() {
+        let today = CivilDate::new(2026, 11, 30);
+        assert_eq!(
+            preset_date_range(ReportRangePreset::Today, today),
+            ("2026-11-30".to_string(), "2026-11-30".to_string())
+        );
+        assert_eq!(
+            preset_date_range(ReportRangePreset::SevenDays, today),
+            ("2026-11-24".to_string(), "2026-11-30".to_string())
+        );
+        assert_eq!(
+            preset_date_range(ReportRangePreset::ThirtyDays, today),
+            ("2026-11-01".to_string(), "2026-11-30".to_string())
+        );
+    }
+
+    #[test]
+    fn budget_and_rate_limit_status_thresholds_classify_accurately() {
+        let report = UsageReportResponse {
+            from: "2026-11-01".to_string(),
+            to: "2026-11-30".to_string(),
+            totals: TokenCountsSummary {
+                cost_usd: 90.0,
+                ..Default::default()
+            },
+            by_project: vec![UsageBucket {
+                key: "p-1".to_string(),
+                label: "Alpha".to_string(),
+                totals: TokenCountsSummary {
+                    cost_usd: 45.0,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+
+        let warn_entry = UsageBudgetEntry {
+            budget: UsageBudget {
+                id: "b1".to_string(),
+                project_id: None,
+                period: "monthly".to_string(),
+                limit_usd: 100.0,
+                warn_at_percent: 80,
+                enabled: true,
+            },
+            ..Default::default()
+        };
+        let (spent, pct, label, tone) = evaluate_budget_progress(&warn_entry, Some(&report));
+        assert_eq!(spent, 90.0);
+        assert_eq!(pct, 90.0);
+        assert_eq!(label, "주의 도달");
+        assert_eq!(tone, StatusTone::Needs);
+
+        let ok_proj = UsageBudgetEntry {
+            budget: UsageBudget {
+                id: "b2".to_string(),
+                project_id: Some("p-1".to_string()),
+                period: "daily".to_string(),
+                limit_usd: 100.0,
+                warn_at_percent: 80,
+                enabled: true,
+            },
+            ..Default::default()
+        };
+        let (_, _, ok_label, ok_tone) = evaluate_budget_progress(&ok_proj, Some(&report));
+        assert_eq!(ok_label, "정상");
+        assert_eq!(ok_tone, StatusTone::Done);
+
+        let win = UsageRateLimitWindowRecord {
+            account_id: "a1".to_string(),
+            provider: "claude".to_string(),
+            window_id: "5h".to_string(),
+            status: "ok".to_string(),
+            used_percent: Some(92.0),
+            used_percent_at: None,
+            resets_at: None,
+            observed_at: "2026-11-30T00:00:00Z".to_string(),
+            session_id: None,
+        };
+        assert_eq!(rate_limit_status_spec(&win, 85), ("주의", StatusTone::Needs));
+    }
+
+    #[test]
+    fn reports_layout_surface_uses_theme_tokens_and_no_forbidden_brands_or_raw_hex() {
+        let report = UsageReportResponse {
+            from: "2026-11-01".to_string(),
+            to: "2026-11-30".to_string(),
+            totals: TokenCountsSummary {
+                input_tokens: 120_000,
+                output_tokens: 45_000,
+                cache_read_tokens: 300_000,
+                cache_write_tokens: 20_000,
+                reasoning_tokens: 10_000,
+                total_tokens: 495_000,
+                cost_usd: 18.42,
+                turns: 24,
+            },
+            by_day: vec![UsageBucket {
+                key: "2026-11-29".to_string(),
+                label: "2026-11-29".to_string(),
+                totals: TokenCountsSummary {
+                    total_tokens: 495_000,
+                    cost_usd: 18.42,
+                    turns: 24,
+                    ..Default::default()
+                },
+            }],
+            by_provider: vec![UsageBucket {
+                key: "claude".to_string(),
+                label: "claude".to_string(),
+                totals: TokenCountsSummary {
+                    total_tokens: 495_000,
+                    cost_usd: 18.42,
+                    turns: 24,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let projects = vec![ReportProjectOption {
+            id: "p-1".to_string(),
+            name: "Alpha".to_string(),
+        }];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let snap = ReportsRenderSnapshot {
+                from_date: "2026-11-01",
+                to_date: "2026-11-30",
+                preset: ReportRangePreset::ThirtyDays,
+                dimension: UsageBreakdownDimension::Provider,
+                metric: ReportChartMetric::Cost,
+                projects: &projects,
+                selected_project_id: None,
+                report: &report,
+                buckets: &report.by_provider,
+                limits: &[],
+                budgets: &[],
+                bundled_prices: &[],
+                rate_limit_warn_percent: 85,
+            };
+            let scroll = ScrollHandle::new();
+            let mut root = render_reports_surface(&snap, &scroll, None, palette);
+            let style = root.style();
+            assert_eq!(style.min_size.width, Some(px(0.0).into()));
+            assert_eq!(style.min_size.height, Some(px(0.0).into()));
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+
+        let prod_source = include_str!("reports_pane.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(!prod_source.contains(concat!("rgb", "(0x")));
+        assert!(!prod_source.contains(concat!("rgba", "(0x")));
+        for token in [
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+            concat!("code", "den"),
+            concat!("open", "design"),
+        ] {
+            assert!(!prod_source.contains(token));
+        }
+    }
+}

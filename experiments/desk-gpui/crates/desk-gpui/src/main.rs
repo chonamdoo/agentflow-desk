@@ -20,6 +20,7 @@ mod connections_pane;
 mod diff_pane;
 mod failover_toast;
 mod genui_view;
+mod global_search_modal;
 mod icons;
 #[allow(dead_code)]
 mod ime;
@@ -41,6 +42,7 @@ mod qa_state;
 #[cfg(test)]
 mod realtime_sync_regressions;
 mod remote_attach;
+mod reports_pane;
 mod routine_modal;
 mod schedule_pane;
 mod selectable_text;
@@ -85,6 +87,10 @@ use crate::backend::{
     resolve_connection_sync,
 };
 use crate::failover_toast::{FailoverToastState, render_failover_toast};
+use crate::global_search_modal::{
+    GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste, SearchProjectOption,
+    SearchSessionMeta,
+};
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, ProviderSettingsAction, render_provider_accounts_settings,
 };
@@ -126,6 +132,9 @@ use crate::new_session_modal::{
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
+use crate::reports_pane::{
+    ReportProjectOption, ReportSessionOption, ReportsPane, ReportsPaneCallbacks, ReportsPaste,
+};
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
@@ -179,6 +188,7 @@ enum CenterMode {
     Bots,
     Connections,
     Schedule,
+    Reports,
     Settings,
 }
 
@@ -740,6 +750,10 @@ struct DeskApp {
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
     schedule_pane: Entity<SchedulePane>,
     settings_pane: Entity<SettingsPane>,
+    reports_pane: Entity<ReportsPane>,
+    global_search_modal: Entity<GlobalSearchModal>,
+    show_global_search_modal: bool,
+    pending_global_search_focus: bool,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -2112,6 +2126,80 @@ impl DeskApp {
             })
         };
 
+        let backend_search = backend.clone();
+        let search_jump_tx = backend.ui_tx.clone();
+        let search_jump_close_tx = backend.ui_tx.clone();
+        let search_close_tx = backend.ui_tx.clone();
+        let global_search_modal = cx.new(|cx| {
+            GlobalSearchModal::new(
+                cx,
+                GlobalSearchCallbacks {
+                    on_search: Arc::new(move |request_gen, query, append| {
+                        backend_search.search_transcripts(request_gen, query, append);
+                    }),
+                    on_jump: Arc::new(move |session_id, _thread_id, _anchor_item_id| {
+                        let _ = search_jump_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
+                        let _ = search_jump_tx.try_send(BackendMsg::SelectSession(session_id));
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = search_close_tx.try_send(BackendMsg::CloseGlobalSearchModal);
+                    }),
+                },
+            )
+        });
+
+        let backend_rep_report = backend.clone();
+        let backend_rep_bd = backend.clone();
+        let backend_rep_lim = backend.clone();
+        let backend_rep_bud = backend.clone();
+        let backend_rep_set = backend.clone();
+        let backend_rep_save = backend.clone();
+        let backend_rep_sess = backend.clone();
+        let backend_rep_proj = backend.clone();
+        let backend_rep_csv = backend.clone();
+        let rep_open_sess_tx = backend.ui_tx.clone();
+        let rep_back_tx = backend.ui_tx.clone();
+        let reports_pane = cx.new(|cx| {
+            ReportsPane::new(
+                cx,
+                ReportsPaneCallbacks {
+                    on_load_report: Arc::new(move |request_gen, query| {
+                        backend_rep_report.load_usage_report(request_gen, query);
+                    }),
+                    on_load_breakdown: Arc::new(move |request_gen, req| {
+                        backend_rep_bd.load_usage_breakdown(request_gen, req);
+                    }),
+                    on_load_limits: Arc::new(move || {
+                        backend_rep_lim.load_usage_server_limits();
+                    }),
+                    on_load_budgets: Arc::new(move || {
+                        backend_rep_bud.load_usage_budgets();
+                    }),
+                    on_load_settings: Arc::new(move || {
+                        backend_rep_set.load_usage_settings();
+                    }),
+                    on_save_settings: Arc::new(move |settings| {
+                        backend_rep_save.save_usage_settings(settings);
+                    }),
+                    on_load_session: Arc::new(move |sid| {
+                        backend_rep_sess.load_usage_session(sid);
+                    }),
+                    on_load_project: Arc::new(move |pid| {
+                        backend_rep_proj.load_usage_project(pid);
+                    }),
+                    on_export_csv: Arc::new(move |query| {
+                        backend_rep_csv.export_usage_csv(query);
+                    }),
+                    on_open_session: Arc::new(move |sid| {
+                        let _ = rep_open_sess_tx.try_send(BackendMsg::SelectSession(sid));
+                    }),
+                    on_back_to_settings: Arc::new(move || {
+                        let _ = rep_back_tx.try_send(BackendMsg::NavigateSettings);
+                    }),
+                },
+            )
+        });
+
         let center_mode = CenterMode::Home;
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -2198,6 +2286,10 @@ impl DeskApp {
             schedule_default_bot_slot,
             schedule_pane,
             settings_pane,
+            reports_pane,
+            global_search_modal,
+            show_global_search_modal: false,
+            pending_global_search_focus: false,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -2274,6 +2366,7 @@ impl DeskApp {
             }
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
             CenterMode::Schedule => app.schedule_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Reports => app.reports_pane.read(cx).focus_handle.focus(window),
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
 
@@ -3631,6 +3724,7 @@ impl DeskApp {
                         | CenterMode::Bots
                         | CenterMode::Connections
                         | CenterMode::Schedule
+                        | CenterMode::Reports
                         | CenterMode::Settings
                 ) {
                     self.center_mode = CenterMode::Home;
@@ -6366,6 +6460,66 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::CloseGlobalSearchModal => {
+                self.show_global_search_modal = false;
+                self.schedule_workspace_focus();
+                cx.notify();
+            }
+            BackendMsg::TranscriptSearchLoaded {
+                request_gen,
+                append,
+                result,
+            } => {
+                self.global_search_modal.update(cx, |modal, cx| {
+                    modal.apply_search_result(request_gen, append, result, cx);
+                });
+            }
+            BackendMsg::UsageReportLoaded {
+                request_gen,
+                result,
+            } => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_report_result(request_gen, result, cx);
+                });
+            }
+            BackendMsg::UsageBreakdownLoaded {
+                request_gen,
+                result,
+            } => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_breakdown_result(request_gen, result, cx);
+                });
+            }
+            BackendMsg::UsageServerLimitsLoaded(result) => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_limits_result(result, cx);
+                });
+            }
+            BackendMsg::UsageBudgetsLoaded(result) => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_budgets_result(result, cx);
+                });
+            }
+            BackendMsg::UsageSettingsLoaded { saved, result } => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_settings_result(result, saved, cx);
+                });
+            }
+            BackendMsg::UsageSessionLoaded(result) => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_session_usage_result(result, cx);
+                });
+            }
+            BackendMsg::UsageProjectLoaded(result) => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_project_usage_result(result, cx);
+                });
+            }
+            BackendMsg::UsageCsvExported(result) => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.apply_csv_export_result(result, cx);
+                });
+            }
         }
     }
 
@@ -6723,6 +6877,63 @@ impl DeskApp {
                 self.backend.schedule_pending_model_poll();
             }
             let enabled_modal_providers = self.enabled_picker_providers();
+            let search_projects: Vec<SearchProjectOption> = project_options
+                .iter()
+                .map(|p| SearchProjectOption {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                })
+                .collect();
+            let report_projects: Vec<ReportProjectOption> = project_options
+                .iter()
+                .map(|p| ReportProjectOption {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                })
+                .collect();
+            let mut search_sessions = HashMap::new();
+            let mut report_sessions = Vec::new();
+            if let Some(snap) = &state.snapshot {
+                for s in &snap.sessions {
+                    let raw_title = s
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| s.purpose.clone());
+                    let title = if raw_title.trim().is_empty() {
+                        "대화 세션".to_string()
+                    } else {
+                        normalize_session_title(&raw_title)
+                    };
+                    search_sessions.insert(
+                        s.id.clone(),
+                        SearchSessionMeta {
+                            id: s.id.clone(),
+                            title: title.clone(),
+                            project_id: s.project_id.clone(),
+                            provider: s.provider.clone(),
+                            role: s.role.clone(),
+                            status: format!("{:?}", s.status).to_lowercase(),
+                            archived: s.archived_at.is_some(),
+                        },
+                    );
+                    if s.archived_at.is_none() {
+                        report_sessions.push(ReportSessionOption {
+                            id: s.id.clone(),
+                            title,
+                            project_id: s.project_id.clone(),
+                            provider: s.provider.clone(),
+                            model: s.model.clone(),
+                        });
+                    }
+                }
+            }
+            self.global_search_modal.update(cx, |modal, cx| {
+                modal.set_snapshot_context(search_projects, search_sessions, cx);
+            });
+            self.reports_pane.update(cx, |pane, cx| {
+                pane.set_snapshot_context(report_projects, report_sessions, cx);
+            });
             self.new_session_modal.update(cx, |modal, cx| {
                 modal.state.sync_disabled_providers(disabled_providers);
                 modal
@@ -7093,7 +7304,7 @@ impl DeskApp {
             }
             CenterMode::Connections => SidebarSelection::Connections,
             CenterMode::Schedule => SidebarSelection::Schedule,
-            CenterMode::Settings => SidebarSelection::Settings,
+            CenterMode::Reports | CenterMode::Settings => SidebarSelection::Settings,
         };
         self.task_pane.update(cx, |pane, cx| {
             if pane.active_selection != selection {
@@ -7135,6 +7346,12 @@ impl DeskApp {
                     pane.reload_current_range(cx);
                 });
                 self.schedule_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::Reports => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.reload_all(cx);
+                });
+                self.reports_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
@@ -7300,9 +7517,17 @@ impl DeskApp {
         self.schedule_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
         });
+<<<<<<< HEAD
         self.settings_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
+=======
+        self.reports_pane.update(cx, |p, cx| {
+            p.set_theme_mode(mode, cx);
+        });
+        self.global_search_modal.update(cx, |p, cx| {
+            p.set_theme_mode(mode, cx);
+>>>>>>> b81ba6ccdad873d409ac316ead73f89a59ed8488
         });
         self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -7647,8 +7872,12 @@ impl DeskApp {
                     .shadow(palette.lift_1())
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.task_pane.update(cx, |p, cx| {
-                            p.focus_filter(window, cx);
+                        this.show_global_search_modal = true;
+                        this.pending_global_search_focus = true;
+                        let mode = this.theme_mode;
+                        this.global_search_modal.update(cx, |m, cx| {
+                            m.set_theme_mode(mode, cx);
+                            m.open_and_focus(window, cx);
                         });
                         cx.notify();
                     }))
@@ -9588,6 +9817,68 @@ impl DeskApp {
                 )
         };
 
+        let reports_card = {
+            let (rep_bg, rep_fg) = primary_action_style(palette, true);
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("사용량 · 리포트"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("기간별 토큰·비용 추이, 한도 창, 예산 알림 및 CSV 내보내기"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-open-reports")
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.5))
+                        .rounded(px(radius::MD))
+                        .bg(rep_bg)
+                        .hover(|s| s.shadow(palette.lift_2()))
+                        .active(|s| s.shadow(palette.lift_1()))
+                        .shadow(palette.lift_1())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rep_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::Reports, window, cx);
+                        }))
+                        .child("리포트 열기 →"),
+                )
+        };
+
         let mut settings_column = div()
             .flex_1()
             .min_w_0()
@@ -9596,6 +9887,7 @@ impl DeskApp {
             .flex_col()
             .gap(px(14.0))
             .child(coding_workflow_card)
+            .child(reports_card)
             .child(provider_accounts_section)
             .child(connections_card)
             .child(mobile_pairing_card)
@@ -9809,6 +10101,13 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.schedule_pane.clone()),
+            CenterMode::Reports => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.reports_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, cx),
         };
 
@@ -10090,7 +10389,28 @@ impl DeskApp {
                             ),
                     )
                     .child(meters_strip)
-                    .child(refresh_btn),
+                    .child(refresh_btn)
+                    .child(
+                        div()
+                            .id("status-open-reports-btn")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_secondary))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_session_submode(CenterMode::Reports, window, cx);
+                            }))
+                            .child("사용량 · 리포트"),
+                    ),
             )
             .child(
                 div()
@@ -10199,6 +10519,7 @@ fn resolve_context_label(
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "스케줄".to_string(),
+        CenterMode::Reports => "사용량 · 리포트".to_string(),
         CenterMode::Settings => "설정".to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -10406,6 +10727,12 @@ impl Render for DeskApp {
         if self.pending_add_account_focus {
             self.pending_add_account_focus = false;
             self.add_account_modal.read(cx).focus_handle.focus(window);
+        }
+        if self.pending_global_search_focus {
+            self.pending_global_search_focus = false;
+            self.global_search_modal.update(cx, |modal, cx| {
+                modal.open_and_focus(window, cx);
+            });
         }
         if self.pending_delete_confirm_focus {
             self.pending_delete_confirm_focus = false;
@@ -10700,9 +11027,12 @@ impl Render for DeskApp {
                 this.focus_bots(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.show_sidebar = true;
-                this.task_pane.update(cx, |p, cx| {
-                    p.focus_filter(window, cx);
+                this.show_global_search_modal = true;
+                this.pending_global_search_focus = true;
+                let mode = this.theme_mode;
+                this.global_search_modal.update(cx, |m, cx| {
+                    m.set_theme_mode(mode, cx);
+                    m.open_and_focus(window, cx);
                 });
                 cx.notify();
             }))
@@ -10804,6 +11134,9 @@ impl Render for DeskApp {
         if self.show_add_account_modal {
             root = root.child(render_modal_scrim(palette, self.add_account_modal.clone()));
         }
+        if self.show_global_search_modal {
+            root = root.child(render_modal_scrim(palette, self.global_search_modal.clone()));
+        }
         if let Some(confirm) = self.pending_delete_confirm.clone() {
             root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
         }
@@ -10896,6 +11229,8 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", AfStartModalPaste, Some("AfStartTaskModal")),
         KeyBinding::new("secondary-v", WizardPaste, Some("ConnectWizardModal")),
         KeyBinding::new("secondary-v", AddAccountPaste, Some("AddAccountModal")),
+        KeyBinding::new("secondary-v", GlobalSearchPaste, Some("GlobalSearchModal")),
+        KeyBinding::new("secondary-v", ReportsPaste, Some("ReportsPane")),
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
         KeyBinding::new("secondary-v", DiffFilterPaste, Some("DiffPane")),
         KeyBinding::new("secondary-v", SettingsPanePaste, Some("SettingsPane")),
@@ -12179,6 +12514,7 @@ mod tests {
             CenterMode::Confirm,
             CenterMode::Connections,
             CenterMode::Schedule,
+            CenterMode::Reports,
             CenterMode::WorkspaceEmpty,
         ] {
             assert!(!should_enter_workspace_empty_on_project_remove(
@@ -12225,6 +12561,7 @@ mod tests {
             CenterMode::Confirm,
             CenterMode::Connections,
             CenterMode::Schedule,
+            CenterMode::Reports,
             CenterMode::WorkspaceEmpty,
         ] {
             assert_eq!(
