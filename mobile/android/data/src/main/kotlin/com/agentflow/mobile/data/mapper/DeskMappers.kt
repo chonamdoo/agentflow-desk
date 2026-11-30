@@ -43,6 +43,10 @@ import com.agentflow.mobile.core.model.McpPreviewStatus
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaAttemptCause
@@ -93,6 +97,7 @@ import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
 import com.agentflow.mobile.core.network.dto.OutboundSendPreviewDto
+import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.QaBindingChainDto
 import com.agentflow.mobile.core.network.dto.QaJobArtifactDto
@@ -106,7 +111,9 @@ import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.RoomMemberDto
 import com.agentflow.mobile.core.network.dto.RoomMessageDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
@@ -592,7 +599,7 @@ object DeskMappers {
                     projectId = project.id,
                     title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run,
                     cardState = mapCardState(run.cardState),
-                    sessionId = sessions.firstOrNull { it.afRun == run.run }?.id,
+                    sessionId = sessions.firstOrNull { (it.afRun ?: it.afRunCamel) == run.run }?.id,
                     headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() },
                     actions = run.actions.mapIndexedNotNull { index, action ->
                         if (action.op.isBlank()) {
@@ -605,6 +612,127 @@ object DeskMappers {
             }
         }
         return out
+    }
+
+    fun mapSessionCardState(rawStatus: String): CardState = when (rawStatus.trim().lowercase()) {
+        "running", "starting", "queued" -> CardState.WORKING
+        "waiting", "needs_you", "waiting_approval" -> CardState.NEEDS_YOU
+        "failed", "error" -> CardState.BLOCKED
+        "stopped", "interrupted" -> CardState.CANCELLED
+        "completed", "done" -> CardState.READY_TO_MERGE
+        else -> CardState.IDLE
+    }
+
+    fun mapProjectSession(dto: SessionDto, projectName: String = ""): ProjectSessionSummary {
+        val resolvedProjectId = dto.projectId?.trim().orEmpty()
+        val fallbackTitle = if (projectName.isNotBlank()) "$projectName 대화" else "프로젝트 대화"
+        val resolvedTitle = firstNonBlank(dto.title, dto.purpose, fallbackTitle)
+        val updatedAtEpochMs = parseInstantMs(dto.updatedAt) ?: parseInstantMs(dto.createdAt) ?: 0L
+        return ProjectSessionSummary(
+            sessionId = dto.id,
+            projectId = resolvedProjectId,
+            title = resolvedTitle,
+            status = dto.status,
+            cardState = mapSessionCardState(dto.status),
+            role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
+            provider = dto.provider?.takeIf { it.isNotBlank() },
+            model = dto.model?.takeIf { it.isNotBlank() },
+            updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
+            updatedAtEpochMs = updatedAtEpochMs,
+            afRun = (dto.afRun ?: dto.afRunCamel)?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    fun mapRegisteredProjects(
+        projects: List<ProjectDto>,
+        sessions: List<SessionDto>,
+    ): List<RegisteredProject> {
+        val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
+        val activeSessions = sessions.filter { it.archivedAt.isNullOrBlank() && !it.projectId.isNullOrBlank() }
+        val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
+        return activeProjects.map { project ->
+            val displayName = firstNonBlank(
+                project.name,
+                project.path.trimEnd('/').substringAfterLast('/'),
+                project.id,
+            )
+            val mappedSessions = sessionsByProject[project.id]
+                .orEmpty()
+                .map { session -> mapProjectSession(session, displayName) }
+                .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
+                .toImmutableList()
+            RegisteredProject(
+                projectId = project.id,
+                name = displayName,
+                path = project.path,
+                defaultProvider = project.defaultProvider?.takeIf { it.isNotBlank() },
+                defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
+                sessions = mappedSessions,
+            )
+        }
+    }
+
+    fun mapSessionDetail(dto: SessionDetailResponseDto, fallbackSessionId: String): ProjectSessionDetail {
+        val sessionDto = dto.session ?: SessionDto(id = fallbackSessionId)
+        val session = mapProjectSession(sessionDto)
+        val messages = dto.items
+            .sortedBy { it.position }
+            .mapNotNull(::mapSessionItem)
+            .toImmutableList()
+        return ProjectSessionDetail(
+            session = session,
+            messages = messages,
+        )
+    }
+
+    private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
+        val obj = entry.item as? JsonObject ?: return null
+        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: "${entry.turnId}-${entry.position}"
+        val createdAtEpochMs = parseInstantMs(entry.createdAt) ?: parseInstantMs(entry.updatedAt) ?: 0L
+        return when (kind) {
+            "user_message" -> {
+                val inputObj = obj["input"] as? JsonObject
+                val text = firstNonBlank(
+                    inputObj?.get("text")?.jsonPrimitive?.contentOrNull,
+                    obj["text"]?.jsonPrimitive?.contentOrNull,
+                ).trim()
+                if (text.isEmpty()) null else ProjectSessionMessage(
+                    messageId = id,
+                    role = BotChatRole.USER,
+                    content = text,
+                    createdAtEpochMs = createdAtEpochMs,
+                )
+            }
+            "assistant_message", "agent_message" -> {
+                val text = firstNonBlank(
+                    obj["text"]?.jsonPrimitive?.contentOrNull,
+                    obj["content"]?.jsonPrimitive?.contentOrNull,
+                ).trim()
+                if (text.isEmpty()) null else ProjectSessionMessage(
+                    messageId = id,
+                    role = BotChatRole.ASSISTANT,
+                    content = text,
+                    createdAtEpochMs = createdAtEpochMs,
+                )
+            }
+            "error" -> {
+                val errObj = obj["error"] as? JsonObject
+                val text = firstNonBlank(
+                    errObj?.get("message")?.jsonPrimitive?.contentOrNull,
+                    obj["text"]?.jsonPrimitive?.contentOrNull,
+                ).trim()
+                if (text.isEmpty()) null else ProjectSessionMessage(
+                    messageId = id,
+                    role = BotChatRole.SYSTEM,
+                    content = text,
+                    createdAtEpochMs = createdAtEpochMs,
+                    isError = true,
+                )
+            }
+            else -> null
+        }
     }
 
     fun mapAfExit(approvalId: String, code: Int, timedOut: Boolean): ApprovalOutcome {

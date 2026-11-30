@@ -985,3 +985,123 @@ public struct ProjectsReducer: MviReducer {
         }
     }
 }
+
+public struct ProjectSessionState: Sendable, Equatable {
+    public var sessionId: String
+    public var projectName: String
+    public var session: ProjectSessionSummary?
+    public var messages: [ProjectSessionMessage]
+    public var composerText: String
+    public var isLoading: Bool
+    public var isSending: Bool
+    public var errorMessage: String?
+
+    public init(
+        sessionId: String = "",
+        projectName: String = "",
+        session: ProjectSessionSummary? = nil,
+        messages: [ProjectSessionMessage] = [],
+        composerText: String = "",
+        isLoading: Bool = false,
+        isSending: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.sessionId = sessionId
+        self.projectName = projectName
+        self.session = session
+        self.messages = messages
+        self.composerText = composerText
+        self.isLoading = isLoading
+        self.isSending = isSending
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum ProjectSessionIntent: Sendable, Equatable {
+    case open(sessionId: String, projectName: String, cachedSession: ProjectSessionSummary?)
+    case refresh
+    case loaded(ProjectSessionDetail)
+    case loadFailed(String)
+    case updateComposer(String)
+    case sendMessage
+    case messageSent
+    case sendFailed(String)
+}
+
+public enum ProjectSessionEffect: Sendable, Equatable {
+    case fetchSession(sessionId: String)
+    case postMessage(sessionId: String, text: String)
+}
+
+public struct ProjectSessionReducer: MviReducer {
+    public init() {}
+
+    public func reduce(
+        state: ProjectSessionState,
+        intent: ProjectSessionIntent
+    ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
+        var next = state
+        switch intent {
+        case .open(let sessionId, let projectName, let cachedSession):
+            if next.sessionId != sessionId {
+                next.sessionId = sessionId
+                next.projectName = projectName
+                next.session = cachedSession
+                next.messages = []
+                next.composerText = ""
+                next.isSending = false
+            } else {
+                if !projectName.isEmpty { next.projectName = projectName }
+                if let cachedSession { next.session = cachedSession }
+            }
+            next.isLoading = next.messages.isEmpty
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sessionId)])
+
+        case .refresh:
+            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId)])
+
+        case .loaded(let detail):
+            guard next.sessionId.isEmpty || detail.session.id == next.sessionId else {
+                return ReduceResult(state: next)
+            }
+            next.isLoading = false
+            next.errorMessage = nil
+            next.session = detail.session
+            next.messages = detail.messages
+            return ReduceResult(state: next)
+
+        case .loadFailed(let message):
+            next.isLoading = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .updateComposer(let text):
+            next.composerText = text
+            return ReduceResult(state: next)
+
+        case .sendMessage:
+            let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSending else {
+                return ReduceResult(state: next)
+            }
+            next.isSending = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed)])
+
+        case .messageSent:
+            next.isSending = false
+            next.composerText = ""
+            next.errorMessage = nil
+            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId)])
+
+        case .sendFailed(let message):
+            next.isSending = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+        }
+    }
+}

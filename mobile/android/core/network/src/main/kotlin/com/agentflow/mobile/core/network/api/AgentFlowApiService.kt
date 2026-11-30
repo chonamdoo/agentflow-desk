@@ -50,6 +50,7 @@ import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -214,6 +215,11 @@ interface AgentFlowApiService {
     suspend fun getQaEvidence(
         @Query("runId") runId: String,
     ): Response<QaEvidenceListDto>
+
+    @GET("/api/sessions/{id}")
+    suspend fun getSessionDetail(
+        @Path("id") sessionId: String,
+    ): Response<SessionDetailResponseDto>
 
     @POST("/api/sessions/{id}/messages")
     suspend fun sendSessionMessage(

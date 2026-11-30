@@ -75,7 +75,14 @@ final class Adr0005AlignmentTests: XCTestCase {
 
         router.selectedTab = .projects
         router.push(.runEvidence(cardId: "run:1"))
-        XCTAssertEqual(router.projectsPath, [.runEvidence(cardId: "run:1")])
+        router.push(.projectSession(sessionId: "sess-1", projectName: "agentflow-desk", initialTitle: "하잉"))
+        XCTAssertEqual(
+            router.projectsPath,
+            [
+                .runEvidence(cardId: "run:1"),
+                .projectSession(sessionId: "sess-1", projectName: "agentflow-desk", initialTitle: "하잉")
+            ]
+        )
 
         router.selectedTab = .bots
         router.push(.botThread(botId: "b1", botName: "코딩봇", runId: nil))

@@ -442,6 +442,7 @@ data class DeskSnapshot(
     /** The orchestrator role session that receives a quick instruction; null when the host has none. */
     val orchestratorSessionId: String?,
     val hostMode: HostMode = HostMode.NORMAL,
+    val projects: List<RegisteredProject> = emptyList(),
 )
 
 @Serializable
@@ -692,4 +693,49 @@ data class BotAutomationSummary(
     val source: String = "database",
     val triggerSummary: String = "",
     val botId: String? = null,
+)
+
+@Immutable
+@Serializable
+data class ProjectSessionSummary(
+    val sessionId: String,
+    val projectId: String,
+    val title: String,
+    val status: String,
+    val cardState: CardState,
+    val role: String = "agent",
+    val provider: String? = null,
+    val model: String? = null,
+    val updatedAt: String? = null,
+    val updatedAtEpochMs: Long = 0L,
+    val afRun: String? = null,
+) {
+    val isActiveTurn: Boolean
+        get() = status.trim().lowercase() in setOf("running", "starting", "queued")
+}
+
+@Immutable
+@Serializable
+data class RegisteredProject(
+    val projectId: String,
+    val name: String,
+    val path: String = "",
+    val defaultProvider: String? = null,
+    val defaultModel: String? = null,
+    val sessions: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+)
+
+@Immutable
+data class ProjectSessionMessage(
+    val messageId: String,
+    val role: BotChatRole,
+    val content: String,
+    val createdAtEpochMs: Long = 0L,
+    val isError: Boolean = false,
+)
+
+@Immutable
+data class ProjectSessionDetail(
+    val session: ProjectSessionSummary,
+    val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
 )

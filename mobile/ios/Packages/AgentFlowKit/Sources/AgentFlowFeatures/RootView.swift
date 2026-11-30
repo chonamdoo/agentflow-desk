@@ -67,6 +67,15 @@ public struct RootView: View {
                             connection: stores.connection,
                             qaPendingCount: stores.qa.state.awaitingApprovalCount,
                             onOpen: open,
+                            onOpenSession: { session, project in
+                                router.push(
+                                    .projectSession(
+                                        sessionId: session.id,
+                                        projectName: project.name,
+                                        initialTitle: session.title
+                                    )
+                                )
+                            },
                             onOpenQa: { router.push(.qaList) },
                             onPair: { router.isPairingPresented = true }
                         )
@@ -247,6 +256,20 @@ public struct RootView: View {
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
+        case .projectSession(let sessionId, let projectName, let initialTitle):
+            let cached = stores.projects.state.projects
+                .flatMap(\.sessions)
+                .first { $0.id == sessionId }
+            ProjectSessionView(
+                sessionId: sessionId,
+                projectName: projectName,
+                initialTitle: initialTitle,
+                store: stores.projectSession,
+                cachedSession: cached,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode
+            )
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope
             let canToggleMcp = sessionScope == .standard

@@ -844,16 +844,37 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             path: "/api/snapshot",
             bearerToken: token
         )
-        return (snapshot.projects ?? []).map {
-            ProjectSummary(
-                id: $0.id,
-                name: $0.name,
-                path: $0.path,
-                activeSessions: 0,
-                needsYouCount: 0,
-                cardState: .idle
-            )
+        return DtoMapper.mapRegisteredProjects(snapshot)
+    }
+
+    public func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
+        let (profile, token) = try await activeContext()
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let dto: SessionDetailResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)",
+            bearerToken: token
+        )
+        return DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+    }
+
+    public func sendSessionMessage(sessionId: String, text: String) async throws -> String {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
         }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DomainError.invalidInput("메시지를 입력하세요.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let response: SendSessionMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/messages",
+            body: SendSessionMessageRequestDTO(text: trimmed),
+            bearerToken: token
+        )
+        return response.status ?? "sent"
     }
 
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {

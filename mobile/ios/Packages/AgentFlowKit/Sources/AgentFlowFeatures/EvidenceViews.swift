@@ -14,6 +14,7 @@ public struct EvidenceListView: View {
     private let connection: ConnectionStore
     private let qaPendingCount: Int
     private let onOpen: (BoardCard) -> Void
+    private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
     @State private var selectedProjectId: String?
@@ -24,6 +25,7 @@ public struct EvidenceListView: View {
         connection: ConnectionStore,
         qaPendingCount: Int = 0,
         onOpen: @escaping (BoardCard) -> Void,
+        onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
         onOpenQa: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
@@ -32,6 +34,7 @@ public struct EvidenceListView: View {
         self.connection = connection
         self.qaPendingCount = qaPendingCount
         self.onOpen = onOpen
+        self.onOpenSession = onOpenSession
         self.onOpenQa = onOpenQa
         self.onPair = onPair
     }
@@ -42,7 +45,19 @@ public struct EvidenceListView: View {
         let allRuns = board.state.cards.filter {
             if case .afRun = $0.origin { return true } else { return false }
         }
-        let visibleRuns = selectedProjectId.map { selected in
+        let activeSelection = selectedProjectId.flatMap { selected in
+            (projectItems.contains(where: { $0.id == selected }) || allRuns.contains(where: { $0.projectId == selected }))
+                ? selected
+                : nil
+        }
+        let visibleProjects = activeSelection.map { selected in
+            projectItems.filter { $0.id == selected }
+        } ?? projectItems
+        let registeredIds = Set(projectItems.map(\.id))
+        let orphanRuns = (activeSelection.map { selected in
+            allRuns.filter { $0.projectId == selected && !registeredIds.contains($0.projectId ?? "") }
+        } ?? allRuns.filter { !registeredIds.contains($0.projectId ?? "") })
+        let visibleRuns = activeSelection.map { selected in
             allRuns.filter { $0.projectId == selected }
         } ?? allRuns
         let issues = projects?.state.issues ?? []
@@ -57,22 +72,28 @@ public struct EvidenceListView: View {
                         action: onPair
                     )
                 } else {
+                    if let projError = projects?.state.errorMessage, projectItems.isEmpty && allRuns.isEmpty {
+                        RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
+                    }
+
                     if !projectItems.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: AgentFlowSpace.u2) {
+                                let totalCount = projectItems.reduce(0) { $0 + $1.sessions.count } + allRuns.count
                                 FilterChip(
                                     title: "전체",
-                                    count: allRuns.count,
-                                    isSelected: selectedProjectId == nil
+                                    count: totalCount,
+                                    isSelected: activeSelection == nil
                                 ) {
                                     selectedProjectId = nil
                                 }
                                 ForEach(projectItems) { project in
                                     let runCount = allRuns.filter { $0.projectId == project.id }.count
+                                    let total = project.sessions.count + runCount
                                     FilterChip(
                                         title: project.name,
-                                        count: runCount > 0 ? runCount : nil,
-                                        isSelected: selectedProjectId == project.id
+                                        count: total > 0 ? total : nil,
+                                        isSelected: activeSelection == project.id
                                     ) {
                                         selectedProjectId = project.id
                                         projects?.send(.selectProject(project.id))
@@ -93,40 +114,69 @@ public struct EvidenceListView: View {
                         .buttonStyle(TactileCardButtonStyle())
                     }
 
-                    SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
-                    if visibleRuns.isEmpty {
+                    if visibleProjects.isEmpty && visibleRuns.isEmpty {
                         EmptyStateCard(
-                            title: "진행 중인 작업이 없습니다",
-                            detail: "프로젝트 작업이 시작되면 변경 내용과 검증 결과가 여기에 표시됩니다."
+                            title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
+                            detail: "데스크톱에서 프로젝트를 등록하거나 대화를 시작하면 여기에 표시됩니다."
                         )
                     }
-                    ForEach(visibleRuns) { card in
-                        Button {
-                            onOpen(card)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(card.title)
-                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                    .foregroundStyle(palette.fg)
-                                    .multilineTextAlignment(.leading)
-                                let meta = card.metaLine(now: Date())
-                                if !meta.isEmpty {
-                                    Text(meta)
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg3)
-                                }
-                                AgentFlowWrapLayout(spacing: 7) {
-                                    CardStateBadge(state: card.cardState, rawLabel: card.rawState)
-                                    if let label = card.localizedKindLabelKo {
-                                        KindTag(label)
-                                    }
-                                }
+
+                    ForEach(visibleProjects) { project in
+                        let projectRuns = visibleRuns.filter { $0.projectId == project.id }
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            SectionHeading(text: project.name)
+                            if !project.path.isEmpty {
+                                Text(project.path)
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.fg4)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
-                            .padding(13)
-                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                            .agentFlowCard()
+                            if project.sessions.isEmpty && projectRuns.isEmpty {
+                                Text("아직 시작된 대화나 작업이 없습니다")
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .padding(AgentFlowSpace.u3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .agentFlowCard()
+                            }
+                            ForEach(project.sessions) { session in
+                                Button {
+                                    onOpenSession?(session, project)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(session.title)
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                            .multilineTextAlignment(.leading)
+                                        AgentFlowWrapLayout(spacing: 7) {
+                                            CardStateBadge(state: session.cardState)
+                                            KindTag("대화")
+                                            if let provider = session.provider {
+                                                KindTag(provider)
+                                            }
+                                            if let model = session.model {
+                                                KindTag(model)
+                                            }
+                                        }
+                                    }
+                                    .padding(13)
+                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                    .agentFlowCard()
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
+                            ForEach(projectRuns) { card in
+                                runRowButton(card, palette: palette)
+                            }
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                    }
+
+                    if !orphanRuns.isEmpty {
+                        SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
+                        ForEach(orphanRuns) { card in
+                            runRowButton(card, palette: palette)
+                        }
                     }
 
                     if !issues.isEmpty {
@@ -164,6 +214,35 @@ public struct EvidenceListView: View {
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.projectsTitle)
+    }
+
+    private func runRowButton(_ card: BoardCard, palette: AgentFlowPalette) -> some View {
+        Button {
+            onOpen(card)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(card.title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .multilineTextAlignment(.leading)
+                let meta = card.metaLine(now: Date())
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                AgentFlowWrapLayout(spacing: 7) {
+                    CardStateBadge(state: card.cardState, rawLabel: card.rawState)
+                    if let label = card.localizedKindLabelKo {
+                        KindTag(label)
+                    }
+                }
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .agentFlowCard()
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 }
 

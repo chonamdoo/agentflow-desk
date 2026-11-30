@@ -16,6 +16,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +54,8 @@ import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDiffLine
@@ -80,6 +86,8 @@ fun EvidenceListScreen(
     onOpenPairing: () -> Unit = {},
     onOpen: (EvidenceTarget) -> Unit,
     modifier: Modifier = Modifier,
+    projects: List<RegisteredProject> = emptyList(),
+    onOpenSession: (ProjectSessionSummary, RegisteredProject) -> Unit = { _, _ -> },
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     canResumeSessions: Boolean = true,
@@ -87,8 +95,25 @@ fun EvidenceListScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val byProject = targets.groupBy { it.projectId }
+    var selectedProjectId by remember { mutableStateOf<String?>(null) }
+    val activeSelection = selectedProjectId?.takeIf { sel ->
+        projects.any { it.projectId == sel } || byProject.containsKey(sel)
+    }
+    val registeredIds = projects.map { it.projectId }.toSet()
+    val orphanProjectIds = byProject.keys.filter { it !in registeredIds }
+    val visibleProjects = if (activeSelection == null) {
+        projects
+    } else {
+        projects.filter { it.projectId == activeSelection }
+    }
+    val visibleOrphanIds = if (activeSelection == null) {
+        orphanProjectIds
+    } else {
+        orphanProjectIds.filter { it == activeSelection }
+    }
+
     ScreenList(modifier = modifier) {
-        item { ScreenTitle("프로젝트", subtitle = "프로젝트별 작업 · PR과 검증 결과를 봅니다.") }
+        item { ScreenTitle("프로젝트", subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.") }
         if (!connected) {
             item {
                 EmptyStateCard(
@@ -113,7 +138,7 @@ fun EvidenceListScreen(
             }
             return@ScreenList
         }
-        if (errorMessage != null && targets.isEmpty()) {
+        if (errorMessage != null && targets.isEmpty() && projects.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "Desk에 연결할 수 없습니다",
@@ -126,6 +151,30 @@ fun EvidenceListScreen(
             }
             return@ScreenList
         }
+        if (projects.size > 1) {
+            item(key = "project-filter-row") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterPill(
+                        label = "전체",
+                        selected = activeSelection == null,
+                        onClick = { selectedProjectId = null },
+                    )
+                    projects.forEach { project ->
+                        val itemCount = project.sessions.size + byProject[project.projectId].orEmpty().size
+                        val chipLabel = if (itemCount > 0) "${project.name} $itemCount" else project.name
+                        FilterPill(
+                            label = chipLabel,
+                            selected = activeSelection == project.projectId,
+                            onClick = { selectedProjectId = project.projectId },
+                        )
+                    }
+                }
+            }
+        }
         if (resumableSessions.isNotEmpty()) {
             items(resumableSessions.size, key = { "ev-resume-" + resumableSessions[it].id }) { index ->
                 val session = resumableSessions[index]
@@ -137,17 +186,69 @@ fun EvidenceListScreen(
                 )
             }
         }
-        if (targets.isEmpty()) {
+        if (projects.isEmpty() && targets.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "진행 중인 작업이 없습니다",
-                    body = "프로젝트 작업이 시작되면 변경 내용과 검증 결과가 여기에 표시됩니다.",
+                    title = "등록된 프로젝트나 진행 중인 작업이 없습니다",
+                    body = "데스크톱에서 프로젝트를 등록하거나 대화를 시작하면 여기에 표시됩니다.",
                 )
             }
         }
-        byProject.forEach { (projectId, projectTargets) ->
-            item(key = "proj-$projectId") { SectionLabel(projectId) }
-            items(projectTargets.size, key = { projectTargets[it].runId }) { index ->
+        visibleProjects.forEach { project ->
+            val projectTargets = byProject[project.projectId].orEmpty()
+            item(key = "proj-${project.projectId}") {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SectionLabel(project.name)
+                    if (project.path.isNotBlank()) {
+                        Text(
+                            text = project.path,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg4,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            if (project.sessions.isEmpty() && projectTargets.isEmpty()) {
+                item(key = "proj-empty-${project.projectId}") {
+                    DsCard {
+                        Text(
+                            "아직 시작된 대화나 작업이 없습니다",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+            }
+            items(project.sessions.size, key = { "sess-${project.projectId}-${project.sessions[it].sessionId}" }) { index ->
+                val session = project.sessions[index]
+                DsCard(onClick = { onOpenSession(session, project) }) {
+                    Text(session.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CardStateBadge(session.cardState)
+                        MonoTag("대화")
+                        session.provider?.let { MonoTag(it) }
+                        session.model?.let { MonoTag(it) }
+                    }
+                }
+            }
+            items(projectTargets.size, key = { "run-${project.projectId}-${projectTargets[it].runId}" }) { index ->
+                val target = projectTargets[index]
+                DsCard(onClick = { onOpen(target) }) {
+                    Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CardStateBadge(target.cardState)
+                        target.headSha?.let { MonoTag(it.take(7)) }
+                        target.actions.firstOrNull()?.let { MonoTag(it.label) }
+                    }
+                }
+            }
+        }
+        visibleOrphanIds.forEach { projectId ->
+            val projectTargets = byProject[projectId].orEmpty()
+            item(key = "proj-orphan-$projectId") { SectionLabel(projectId) }
+            items(projectTargets.size, key = { "run-orphan-$projectId-${projectTargets[it].runId}" }) { index ->
                 val target = projectTargets[index]
                 DsCard(onClick = { onOpen(target) }) {
                     Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
