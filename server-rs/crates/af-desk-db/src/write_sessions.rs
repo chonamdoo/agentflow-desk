@@ -782,19 +782,38 @@ impl DeskDb {
                     });
                 }
 
-                tx.execute(
-                    "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
-                     WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
-                    params![sid, now],
-                )?;
+                let queue_when_busy = act == "messages"
+                    && payload
+                        .get("whenBusy")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("queue"));
+                let has_active_turn: bool = if queue_when_busy {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
+                        [&sid],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    false
+                };
+                let should_queue = queue_when_busy && has_active_turn;
+
+                if !should_queue {
+                    tx.execute(
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                        params![sid, now],
+                    )?;
+                }
 
                 let turn_id = new_uuid();
                 let item_id = new_uuid();
+                let turn_status = if should_queue { "queued" } else { "running" };
 
                 tx.execute(
                     "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
-                     VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
-                    params![sid, turn_id, thread_id, now, act],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![sid, turn_id, thread_id, turn_status, now, act],
                 )?;
                 let next_pos: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
@@ -827,31 +846,42 @@ impl DeskDb {
                 } else {
                     derive_first_line_title(&text)
                 };
-                tx.execute(
-                    "UPDATE sessions SET status = 'running', \
-                     title = COALESCE(NULLIF(TRIM(title), ''), ?2), \
-                     updated_at = ?3 WHERE id = ?1",
-                    params![sid, derived_title, now],
-                )?;
+                if should_queue {
+                    tx.execute(
+                        "UPDATE sessions SET \
+                         title = COALESCE(NULLIF(TRIM(title), ''), ?2), \
+                         updated_at = ?3 WHERE id = ?1",
+                        params![sid, derived_title, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE sessions SET status = 'running', \
+                         title = COALESCE(NULLIF(TRIM(title), ''), ?2), \
+                         updated_at = ?3 WHERE id = ?1",
+                        params![sid, derived_title, now],
+                    )?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
-                let turn_json = json!({
-                    "id": turn_id,
-                    "sessionId": sid,
-                    "threadId": thread_id,
-                    "status": "running",
-                    "startedAt": now,
-                    "kind": act
-                });
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "agent.turn.started",
-                    &json!({
+                if !should_queue {
+                    let turn_json = json!({
+                        "id": turn_id,
                         "sessionId": sid,
                         "threadId": thread_id,
-                        "turn": turn_json
-                    }),
-                )?;
+                        "status": "running",
+                        "startedAt": now,
+                        "kind": act
+                    });
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "agent.turn.started",
+                        &json!({
+                            "sessionId": sid,
+                            "threadId": thread_id,
+                            "turn": turn_json
+                        }),
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -876,9 +906,22 @@ impl DeskDb {
                     "threadId": thread_id,
                     "turnId": turn_id,
                     "itemId": item_id,
-                    "status": "running"
+                    "status": turn_status
                 }))
             })
+        })
+    }
+
+    pub fn is_session_turn_queued(&self, session_id: &str, turn_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                    params![session_id, turn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(status.as_deref() == Some("queued"))
         })
     }
 
@@ -1008,7 +1051,12 @@ impl DeskDb {
                 )?;
                 tx.execute(
                     "UPDATE sessions SET \
-                     status = CASE WHEN status IN ('running', 'starting', 'queued') THEN 'idle' ELSE status END, \
+                     status = CASE \
+                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting')) THEN 'running' \
+                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         WHEN status IN ('running', 'starting', 'queued') THEN 'idle' \
+                         ELSE status \
+                     END, \
                      resume_token = COALESCE(?2, resume_token), \
                      updated_at = ?3 \
                      WHERE id = ?1",
@@ -1137,7 +1185,12 @@ impl DeskDb {
                 )?;
                 tx.execute(
                     "UPDATE sessions SET \
-                     status = CASE WHEN status IN ('running', 'starting', 'queued') THEN 'idle' ELSE status END, \
+                     status = CASE \
+                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting')) THEN 'running' \
+                         WHEN EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         WHEN status IN ('running', 'starting', 'queued') THEN 'idle' \
+                         ELSE status \
+                     END, \
                      updated_at = ?2 \
                      WHERE id = ?1",
                     params![sid, now],
@@ -2284,5 +2337,68 @@ mod tests {
             assert_eq!(loaded.effort.as_deref(), Some(effort));
             assert_eq!(loaded.account_id.as_deref(), Some(account_id));
         }
+    }
+
+    #[test]
+    fn append_session_turn_message_respects_when_busy_queue_without_interrupting_active_turn() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create session");
+
+        let t1 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "input": { "text": "first" }, "whenBusy": "queue" }),
+            )
+            .expect("first turn");
+        assert_eq!(t1["status"], "running");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        let tid = t1["threadId"].as_str().expect("tid").to_string();
+
+        let t2 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
+            )
+            .expect("queued turn");
+        assert_eq!(t2["status"], "queued");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+        assert!(db.is_session_turn_queued(&sess.id, &t2_id).expect("queued flag"));
+
+        let snap_mid = db.session_snapshot(&sess.id, None).expect("snapshot");
+        assert_eq!(snap_mid.turns[0].status, "running");
+        assert_eq!(snap_mid.turns[1].status, "queued");
+
+        let done1 = db
+            .complete_session_turn(&sess.id, &tid, &t1_id, "first reply", Some("tok-1"))
+            .expect("complete t1");
+        assert_eq!(done1["status"], "queued");
+        assert!(
+            db.start_queued_session_turn(&sess.id, &tid, &t2_id)
+                .expect("start t2")
+        );
+        let done2 = db
+            .complete_session_turn(&sess.id, &tid, &t2_id, "second reply", Some("tok-2"))
+            .expect("complete t2");
+        assert_eq!(done2["status"], "idle");
+
+        let snap_final = db.session_snapshot(&sess.id, None).expect("final snapshot");
+        assert_eq!(snap_final.turns[0].status, "completed");
+        assert_eq!(snap_final.turns[1].status, "completed");
+
+        let t3 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "active" }))
+            .expect("t3");
+        assert_eq!(t3["status"], "running");
+        let t4 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "interrupt" }))
+            .expect("t4");
+        assert_eq!(t4["status"], "running");
+        let snap_int = db.session_snapshot(&sess.id, None).expect("int snapshot");
+        assert_eq!(snap_int.turns[2].status, "interrupted");
+        assert_eq!(snap_int.turns[3].status, "running");
     }
 }

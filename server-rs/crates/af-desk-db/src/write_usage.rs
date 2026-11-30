@@ -254,26 +254,31 @@ fn load_legacy_codex_prior_totals(
     conn: &Connection,
     session_id: &str,
     exclude_turn_id: &str,
+    thread_id: &str,
 ) -> Result<CumulativeTokenCounts, DbError> {
     conn.query_row(
-        "SELECT COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(cache_write_tokens), 0),
-                COALESCE(SUM(reasoning_tokens), 0)
+        "SELECT input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens
          FROM usage_ledger
-         WHERE session_id = ?1 AND provider = 'codex' AND source != 'bot' AND turn_id != ?2",
-        params![session_id, exclude_turn_id],
+         WHERE session_id = ?1 AND provider = 'codex' AND source != 'bot' AND turn_id != ?2
+         ORDER BY (thread_id = ?3) DESC, ts DESC, rowid DESC
+         LIMIT 1",
+        params![session_id, exclude_turn_id, thread_id.trim()],
         |r| {
             Ok(CumulativeTokenCounts {
-                input_tokens: r.get(0)?,
-                output_tokens: r.get(1)?,
-                cache_read_tokens: r.get(2)?,
-                cache_write_tokens: r.get(3)?,
-                reasoning_tokens: r.get(4)?,
+                input_tokens: r.get::<_, i64>(0)?.max(0),
+                output_tokens: r.get::<_, i64>(1)?.max(0),
+                cache_read_tokens: r.get::<_, i64>(2)?.max(0),
+                cache_write_tokens: r.get::<_, i64>(3)?.max(0),
+                reasoning_tokens: r.get::<_, i64>(4)?.max(0),
             })
         },
     )
+    .optional()
+    .map(Option::unwrap_or_default)
     .map_err(DbError::from)
 }
 
@@ -283,7 +288,7 @@ fn apply_codex_cumulative_delta(
     ctx: &CodexCumulativeContext,
 ) -> Result<bool, DbError> {
     let tid = ctx.codex_thread_id.trim();
-    if tid.is_empty() || !ctx.is_cumulative {
+    if tid.is_empty() {
         let total = input.input_tokens.max(0)
             + input.output_tokens.max(0)
             + input.cache_read_tokens.max(0)
@@ -303,7 +308,13 @@ fn apply_codex_cumulative_delta(
     };
     let stored = load_codex_cumulative_state(conn, &flag_key)?;
     let mut baseline = if !ctx.is_resumed {
-        CumulativeTokenCounts::default()
+        if let Some(ref state) = stored
+            && state.last_turn_id == turn_id
+        {
+            state.prev.clone()
+        } else {
+            CumulativeTokenCounts::default()
+        }
     } else if let Some(ref state) = stored {
         if state.last_turn_id == turn_id {
             state.prev.clone()
@@ -311,24 +322,49 @@ fn apply_codex_cumulative_delta(
             state.last.clone()
         }
     } else {
-        load_legacy_codex_prior_totals(conn, session_id, turn_id)?
+        load_legacy_codex_prior_totals(conn, session_id, turn_id, &input.thread_id)?
     };
-    let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
-    let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
-    if ctx.is_resumed && (cur_raw_in < base_raw_in || cur.output_tokens < baseline.output_tokens) {
-        baseline = CumulativeTokenCounts::default();
-    }
-    let delta_cr = cur.cache_read_tokens.saturating_sub(baseline.cache_read_tokens);
-    let delta_raw_in = cur_raw_in.saturating_sub(baseline.input_tokens + baseline.cache_read_tokens);
-    let delta_inp = delta_raw_in.saturating_sub(delta_cr);
-    let delta_outp = cur.output_tokens.saturating_sub(baseline.output_tokens);
-    let delta_cw = cur.cache_write_tokens.saturating_sub(baseline.cache_write_tokens);
-    let delta_reas = cur.reasoning_tokens.saturating_sub(baseline.reasoning_tokens);
+    let (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last) = if ctx.is_cumulative {
+        let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
+        let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
+        if ctx.is_resumed
+            && (cur_raw_in < base_raw_in
+                || cur.output_tokens < baseline.output_tokens
+                || cur.cache_write_tokens < baseline.cache_write_tokens
+                || cur.reasoning_tokens < baseline.reasoning_tokens)
+        {
+            baseline = CumulativeTokenCounts::default();
+        }
+        let delta_cr = cur.cache_read_tokens.saturating_sub(baseline.cache_read_tokens);
+        let delta_raw_in =
+            cur_raw_in.saturating_sub(baseline.input_tokens + baseline.cache_read_tokens);
+        let delta_inp = delta_raw_in.saturating_sub(delta_cr);
+        let delta_outp = cur.output_tokens.saturating_sub(baseline.output_tokens);
+        let delta_cw = cur.cache_write_tokens.saturating_sub(baseline.cache_write_tokens);
+        let delta_reas = cur.reasoning_tokens.saturating_sub(baseline.reasoning_tokens);
+        (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, cur)
+    } else {
+        let next_last = CumulativeTokenCounts {
+            input_tokens: baseline.input_tokens + cur.input_tokens,
+            output_tokens: baseline.output_tokens + cur.output_tokens,
+            cache_read_tokens: baseline.cache_read_tokens + cur.cache_read_tokens,
+            cache_write_tokens: baseline.cache_write_tokens + cur.cache_write_tokens,
+            reasoning_tokens: baseline.reasoning_tokens + cur.reasoning_tokens,
+        };
+        (
+            cur.input_tokens,
+            cur.output_tokens,
+            cur.cache_read_tokens,
+            cur.cache_write_tokens,
+            cur.reasoning_tokens,
+            next_last,
+        )
+    };
 
     let next_state = StoredCodexCumulativeState {
         prev: baseline,
         last_turn_id: turn_id.to_string(),
-        last: cur,
+        last: next_last,
     };
     let encoded = serde_json::to_string(&next_state)?;
     let updated_ms = Utc::now().timestamp_millis();
@@ -852,5 +888,165 @@ mod tests {
         assert_eq!(summary.totals.output_tokens, 35);
         assert_eq!(summary.totals.reasoning_tokens, 15);
         assert_eq!(summary.totals.total_tokens, 170);
+    }
+
+    #[test]
+    fn codex_interrupted_incremental_and_legacy_sessions_avoid_double_counting() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-int".to_string(),
+                turn_id: "t-1".to_string(),
+                thread_id: "th-root".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 80,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T01:00:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-int-1".to_string(),
+                is_resumed: false,
+                is_cumulative: true,
+            }),
+            Vec::new(),
+        )
+        .expect("t1");
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-int".to_string(),
+                turn_id: "t-2".to_string(),
+                thread_id: "th-root".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 30,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T01:02:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-int-1".to_string(),
+                is_resumed: true,
+                is_cumulative: false,
+            }),
+            Vec::new(),
+        )
+        .expect("t2 interrupted incremental");
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-int".to_string(),
+                turn_id: "t-3".to_string(),
+                thread_id: "th-root".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 120,
+                output_tokens: 40,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T01:04:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-int-1".to_string(),
+                is_resumed: true,
+                is_cumulative: true,
+            }),
+            Vec::new(),
+        )
+        .expect("t3 resumed cumulative");
+
+        let int_summary = db.usage_session("s-int").expect("int summary");
+        assert_eq!(int_summary.turns, 3);
+        assert_eq!(int_summary.totals.total_tokens, 160);
+
+        for (turn_id, inp, outp, ts) in [
+            ("leg-1", 80, 20, "2026-11-30T00:01:00Z"),
+            ("leg-2", 120, 30, "2026-11-30T00:02:00Z"),
+        ] {
+            db.record_turn_usage(RecordTurnUsageInput {
+                session_id: "s-legacy".to_string(),
+                turn_id: turn_id.to_string(),
+                thread_id: "th-leg".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: inp,
+                output_tokens: outp,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some(ts.to_string()),
+            })
+            .expect("insert legacy row");
+        }
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-legacy".to_string(),
+                turn_id: "leg-3".to_string(),
+                thread_id: "th-leg".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 150,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T00:03:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-leg-1".to_string(),
+                is_resumed: true,
+                is_cumulative: true,
+            }),
+            Vec::new(),
+        )
+        .expect("legacy resume turn");
+
+        let leg_csv = db
+            .usage_csv("2026-11-30", "2026-11-30", None)
+            .expect("csv");
+        let leg3_row = leg_csv
+            .lines()
+            .find(|l| l.contains("leg-3"))
+            .expect("leg-3 row");
+        assert!(leg3_row.contains(",30,20,0,0,0,"), "expected delta 30+20=50 in {leg3_row}");
     }
 }

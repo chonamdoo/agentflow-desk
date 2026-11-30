@@ -1313,38 +1313,23 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
                 );
-                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
-                add_usage(
-                    day_map.entry(day).or_insert_with(empty_totals),
+                let sample = UsageSample {
+                    provider: &provider,
                     inp,
                     outp,
                     cr,
                     cw,
                     reas,
-                    cost_val,
-                );
-                add_usage(
-                    provider_map.entry(provider).or_insert_with(empty_totals),
-                    inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
-                    cost_val,
-                );
-                add_usage(
-                    model_map.entry(model).or_insert_with(empty_totals),
-                    inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
-                    cost_val,
-                );
+                    cost: cost_val,
+                };
+                add_usage(&mut totals, &sample);
+                add_usage(day_map.entry(day).or_insert_with(empty_totals), &sample);
+                add_usage(model_map.entry(model).or_insert_with(empty_totals), &sample);
                 let proj_key = pid
                     .as_deref()
                     .map(str::trim)
@@ -1353,12 +1338,11 @@ impl DeskDb {
                     .to_string();
                 add_usage(
                     project_map.entry(proj_key).or_insert_with(empty_totals),
-                    inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
-                    cost_val,
+                    &sample,
+                );
+                add_usage(
+                    provider_map.entry(provider.clone()).or_insert_with(empty_totals),
+                    &sample,
                 );
             }
             round_summary_cost(&mut totals);
@@ -1444,6 +1428,7 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
@@ -1526,11 +1511,23 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
                 );
-                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
+                add_usage(
+                    &mut totals,
+                    &UsageSample {
+                        provider: &provider,
+                        inp,
+                        outp,
+                        cr,
+                        cw,
+                        reas,
+                        cost: cost_val,
+                    },
+                );
             }
             round_summary_cost(&mut totals);
             let turns = totals.turns;
@@ -1572,11 +1569,23 @@ impl DeskDb {
                         output_tokens: outp,
                         cache_read_tokens: cr,
                         cache_write_tokens: cw,
+                        reasoning_tokens: reas,
                         reported_cost_usd: cost,
                     },
                     &overrides,
                 );
-                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
+                add_usage(
+                    &mut totals,
+                    &UsageSample {
+                        provider: &provider,
+                        inp,
+                        outp,
+                        cr,
+                        cw,
+                        reas,
+                        cost: cost_val,
+                    },
+                );
             }
             round_summary_cost(&mut totals);
             let turns = totals.turns;
@@ -1693,7 +1702,7 @@ impl DeskDb {
                 let mut monthly_by_proj: HashMap<String, f64> = HashMap::new();
 
                 for row in rows {
-                    let (pid, provider, model, inp, outp, cr, cw, _reas, cost, ts) = row?;
+                    let (pid, provider, model, inp, outp, cr, cw, reas, cost, ts) = row?;
                     let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                         continue;
                     };
@@ -1708,6 +1717,7 @@ impl DeskDb {
                             output_tokens: outp,
                             cache_read_tokens: cr,
                             cache_write_tokens: cw,
+                            reasoning_tokens: reas,
                             reported_cost_usd: cost,
                         },
                         &overrides,
@@ -1928,22 +1938,35 @@ fn empty_totals() -> TokenCountsSummary {
     }
 }
 
-fn add_usage(
-    target: &mut TokenCountsSummary,
+fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
+    match crate::settings::normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
+        "agy" | "gemini" => reasoning_tokens.max(0),
+        _ => 0,
+    }
+}
+
+struct UsageSample<'a> {
+    provider: &'a str,
     inp: i64,
     outp: i64,
     cr: i64,
     cw: i64,
     reas: i64,
     cost: f64,
-) {
-    target.input_tokens += inp;
-    target.output_tokens += outp;
-    target.cache_read_tokens += cr;
-    target.cache_write_tokens += cw;
-    target.reasoning_tokens += reas;
-    target.total_tokens += inp + outp + cr + cw;
-    target.cost_usd += cost;
+}
+
+fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+    target.input_tokens += sample.inp;
+    target.output_tokens += sample.outp;
+    target.cache_read_tokens += sample.cr;
+    target.cache_write_tokens += sample.cw;
+    target.reasoning_tokens += sample.reas;
+    target.total_tokens += sample.inp
+        + sample.outp
+        + sample.cr
+        + sample.cw
+        + additive_reasoning_tokens(sample.provider, sample.reas);
+    target.cost_usd += sample.cost;
     target.turns += 1;
 }
 
@@ -2374,6 +2397,7 @@ struct TurnCostInput<'a> {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
+    reasoning_tokens: i64,
     reported_cost_usd: Option<f64>,
 }
 
@@ -2381,8 +2405,10 @@ fn resolve_turn_cost_details(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
 ) -> (f64, &'static str) {
+    let billable_output =
+        input.output_tokens.max(0) + additive_reasoning_tokens(input.provider, input.reasoning_tokens);
     let total_tokens = input.input_tokens.max(0)
-        + input.output_tokens.max(0)
+        + billable_output
         + input.cache_read_tokens.max(0)
         + input.cache_write_tokens.max(0);
     if let Some(reported) = input.reported_cost_usd
@@ -2396,7 +2422,7 @@ fn resolve_turn_cost_details(
         return (0.0, "unpriced");
     };
     let usd = (input.input_tokens.max(0) as f64 * price.input_per_m_tok
-        + input.output_tokens.max(0) as f64 * price.output_per_m_tok
+        + billable_output as f64 * price.output_per_m_tok
         + input.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
         + input.cache_write_tokens.max(0) as f64 * price.cache_write_per_m_tok)
         / 1_000_000.0;
@@ -2433,7 +2459,7 @@ pub(crate) fn sum_project_effective_cost_since(
     })?;
     let mut total = 0.0f64;
     for row in rows {
-        let (provider, model, inp, outp, cr, cw, _reas, reported) = row?;
+        let (provider, model, inp, outp, cr, cw, reas, reported) = row?;
         total += resolve_turn_cost_usd(
             &TurnCostInput {
                 provider: &provider,
@@ -2442,6 +2468,7 @@ pub(crate) fn sum_project_effective_cost_since(
                 output_tokens: outp,
                 cache_read_tokens: cr,
                 cache_write_tokens: cw,
+                reasoning_tokens: reas,
                 reported_cost_usd: reported,
             },
             &overrides,
@@ -2661,5 +2688,45 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_and_gemini_thinking_tokens_are_added_to_total_tokens_and_estimated_cost() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-agy-think".to_string(),
+            turn_id: "t-agy-1".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: Some("p-think".to_string()),
+            provider: "agy".to_string(),
+            account_id: None,
+            model: "gemini-4-neon".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 600,
+            output_tokens: 150,
+            cache_read_tokens: 300,
+            cache_write_tokens: 0,
+            reasoning_tokens: 40,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:00:00Z".to_string()),
+        })
+        .expect("insert agy row");
+
+        let report = db
+            .usage_report("2026-11-30", "2026-11-30", None)
+            .expect("report");
+        assert_eq!(report.totals.total_tokens, 1_090);
+        assert_eq!(report.totals.reasoning_tokens, 40);
+        assert!((report.totals.cost_usd - 0.0026875).abs() < 1e-9);
+
+        let sess = db.usage_session("s-agy-think").expect("session usage");
+        assert_eq!(sess.totals.total_tokens, 1_090);
+        assert!((sess.totals.cost_usd - 0.0026875).abs() < 1e-9);
+
+        let proj = db.usage_project("p-think").expect("project usage");
+        assert_eq!(proj.totals.total_tokens, 1_090);
+        assert!((proj.totals.cost_usd - 0.0026875).abs() < 1e-9);
     }
 }

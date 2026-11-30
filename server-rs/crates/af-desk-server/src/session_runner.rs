@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
@@ -733,6 +733,53 @@ fn append_agy_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
     }
 }
 
+fn append_gemini_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
+    match profile {
+        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
+            args.push("--approval-mode".to_string());
+            args.push("plan".to_string());
+            args.push("--sandbox".to_string());
+        }
+        ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_cursor_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
+    match profile {
+        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
+            args.push("--mode".to_string());
+            args.push("plan".to_string());
+        }
+        ToolProfile::WriteWorker => {}
+    }
+}
+
+fn append_opencode_tool_profile_args(
+    args: &mut Vec<String>,
+    env: &mut BTreeMap<String, String>,
+    profile: ToolProfile,
+) {
+    match profile {
+        ToolProfile::NoTools => {
+            args.push("--agent".to_string());
+            args.push("plan".to_string());
+            env.insert(
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                r#"{"permission":{"*":"deny"}}"#.to_string(),
+            );
+        }
+        ToolProfile::ReadOnlyExplorer => {
+            args.push("--agent".to_string());
+            args.push("plan".to_string());
+            env.insert(
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                r#"{"permission":{"edit":"deny","write":"deny","bash":"deny","webfetch":"deny","external_directory":"deny"}}"#.to_string(),
+            );
+        }
+        ToolProfile::WriteWorker => {}
+    }
+}
+
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     let mut args = Vec::new();
@@ -845,9 +892,71 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                 }
             }
         }
+        "gemini" => {
+            args.push("-p".to_string());
+            args.push(format_cli_prompt(
+                input.prompt,
+                prefixed_role_prompt,
+                handoff_context,
+            ));
+            args.push("--output-format".to_string());
+            args.push("json".to_string());
+            if let Some(tok) = clean_resume {
+                args.push("--resume".to_string());
+                args.push(tok.to_string());
+            }
+            if let Some(m) = clean_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            append_gemini_tool_profile_args(&mut args, input.tool_profile);
+        }
+        "cursor" => {
+            args.push("-p".to_string());
+            args.push(format_cli_prompt(
+                input.prompt,
+                prefixed_role_prompt,
+                handoff_context,
+            ));
+            args.push("--output-format".to_string());
+            args.push("json".to_string());
+            if let Some(tok) = clean_resume {
+                args.push("--resume".to_string());
+                args.push(tok.to_string());
+            }
+            if let Some(m) = clean_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            append_cursor_tool_profile_args(&mut args, input.tool_profile);
+        }
+        "opencode" => {
+            args.push("run".to_string());
+            args.push("--format".to_string());
+            args.push("json".to_string());
+            if let Some(tok) = clean_resume {
+                args.push("--session".to_string());
+                args.push(tok.to_string());
+            }
+            if let Some(m) = clean_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            append_opencode_tool_profile_args(&mut args, &mut env, input.tool_profile);
+            args.push("--".to_string());
+            args.push(format_cli_prompt(
+                input.prompt,
+                prefixed_role_prompt,
+                handoff_context,
+            ));
+        }
         _ => {
             args.push("-p".to_string());
-            args.push(format_cli_prompt(input.prompt, None, handoff_context));
+            args.push(format_cli_prompt(
+                input.prompt,
+                prefixed_role_prompt,
+                handoff_context,
+            ));
             if let Some(m) = clean_model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -1435,7 +1544,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                 tool_events,
             }
         }
-        "agy" | "antigravity" => {
+        "agy" | "antigravity" | "gemini" | "cursor" => {
             let values = parse_json_values_fwd(stdout);
             let mut tool_events = Vec::new();
             for val in &values {
@@ -1462,6 +1571,52 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
             ParsedCliOutput {
                 text: trimmed.to_string(),
                 resume_token: None,
+                tool_events,
+            }
+        }
+        "opencode" => {
+            let values = parse_json_values_fwd(stdout);
+            let mut tool_events = Vec::new();
+            let mut resume_token = None;
+            let mut text_parts = Vec::new();
+            let mut direct_text = None;
+            for val in &values {
+                extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
+                if let Some(sid) = non_empty_trimmed(val.get("sessionID"))
+                    .or_else(|| non_empty_trimmed(val.get("session_id")))
+                    .or_else(|| {
+                        val.get("part")
+                            .and_then(|p| non_empty_trimmed(p.get("sessionID")))
+                    })
+                {
+                    resume_token = Some(sid);
+                }
+                if val.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(part_text) = val
+                        .get("part")
+                        .and_then(|p| p.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    text_parts.push(part_text.to_string());
+                }
+                if let Some(txt) = non_empty_trimmed(val.get("result"))
+                    .or_else(|| non_empty_trimmed(val.get("response")))
+                    .or_else(|| non_empty_trimmed(val.get("text")))
+                {
+                    direct_text = Some(txt);
+                }
+            }
+            let joined_parts = text_parts.join("");
+            let trimmed_parts = joined_parts.trim();
+            let text = if !trimmed_parts.is_empty() {
+                trimmed_parts.to_string()
+            } else {
+                direct_text.unwrap_or_else(|| trimmed.to_string())
+            };
+            ParsedCliOutput {
+                text,
+                resume_token,
                 tool_events,
             }
         }
@@ -1930,19 +2085,20 @@ fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
         return None;
     }
     if let Some(u) = val
+        .pointer("/payload/info/total_token_usage")
+        .or_else(|| val.pointer("/info/total_token_usage"))
+        .or_else(|| val.pointer("/msg/info/total_token_usage"))
+        .filter(|u| u.is_object())
+    {
+        return Some((u, true));
+    }
+    if let Some(u) = val
         .pointer("/payload/info/last_token_usage")
         .or_else(|| val.pointer("/info/last_token_usage"))
         .or_else(|| val.pointer("/msg/info/last_token_usage"))
         .filter(|u| u.is_object())
     {
         return Some((u, false));
-    }
-    if let Some(u) = val
-        .pointer("/payload/info/total_token_usage")
-        .or_else(|| val.pointer("/info/total_token_usage"))
-        .filter(|u| u.is_object())
-    {
-        return Some((u, true));
     }
     val.get("usage")
         .filter(|u| u.is_object())
@@ -2121,6 +2277,9 @@ struct StreamingUsageTracker {
     snapshot: CliUsageSnapshot,
     line_buf: Vec<u8>,
     multi_line_buf: Vec<u8>,
+    multi_line_depth: usize,
+    multi_line_in_string: bool,
+    multi_line_escaped: bool,
     drop_until_newline: bool,
     claude_saw_result: bool,
     codex_saw_turn_completed: bool,
@@ -2134,10 +2293,41 @@ impl StreamingUsageTracker {
             snapshot: CliUsageSnapshot::default(),
             line_buf: Vec::new(),
             multi_line_buf: Vec::new(),
+            multi_line_depth: 0,
+            multi_line_in_string: false,
+            multi_line_escaped: false,
             drop_until_newline: false,
             claude_saw_result: false,
             codex_saw_turn_completed: false,
             sink,
+        }
+    }
+
+    fn reset_multi_line(&mut self) {
+        self.multi_line_buf.clear();
+        self.multi_line_depth = 0;
+        self.multi_line_in_string = false;
+        self.multi_line_escaped = false;
+    }
+
+    fn scan_json_nesting(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.multi_line_in_string {
+                if self.multi_line_escaped {
+                    self.multi_line_escaped = false;
+                } else if b == b'\\' {
+                    self.multi_line_escaped = true;
+                } else if b == b'"' {
+                    self.multi_line_in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.multi_line_in_string = true,
+                b'{' | b'[' => self.multi_line_depth += 1,
+                b'}' | b']' => self.multi_line_depth = self.multi_line_depth.saturating_sub(1),
+                _ => {}
+            }
         }
     }
 
@@ -2161,7 +2351,7 @@ impl StreamingUsageTracker {
                     self.process_line(&line);
                 } else {
                     self.line_buf.clear();
-                    self.multi_line_buf.clear();
+                    self.reset_multi_line();
                 }
                 chunk = &chunk[pos + 1..];
             } else {
@@ -2169,7 +2359,7 @@ impl StreamingUsageTracker {
                     self.line_buf.extend_from_slice(chunk);
                 } else {
                     self.line_buf.clear();
-                    self.multi_line_buf.clear();
+                    self.reset_multi_line();
                     self.drop_until_newline = true;
                 }
                 return;
@@ -2182,28 +2372,37 @@ impl StreamingUsageTracker {
         if trimmed.is_empty() {
             return;
         }
+        if !self.multi_line_buf.is_empty() {
+            if self.multi_line_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
+                self.multi_line_buf.push(b'\n');
+                self.multi_line_buf.extend_from_slice(trimmed);
+                self.scan_json_nesting(trimmed);
+                if self.multi_line_depth > 0 {
+                    return;
+                }
+                let completed = std::mem::take(&mut self.multi_line_buf);
+                self.reset_multi_line();
+                if let Ok(val) = serde_json::from_slice::<Value>(&completed)
+                    && self.ingest_parsed_json(&val)
+                {
+                    return;
+                }
+            } else {
+                self.reset_multi_line();
+            }
+        }
         if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
             && self.ingest_parsed_json(&val)
         {
-            self.multi_line_buf.clear();
+            self.reset_multi_line();
             return;
         }
-        if !self.multi_line_buf.is_empty() {
-            if self.multi_line_buf.len() + trimmed.len() < MAX_USAGE_MULTILINE_BYTES {
-                self.multi_line_buf.push(b'\n');
-                self.multi_line_buf.extend_from_slice(trimmed);
-                if let Ok(val) = serde_json::from_slice::<Value>(&self.multi_line_buf)
-                    && self.ingest_parsed_json(&val)
-                {
-                    self.multi_line_buf.clear();
-                }
-            } else {
-                self.multi_line_buf.clear();
-            }
-        } else if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+        if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
             && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
         {
+            self.reset_multi_line();
             self.multi_line_buf.extend_from_slice(trimmed);
+            self.scan_json_nesting(trimmed);
         }
     }
 
@@ -2252,6 +2451,7 @@ impl StreamingUsageTracker {
         }
         if !self.multi_line_buf.is_empty() {
             let rem = std::mem::take(&mut self.multi_line_buf);
+            self.reset_multi_line();
             if let Ok(val) = serde_json::from_slice::<Value>(&rem) {
                 self.ingest_parsed_json(&val);
             }
@@ -2779,8 +2979,74 @@ fn classify_cli_turn_error(
     )
 }
 
+type QueuedTurnsMap = Mutex<HashMap<(usize, String), VecDeque<SpawnTurnParams>>>;
+
+static PENDING_QUEUED_TURNS: OnceLock<QueuedTurnsMap> = OnceLock::new();
+
+fn queued_turns_map() -> &'static QueuedTurnsMap {
+    PENDING_QUEUED_TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn state_queue_key(state: &Batch3State, session_id: &str) -> (usize, String) {
+    ((state as *const Batch3State) as usize, session_id.to_string())
+}
+
+fn clear_queued_turns(state: &Batch3State, session_id: &str) {
+    if let Ok(mut queue_guard) = queued_turns_map().lock() {
+        queue_guard.remove(&state_queue_key(state, session_id));
+    }
+}
+
+fn push_queued_turn_if_active(params: SpawnTurnParams) -> Option<SpawnTurnParams> {
+    let state = Arc::clone(&params.state);
+    let active_guard = state.active_turns.lock().ok()?;
+    if active_guard.contains_key(&params.session.id) {
+        let key = state_queue_key(&state, &params.session.id);
+        if let Ok(mut queue_guard) = queued_turns_map().lock() {
+            queue_guard.entry(key).or_default().push_back(params);
+            return None;
+        }
+    }
+    drop(active_guard);
+    Some(params)
+}
+
+fn pop_next_queued_turn(state: &Batch3State, session_id: &str) -> Option<SpawnTurnParams> {
+    let key = state_queue_key(state, session_id);
+    let mut queue_guard = queued_turns_map().lock().ok()?;
+    let queue = queue_guard.get_mut(&key)?;
+    let next = queue.pop_front();
+    if queue.is_empty() {
+        queue_guard.remove(&key);
+    }
+    next
+}
+
+async fn drain_next_queued_turn(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+) {
+    let Some(mut next) = pop_next_queued_turn(state, session_id) else {
+        return;
+    };
+    let sid = session_id.to_string();
+    if let Ok(fresh) = run_db(db, move |d| d.get_session(&sid)).await {
+        next.session = fresh;
+    }
+    next.db = Arc::clone(db);
+    next.state = Arc::clone(state);
+    next.realtime = Arc::clone(realtime);
+    next.data_dir = data_dir.to_path_buf();
+    next.is_queued_recovery = true;
+    spawn_session_turn(next);
+}
+
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
+    clear_queued_turns(state, session_id);
     if let Ok(mut guard) = state.active_turns.lock()
         && let Some(handle) = guard.remove(session_id)
     {
@@ -3678,6 +3944,8 @@ async fn route_session_bot_mention(
         }
         Err(_) => Err(CliTurnError::new("bot_lookup_failed", "봇 목록을 읽을 수 없습니다.")),
     };
+    let session_lock = runtime.state.session_lock(&turn.session.id);
+    let _session_guard = session_lock.lock().await;
     if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
         return true;
     }
@@ -3702,9 +3970,18 @@ async fn route_session_bot_mention(
             .await;
         }
     }
+    drain_next_queued_turn(
+        &runtime.db,
+        &runtime.state,
+        &runtime.realtime,
+        &runtime.data_dir,
+        &turn.session.id,
+    )
+    .await;
     true
 }
 
+#[derive(Clone)]
 pub(crate) struct UsagePersistenceTarget {
     pub(crate) session_id: String,
     pub(crate) turn_id: String,
@@ -3798,7 +4075,7 @@ pub(crate) async fn persist_usage_snapshot(
             reported_cost_usd: snapshot.reported_cost_usd,
             ts: None,
         });
-        let codex_ctx = (provider == "codex" && snapshot.is_cumulative).then_some(
+        let codex_ctx = (provider == "codex" && !codex_thread_id.trim().is_empty()).then_some(
             CodexCumulativeContext {
                 codex_thread_id,
                 is_resumed: codex_is_resumed,
@@ -3896,7 +4173,22 @@ async fn persist_session_turn_usage(
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
-pub fn spawn_session_turn(params: SpawnTurnParams) {
+pub fn spawn_session_turn(mut params: SpawnTurnParams) {
+    if !params.is_queued_recovery
+        && params
+            .db
+            .is_session_turn_queued(&params.session.id, &params.turn_id)
+            .unwrap_or(false)
+    {
+        let Some(promoted) = push_queued_turn_if_active(params) else {
+            return;
+        };
+        params = promoted;
+        params.is_queued_recovery = true;
+    } else if !params.is_queued_recovery {
+        clear_queued_turns(&params.state, &params.session.id);
+    }
+
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     if let Ok(mut guard) = params.state.active_turns.lock() {
         if let Some(prev) = guard.remove(&params.session.id) {
@@ -3917,21 +4209,13 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             state,
             realtime,
             data_dir,
-            session,
+            mut session,
             thread_id,
             turn_id,
             prompt,
             is_queued_recovery,
         } = params;
         let trace = InvocationTrace::root();
-        let turn = SessionTurn {
-            session: &session,
-            thread_id: &thread_id,
-            turn_id: &turn_id,
-            prompt: &prompt,
-            invocation_id: &trace.invocation_id,
-            emit_native_provider_limit: true,
-        };
 
         if is_queued_recovery {
             let sid = session.id.clone();
@@ -3941,11 +4225,28 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 .await
                 .unwrap_or(false);
             if !started {
-                finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
                 return;
+            }
+            let sid_refresh = session.id.clone();
+            if let Ok(fresh) = run_db(&db, move |d| d.get_session(&sid_refresh)).await {
+                session = fresh;
             }
             sync_db_events_and_notify(&db, &realtime).await;
         }
+
+        let turn = SessionTurn {
+            session: &session,
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            prompt: &prompt,
+            invocation_id: &trace.invocation_id,
+            emit_native_provider_limit: true,
+        };
 
         if cancel_rx.try_recv().is_ok() {
             return;
@@ -3975,9 +4276,12 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
         ) {
             Ok(cli) => cli,
             Err(error) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None)
                         .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
             }
@@ -4006,6 +4310,8 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
                 Ok(context) => context,
                 Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
                     if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                         return;
                     }
@@ -4018,6 +4324,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         None,
                     )
                     .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                     return;
                 }
             };
@@ -4083,6 +4390,8 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 },
             ) => result,
         };
+        let session_lock = state.session_lock(&session.id);
+        let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
@@ -4114,13 +4423,18 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 .await;
             }
             Err(error) => {
+                let fallback = error
+                    .usage
+                    .as_deref()
+                    .cloned()
+                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
                 persist_session_turn_usage(
                     &db,
                     &session,
                     &thread_id,
                     &turn_id,
                     None,
-                    error.usage.as_deref(),
+                    fallback.as_ref(),
                 )
                 .await;
                 fail_turn_and_notify(
@@ -4134,6 +4448,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 .await;
             }
         }
+        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }
 
@@ -5437,5 +5752,101 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert_eq!(agy.tool_events[0]["kind"], "tool");
         assert_eq!(agy.tool_events[0]["name"], "read_file");
         assert_eq!(agy.tool_events[0]["detail"], "README.md");
+    }
+
+    #[test]
+    fn gemini_cursor_and_opencode_preserve_role_prompt_and_readonly_flags() {
+        let role = "Identity\n\nExecution boundary: return <subagent_handback>{\"reason\":\"...\"}</subagent_handback>";
+        let gemini = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "gemini",
+            prompt: "inspect logs",
+            resume_token: None,
+            model: Some("gemini-4-neon"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(role),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert!(gemini.args.windows(2).any(|w| w == ["--output-format", "json"]));
+        assert!(gemini.args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+        assert!(gemini.args.iter().any(|a| a == "--sandbox"));
+        assert!(gemini.args.iter().any(|a| a.contains("<subagent_handback>") && a.contains("inspect logs")));
+
+        let cursor = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "cursor",
+            prompt: "inspect repo",
+            resume_token: None,
+            model: Some("cursor-fast"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(role),
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(cursor.args.windows(2).any(|w| w == ["--output-format", "json"]));
+        assert!(cursor.args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(cursor.args.iter().any(|a| a.contains("<subagent_handback>") && a.contains("inspect repo")));
+
+        let opencode = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "opencode",
+            prompt: "audit config",
+            resume_token: None,
+            model: Some("anthropic/claude-sonnet-5-5"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(role),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert_eq!(opencode.args[0], "run");
+        assert!(opencode.args.windows(2).any(|w| w == ["--format", "json"]));
+        assert!(opencode.args.windows(2).any(|w| w == ["--agent", "plan"]));
+        assert!(opencode.args.last().is_some_and(|a| a.contains("<subagent_handback>") && a.contains("audit config")));
+        assert_eq!(
+            opencode.env.get("OPENCODE_CONFIG_CONTENT").map(String::as_str),
+            Some(r#"{"permission":{"*":"deny"}}"#)
+        );
+
+        let parsed_gemini = super::parse_cli_output(
+            "gemini",
+            r#"{"session_id":"gem-1","response":"Gemini ok"}"#,
+        );
+        assert_eq!(parsed_gemini.text, "Gemini ok");
+        assert_eq!(parsed_gemini.resume_token.as_deref(), Some("gem-1"));
+
+        let parsed_opencode = super::parse_cli_output(
+            "opencode",
+            concat!(
+                r#"{"type":"text","sessionID":"oc-1","part":{"text":"OpenCode "}}"#,
+                "\n",
+                r#"{"type":"text","sessionID":"oc-1","part":{"text":"ok"}}"#
+            ),
+        );
+        assert_eq!(parsed_opencode.text, "OpenCode ok");
+        assert_eq!(parsed_opencode.resume_token.as_deref(), Some("oc-1"));
+    }
+
+    #[test]
+    fn streaming_usage_tracker_parses_large_multiline_json_and_prefers_codex_total() {
+        let mut tracker = super::StreamingUsageTracker::new("agy", None);
+        let mut big = String::from("{\n  \"model\": \"gemini-4-neon\",\n  \"items\": [\n");
+        for idx in 0..4_000 {
+            big.push_str(&format!("    \"item-{idx}\",\n"));
+        }
+        big.push_str("    \"last\"\n  ],\n");
+        big.push_str("  \"response\": {\n    \"usageMetadata\": {\n      \"promptTokenCount\": 900,\n      \"candidatesTokenCount\": 150,\n      \"cachedContentTokenCount\": 300,\n      \"thoughtsTokenCount\": 40\n    }\n  }\n}\n");
+        tracker.feed_bytes(big.as_bytes());
+        let snap = tracker.finish().expect("multiline snapshot");
+        assert_eq!(snap.input_tokens, 600);
+        assert_eq!(snap.output_tokens, 150);
+        assert_eq!(snap.cache_read_tokens, 300);
+        assert_eq!(snap.reasoning_tokens, 40);
+
+        let codex_line = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":140,"output_tokens":40},"last_token_usage":{"input_tokens":30,"output_tokens":10}}}"#;
+        let codex_snap = super::extract_cli_usage_snapshot("codex", codex_line).expect("codex");
+        assert!(codex_snap.is_cumulative);
+        assert_eq!(codex_snap.input_tokens, 140);
+        assert_eq!(codex_snap.output_tokens, 40);
     }
 }
