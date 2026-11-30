@@ -2195,14 +2195,48 @@ const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 
+#[derive(Default)]
+struct JsonNestingScanner {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl JsonNestingScanner {
+    fn reset(&mut self) {
+        self.depth = 0;
+        self.in_string = false;
+        self.escaped = false;
+    }
+
+    fn scan(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
 struct StreamingUsageTracker {
     provider: String,
     snapshot: CliUsageSnapshot,
     line_buf: Vec<u8>,
     multi_line_buf: Vec<u8>,
-    multi_line_depth: usize,
-    multi_line_in_string: bool,
-    multi_line_escaped: bool,
+    multi_line_scanner: JsonNestingScanner,
     drop_until_newline: bool,
     claude_saw_result: bool,
     codex_saw_turn_completed: bool,
@@ -2216,9 +2250,7 @@ impl StreamingUsageTracker {
             snapshot: CliUsageSnapshot::default(),
             line_buf: Vec::new(),
             multi_line_buf: Vec::new(),
-            multi_line_depth: 0,
-            multi_line_in_string: false,
-            multi_line_escaped: false,
+            multi_line_scanner: JsonNestingScanner::default(),
             drop_until_newline: false,
             claude_saw_result: false,
             codex_saw_turn_completed: false,
@@ -2228,30 +2260,11 @@ impl StreamingUsageTracker {
 
     fn reset_multi_line(&mut self) {
         self.multi_line_buf.clear();
-        self.multi_line_depth = 0;
-        self.multi_line_in_string = false;
-        self.multi_line_escaped = false;
+        self.multi_line_scanner.reset();
     }
 
     fn scan_json_nesting(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.multi_line_in_string {
-                if self.multi_line_escaped {
-                    self.multi_line_escaped = false;
-                } else if b == b'\\' {
-                    self.multi_line_escaped = true;
-                } else if b == b'"' {
-                    self.multi_line_in_string = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => self.multi_line_in_string = true,
-                b'{' | b'[' => self.multi_line_depth += 1,
-                b'}' | b']' => self.multi_line_depth = self.multi_line_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
+        self.multi_line_scanner.scan(bytes);
     }
 
     fn feed_bytes(&mut self, mut chunk: &[u8]) {
@@ -2314,7 +2327,7 @@ impl StreamingUsageTracker {
             {
                 self.multi_line_buf.extend_from_slice(trimmed);
                 self.scan_json_nesting(trimmed);
-                if self.multi_line_depth == 0 {
+                if self.multi_line_scanner.depth == 0 {
                     self.reset_multi_line();
                 }
             }
@@ -2324,7 +2337,7 @@ impl StreamingUsageTracker {
             self.multi_line_buf.push(b'\n');
             self.multi_line_buf.extend_from_slice(trimmed);
             self.scan_json_nesting(trimmed);
-            if self.multi_line_depth > 0 {
+            if self.multi_line_scanner.depth > 0 {
                 return;
             }
             let completed = std::mem::take(&mut self.multi_line_buf);
@@ -2335,30 +2348,78 @@ impl StreamingUsageTracker {
             {
                 return;
             }
-            self.replay_multiline_lines_as_single_events(&completed);
+            self.replay_multiline_subblocks(&completed);
         } else {
             let overflowed = std::mem::take(&mut self.multi_line_buf);
             self.reset_multi_line();
-            self.replay_multiline_lines_as_single_events(&overflowed);
+            self.replay_multiline_subblocks(&overflowed);
             self.process_line(trimmed);
         }
     }
 
-    fn replay_multiline_lines_as_single_events(&mut self, buf: &[u8]) {
+    fn try_parse_json_candidate(bytes: &[u8]) -> Option<Value> {
+        if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+            return Some(val);
+        }
+        bytes
+            .strip_suffix(b",")
+            .map(|s| s.trim_ascii())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_slice::<Value>(s).ok())
+    }
+
+    fn replay_multiline_subblocks(&mut self, buf: &[u8]) {
+        let mut sub_buf: Vec<u8> = Vec::new();
+        let mut scanner = JsonNestingScanner::default();
+
         for raw_line in buf.split(|&b| b == b'\n').skip(1) {
             let trimmed = raw_line.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
-            let candidate = if serde_json::from_slice::<Value>(trimmed).is_ok() {
-                trimmed
-            } else if let Some(stripped) = trimmed.strip_suffix(b",") {
-                stripped.trim_ascii()
-            } else {
+            if !sub_buf.is_empty() {
+                if sub_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
+                    sub_buf.push(b'\n');
+                    sub_buf.extend_from_slice(trimmed);
+                    scanner.scan(trimmed);
+                    if scanner.depth == 0 {
+                        let completed = std::mem::take(&mut sub_buf);
+                        scanner.reset();
+                        if !Self::try_parse_json_candidate(&completed)
+                            .is_some_and(|val| self.ingest_parsed_json(&val))
+                        {
+                            self.replay_multiline_subblocks(&completed);
+                        }
+                    }
+                    continue;
+                }
+                let overflowed = std::mem::take(&mut sub_buf);
+                scanner.reset();
+                self.replay_multiline_subblocks(&overflowed);
+            }
+            if let Some(val) = Self::try_parse_json_candidate(trimmed)
+                && self.ingest_parsed_json(&val)
+            {
                 continue;
-            };
-            if let Ok(val) = serde_json::from_slice::<Value>(candidate) {
-                self.ingest_parsed_json(&val);
+            }
+            if Self::looks_like_multiline_json_start(trimmed)
+                && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
+            {
+                sub_buf.extend_from_slice(trimmed);
+                scanner.scan(trimmed);
+                if scanner.depth == 0 {
+                    sub_buf.clear();
+                    scanner.reset();
+                }
+            }
+        }
+
+        if !sub_buf.is_empty() {
+            let rem = std::mem::take(&mut sub_buf);
+            if !Self::try_parse_json_candidate(&rem)
+                .is_some_and(|val| self.ingest_parsed_json(&val))
+            {
+                self.replay_multiline_subblocks(&rem);
             }
         }
     }
@@ -2413,7 +2474,7 @@ impl StreamingUsageTracker {
                 .ok()
                 .is_some_and(|val| self.ingest_parsed_json(&val))
             {
-                self.replay_multiline_lines_as_single_events(&rem);
+                self.replay_multiline_subblocks(&rem);
             }
         }
     }
@@ -3600,6 +3661,108 @@ fn resolve_test_or_system_binary(
     resolve_provider_binary(provider, Some(home_dir), env_path)
 }
 
+pub(crate) fn isolated_subscription_env_removals(norm_provider: &str) -> Vec<String> {
+    let vars: &[&str] = match normalize_provider_id(&norm_provider.trim().to_ascii_lowercase()) {
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        "codex" => &[
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "CODEX_API_KEY",
+        ],
+        "gemini" | "agy" => &[
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
+        _ => &[],
+    };
+    vars.iter().map(|v| (*v).to_string()).collect()
+}
+
+pub(crate) fn resolve_isolated_profile_env(
+    data_dir: &Path,
+    provider: &str,
+    profile_dir: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return env;
+    };
+    let p = PathBuf::from(raw);
+    let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
+    let val = resolved.display().to_string();
+    match normalize_provider_id(&provider.to_ascii_lowercase()) {
+        "codex" => {
+            env.insert("CODEX_HOME".to_string(), val);
+        }
+        "claude" => {
+            env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
+        }
+        "gemini" => {
+            env.insert("GEMINI_CLI_HOME".to_string(), val);
+            env.insert(
+                "XDG_CONFIG_HOME".to_string(),
+                resolved.join("config").display().to_string(),
+            );
+            env.insert(
+                "XDG_DATA_HOME".to_string(),
+                resolved.join("data").display().to_string(),
+            );
+        }
+        "cursor" => {
+            env.insert("CURSOR_CONFIG_DIR".to_string(), val);
+            env.insert(
+                "XDG_CONFIG_HOME".to_string(),
+                resolved.join("config").display().to_string(),
+            );
+        }
+        _ => {}
+    }
+    env
+}
+
+pub(crate) async fn resolve_session_account_isolation(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let accounts = run_db(db, |d| d.list_provider_accounts())
+        .await
+        .unwrap_or_default();
+    let matched = select_active_account_for_provider(&accounts, &norm_provider, account_id);
+    let env = if norm_provider == "agy" {
+        let home_dir = resolve_user_home_dir(data_dir);
+        let env_agy_home = std::env::var("AGY_HOME").ok();
+        resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), matched.as_ref()).env
+    } else if let Some(ref acc) = matched
+        && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+    {
+        let profile_dir = acc.get("profileDir").and_then(Value::as_str);
+        resolve_isolated_profile_env(data_dir, &norm_provider, profile_dir)
+    } else {
+        BTreeMap::new()
+    };
+    let env_remove = if let Some(ref acc) = matched
+        && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+        && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
+    {
+        isolated_subscription_env_removals(&norm_provider)
+    } else {
+        Vec::new()
+    };
+    (env, env_remove)
+}
+
 pub(crate) async fn resolve_agy_env_for_session(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4233,19 +4396,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             session.provider.trim().to_ascii_lowercase().as_str(),
             "agy" | "antigravity"
         );
-        let agy_env = if is_agy {
-            Some(
-                resolve_agy_env_for_session(
-                    &db,
-                    &data_dir,
-                    &resolve_user_home_dir(&data_dir),
-                    session.account_id.as_deref(),
-                )
-                .await,
-            )
-        } else {
-            None
-        };
+        let (account_env, account_env_remove) = resolve_session_account_isolation(
+            &db,
+            &data_dir,
+            &session.provider,
+            session.account_id.as_deref(),
+        )
+        .await;
 
         let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
         let handoff_context =
@@ -4272,18 +4429,22 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             };
 
         let tool_profile = tool_profile_for_session_role(&session.role);
-        let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+        let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
             prompt: &prompt,
             resume_token: session.resume_token.as_deref(),
             model: session.model.as_deref(),
             effort: session.effort.as_deref(),
-            agy_env: agy_env.as_ref(),
+            agy_env: if is_agy { Some(&account_env) } else { None },
             role_prompt: role_prompt.as_deref(),
             handoff_context: handoff_context.as_deref(),
             tool_profile,
         })
         .with_trace(&trace);
+        for (k, v) in account_env {
+            invocation.env.entry(k).or_insert(v);
+        }
+        invocation.env_remove.extend(account_env_remove);
 
         if cancel_rx.try_recv().is_ok() {
             return;
@@ -5872,5 +6033,134 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             !handoff.contains("third queued prompt"),
             "still-queued turn C leaked into B handoff: {handoff}"
         );
+    }
+
+    #[test]
+    fn streaming_usage_tracker_recovers_multiline_json_after_unclosed_brace_prefix() {
+        let stream = "{corrupt\n{\n  \"type\": \"result\",\n  \"usage\": {\"input_tokens\": 80, \"output_tokens\": 20}\n}\n";
+        let snap = super::extract_cli_usage_snapshot("claude", stream)
+            .expect("multiline sub-object recovered");
+        assert_eq!(snap.input_tokens, 80);
+        assert_eq!(snap.output_tokens, 20);
+    }
+
+    #[tokio::test]
+    async fn normal_session_subscription_cli_isolated_dir_strips_host_auth_vars() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-iso-strip-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+
+        db.create_provider_account(&json!({
+            "id": "acc-gemini-iso",
+            "providerKind": "gemini",
+            "label": "Gemini Iso",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/gemini-iso"
+        }))
+        .expect("gemini account");
+        db.create_provider_account(&json!({
+            "id": "acc-claude-iso",
+            "providerKind": "claude",
+            "label": "Claude Iso",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/claude-iso"
+        }))
+        .expect("claude account");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-iso",
+            "providerKind": "codex",
+            "label": "Codex Iso",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-iso"
+        }))
+        .expect("codex account");
+
+        let (gem_env, gem_remove) = super::resolve_session_account_isolation(
+            &db,
+            &dir,
+            "gemini",
+            Some("acc-gemini-iso"),
+        )
+        .await;
+        assert!(gem_env.contains_key("GEMINI_CLI_HOME"));
+        for var in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ] {
+            assert!(gem_remove.contains(&var.to_string()), "missing {var}");
+        }
+
+        let mut gem_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "gemini",
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::WriteWorker,
+        });
+        gem_inv.env_remove.extend(gem_remove);
+        assert!(gem_inv.env_remove.contains(&"GEMINI_API_KEY".to_string()));
+        assert!(
+            gem_inv
+                .env_remove
+                .contains(&"GOOGLE_APPLICATION_CREDENTIALS".to_string())
+        );
+
+        let (claude_env, claude_remove) = super::resolve_session_account_isolation(
+            &db,
+            &dir,
+            "claude",
+            Some("acc-claude-iso"),
+        )
+        .await;
+        assert!(claude_env.contains_key("CLAUDE_CONFIG_DIR"));
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(claude_remove.contains(&var.to_string()), "missing {var}");
+        }
+
+        let (codex_env, codex_remove) = super::resolve_session_account_isolation(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-iso"),
+        )
+        .await;
+        assert!(codex_env.contains_key("CODEX_HOME"));
+        for var in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "CODEX_API_KEY",
+        ] {
+            assert!(codex_remove.contains(&var.to_string()), "missing {var}");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

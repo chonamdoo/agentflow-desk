@@ -127,6 +127,9 @@ pub fn resolve_enabled_provider(
             continue;
         }
         let norm = normalize_provider_id(trimmed);
+        if !is_known_provider_id(norm) {
+            continue;
+        }
         if !is_provider_disabled(norm, disabled) {
             return Ok(norm.to_string());
         }
@@ -149,12 +152,28 @@ pub fn resolve_session_body_with_enabled_provider(
     let settings = read_settings_json(data_dir);
     let disabled = read_disabled_providers(data_dir);
     let requested = body.get("provider").and_then(Value::as_str);
+    if let Some(req) = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        let norm = normalize_provider_id(req);
+        if !is_known_provider_id(norm) {
+            return Err(DbError::InvalidInput {
+                code: "unknown_provider",
+                message: format!("Unknown provider '{norm}'"),
+            });
+        }
+    }
 
     let mut fallback: Vec<String> = Vec::new();
     let mut push_unique = |candidate: &str| {
         let trimmed = candidate.trim();
-        if !trimmed.is_empty() && !fallback.iter().any(|existing| existing == trimmed) {
-            fallback.push(trimmed.to_string());
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return;
+        }
+        let norm = normalize_provider_id(trimmed);
+        if is_known_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
+            fallback.push(norm.to_string());
         }
     };
     if let Some(pref) = preferred_provider {
@@ -576,6 +595,102 @@ mod tests {
         )
         .expect("no accounts omits gracefully");
         assert!(no_accounts.get("accountId").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_opencode_default_falls_back_cleanly_and_explicit_opencode_is_rejected() {
+        let dir = temp_dir("legacy-opencode");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        assert_eq!(
+            resolve_enabled_provider(None, &[], &["opencode", "codex"]).expect("skip opencode"),
+            "codex"
+        );
+
+        let project_dir = dir.join("proj");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Legacy",
+                "path": project_dir.display().to_string(),
+            }))
+            .expect("create project");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET default_provider = 'opencode' WHERE id = ?1",
+                rusqlite::params![project.id],
+            )
+            .map_err(DbError::from)
+        })
+        .expect("set legacy project default_provider");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "default": "opencode",
+                    "roles": {
+                        "agent": { "provider": "opencode" }
+                    }
+                }
+            }),
+        )
+        .expect("patch legacy settings");
+
+        let resolved = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            Some(&project.id),
+            Some("opencode"),
+            &json!({ "provider": "auto" }),
+        )
+        .expect("fallback from legacy opencode");
+        assert_eq!(resolved["provider"], "claude");
+
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "disabled": ["claude"],
+                    "default": "opencode",
+                    "roles": {
+                        "agent": { "provider": "opencode" }
+                    }
+                }
+            }),
+        )
+        .expect("disable claude");
+
+        let resolved_next = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            Some(&project.id),
+            None,
+            &json!({}),
+        )
+        .expect("fallback to next enabled provider");
+        assert_eq!(resolved_next["provider"], "codex");
+
+        let explicit_err = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            Some(&project.id),
+            None,
+            &json!({ "provider": "opencode" }),
+        )
+        .expect_err("explicit opencode must fail");
+        assert!(matches!(
+            explicit_err,
+            DbError::InvalidInput {
+                code: "unknown_provider",
+                ..
+            }
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

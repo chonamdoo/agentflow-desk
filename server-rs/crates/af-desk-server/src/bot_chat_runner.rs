@@ -29,8 +29,9 @@ use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, UsagePersistenceTarget,
     UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
-    format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
-    push_activity_event, resolve_agy_env_for_session,
+    format_utc_date_instruction, isolated_subscription_env_removals, merge_activity_events,
+    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    resolve_isolated_profile_env,
 };
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
@@ -785,41 +786,7 @@ fn resolve_account_extra_env(
     provider: &str,
     profile_dir: Option<&str>,
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
-        return env;
-    };
-    let p = PathBuf::from(raw);
-    let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
-    let val = resolved.display().to_string();
-    match normalize_provider_id(&provider.to_ascii_lowercase()) {
-        "codex" => {
-            env.insert("CODEX_HOME".to_string(), val);
-        }
-        "claude" => {
-            env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
-        }
-        "gemini" => {
-            env.insert("GEMINI_CLI_HOME".to_string(), val);
-            env.insert(
-                "XDG_CONFIG_HOME".to_string(),
-                resolved.join("config").display().to_string(),
-            );
-            env.insert(
-                "XDG_DATA_HOME".to_string(),
-                resolved.join("data").display().to_string(),
-            );
-        }
-        "cursor" => {
-            env.insert("CURSOR_CONFIG_DIR".to_string(), val);
-            env.insert(
-                "XDG_CONFIG_HOME".to_string(),
-                resolved.join("config").display().to_string(),
-            );
-        }
-        _ => {}
-    }
-    env
+    resolve_isolated_profile_env(data_dir, provider, profile_dir)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -977,19 +944,7 @@ async fn resolve_account_runtime_env(
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
         bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
-        let vars: &[&str] = match norm_provider.as_str() {
-            "gemini" | "agy" => &[
-                "GOOGLE_APPLICATION_CREDENTIALS",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-            ],
-            "claude" => &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
-            "codex" => &["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"],
-            _ => &[],
-        };
-        env_remove.extend(vars.iter().map(|v| (*v).to_string()));
+        env_remove.extend(isolated_subscription_env_removals(&norm_provider));
     }
     Ok(AccountRuntimeEnv { env, env_remove })
 }
@@ -4699,6 +4654,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("claude iso env");
         assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_API_KEY".to_string()));
         assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
+        assert!(claude_iso_env.env_remove.contains(&"ANTHROPIC_AUTH_TOKEN".to_string()));
+        assert!(claude_iso_env.env_remove.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string()));
 
         db.create_provider_account(&json!({
             "id": "acc-codex-iso",
@@ -4716,6 +4673,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_KEY".to_string()));
         assert!(codex_iso_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
         assert!(codex_iso_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
+        assert!(codex_iso_env.env_remove.contains(&"CODEX_API_KEY".to_string()));
 
         db.create_provider_account(&json!({
             "id": "acc-unknown-iso",

@@ -852,10 +852,22 @@ async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
         },
     };
     let paired_count = ctx.state.mobile_session_count();
+    let prev_active = manager.verified_active_snapshot().await;
     match manager.enable(server_state, serve_port, paired_count).await {
-        Ok(status) => json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp),
+        Ok(status) => {
+            let switched_or_enabled = prev_active.as_ref().is_none_or(|prev| {
+                prev.serve_port != status.serve_port
+                    || Some(prev.ingress_port) != status.ts_ingress_port
+            });
+            if switched_or_enabled {
+                ctx.state.revoke_non_loopback_pair_codes();
+            }
+            json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => {
-            if err.code == "tailscale_funnel_enabled" {
+            if err.code == "tailscale_funnel_enabled"
+                || (prev_active.is_some() && !manager.is_enabled())
+            {
                 ctx.state.revoke_non_loopback_pair_codes();
             }
             json_error_opts(
@@ -882,17 +894,11 @@ async fn handle_tailscale_disable(ctx: &Batch2Context<'_>) -> Response<Full<Byte
     let paired_count = ctx.state.mobile_session_count();
     match manager.disable(paired_count).await {
         Ok(status) => {
-            if status
-                .last_error
-                .as_ref()
-                .is_some_and(|e| e.code == "tailscale_funnel_enabled")
-            {
-                ctx.state.revoke_non_loopback_pair_codes();
-            }
+            ctx.state.revoke_non_loopback_pair_codes();
             json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => {
-            if err.code == "tailscale_funnel_enabled" {
+            if err.code == "tailscale_funnel_enabled" || !manager.is_enabled() {
                 ctx.state.revoke_non_loopback_pair_codes();
             }
             json_error_opts(

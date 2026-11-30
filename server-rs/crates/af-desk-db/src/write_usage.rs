@@ -342,10 +342,12 @@ fn apply_codex_cumulative_delta(
         let delta_outp = non_neg_delta(cur.output_tokens, baseline.output_tokens);
         let delta_cw = non_neg_delta(cur.cache_write_tokens, baseline.cache_write_tokens);
         let delta_reas = non_neg_delta(cur.reasoning_tokens, baseline.reasoning_tokens);
+        let next_cache_read = baseline.cache_read_tokens.max(cur.cache_read_tokens);
+        let next_input = cur_raw_in.saturating_sub(next_cache_read).max(0);
         let next_last = CumulativeTokenCounts {
-            input_tokens: cur.input_tokens,
+            input_tokens: next_input,
             output_tokens: cur.output_tokens,
-            cache_read_tokens: cur.cache_read_tokens,
+            cache_read_tokens: next_cache_read,
             cache_write_tokens: baseline.cache_write_tokens.max(cur.cache_write_tokens),
             reasoning_tokens: baseline.reasoning_tokens.max(cur.reasoning_tokens),
         };
@@ -1218,5 +1220,118 @@ mod tests {
             r2_row.contains(",5,1,0,0,0,"),
             "expected delta in=5, out=1, reasoning=0 in {r2_row}"
         );
+    }
+
+    #[test]
+    fn codex_cumulative_omitted_cache_read_does_not_spike_on_next_turn() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+
+        let mut turn1 = RecordTurnUsageInput {
+            session_id: "s-cr-omit".to_string(),
+            turn_id: "cr-1".to_string(),
+            thread_id: "th-cr-omit".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 60,
+            output_tokens: 10,
+            cache_read_tokens: 40,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:00:00Z".to_string()),
+        };
+        let r1 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn1,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-omit-1".to_string(),
+                        is_resumed: false,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("turn 1");
+        assert!(r1);
+        assert_eq!(turn1.input_tokens, 60);
+        assert_eq!(turn1.cache_read_tokens, 40);
+
+        let mut turn2 = RecordTurnUsageInput {
+            session_id: "s-cr-omit".to_string(),
+            turn_id: "cr-2".to_string(),
+            thread_id: "th-cr-omit".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:01:00Z".to_string()),
+        };
+        let r2 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn2,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-omit-1".to_string(),
+                        is_resumed: true,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("turn 2");
+        assert!(!r2);
+        assert_eq!(turn2.input_tokens, 0);
+        assert_eq!(turn2.cache_read_tokens, 0);
+
+        let mut turn3 = RecordTurnUsageInput {
+            session_id: "s-cr-omit".to_string(),
+            turn_id: "cr-3".to_string(),
+            thread_id: "th-cr-omit".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 60,
+            output_tokens: 10,
+            cache_read_tokens: 40,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T03:02:00Z".to_string()),
+        };
+        let r3 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn3,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-cr-omit-1".to_string(),
+                        is_resumed: true,
+                        is_cumulative: true,
+                    },
+                )
+            })
+            .expect("turn 3");
+        assert!(!r3);
+        assert_eq!(turn3.input_tokens, 0);
+        assert_eq!(turn3.cache_read_tokens, 0);
     }
 }

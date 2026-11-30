@@ -3200,3 +3200,119 @@ async fn local_loopback_pairing_succeeds_when_serve_status_is_unreadable_or_malf
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn remote_pairing_code_on_port_a_fails_after_switching_to_port_b_or_when_port_a_has_funnel() {
+    let root = temp_dir("port-switch-mismatch");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let serve_state = root.join("serve-state.txt");
+    let funnel_443_flag = root.join("funnel-443");
+
+    let stub = bin_dir.join("tailscale-port-switch");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           funnel=\"\"\n\
+           if [ -f \"{funnel}\" ]; then\n\
+             funnel=',\"AllowFunnel\":{{\"desk-mac.tailnet.ts.net:443\":true}}'\n\
+           fi\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}%s}}\\n' \"$sp\" \"$tgt\" \"$funnel\"\n\
+           else\n\
+             printf '{{%s}}\\n' \"${{funnel#,}}\"\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        state = serve_state.display(),
+        funnel = funnel_443_flag.display(),
+    );
+    write_executable_script(&stub, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, enabled_443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_443["servePort"], 443);
+
+    let (st, pair_443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_443 = pair_443["code"].as_str().expect("code 443").to_string();
+    assert_eq!(pair_443["host"], "desk-mac.tailnet.ts.net");
+
+    let (st, enabled_8443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 8443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_8443["servePort"], 8443);
+
+    fs::write(&funnel_443_flag, "1").expect("set funnel 443");
+
+    let (st, ex_res) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": code_443,
+            "deviceName": "Port A Phone",
+            "platform": "ios",
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::OK);
+    assert!(ex_res.get("sessionToken").is_none());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
