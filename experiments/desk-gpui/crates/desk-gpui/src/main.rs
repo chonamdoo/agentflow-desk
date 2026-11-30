@@ -2043,6 +2043,7 @@ impl DeskApp {
         let bot_decide_tx = backend.ui_tx.clone();
         let bot_deny_tx = backend.ui_tx.clone();
         let backend_for_bots_refresh_models = backend.clone();
+        let backend_for_bot_subagents = backend.clone();
         let bots_pane = cx.new(|cx| {
             let mut pane = BotsPane::new(
                 cx,
@@ -2255,6 +2256,9 @@ impl DeskApp {
             );
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
+            }));
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
+                backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
             }));
             pane
         });
@@ -2493,6 +2497,7 @@ impl DeskApp {
         let backend_for_create_room = backend.clone();
         let backend_for_create_room_preset = backend.clone();
         let backend_for_save_instructions = backend.clone();
+        let backend_for_modal_subagents = backend.clone();
         let backend_for_load_tpl = backend.clone();
         let backend_for_preview_tpl = backend.clone();
         let backend_for_preview_link = backend.clone();
@@ -2518,6 +2523,9 @@ impl DeskApp {
                         ..Default::default()
                     },
                 );
+            }));
+            modal.set_on_save_subagent_config(Arc::new(move |bot_id, config| {
+                backend_for_modal_subagents.patch_bot_subagent_config(bot_id, config);
             }));
             modal.set_on_create_room(Arc::new(move |req| {
                 backend_for_create_room.create_room(req);
@@ -5467,7 +5475,11 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::BotSettingsPatched { bot_id, result } => {
+            BackendMsg::BotSettingsPatched {
+                bot_id,
+                result,
+                subagent_config,
+            } => {
                 let editing = self.show_add_bot_modal
                     && self.add_bot_modal.read(cx).state.editing_bot_id.as_deref() == Some(&bot_id);
                 if editing {
@@ -5488,7 +5500,10 @@ impl DeskApp {
                     }
                 }
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.finish_bot_settings_patch(&bot_id, result, cx)
+                    pane.finish_bot_settings_patch(&bot_id, result, cx);
+                    if let Some(cfg) = subagent_config {
+                        pane.set_bot_subagent_config(&bot_id, Some(cfg), cx);
+                    }
                 });
                 cx.notify();
             }
@@ -5540,6 +5555,7 @@ impl DeskApp {
                     self.center_mode = CenterMode::Bots;
                     self.last_workspace_mode = CenterMode::Bots;
                     self.pending_bot_focus = true;
+                    let subagent_config = created.subagent_config.clone();
                     let view = bot_summary_to_view(*created);
                     let candidate = bot_mention_candidate(&view);
                     self.thread_pane.update(cx, |pane, cx| {
@@ -5548,6 +5564,7 @@ impl DeskApp {
                     self.bots_pane.update(cx, |pane, cx| {
                         let bot_id = view.bot_id.clone();
                         pane.upsert_created_bot(view, candidate, cx);
+                        pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                         pane.select_bot_external(bot_id, cx);
                     });
                     self.sync_sidebar_selection(cx);
@@ -6175,6 +6192,10 @@ impl DeskApp {
                         )
                     })
                     .collect();
+                let subagent_configs: Vec<_> = bots
+                    .iter()
+                    .map(|b| (b.bot_id.clone(), b.subagent_config.clone()))
+                    .collect();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
                 let distinct_levels = {
@@ -6224,6 +6245,9 @@ impl DeskApp {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
                     pane.seed_bot_model_preferences(model_prefs, cx);
+                    for (bot_id, cfg) in subagent_configs {
+                        pane.set_bot_subagent_config(&bot_id, cfg, cx);
+                    }
                     pane.set_mention_candidates(mention_candidates.clone(), cx);
                     pane.set_error(None, cx);
                 });
@@ -6324,6 +6348,7 @@ impl DeskApp {
                 requested_at,
                 provider_preference,
                 provider_binding,
+                subagent_config,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -6332,6 +6357,9 @@ impl DeskApp {
                     pane.set_runs(&bot_id, run_views, cx);
                     if let Some(settings) = settings {
                         pane.set_bot_settings(&bot_id, requested_at, settings, cx);
+                    }
+                    if detail_loaded {
+                        pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                     }
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
@@ -8366,7 +8394,10 @@ impl DeskApp {
         }
         let bot_picker_providers = self.picker_providers.clone();
         self.bots_pane.update(cx, |pane, cx| {
-            pane.set_picker_providers(bot_picker_providers, cx);
+            pane.set_picker_providers(bot_picker_providers.clone(), cx);
+        });
+        self.add_bot_modal.update(cx, |modal, cx| {
+            modal.set_providers(bot_picker_providers, cx);
         });
         let af_start_picker_providers = self.enabled_picker_providers();
         let af_start_wf_defaults = self.af_workflow_defaults.clone();

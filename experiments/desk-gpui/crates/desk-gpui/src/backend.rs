@@ -250,6 +250,7 @@ pub enum BackendMsg {
     BotSettingsPatched {
         bot_id: String,
         result: Result<BotChatSettings, String>,
+        subagent_config: Option<BotSubagentConfig>,
     },
     BotCreated(Result<(Box<BotSummary>, Instant), String>),
     RequestDeleteBot(String),
@@ -342,6 +343,7 @@ pub enum BackendMsg {
         requested_at: Instant,
         provider_preference: Option<BotProviderPreference>,
         provider_binding: Option<BotProviderBinding>,
+        subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
     },
@@ -2454,26 +2456,33 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                subagent_config: None,
             });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .patch_bot(&bot_id, &patch)
-                .await
-                .map(|bot| BotChatSettings {
-                    execution_mode: bot.execution_mode,
-                    instructions_md: patch.instructions_md,
-                })
-                .map_err(|err| err.to_string());
+            let mut saved_subagent = None;
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(bot) => {
+                    saved_subagent = bot.subagent_config.or(patch.subagent_config);
+                    Ok(BotChatSettings {
+                        execution_mode: bot.execution_mode,
+                        instructions_md: patch.instructions_md,
+                    })
+                }
+                Err(err) => Err(err.to_string()),
+            };
             let _ = tx
-                .send(BackendMsg::BotSettingsPatched { bot_id, result })
+                .send(BackendMsg::BotSettingsPatched {
+                    bot_id,
+                    result,
+                    subagent_config: saved_subagent,
+                })
                 .await;
         });
     }
 
-    #[allow(dead_code)]
     pub fn patch_bot_subagent_config(&self, bot_id: String, subagent_config: BotSubagentConfig) {
         let patch = BotPatchRequest {
             subagent_config: Some(subagent_config),
@@ -4938,26 +4947,31 @@ async fn fetch_and_emit_bot_scope(
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
-    let (routines, provider_preference, provider_binding, settings) = if let Ok(detail) = detail_res
-    {
-        let _ = tx
-            .send(BackendMsg::BotBrowserCapabilities {
-                bot_id: bot_id.to_string(),
-                capabilities: detail.capabilities,
-            })
-            .await;
-        (
-            detail.routines,
-            detail.provider_preference,
-            detail.provider_binding,
-            Some(BotChatSettings {
-                execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
-                instructions_md: detail.instructions_md,
-            }),
-        )
-    } else {
-        (Vec::new(), None, None, None)
-    };
+    let (routines, provider_preference, provider_binding, subagent_config, settings) =
+        if let Ok(detail) = detail_res {
+            let _ = tx
+                .send(BackendMsg::BotBrowserCapabilities {
+                    bot_id: bot_id.to_string(),
+                    capabilities: detail.capabilities,
+                })
+                .await;
+            let resolved_subagent = detail
+                .subagent_config
+                .clone()
+                .or_else(|| detail.bot.subagent_config.clone());
+            (
+                detail.routines,
+                detail.provider_preference,
+                detail.provider_binding,
+                resolved_subagent,
+                Some(BotChatSettings {
+                    execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
+                    instructions_md: detail.instructions_md,
+                }),
+            )
+        } else {
+            (Vec::new(), None, None, None, None)
+        };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
         .unwrap_or_default()
@@ -4983,6 +4997,7 @@ async fn fetch_and_emit_bot_scope(
             requested_at,
             provider_preference,
             provider_binding,
+            subagent_config,
             integrations,
             automations,
         })

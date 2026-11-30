@@ -1982,7 +1982,6 @@ impl AddBotModal {
         self.on_save_instructions = Some(handler);
     }
 
-    #[allow(dead_code)]
     pub fn set_on_save_subagent_config(
         &mut self,
         handler: Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>,
@@ -2003,7 +2002,6 @@ impl AddBotModal {
         &self.state.providers
     }
 
-    #[allow(dead_code)]
     pub fn set_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
         self.state.set_providers(providers);
         cx.notify();

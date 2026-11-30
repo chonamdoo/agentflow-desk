@@ -2575,7 +2575,6 @@ impl BotsPane {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_bot_subagent_config(
         &mut self,
         bot_id: &str,
@@ -5625,12 +5624,22 @@ impl BotsPane {
             } else {
                 None
             };
+            let on_submit_typed = if submit_enabled {
+                let on_submit_genui = self.callbacks.on_submit_genui.clone();
+                let bot_id_owned = bot.bot_id.clone();
+                Some(Arc::new(move |block_id: String, values: serde_json::Value| {
+                    on_submit_genui(bot_id_owned.clone(), block_id, values);
+                }) as crate::genui_view::GenUiTypedSubmitHandler)
+            } else {
+                None
+            };
             let genui_callbacks = GenUiCallbacks {
                 on_submit_form,
                 on_select_choice: None,
                 on_toggle: None,
             };
             let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
+            genui_ctx.on_submit_typed = on_submit_typed;
             genui_ctx.accent_hex = accent_hex;
 
             for block in &visible_genui {
