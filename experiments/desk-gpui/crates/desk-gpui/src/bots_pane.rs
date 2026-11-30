@@ -7472,6 +7472,15 @@ impl BotsPane {
                     Some(self.callbacks.on_open_loopback_url.clone()),
                 ));
             }
+            let room_tool_payloads: Vec<BotChatToolEventPayload> = msg
+                .tool_events
+                .iter()
+                .filter_map(|val| serde_json::from_value::<BotChatToolEventPayload>(val.clone()).ok())
+                .collect();
+            let room_activity_items = collect_bot_activity_pill_items(&room_tool_payloads);
+            if let Some(strip) = render_bot_activity_pill_strip(&room_activity_items, palette) {
+                room_card = room_card.child(strip);
+            }
             feed_inner = feed_inner.child(room_card);
         }
 
@@ -10795,6 +10804,45 @@ fn render_bot_assistant_markdown_blocks(
     container
 }
 
+/// Normalizes tool, skill, and peer-bot activity events into pill-strip tuples.
+pub fn collect_bot_activity_pill_items<'a>(
+    events: &'a [BotChatToolEventPayload],
+) -> Vec<(&'a str, &'a str, Option<&'a str>)> {
+    events
+        .iter()
+        .filter(|ev| parse_bot_call_events(std::slice::from_ref(ev)).is_empty())
+        .filter_map(|ev| {
+            let name = ev
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = ev.tool.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                })?;
+            let kind = match ev
+                .kind
+                .as_deref()
+                .or(ev.action_class.as_deref())
+                .map(str::trim)
+            {
+                Some("skill") => "skill",
+                Some("bot" | "collaboration") => "bot",
+                _ if name.starts_with('@') => "bot",
+                _ => "tool",
+            };
+            let detail = ev
+                .detail
+                .as_deref()
+                .or(ev.summary.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            Some((kind, name, detail))
+        })
+        .collect()
+}
+
 pub fn render_bot_activity_pill_strip(
     items: &[(&str, &str, Option<&str>)],
     palette: &'static ThemePalette,
@@ -11128,22 +11176,7 @@ fn render_chat_message_bubble(
         body = body.child(call_list);
     }
 
-    let activity_items: Vec<(&str, &str, Option<&str>)> = msg
-        .tool_events
-        .iter()
-        .filter(|ev| {
-            parse_bot_call_events(std::slice::from_ref(ev)).is_empty() && !ev.tool.trim().is_empty()
-        })
-        .map(|ev| {
-            let kind = match ev.action_class.as_deref().map(str::trim) {
-                Some("skill") => "skill",
-                Some("bot" | "collaboration") => "bot",
-                _ if ev.tool.trim_start().starts_with('@') => "bot",
-                _ => "tool",
-            };
-            (kind, ev.tool.as_str(), ev.summary.as_deref())
-        })
-        .collect();
+    let activity_items = collect_bot_activity_pill_items(&msg.tool_events);
     if let Some(strip) = render_bot_activity_pill_strip(&activity_items, palette) {
         body = body.child(strip);
     }
@@ -14077,5 +14110,30 @@ mod tests {
             Some(&["bot-a".to_string(), "bot-c".to_string()][..])
         );
         assert_eq!(build_update_room_members_request(&[]), None);
+    }
+
+    #[test]
+    fn collect_bot_activity_pill_items_accepts_kind_name_detail_and_legacy_tool() {
+        let server_tool: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"kind":"skill","name":"deep-drill","detail":"Pass 1"}"#,
+        )
+        .expect("server skill payload");
+        let collab_bot: BotChatToolEventPayload =
+            serde_json::from_str(r#"{"kind":"bot","name":"@딥드릴","detail":"auto-delegation"}"#)
+                .expect("collab bot payload");
+        let legacy_tool: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"tool":"WebSearch","actionClass":"tool","summary":"competitors"}"#,
+        )
+        .expect("legacy tool payload");
+        let payloads = [server_tool, collab_bot, legacy_tool];
+        let items = collect_bot_activity_pill_items(&payloads);
+        assert_eq!(
+            items,
+            vec![
+                ("skill", "deep-drill", Some("Pass 1")),
+                ("bot", "@딥드릴", Some("auto-delegation")),
+                ("tool", "WebSearch", Some("competitors")),
+            ]
+        );
     }
 }

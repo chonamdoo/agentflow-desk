@@ -130,6 +130,8 @@ pub struct RoomMessage {
     pub model: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, alias = "toolCalls", deserialize_with = "null_as_default")]
+    pub tool_events: Vec<Value>,
     #[serde(default)]
     pub created_at: Option<Value>,
 }
@@ -626,7 +628,8 @@ mod tests {
                 "originClass": "owner",
                 "authorRef": "owner",
                 "bodyText": "안녕하세요",
-                "seqOrder": 2
+                "seqOrder": 2,
+                "toolEvents": [{"kind": "tool", "name": "Read", "detail": "src/main.rs"}]
             }]
         }"#;
         let detail: RoomDetailOrEnvelope = serde_json::from_str(raw).expect("parse legacy aliases");
@@ -636,6 +639,7 @@ mod tests {
         assert_eq!(d.messages[0].message_id, "m-legacy-1");
         assert_eq!(d.messages[0].content, "안녕하세요");
         assert_eq!(d.messages[0].turn_seq, Some(2));
+        assert_eq!(d.messages[0].tool_events.len(), 1);
         assert!(d.messages[0].is_user_sender());
     }
 }
