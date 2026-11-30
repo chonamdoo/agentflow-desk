@@ -883,12 +883,18 @@ fn update_bot_chat_message_on_conn(
     conn: &Connection,
     message_id: &str,
     content: &str,
+    tool_events_json: Option<&str>,
 ) -> Result<(String, String), DbError> {
     check_secret_verdict(inspect_chat_markdown_for_persistence(content))?;
+    if let Some(tools_json) = tool_events_json {
+        inspect_text_clean(tools_json)?;
+    }
     conn.query_row(
-        "UPDATE bot_chat_messages SET content = ?2
+        "UPDATE bot_chat_messages
+         SET content = ?2,
+             tool_events_json = COALESCE(?3, tool_events_json)
          WHERE message_id = ?1 AND role = 'assistant' RETURNING bot_id, conversation_id",
-        params![message_id, content],
+        params![message_id, content, tool_events_json],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()?
@@ -2145,7 +2151,7 @@ impl DeskDb {
         content: &str,
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            update_bot_chat_message_on_conn(conn, message_id, content).map(|_| ())
+            update_bot_chat_message_on_conn(conn, message_id, content, None).map(|_| ())
         })
     }
 
@@ -2155,13 +2161,35 @@ impl DeskDb {
         content: &str,
         phase: &str,
     ) -> Result<(), DbError> {
+        self.update_bot_chat_message_content_with_phase_and_tool_events(
+            message_id,
+            content,
+            phase,
+            &[],
+        )
+    }
+
+    pub fn update_bot_chat_message_content_with_phase_and_tool_events(
+        &self,
+        message_id: &str,
+        content: &str,
+        phase: &str,
+        tool_events: &[Value],
+    ) -> Result<(), DbError> {
+        let tool_events_json = (!tool_events.is_empty())
+            .then(|| serde_json::to_string(tool_events))
+            .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if phase != "failed" {
                     ensure_not_estopped_on_conn(tx)?;
                 }
-                let (bot_id, conversation_id) =
-                    update_bot_chat_message_on_conn(tx, message_id, content)?;
+                let (bot_id, conversation_id) = update_bot_chat_message_on_conn(
+                    tx,
+                    message_id,
+                    content,
+                    tool_events_json.as_deref(),
+                )?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -2171,6 +2199,7 @@ impl DeskDb {
                         "conversationId": conversation_id,
                         "messageId": message_id,
                         "phase": phase,
+                        "toolEvents": tool_events,
                     }),
                 )?;
                 Ok(())

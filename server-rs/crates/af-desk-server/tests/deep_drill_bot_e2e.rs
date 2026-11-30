@@ -184,6 +184,25 @@ pwd -P > "$root/call-$count.cwd"
 for arg do prompt=$arg; done
 printf '%s' "$prompt" > "$root/call-$count.prompt"
 case "$prompt" in
+    *"[협업 봇 @딥 드릴 분석 결과]"*)
+        printf '%s\n' '{"thread_id":"market-research-thread","last_agent_message":"시장조사 최종 답변: 딥 드릴 분석을 반영한 AI 코딩 툴 시장 조사 결과입니다."}'
+        ;;
+    *"B2B SaaS 온보딩 시장 조사"*)
+        printf '%s\n' '{"thread_id":"drill-auto-pass1","last_agent_message":"4-point onboarding frame.\n<rewritten_prompt>Analyze primary B2B SaaS onboarding benchmarks.</rewritten_prompt>"}'
+        ;;
+    *"Analyze primary B2B SaaS onboarding benchmarks.")
+        printf '%s\n' '{"type":"thread.started","thread_id":"drill-auto-pass2"}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"ws-onb","type":"web_search","query":"B2B SaaS onboarding benchmarks"}}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"am-onb","type":"agent_message","text":"Deep Drill onboarding primary benchmarks."}}'
+        ;;
+    *"AI 코딩 툴 시장 조사"*)
+        printf '%s\n' '{"thread_id":"drill-pass1-thread","last_agent_message":"4-point expert frame.\n<rewritten_prompt>Analyze primary AI coding tool market sources.</rewritten_prompt>"}'
+        ;;
+    *"Analyze primary AI coding tool market sources.")
+        printf '%s\n' '{"type":"thread.started","thread_id":"drill-pass2-thread"}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"ws-ai","type":"web_search","query":"AI coding tools market"}}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"am-ai","type":"agent_message","text":"Deep Drill Pass 2 clean market research findings.</rewritten_prompt>"}}'
+        ;;
     *"I want a deeper version of this task"*)
         while [ ! -f "$root/release-pass1" ]; do /bin/sleep 0.02; done
         printf '%s\n' '{"thread_id":"bot-only-thread","last_agent_message":"Professional analysis.\n<rewritten_prompt>Validate source records exactly.</rewritten_prompt>"}'
@@ -566,6 +585,282 @@ async fn emergency_stop_blocks_bot_messages_and_session_mentions() {
         !fixture.root.join("count").exists(),
         "the test CLI must not run"
     );
+    drop(ws);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_result() {
+    let fixture = Fixture::start().await;
+    fixture.release_rewrite();
+
+    let (st_dd, dd_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "drill-id",
+                "slug": "deep-drill",
+                "displayName": "딥 드릴",
+                "executionMode": "rewrite_and_execute",
+                "instructionsMd": "I want a deeper version of this task, not a bigger one.\nEmit <rewritten_prompt>...</rewritten_prompt>."
+            }),
+        )
+        .await;
+    assert_eq!(st_dd, StatusCode::CREATED, "{dd_bot}");
+
+    let (st_mr, mr_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "market-research-id",
+                "slug": "market-research",
+                "displayName": "시장조사 봇",
+                "role": "researcher",
+                "executionMode": "single_pass",
+                "instructionsMd": "Synthesize market research reports concisely."
+            }),
+        )
+        .await;
+    assert_eq!(st_mr, StatusCode::CREATED, "{mr_bot}");
+
+    let mut ws = fixture.ws().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({
+                "clientMessageId": "deleg-1",
+                "content": "@deep-drill AI 코딩 툴 시장 조사"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let message_id = created["assistantMessage"]["messageId"].clone();
+
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let data: Value = serde_json::from_str(&text).expect("WS event JSON");
+            for event in data["events"].as_array().into_iter().flatten() {
+                let payload = &event["payload"];
+                if event["type"] == "bot.chat.message"
+                    && payload["messageId"] == message_id
+                    && payload["phase"] == "done"
+                {
+                    return;
+                }
+            }
+        }
+        panic!("WS closed before delegated direct chat completed");
+    })
+    .await
+    .expect("delegated direct chat completed");
+
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("count"))
+            .expect("invocations")
+            .trim(),
+        "3"
+    );
+
+    let pass1_prompt = fixture.invocation(1, "prompt");
+    assert!(pass1_prompt.contains("I want a deeper version of this task"));
+    assert!(pass1_prompt.ends_with("AI 코딩 툴 시장 조사"));
+
+    let pass2_prompt = fixture.invocation(2, "prompt");
+    assert_eq!(
+        pass2_prompt
+            .rsplit_once("[User Message]\n")
+            .expect("pass2 user message")
+            .1,
+        "Analyze primary AI coding tool market sources."
+    );
+    assert!(!pass2_prompt.contains("4-point expert frame."));
+    assert!(!pass2_prompt.contains("<rewritten_prompt>"));
+
+    let host_prompt = fixture.invocation(3, "prompt");
+    assert!(
+        host_prompt.contains(
+            "[협업 봇 @딥 드릴 분석 결과]\nDeep Drill Pass 2 clean market research findings."
+        ),
+        "{host_prompt}"
+    );
+    assert!(!host_prompt.contains("4-point expert frame."));
+    assert!(!host_prompt.contains("<rewritten_prompt>"));
+    assert!(!host_prompt.contains("</rewritten_prompt>"));
+
+    let (st_hist, history) = fixture
+        .request(Method::GET, "/api/bots/market-research/messages", Value::Null)
+        .await;
+    assert_eq!(st_hist, StatusCode::OK, "{history}");
+    let msgs = history["messages"].as_array().expect("market history");
+    assert_eq!(msgs.len(), 2);
+    let final_reply = msgs[1]["content"].as_str().expect("final reply");
+    assert_eq!(
+        final_reply,
+        "시장조사 최종 답변: 딥 드릴 분석을 반영한 AI 코딩 툴 시장 조사 결과입니다."
+    );
+    assert!(!final_reply.contains("<rewritten_prompt>"));
+    assert!(!final_reply.contains("</rewritten_prompt>"));
+    let tool_events = msgs[1]["toolEvents"].as_array().expect("toolEvents");
+    assert!(
+        tool_events
+            .iter()
+            .any(|ev| ev["kind"] == "bot" && ev["name"] == "딥 드릴" && ev["detail"] == "협업 분석"),
+        "{tool_events:?}"
+    );
+    assert!(
+        tool_events
+            .iter()
+            .any(|ev| ev["kind"] == "tool" && ev["name"] == "web_search" && ev["detail"] == "AI coding tools market"),
+        "{tool_events:?}"
+    );
+
+    let (st_dd_hist, dd_history) = fixture
+        .request(Method::GET, "/api/bots/deep-drill/messages", Value::Null)
+        .await;
+    assert_eq!(st_dd_hist, StatusCode::OK, "{dd_history}");
+    assert_eq!(
+        dd_history["messages"]
+            .as_array()
+            .expect("deep-drill history")
+            .len(),
+        0
+    );
+
+    drop(ws);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_persists_tool_events() {
+    let fixture = Fixture::start().await;
+    fixture.release_rewrite();
+
+    let (st_dd, dd_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "drill-id",
+                "slug": "deep-drill",
+                "displayName": "딥 드릴",
+                "executionMode": "rewrite_and_execute",
+                "instructionsMd": "I want a deeper version of this task, not a bigger one.\nEmit <rewritten_prompt>...</rewritten_prompt>."
+            }),
+        )
+        .await;
+    assert_eq!(st_dd, StatusCode::CREATED, "{dd_bot}");
+
+    let (st_mr, mr_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "market-auto-id",
+                "slug": "market-research-auto",
+                "displayName": "시장조사 봇",
+                "role": "researcher",
+                "executionMode": "single_pass",
+                "instructionsMd": "먼저 @딥드릴을 호출해 심화 분석한 뒤 시장 조사를 정리해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(st_mr, StatusCode::CREATED, "{mr_bot}");
+
+    let mut ws = fixture.ws().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research-auto/messages",
+            json!({
+                "clientMessageId": "auto-deleg-1",
+                "content": "B2B SaaS 온보딩 시장 조사"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let message_id = created["assistantMessage"]["messageId"].clone();
+
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let data: Value = serde_json::from_str(&text).expect("WS event JSON");
+            for event in data["events"].as_array().into_iter().flatten() {
+                let payload = &event["payload"];
+                if event["type"] == "bot.chat.message"
+                    && payload["messageId"] == message_id
+                    && payload["phase"] == "done"
+                {
+                    return;
+                }
+            }
+        }
+        panic!("WS closed before instruction-driven delegation completed");
+    })
+    .await
+    .expect("instruction-driven delegation completed");
+
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("count"))
+            .expect("invocations")
+            .trim(),
+        "3"
+    );
+
+    let pass1_prompt = fixture.invocation(1, "prompt");
+    assert!(pass1_prompt.ends_with("B2B SaaS 온보딩 시장 조사"), "{pass1_prompt}");
+
+    let pass2_prompt = fixture.invocation(2, "prompt");
+    assert_eq!(
+        pass2_prompt
+            .rsplit_once("[User Message]\n")
+            .expect("pass2 user message")
+            .1,
+        "Analyze primary B2B SaaS onboarding benchmarks."
+    );
+
+    let host_prompt = fixture.invocation(3, "prompt");
+    assert!(
+        host_prompt.contains(
+            "[협업 봇 @딥 드릴 분석 결과]\nDeep Drill onboarding primary benchmarks."
+        ),
+        "{host_prompt}"
+    );
+    assert!(!host_prompt.contains("<rewritten_prompt>"));
+
+    let (st_hist, history) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/market-research-auto/messages",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_hist, StatusCode::OK, "{history}");
+    let msgs = history["messages"].as_array().expect("market history");
+    assert_eq!(msgs.len(), 2);
+    let final_reply = msgs[1]["content"].as_str().expect("final reply");
+    assert!(!final_reply.contains("<rewritten_prompt>"));
+    let tool_events = msgs[1]["toolEvents"].as_array().expect("toolEvents");
+    assert!(
+        tool_events
+            .iter()
+            .any(|ev| ev["kind"] == "bot" && ev["name"] == "딥 드릴" && ev["tool"] == "딥 드릴" && ev["status"] == "done" && ev["detail"] == "협업 분석"),
+        "{tool_events:?}"
+    );
+    assert!(
+        tool_events
+            .iter()
+            .any(|ev| ev["kind"] == "tool" && ev["name"] == "web_search" && ev["detail"] == "B2B SaaS onboarding benchmarks"),
+        "{tool_events:?}"
+    );
+
     drop(ws);
     fixture.finish().await;
 }

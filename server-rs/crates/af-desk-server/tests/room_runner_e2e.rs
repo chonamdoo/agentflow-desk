@@ -234,6 +234,28 @@ printf '%s' "$provider" > "$root/call-$count.provider"
 printf '%s' "$prompt" > "$root/call-$count.prompt"
 
 case "$prompt" in
+    *"DEEP_DRILL_PASS2_MARKET_RESEARCH"*)
+        printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"dd-pass2-$count\"}"
+        printf '%s\n' '{"type":"item.completed","item":{"id":"ws-room-1","type":"web_search","query":"AI coding tool churn"}}'
+        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"id\":\"am-room-1\",\"type\":\"agent_message\",\"text\":\"CLEAN_MARKET_RESEARCH: Primary AI coding tool adoption and churn metrics.</rewritten_prompt>\n<handoff_summary>Market research completed</handoff_summary>\"}}"
+        exit 0
+        ;;
+    *"DEEP_DRILL_PIPELINE_3BOT"*)
+        case "$prompt" in
+            *"CLEAN_MARKET_RESEARCH"*)
+                if [ "$provider" = "claude" ]; then
+                    printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"WebSearch\",\"input\":{\"query\":\"pricing risks\"}}]},\"session_id\":\"rt-sess-$count\"}"
+                    printf '%s\n' "{\"type\":\"result\",\"session_id\":\"rt-sess-$count\",\"result\":\"RED_TEAM_CRITIQUE: Verified market benchmarks and flagged pricing risks.\n<handoff_summary>Red team critique completed</handoff_summary>\"}"
+                else
+                    printf '%s\n' "{\"thread_id\":\"ui-thread-$count\",\"last_agent_message\":\"UI_DESIGN_SPEC: Built comparison matrix layout.\"}"
+                fi
+                ;;
+            *)
+                printf '%s\n' "{\"thread_id\":\"dd-pass1-$count\",\"last_agent_message\":\"Pass 1 internal analysis.\n<rewritten_prompt>DEEP_DRILL_PASS2_MARKET_RESEARCH: Gather primary AI coding tool market metrics for DEEP_DRILL_PIPELINE_3BOT.</rewritten_prompt>\"}"
+                ;;
+        esac
+        exit 0
+        ;;
     *"SLOW_TURN"*)
         printf '%s\n' "$$" > "$root/slow.pid"
         while true; do /bin/sleep 0.05; done
@@ -746,5 +768,230 @@ async fn starter_prompt_and_coordinator_handoff_execute_end_to_end() {
             .is_some_and(|c| c.contains("COORDINATOR_DELEGATE_DONE"))
     );
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly() {
+    let fixture = Fixture::start().await;
+
+    let (st1, bot1) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-deep-drill",
+                "slug": "deep-drill",
+                "displayName": "딥 드릴",
+                "role": "researcher",
+                "executionMode": "rewrite_and_execute",
+                "agentHarness": "codex",
+                "instructionsMd": "I want a deeper version of this task, not a bigger one.\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 작성하세요."
+            }),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::CREATED, "{bot1}");
+
+    let (st2, bot2) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-red-team",
+                "slug": "red-team",
+                "displayName": "레드팀 검증 봇",
+                "role": "reviewer",
+                "executionMode": "single_pass",
+                "agentHarness": "claude",
+                "instructionsMd": "Critique assumptions and verify metrics."
+            }),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CREATED, "{bot2}");
+
+    let (st3, bot3) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-ui-design",
+                "slug": "ui-design",
+                "displayName": "UI 디자인 봇",
+                "role": "designer",
+                "executionMode": "single_pass",
+                "agentHarness": "codex",
+                "instructionsMd": "Design clear layout specifications."
+            }),
+        )
+        .await;
+    assert_eq!(st3, StatusCode::CREATED, "{bot3}");
+
+    let mut ws = fixture.ws().await;
+    let (st_room, created_room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": "room-deep-drill-3bot",
+                "name": "AI Coding Tool Research Pipeline",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-deep-drill", "bot-red-team", "bot-ui-design"]
+            }),
+        )
+        .await;
+    assert_eq!(st_room, StatusCode::CREATED, "{created_room}");
+
+    let (st_msg, _) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-deep-drill-3bot/messages",
+            json!({ "content": "DEEP_DRILL_PIPELINE_3BOT AI 코딩 툴 시장 조사하고 UI 설계해줘" }),
+        )
+        .await;
+    assert_eq!(st_msg, StatusCode::OK);
+
+    let mut progress_phases = Vec::new();
+    let mut ws_room_messages = Vec::new();
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = ws.next().await {
+            let Message::Text(text) = frame.expect("WS frame") else {
+                continue;
+            };
+            let data: Value = serde_json::from_str(&text).expect("WS JSON");
+            for ev in data["events"].as_array().into_iter().flatten() {
+                if ev["payload"]["roomId"].as_str() != Some("room-deep-drill-3bot") {
+                    continue;
+                }
+                match ev["type"].as_str() {
+                    Some("room.progress") if ev["payload"]["botId"] == "bot-deep-drill" => {
+                        if let Some(phase) = ev["payload"]["phase"].as_str()
+                            && progress_phases.last().is_none_or(|prev| prev != phase)
+                        {
+                            progress_phases.push(phase.to_string());
+                        }
+                    }
+                    Some("room.message") => {
+                        ws_room_messages.push(ev["payload"]["message"].clone());
+                    }
+                    Some("room.completed") => return,
+                    _ => {}
+                }
+            }
+        }
+        panic!("WS closed before room.completed");
+    })
+    .await
+    .expect("3-bot deep drill pipeline completed");
+
+    assert_eq!(progress_phases, ["pass1", "pass2"]);
+    assert!(
+        ws_room_messages.iter().any(|msg| {
+            msg["senderBotId"] == "bot-deep-drill"
+                && msg["toolEvents"].as_array().is_some_and(|evs| {
+                    evs.iter().any(|ev| {
+                        ev["kind"] == "tool"
+                            && ev["name"] == "web_search"
+                            && ev["detail"] == "AI coding tool churn"
+                    })
+                })
+        }),
+        "expected WS room.message toolEvents for deep drill: {ws_room_messages:?}"
+    );
+    assert!(
+        ws_room_messages.iter().any(|msg| {
+            msg["senderBotId"] == "bot-red-team"
+                && msg["toolEvents"].as_array().is_some_and(|evs| {
+                    evs.iter().any(|ev| {
+                        ev["kind"] == "tool"
+                            && ev["name"] == "WebSearch"
+                            && ev["detail"] == "pricing risks"
+                    })
+                })
+        }),
+        "expected WS room.message toolEvents for red team: {ws_room_messages:?}"
+    );
+
+    let final_room = fixture
+        .wait_for_room_state("room-deep-drill-3bot", "COMPLETED")
+        .await;
+    assert_eq!(fixture.call_count(), 4);
+
+    let pass1_prompt = fixture.invocation(1, "prompt");
+    assert!(pass1_prompt.contains("<rewritten_prompt>"));
+    assert!(pass1_prompt.contains("DEEP_DRILL_PIPELINE_3BOT"));
+
+    let pass2_prompt = fixture.invocation(2, "prompt");
+    assert!(pass2_prompt.contains("DEEP_DRILL_PASS2_MARKET_RESEARCH"));
+    assert!(!pass2_prompt.contains("I want a deeper version of this task"));
+    assert!(!pass2_prompt.contains("Pass 1 internal analysis."));
+    assert!(!pass2_prompt.contains("<rewritten_prompt>"));
+
+    let bot2_prompt = fixture.invocation(3, "prompt");
+    assert!(bot2_prompt.contains("CLEAN_MARKET_RESEARCH"));
+    assert!(!bot2_prompt.contains("Pass 1 internal analysis."));
+    assert!(!bot2_prompt.contains("<rewritten_prompt>"));
+    assert!(!bot2_prompt.contains("</rewritten_prompt>"));
+
+    let msgs = final_room["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[0]["senderRole"], "user");
+    assert_eq!(msgs[1]["senderBotId"], "bot-deep-drill");
+    assert_eq!(msgs[1]["handoffTo"], "bot-red-team");
+    assert_eq!(msgs[1]["inRoomHandoff"], true);
+    assert!(
+        msgs[1]["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("CLEAN_MARKET_RESEARCH"))
+    );
+    assert!(
+        msgs[1]["toolEvents"].as_array().is_some_and(|evs| {
+            evs.iter().any(|ev| {
+                ev["kind"] == "tool"
+                    && ev["name"] == "web_search"
+                    && ev["detail"] == "AI coding tool churn"
+            })
+        }),
+        "expected persisted toolEvents on bot 1 room message: {}",
+        msgs[1]
+    );
+    assert_eq!(msgs[2]["senderBotId"], "bot-red-team");
+    assert_eq!(msgs[2]["handoffTo"], "bot-ui-design");
+    assert_eq!(msgs[2]["inRoomHandoff"], true);
+    assert!(
+        msgs[2]["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("RED_TEAM_CRITIQUE"))
+    );
+    assert!(
+        msgs[2]["toolEvents"].as_array().is_some_and(|evs| {
+            evs.iter().any(|ev| {
+                ev["kind"] == "tool"
+                    && ev["name"] == "WebSearch"
+                    && ev["detail"] == "pricing risks"
+            })
+        }),
+        "expected persisted toolEvents on bot 2 room message: {}",
+        msgs[2]
+    );
+    assert_eq!(msgs[3]["senderBotId"], "bot-ui-design");
+    assert!(msgs[3]["handoffTo"].is_null());
+    assert!(
+        msgs[3]["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("UI_DESIGN_SPEC"))
+    );
+
+    for msg in msgs {
+        let content = msg["content"].as_str().unwrap_or_default();
+        assert!(!content.contains("<rewritten_prompt>"), "{msg}");
+        assert!(!content.contains("</rewritten_prompt>"), "{msg}");
+        assert!(!content.contains("Pass 1 internal analysis."), "{msg}");
+        if let Some(summary) = msg["handoffSummary"].as_str() {
+            assert!(!summary.contains("<rewritten_prompt>"), "{msg}");
+            assert!(!summary.contains("</rewritten_prompt>"), "{msg}");
+        }
+    }
+
+    drop(ws);
     fixture.finish().await;
 }

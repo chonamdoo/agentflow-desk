@@ -17,14 +17,17 @@ use tokio::sync::oneshot;
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::bot_chat_runner::{
-    build_bot_pass_invocation, resolve_bot_provider, resolve_mentioned_bot, tool_profile_for_bot,
+    bot_progress_label, build_bot_identity_prompt, build_bot_pass_invocation,
+    build_deep_drill_pass1_role_prompt, collect_pinned_skill_events_from_db,
+    extract_rewritten_prompt, is_deep_drill_bot, resolve_bot_provider, resolve_mentioned_bot,
+    strip_mention_boundary, strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, ProviderCli, ToolProfile,
-    resolve_agy_env_for_session,
+    merge_activity_events, resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
@@ -219,31 +222,6 @@ fn parse_room_response(raw: &str) -> ParsedRoomResponse {
     }
 }
 
-fn mention_boundary(ch: char) -> bool {
-    ch.is_whitespace()
-        || (ch.is_ascii_punctuation() && !matches!(ch, '_' | '-' | '@'))
-        || matches!(
-            ch,
-            '。' | '、'
-                | '，'
-                | '！'
-                | '？'
-                | '：'
-                | '；'
-                | '…'
-                | '—'
-                | '–'
-                | '·'
-                | '”'
-                | '’'
-                | '）'
-                | '」'
-                | '』'
-                | '〉'
-                | '》'
-        )
-}
-
 fn resolve_room_mentioned_bot<'a>(
     prompt: &str,
     member_bots: &'a [Value],
@@ -271,11 +249,8 @@ fn resolve_room_mentioned_bot<'a>(
         let suffix = &prompt[index + 1..];
         if let Some((bot, after)) = by_id.iter().find_map(|(bot, id)| {
             let after = suffix.strip_prefix(id)?;
-            after
-                .chars()
-                .next()
-                .is_none_or(mention_boundary)
-                .then_some((*bot, after))
+            let after = strip_mention_boundary(after)?;
+            Some((*bot, after))
         }) {
             let task = if after.starts_with(char::is_whitespace) {
                 format!("{} {}", before.trim_end(), after.trim_start())
@@ -552,9 +527,10 @@ fn emit_room_progress(
     model: Option<&str>,
     hop: usize,
     max_hops: usize,
+    phase: &str,
+    label: &str,
     signal: CliProgressSignal,
 ) {
-    let label = format!("{display_name} 응답 생성 중…");
     runtime.realtime.publish_ephemeral_event(
         "room.progress",
         Some(bot_id.to_string()),
@@ -568,7 +544,7 @@ fn emit_room_progress(
             "model": model,
             "hop": hop,
             "maxHops": max_hops,
-            "phase": "running",
+            "phase": phase,
             "label": label,
             "heartbeat": signal.heartbeat,
             "hasOutput": signal.has_output,
@@ -580,6 +556,7 @@ struct BotTurnOutput {
     raw_text: String,
     provider: String,
     model: Option<String>,
+    tool_events: Vec<Value>,
 }
 
 struct BotTurnFailure {
@@ -593,6 +570,117 @@ enum TurnExecutionResult {
     Failed(BotTurnFailure),
     Cancelled,
     Stopped(StopTrigger),
+}
+
+struct RoomCliRunParams<'a> {
+    runtime: &'a RoomRunnerRuntime,
+    snapshot: &'a RoomExecutionSnapshot,
+    cli: &'a ProviderCli,
+    provider: &'a str,
+    model: Option<&'a str>,
+    agy_env: Option<&'a BTreeMap<String, String>>,
+    bot_id: &'a str,
+    display_name: &'a str,
+    prompt: &'a str,
+    role_prompt: &'a str,
+    transcript_context: Option<&'a str>,
+    tool_profile: ToolProfile,
+    hop_number: usize,
+    effective_max_hops: usize,
+    phase: &'a str,
+    label: &'a str,
+    estop_epoch: i64,
+}
+
+async fn run_room_cli_pass(
+    params: &RoomCliRunParams<'_>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> TurnExecutionResult {
+    let invocation = build_room_cli_invocation(
+        params.provider,
+        params.prompt,
+        params.model,
+        params.agy_env,
+        params.role_prompt,
+        params.transcript_context,
+        params.tool_profile,
+    );
+
+    emit_room_progress(
+        params.runtime,
+        &params.snapshot.room_id,
+        params.snapshot.active_chain_id.as_deref(),
+        params.bot_id,
+        params.display_name,
+        params.provider,
+        params.model,
+        params.hop_number,
+        params.effective_max_hops,
+        params.phase,
+        params.label,
+        CliProgressSignal::PHASE_START,
+    );
+
+    let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
+    let cli_fut =
+        params
+            .cli
+            .run_with_progress(params.provider, &invocation, heartbeat_interval, |signal| {
+                emit_room_progress(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    params.snapshot.active_chain_id.as_deref(),
+                    params.bot_id,
+                    params.display_name,
+                    params.provider,
+                    params.model,
+                    params.hop_number,
+                    params.effective_max_hops,
+                    params.phase,
+                    params.label,
+                    signal,
+                );
+            });
+
+    tokio::select! {
+        biased;
+        _ = &mut *cancel_rx => TurnExecutionResult::Cancelled,
+        trigger = wait_for_room_stop(
+            params.runtime,
+            &params.snapshot.room_id,
+            params.snapshot.active_chain_id.as_deref(),
+            params.bot_id,
+            params.estop_epoch,
+        ) => TurnExecutionResult::Stopped(trigger),
+        output = cli_fut => {
+            match output {
+                Ok(out) => {
+                    if out.machine_fallback || out.parsed.text.trim().is_empty() {
+                        TurnExecutionResult::Failed(BotTurnFailure {
+                            error: CliTurnError::new(
+                                "empty_cli_response",
+                                "모델이 답변을 반환하지 않았습니다.",
+                            ),
+                            provider: Some(params.provider.to_string()),
+                            model: params.model.map(ToString::to_string),
+                        })
+                    } else {
+                        TurnExecutionResult::Succeeded(BotTurnOutput {
+                            raw_text: out.parsed.text,
+                            provider: params.provider.to_string(),
+                            model: params.model.map(ToString::to_string),
+                            tool_events: out.parsed.tool_events,
+                        })
+                    }
+                }
+                Err(err) => TurnExecutionResult::Failed(BotTurnFailure {
+                    error: err,
+                    provider: Some(params.provider.to_string()),
+                    model: params.model.map(ToString::to_string),
+                }),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -627,11 +715,13 @@ async fn execute_single_room_bot_cli(
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
         let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
-        Ok((provider, model, account_id, instructions))
+        let mut skill_events = Vec::new();
+        collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
+        Ok((provider, model, account_id, instructions, skill_events))
     })
     .await;
 
-    let (provider, model, account_id, instructions) = match resolved {
+    let (provider, model, account_id, instructions, skill_events) = match resolved {
         Ok(tuple) => tuple,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -675,94 +765,155 @@ async fn execute_single_room_bot_cli(
 
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
-    let role_prompt = build_room_role_prompt(
+    let tool_profile = tool_profile_for_bot(bot);
+    let transcript_context =
+        format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
+
+    if !is_deep_drill_bot(bot) {
+        let role_prompt = build_room_role_prompt(
+            bot,
+            instructions.as_deref(),
+            snapshot,
+            active_members,
+            bots_by_id,
+            targeted_single,
+            remaining_hops,
+        );
+        let label = format!("{display_name} 응답 생성 중…");
+        return match run_room_cli_pass(
+            &RoomCliRunParams {
+                runtime,
+                snapshot,
+                cli: &cli,
+                provider: &provider,
+                model: model.as_deref(),
+                agy_env: agy_env.as_ref(),
+                bot_id: &bot_id,
+                display_name: &display_name,
+                prompt: turn_prompt,
+                role_prompt: &role_prompt,
+                transcript_context: transcript_context.as_deref(),
+                tool_profile,
+                hop_number,
+                effective_max_hops,
+                phase: "running",
+                label: &label,
+                estop_epoch,
+            },
+            cancel_rx,
+        )
+        .await
+        {
+            TurnExecutionResult::Succeeded(mut out) => {
+                let mut combined_events = skill_events;
+                merge_activity_events(&mut combined_events, &out.tool_events);
+                out.tool_events = combined_events;
+                TurnExecutionResult::Succeeded(out)
+            }
+            other => other,
+        };
+    }
+
+    let role = bot["role"].as_str().unwrap_or("assistant");
+    let identity = build_bot_identity_prompt(&display_name, role);
+    let pass1_instructions = instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pass1_role_prompt = build_deep_drill_pass1_role_prompt(&identity, pass1_instructions);
+    let pass1_label = bot_progress_label(&display_name, "pass1");
+    let pass1_output = match run_room_cli_pass(
+        &RoomCliRunParams {
+            runtime,
+            snapshot,
+            cli: &cli,
+            provider: &provider,
+            model: model.as_deref(),
+            agy_env: agy_env.as_ref(),
+            bot_id: &bot_id,
+            display_name: &display_name,
+            prompt: turn_prompt,
+            role_prompt: &pass1_role_prompt,
+            transcript_context: transcript_context.as_deref(),
+            tool_profile: ToolProfile::NoTools,
+            hop_number,
+            effective_max_hops,
+            phase: "pass1",
+            label: &pass1_label,
+            estop_epoch,
+        },
+        cancel_rx,
+    )
+    .await
+    {
+        TurnExecutionResult::Succeeded(out) => out,
+        other => return other,
+    };
+
+    if cancel_rx.try_recv().is_ok() {
+        return TurnExecutionResult::Cancelled;
+    }
+    if let Err(stop) = check_room_run_allowed(
+        runtime,
+        &snapshot.room_id,
+        snapshot.active_chain_id.as_deref(),
+        &bot_id,
+        estop_epoch,
+    )
+    .await
+    {
+        return TurnExecutionResult::Stopped(stop);
+    }
+
+    let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&pass1_output.raw_text));
+    let pass2_prompt = if extracted.is_empty() {
+        turn_prompt.to_string()
+    } else {
+        redact_room_response(&extracted)
+    };
+    let pass2_role_prompt = build_room_role_prompt(
         bot,
-        instructions.as_deref(),
+        None,
         snapshot,
         active_members,
         bots_by_id,
         targeted_single,
         remaining_hops,
     );
-    let tool_profile = tool_profile_for_bot(bot);
-    let transcript_context =
-        format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
-    let invocation = build_room_cli_invocation(
-        &provider,
-        turn_prompt,
-        model.as_deref(),
-        agy_env.as_ref(),
-        &role_prompt,
-        transcript_context.as_deref(),
-        tool_profile,
-    );
-
-    emit_room_progress(
-        runtime,
-        &snapshot.room_id,
-        snapshot.active_chain_id.as_deref(),
-        &bot_id,
-        &display_name,
-        &provider,
-        model.as_deref(),
-        hop_number,
-        effective_max_hops,
-        CliProgressSignal::PHASE_START,
-    );
-
-    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
-    let cli_fut = cli.run_with_progress(&provider, &invocation, heartbeat_interval, |signal| {
-        emit_room_progress(
+    let pass2_label = bot_progress_label(&display_name, "pass2");
+    match run_room_cli_pass(
+        &RoomCliRunParams {
             runtime,
-            &snapshot.room_id,
-            snapshot.active_chain_id.as_deref(),
-            &bot_id,
-            &display_name,
-            &provider,
-            model.as_deref(),
+            snapshot,
+            cli: &cli,
+            provider: &provider,
+            model: model.as_deref(),
+            agy_env: agy_env.as_ref(),
+            bot_id: &bot_id,
+            display_name: &display_name,
+            prompt: &pass2_prompt,
+            role_prompt: &pass2_role_prompt,
+            transcript_context: transcript_context.as_deref(),
+            tool_profile,
             hop_number,
             effective_max_hops,
-            signal,
-        );
-    });
-
-    tokio::select! {
-        biased;
-        _ = &mut *cancel_rx => TurnExecutionResult::Cancelled,
-        trigger = wait_for_room_stop(
-            runtime,
-            &snapshot.room_id,
-            snapshot.active_chain_id.as_deref(),
-            &bot_id,
+            phase: "pass2",
+            label: &pass2_label,
             estop_epoch,
-        ) => TurnExecutionResult::Stopped(trigger),
-        output = cli_fut => {
-            match output {
-                Ok(out) => {
-                    if out.machine_fallback || out.parsed.text.trim().is_empty() {
-                        TurnExecutionResult::Failed(BotTurnFailure {
-                            error: CliTurnError::new(
-                                "empty_cli_response",
-                                "모델이 답변을 반환하지 않았습니다.",
-                            ),
-                            provider: Some(provider),
-                            model,
-                        })
-                    } else {
-                        TurnExecutionResult::Succeeded(BotTurnOutput {
-                            raw_text: out.parsed.text,
-                            provider,
-                            model,
-                        })
-                    }
-                }
-                Err(err) => TurnExecutionResult::Failed(BotTurnFailure {
-                    error: err,
-                    provider: Some(provider),
-                    model,
-                }),
-            }
+        },
+        cancel_rx,
+    )
+    .await
+    {
+        TurnExecutionResult::Succeeded(mut out) => {
+            let mut combined_events = skill_events;
+            merge_activity_events(&mut combined_events, &pass1_output.tool_events);
+            merge_activity_events(&mut combined_events, &out.tool_events);
+            out.tool_events = combined_events;
+            out.raw_text = strip_rewritten_prompt_tags(&out.raw_text);
+            TurnExecutionResult::Succeeded(out)
         }
+        other => other,
     }
 }
 
@@ -1021,6 +1172,7 @@ async fn execute_room_chain(
                     model,
                     handoff_summary: None,
                     status: "failed".to_string(),
+                    tool_events: Vec::new(),
                     next: RoomTurnNext::Failed,
                 };
                 let _ = run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await;
@@ -1031,8 +1183,9 @@ async fn execute_room_chain(
                 raw_text,
                 provider,
                 model,
+                tool_events,
             }) => {
-                let parsed = parse_room_response(&raw_text);
+                let parsed = parse_room_response(&strip_rewritten_prompt_tags(&raw_text));
                 let safe_content = redact_room_response(&parsed.content);
                 let safe_summary = parsed
                     .handoff_summary
@@ -1066,6 +1219,7 @@ async fn execute_room_chain(
                     model,
                     handoff_summary: safe_summary,
                     status: "done".to_string(),
+                    tool_events,
                     next,
                 };
                 let outcome =
@@ -1225,5 +1379,17 @@ mod tests {
         let leaked = "token is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
         let safe = redact_room_response(leaked);
         assert!(!safe.contains("sk-ant-api03"));
+    }
+
+    #[test]
+    fn strips_stray_rewritten_prompt_tags_without_breaking_room_handoff_tags() {
+        let raw = "Clean market analysis.</rewritten_prompt>\n<handoff_summary>Market done</handoff_summary>\n<handoff to=\"bot-red\" brief=\"Verify claims\"/>";
+        let parsed = parse_room_response(&strip_rewritten_prompt_tags(raw));
+        assert_eq!(parsed.content, "Clean market analysis.");
+        assert!(!parsed.content.contains("<rewritten_prompt>"));
+        assert!(!parsed.content.contains("</rewritten_prompt>"));
+        assert_eq!(parsed.handoff_summary.as_deref(), Some("Market done"));
+        assert_eq!(parsed.handoff_to.as_deref(), Some("bot-red"));
+        assert_eq!(parsed.handoff_brief.as_deref(), Some("Verify claims"));
     }
 }

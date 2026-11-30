@@ -107,11 +107,12 @@ impl CliInvocation {
     }
 }
 
-/// Parsed assistant text and optional resume token extracted from provider CLI stdout.
+/// Parsed assistant text, optional resume token, and structured tool/skill activity extracted from provider CLI stdout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCliOutput {
     pub text: String,
     pub resume_token: Option<String>,
+    pub tool_events: Vec<Value>,
 }
 
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
@@ -1041,13 +1042,292 @@ fn extract_codex_item_text(item: &Value) -> Option<String> {
     }
 }
 
-/// Extracts assistant message text and optional resume token from provider stdout.
+const MAX_TOOL_EVENTS_PER_OUTPUT: usize = 32;
+const MAX_TOOL_EVENT_DETAIL_CHARS: usize = 120;
+
+fn sanitize_activity_text(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_sensitive_text_untruncated(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_utf8_chars(&collapsed, max_chars).to_owned()
+}
+
+pub(crate) fn push_activity_event(out: &mut Vec<Value>, kind: &str, name: &str, detail: &str) {
+    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
+        return;
+    }
+    let clean_kind = match kind {
+        "skill" => "skill",
+        "bot" => "bot",
+        _ => "tool",
+    };
+    let clean_name = sanitize_activity_text(name, MAX_TOOL_EVENT_DETAIL_CHARS);
+    if clean_name.is_empty() {
+        return;
+    }
+    let clean_detail = sanitize_activity_text(detail, MAX_TOOL_EVENT_DETAIL_CHARS);
+    let entry = json!({
+        "tool": clean_name,
+        "status": "done",
+        "kind": clean_kind,
+        "name": clean_name,
+        "detail": clean_detail,
+        "summary": clean_detail,
+    });
+    if !out.contains(&entry) {
+        out.push(entry);
+    }
+}
+
+pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
+    for item in incoming {
+        let Some(name) = item
+            .get("name")
+            .or_else(|| item.get("tool"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("tool");
+        let detail = item
+            .get("detail")
+            .or_else(|| item.get("summary"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        push_activity_event(target, kind, name, detail);
+    }
+}
+
+fn summarize_tool_input(input: Option<&Value>) -> String {
+    let Some(val) = input else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return sanitize_activity_text(s, MAX_TOOL_EVENT_DETAIL_CHARS);
+    }
+    if let Some(obj) = val.as_object() {
+        for key in [
+            "command",
+            "cmd",
+            "query",
+            "file_path",
+            "path",
+            "pattern",
+            "url",
+            "skill",
+            "tool",
+            "prompt",
+        ] {
+            if let Some(text) = obj.get(key).and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                return sanitize_activity_text(text, MAX_TOOL_EVENT_DETAIL_CHARS);
+            }
+        }
+        if let Some(first_path) = obj
+            .get("changes")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("path"))
+            .and_then(Value::as_str)
+        {
+            return sanitize_activity_text(first_path, MAX_TOOL_EVENT_DETAIL_CHARS);
+        }
+    }
+    String::new()
+}
+
+fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return match val {
+            Value::Array(items) => items,
+            other => vec![other],
+        };
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| {
+            let candidate = line.trim();
+            (!candidate.is_empty())
+                .then(|| serde_json::from_str::<Value>(candidate).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+fn extract_preformatted_activity_events(val: &Value, out: &mut Vec<Value>) {
+    let Some(arr) = val
+        .get("toolEvents")
+        .or_else(|| val.get("tool_events"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .or_else(|| item.get("tool"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("tool");
+        let detail = item.get("detail").and_then(Value::as_str).unwrap_or("");
+        push_activity_event(out, kind, name, detail);
+    }
+}
+
+fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("tool"))
+        .or_else(|| obj.get("toolName"))
+        .or_else(|| {
+            obj.get("function")
+                .and_then(|func| func.get("name"))
+        })
+        .and_then(Value::as_str);
+    let Some(name) = name else {
+        return;
+    };
+    let input = obj
+        .get("input")
+        .or_else(|| obj.get("arguments"))
+        .or_else(|| obj.get("args"))
+        .or_else(|| {
+            obj.get("function")
+                .and_then(|func| func.get("arguments"))
+        });
+    if name.eq_ignore_ascii_case("Skill") {
+        let skill_name = input
+            .and_then(|i| i.get("skill").or_else(|| i.get("name")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(name);
+        let detail = input
+            .and_then(|i| i.get("args"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        push_activity_event(out, "skill", skill_name, detail);
+    } else {
+        push_activity_event(out, "tool", name, &summarize_tool_input(input));
+    }
+}
+
+fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
+    if depth >= 6 || out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
+        return;
+    }
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                extract_claude_or_agy_tool_events(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            extract_preformatted_activity_events(val, out);
+            if matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("tool_use" | "tool_call" | "function_call")
+            ) {
+                extract_tool_entry_from_object(val, out);
+            }
+            for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
+                if let Some(Value::Array(entries)) = map.get(list_key) {
+                    for entry in entries {
+                        if let Some(name) = entry.as_str() {
+                            push_activity_event(out, "tool", name, "");
+                        } else if entry.is_object() {
+                            extract_tool_entry_from_object(entry, out);
+                        }
+                    }
+                }
+            }
+            for child_key in [
+                "content",
+                "message",
+                "messages",
+                "result",
+                "response",
+                "parts",
+                "candidates",
+            ] {
+                if let Some(child) = map.get(child_key) {
+                    extract_claude_or_agy_tool_events(child, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
+    match item.get("type").and_then(Value::as_str) {
+        Some("command_execution") => {
+            let detail = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            push_activity_event(out, "tool", "command_execution", detail);
+        }
+        Some("mcp_tool_call") => {
+            let name = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("mcp_tool_call");
+            let detail = item
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| summarize_tool_input(item.get("arguments")));
+            push_activity_event(out, "tool", name, &detail);
+        }
+        Some("web_search") => {
+            let detail = item.get("query").and_then(Value::as_str).unwrap_or("");
+            push_activity_event(out, "tool", "web_search", detail);
+        }
+        Some("file_change") => {
+            let detail = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            push_activity_event(out, "tool", "file_change", detail);
+        }
+        Some("tool_call" | "function_call" | "tool_use") => {
+            extract_tool_entry_from_object(item, out);
+        }
+        _ => {}
+    }
+}
+
+/// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     let trimmed = stdout.trim();
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
-            if let Some(val) = parse_single_json_payload(stdout) {
-                let resume_token = non_empty_trimmed(val.get("session_id"));
+            let values = parse_json_values_fwd(stdout);
+            let mut tool_events = Vec::new();
+            for val in &values {
+                extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
+            }
+            if let Some(val) = parse_single_json_payload(stdout)
+                .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
+            {
+                let resume_token = non_empty_trimmed(val.get("session_id"))
+                    .or_else(|| {
+                        values
+                            .iter()
+                            .rev()
+                            .find_map(|v| non_empty_trimmed(v.get("session_id")))
+                    });
                 let text = val
                     .get("result")
                     .and_then(Value::as_str)
@@ -1055,16 +1335,22 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                     .or_else(|| non_empty_trimmed(val.get("response")))
                     .or_else(|| non_empty_trimmed(val.get("text")))
                     .unwrap_or_else(|| trimmed.to_string());
-                return ParsedCliOutput { text, resume_token };
+                return ParsedCliOutput {
+                    text,
+                    resume_token,
+                    tool_events,
+                };
             }
             ParsedCliOutput {
                 text: trimmed.to_string(),
                 resume_token: None,
+                tool_events,
             }
         }
         "codex" => {
             let mut resume_token: Option<String> = None;
             let mut last_text: Option<String> = None;
+            let mut tool_events = Vec::new();
             for line in stdout.lines() {
                 let candidate = line.trim();
                 if candidate.is_empty() {
@@ -1073,6 +1359,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                 let Ok(val) = serde_json::from_str::<Value>(candidate) else {
                     continue;
                 };
+                extract_preformatted_activity_events(&val, &mut tool_events);
                 if let Some(tid) = non_empty_trimmed(val.get("thread_id"))
                     .or_else(|| non_empty_trimmed(val.get("session_id")))
                 {
@@ -1080,13 +1367,16 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                 }
                 if val.get("type").and_then(Value::as_str) == Some("item.completed")
                     && let Some(item) = val.get("item")
-                    && matches!(
+                {
+                    if matches!(
                         item.get("type").and_then(Value::as_str),
                         Some("agent_message" | "assistant_message")
-                    )
-                    && let Some(txt) = extract_codex_item_text(item)
-                {
-                    last_text = Some(txt);
+                    ) && let Some(txt) = extract_codex_item_text(item)
+                    {
+                        last_text = Some(txt);
+                        continue;
+                    }
+                    extract_codex_item_tool_event(item, &mut tool_events);
                     continue;
                 }
                 if let Some(txt) = non_empty_trimmed(val.get("last_agent_message"))
@@ -1102,10 +1392,18 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
             ParsedCliOutput {
                 text: last_text.unwrap_or_else(|| trimmed.to_string()),
                 resume_token,
+                tool_events,
             }
         }
         "agy" | "antigravity" => {
-            if let Some(val) = parse_single_json_payload(stdout) {
+            let values = parse_json_values_fwd(stdout);
+            let mut tool_events = Vec::new();
+            for val in &values {
+                extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
+            }
+            if let Some(val) = parse_single_json_payload(stdout)
+                .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
+            {
                 let resume_token = non_empty_trimmed(val.get("conversation_id"))
                     .or_else(|| non_empty_trimmed(val.get("session_id")));
                 let text = val
@@ -1115,16 +1413,22 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                     .or_else(|| non_empty_trimmed(val.get("response")))
                     .or_else(|| non_empty_trimmed(val.get("text")))
                     .unwrap_or_else(|| trimmed.to_string());
-                return ParsedCliOutput { text, resume_token };
+                return ParsedCliOutput {
+                    text,
+                    resume_token,
+                    tool_events,
+                };
             }
             ParsedCliOutput {
                 text: trimmed.to_string(),
                 resume_token: None,
+                tool_events,
             }
         }
         _ => ParsedCliOutput {
             text: trimmed.to_string(),
             resume_token: None,
+            tool_events: Vec::new(),
         },
     }
 }
@@ -3937,5 +4241,58 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert!(stderr_text.len() <= super::MAX_CLI_STDERR_BYTES);
         assert!(stderr_text.contains("[stderr truncated at 65536 bytes]"));
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn parse_cli_output_extracts_claude_codex_and_agy_tool_events_safely() {
+        let claude_ndjson = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"AI coding tools"}},{"type":"tool_use","name":"Skill","input":{"skill":"bug-reproduction","args":"login"}}]},"session_id":"c-1"}"#,
+            "\n",
+            r#"{"type":"result","result":"done","session_id":"c-1"}"#
+        );
+        let claude = super::parse_cli_output("claude", claude_ndjson);
+        assert_eq!(claude.text, "done");
+        assert_eq!(claude.resume_token.as_deref(), Some("c-1"));
+        assert_eq!(claude.tool_events.len(), 2);
+        assert_eq!(claude.tool_events[0]["kind"], "tool");
+        assert_eq!(claude.tool_events[0]["name"], "WebSearch");
+        assert_eq!(claude.tool_events[0]["tool"], "WebSearch");
+        assert_eq!(claude.tool_events[0]["status"], "done");
+        assert_eq!(claude.tool_events[0]["detail"], "AI coding tools");
+        assert_eq!(claude.tool_events[1]["kind"], "skill");
+        assert_eq!(claude.tool_events[1]["name"], "bug-reproduction");
+
+        let codex_ndjson = concat!(
+            r#"{"type":"thread.started","thread_id":"th-1"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git status","exit_code":0}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i2","type":"mcp_tool_call","server":"docs","tool":"search_docs"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i3","type":"web_search","query":"rust gpui"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i4","type":"file_change","changes":[{"path":"src/main.rs","kind":"update"}]}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"i5","type":"agent_message","text":"finished"}}"#
+        );
+        let codex = super::parse_cli_output("codex", codex_ndjson);
+        assert_eq!(codex.text, "finished");
+        assert_eq!(codex.tool_events.len(), 4);
+        assert_eq!(codex.tool_events[0]["name"], "command_execution");
+        assert_eq!(codex.tool_events[0]["detail"], "git status");
+        assert_eq!(codex.tool_events[1]["name"], "search_docs");
+        assert_eq!(codex.tool_events[1]["detail"], "docs");
+        assert_eq!(codex.tool_events[2]["name"], "web_search");
+        assert_eq!(codex.tool_events[2]["detail"], "rust gpui");
+        assert_eq!(codex.tool_events[3]["name"], "file_change");
+        assert_eq!(codex.tool_events[3]["detail"], "src/main.rs");
+
+        let agy_json = r#"{"conversation_id":"agy-1","toolCalls":[{"name":"read_file","arguments":{"path":"README.md"}}],"result":"ok"}"#;
+        let agy = super::parse_cli_output("agy", agy_json);
+        assert_eq!(agy.text, "ok");
+        assert_eq!(agy.tool_events.len(), 1);
+        assert_eq!(agy.tool_events[0]["kind"], "tool");
+        assert_eq!(agy.tool_events[0]["name"], "read_file");
+        assert_eq!(agy.tool_events[0]["detail"], "README.md");
     }
 }
