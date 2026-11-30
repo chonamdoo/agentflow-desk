@@ -400,8 +400,69 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let id: String
         public let name: String
         public let path: String
+        public let defaultProvider: String?
+        public let defaultModel: String?
+        public let archivedAt: String?
     }
+
+    public struct SessionDTO: Decodable, Sendable {
+        public let id: String
+        public let projectId: String?
+        public let title: String?
+        public let purpose: String?
+        public let status: String?
+        public let role: String?
+        public let provider: String?
+        public let model: String?
+        public let archivedAt: String?
+        public let updatedAt: FlexibleTimestamp?
+        public let createdAt: FlexibleTimestamp?
+        public let afRun: String?
+        public let afRunSnake: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
+            case afRun
+            case afRunSnake = "af_run"
+        }
+    }
+
     public let projects: [ProjectDTO]?
+    public let sessions: [SessionDTO]?
+}
+
+public struct SessionItemDTO: Decodable, Sendable {
+    public let sessionId: String?
+    public let threadId: String?
+    public let turnId: String?
+    public let position: Int?
+    public let item: JsonValue?
+    public let createdAt: FlexibleTimestamp?
+    public let updatedAt: FlexibleTimestamp?
+}
+
+public struct SessionDetailResponseDTO: Decodable, Sendable {
+    public let session: SnapshotResponseDTO.SessionDTO?
+    public let items: [SessionItemDTO]?
+}
+
+public struct SendSessionMessageRequestDTO: Encodable, Sendable {
+    public struct InputDTO: Encodable, Sendable {
+        public let text: String
+    }
+    public let input: InputDTO
+    public let whenBusy: String
+
+    public init(text: String, whenBusy: String = "queue") {
+        self.input = InputDTO(text: text)
+        self.whenBusy = whenBusy
+    }
+}
+
+public struct SendSessionMessageResponseDTO: Decodable, Sendable {
+    public let ok: Bool?
+    public let status: String?
+    public let turnId: String?
 }
 
 public struct BotRunPromptRequestDTO: Encodable, Sendable {
@@ -1311,6 +1372,164 @@ extension DtoMapper {
         let resolvedConv = (dto.conversationId?.isEmpty == false ? dto.conversationId : nil)
             ?? messages.last(where: { !$0.conversationId.isEmpty })?.conversationId
         return BotChatThread(conversationId: resolvedConv, messages: messages)
+    }
+
+    static func mapSessionCardState(_ rawStatus: String?) -> CardState {
+        switch (rawStatus ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "starting", "queued":
+            return .working
+        case "waiting", "needs_you", "waiting_approval":
+            return .needsYou
+        case "failed", "error":
+            return .blocked
+        case "stopped", "interrupted":
+            return .cancelled
+        case "completed", "done":
+            return .readyToMerge
+        default:
+            return .idle
+        }
+    }
+
+    static func mapProjectSession(
+        _ dto: SnapshotResponseDTO.SessionDTO,
+        projectName: String = ""
+    ) -> ProjectSessionSummary {
+        let resolvedProjectId = (dto.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = projectName.isEmpty ? "프로젝트 대화" : "\(projectName) 대화"
+        let resolvedTitle = [dto.title, dto.purpose, fallbackTitle]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? fallbackTitle
+        let status = dto.status ?? "idle"
+        let updatedAt = dto.updatedAt?.date ?? dto.createdAt?.date
+        let afRun = [dto.afRun, dto.afRunSnake]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return ProjectSessionSummary(
+            id: dto.id,
+            projectId: resolvedProjectId,
+            title: resolvedTitle,
+            status: status,
+            cardState: mapSessionCardState(status),
+            role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
+            provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
+            model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
+            updatedAt: updatedAt,
+            afRun: afRun
+        )
+    }
+
+    static func mapRegisteredProjects(_ snapshot: SnapshotResponseDTO) -> [ProjectSummary] {
+        let activeProjects = (snapshot.projects ?? []).filter {
+            ($0.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let activeSessions = (snapshot.sessions ?? []).filter { session in
+            let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return archived.isEmpty && !projectId.isEmpty
+        }
+        let sessionsByProject = Dictionary(grouping: activeSessions) {
+            ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return activeProjects.map { project in
+            let pathTail = project.path.split(separator: "/").last.map(String.init)
+            let displayName = [project.name, pathTail, project.id]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? project.id
+            let mappedSessions = (sessionsByProject[project.id] ?? [])
+                .map { mapProjectSession($0, projectName: displayName) }
+                .sorted { lhs, rhs in
+                    let lDate = lhs.updatedAt ?? .distantPast
+                    let rDate = rhs.updatedAt ?? .distantPast
+                    if lDate != rDate { return lDate > rDate }
+                    return lhs.id < rhs.id
+                }
+            let needsYouCount = mappedSessions.filter { $0.cardState == .needsYou }.count
+            let projectState: CardState
+            if needsYouCount > 0 {
+                projectState = .needsYou
+            } else if mappedSessions.contains(where: { $0.cardState == .working }) {
+                projectState = .working
+            } else if mappedSessions.contains(where: { $0.cardState == .blocked }) {
+                projectState = .blocked
+            } else {
+                projectState = .idle
+            }
+            return ProjectSummary(
+                id: project.id,
+                name: displayName,
+                path: project.path,
+                activeSessions: mappedSessions.count,
+                needsYouCount: needsYouCount,
+                cardState: projectState,
+                defaultProvider: project.defaultProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? project.defaultProvider : nil,
+                defaultModel: project.defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? project.defaultModel : nil,
+                sessions: mappedSessions
+            )
+        }
+    }
+
+    static func mapSessionDetail(_ dto: SessionDetailResponseDTO, fallbackSessionId: String) -> ProjectSessionDetail {
+        let sessionDto = dto.session ?? SnapshotResponseDTO.SessionDTO(
+            id: fallbackSessionId,
+            projectId: nil,
+            title: nil,
+            purpose: nil,
+            status: "idle",
+            role: nil,
+            provider: nil,
+            model: nil,
+            archivedAt: nil,
+            updatedAt: nil,
+            createdAt: nil,
+            afRun: nil,
+            afRunSnake: nil
+        )
+        let session = mapProjectSession(sessionDto)
+        let messages = (dto.items ?? [])
+            .sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+            .compactMap(mapSessionItem)
+        return ProjectSessionDetail(session: session, messages: messages)
+    }
+
+    private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
+        guard let obj = entry.item?.objectValue else { return nil }
+        let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? obj["id"]!.stringValue!
+            : "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
+        let createdAt = entry.createdAt?.date ?? entry.updatedAt?.date
+        switch kind {
+        case "user_message":
+            let text = [
+                obj["input"]?.objectValue?["text"]?.stringValue,
+                obj["text"]?.stringValue
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            guard let text else { return nil }
+            return ProjectSessionMessage(id: id, role: .user, content: text, createdAt: createdAt)
+        case "assistant_message", "agent_message":
+            let text = [
+                obj["text"]?.stringValue,
+                obj["content"]?.stringValue
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            guard let text else { return nil }
+            return ProjectSessionMessage(id: id, role: .assistant, content: text, createdAt: createdAt)
+        case "error":
+            let text = [
+                obj["error"]?.objectValue?["message"]?.stringValue,
+                obj["text"]?.stringValue
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            guard let text else { return nil }
+            return ProjectSessionMessage(id: id, role: .system, content: text, createdAt: createdAt, isError: true)
+        default:
+            return nil
+        }
     }
 }
 

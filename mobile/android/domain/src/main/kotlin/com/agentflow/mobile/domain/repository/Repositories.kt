@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaNode
@@ -175,6 +176,11 @@ interface EvidenceImageRepository {
 
 interface QuickInstructionRepository {
     suspend fun send(sessionId: String, text: String): Result<String>
+}
+
+interface ProjectSessionRepository {
+    suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
+    suspend fun sendMessage(sessionId: String, text: String): Result<String>
 }
 
 interface NotificationReadStore {

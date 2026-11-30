@@ -325,6 +325,49 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(streamClient.streamURLs.last?.absoluteString, "http://127.0.0.1:4317/api/ag-ui/bots/bot-1/stream?runId=run-1")
         vm.disconnect()
     }
+
+    func testProjectSessionReducerOpenSendAndErrorTransitions() {
+        let reducer = ProjectSessionReducer()
+        let cached = ProjectSessionSummary(
+            id: "sess-1",
+            projectId: "proj-desk",
+            title: "하잉",
+            status: "idle",
+            cardState: .idle
+        )
+        let opened = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-1", projectName: "agentflow-desk", cachedSession: cached)
+        )
+        XCTAssertTrue(opened.state.isLoading)
+        XCTAssertEqual(opened.state.session?.title, "하잉")
+        XCTAssertEqual(opened.effects, [.fetchSession(sessionId: "sess-1")])
+
+        let detail = ProjectSessionDetail(
+            session: cached,
+            messages: [
+                ProjectSessionMessage(id: "m1", role: .user, content: "하잉"),
+                ProjectSessionMessage(id: "m2", role: .assistant, content: "안녕하세요")
+            ]
+        )
+        let loaded = reducer.reduce(state: opened.state, intent: .loaded(detail))
+        XCTAssertFalse(loaded.state.isLoading)
+        XCTAssertEqual(loaded.state.messages.count, 2)
+
+        let edited = reducer.reduce(state: loaded.state, intent: .updateComposer("  다음 작업  "))
+        let sending = reducer.reduce(state: edited.state, intent: .sendMessage)
+        XCTAssertTrue(sending.state.isSending)
+        XCTAssertEqual(sending.effects, [.postMessage(sessionId: "sess-1", text: "다음 작업")])
+
+        let sent = reducer.reduce(state: sending.state, intent: .messageSent)
+        XCTAssertFalse(sent.state.isSending)
+        XCTAssertEqual(sent.state.composerText, "")
+        XCTAssertEqual(sent.effects, [.fetchSession(sessionId: "sess-1")])
+
+        let failed = reducer.reduce(state: sending.state, intent: .sendFailed("전송 오류"))
+        XCTAssertFalse(failed.state.isSending)
+        XCTAssertEqual(failed.state.errorMessage, "전송 오류")
+    }
 }
 
 private final class RecordingAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {

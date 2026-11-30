@@ -1,0 +1,253 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+public struct ProjectSessionView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let sessionId: String
+    private let projectName: String
+    private let initialTitle: String
+    private let store: ProjectSessionStore
+    private let cachedSession: ProjectSessionSummary?
+    private let sessionScope: MobileScope?
+    private let estopActive: Bool
+    private let hostMode: HostMode?
+    @FocusState private var composerFocused: Bool
+
+    public init(
+        sessionId: String,
+        projectName: String,
+        initialTitle: String,
+        store: ProjectSessionStore,
+        cachedSession: ProjectSessionSummary? = nil,
+        sessionScope: MobileScope? = .standard,
+        estopActive: Bool = false,
+        hostMode: HostMode? = nil
+    ) {
+        self.sessionId = sessionId
+        self.projectName = projectName
+        self.initialTitle = initialTitle
+        self.store = store
+        self.cachedSession = cachedSession
+        self.sessionScope = sessionScope
+        self.estopActive = estopActive
+        self.hostMode = hostMode
+    }
+
+    private var canCompose: Bool {
+        sessionScope != .readonly
+            && !estopActive
+            && hostMode != .quarantine
+            && hostMode != .adopting
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        let session = state.session ?? cachedSession
+        let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !projectName.isEmpty {
+                        Text(projectName)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    AgentFlowWrapLayout(spacing: 7) {
+                        CardStateBadge(state: session?.cardState ?? .idle)
+                        if let provider = session?.provider {
+                            KindTag(provider)
+                        }
+                        if let model = session?.model {
+                            KindTag(model)
+                        }
+                    }
+                }
+
+                if let errorMessage = state.errorMessage {
+                    RefusalNoticeBanner(title: "대화를 불러오지 못했습니다", detail: errorMessage)
+                    if state.messages.isEmpty {
+                        Button("다시 시도") {
+                            store.send(.refresh)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    }
+                }
+
+                if state.isLoading && state.messages.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, AgentFlowSpace.u6)
+                } else if state.messages.isEmpty && state.errorMessage == nil {
+                    EmptyStateCard(
+                        title: "아직 대화 내용이 없습니다",
+                        detail: "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
+                    )
+                }
+
+                ForEach(state.messages) { message in
+                    messageCard(message, palette: palette)
+                }
+
+                if session?.isActiveTurn == true {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView()
+                        Text("응답을 생성하고 있습니다…")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u3)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+        }
+        .refreshable {
+            store.send(.refresh)
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .screenBackground(palette)
+        .navigationTitle(resolvedTitle)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("새로고침") {
+                    store.send(.refresh)
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composerBar(state: state, palette: palette)
+        }
+        .onAppear {
+            store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
+        }
+        .task(id: "\(sessionId)-\(session?.isActiveTurn == true)") {
+            guard session?.isActiveTurn == true else { return }
+            for _ in 0..<90 {
+                try? await Task.sleep(for: .seconds(2))
+                if Task.isCancelled { break }
+                store.send(.refresh)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette) -> some View {
+        if message.role == .user {
+            HStack {
+                Spacer(minLength: 32)
+                Text(message.content)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: 1)
+                    )
+            }
+        } else if message.isError {
+            RefusalNoticeBanner(title: "실행 오류", detail: message.content)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("어시스턴트")
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+                Text(message.content)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .agentFlowCard()
+        }
+    }
+
+    @ViewBuilder
+    private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
+        let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = canCompose && !state.isSending && !trimmed.isEmpty
+
+        VStack(spacing: 0) {
+            Rectangle().fill(palette.line2).frame(height: 0.5)
+            if !canCompose {
+                let notice = estopActive
+                    ? "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
+                    : (hostMode == .quarantine || hostMode == .adopting
+                        ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                        : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+                Text(notice)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u3)
+            } else {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    TextField(
+                        "프로젝트 대화에 메시지 보내기",
+                        text: Binding(
+                            get: { state.composerText },
+                            set: { store.send(.updateComposer($0)) }
+                        )
+                    )
+                    .focused($composerFocused)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.sunk)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: 1)
+                    )
+                    Button {
+                        guard canSend else { return }
+                        store.send(.sendMessage)
+                        composerFocused = false
+                    } label: {
+                        Group {
+                            if state.isSending {
+                                ProgressView()
+                                    .tint(palette.actionInk)
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(palette.actionInk)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.action)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(canSend ? 1.0 : 0.36)
+                    .disabled(!canSend)
+                    .accessibilityLabel("보내기")
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+                .padding(.bottom, AgentFlowSpace.u3)
+            }
+        }
+        .background(palette.s2, ignoresSafeAreaEdges: .bottom)
+    }
+}

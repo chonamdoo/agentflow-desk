@@ -260,6 +260,8 @@ public protocol ProjectRepository: Sendable {
     func fetchProjects() async throws -> [ProjectSummary]
     func fetchIssues(projectId: String) async throws -> [IssueSummary]
     func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage
+    func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail
+    func sendSessionMessage(sessionId: String, text: String) async throws -> String
 }
 
 public protocol EstopRepository: Sendable {

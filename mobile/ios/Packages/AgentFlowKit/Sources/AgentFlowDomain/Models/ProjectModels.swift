@@ -1,5 +1,79 @@
 import Foundation
 
+public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let projectId: String
+    public let title: String
+    public let status: String
+    public let cardState: CardState
+    public let role: String
+    public let provider: String?
+    public let model: String?
+    public let updatedAt: Date?
+    public let afRun: String?
+
+    public init(
+        id: String,
+        projectId: String,
+        title: String,
+        status: String,
+        cardState: CardState,
+        role: String = "agent",
+        provider: String? = nil,
+        model: String? = nil,
+        updatedAt: Date? = nil,
+        afRun: String? = nil
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.title = title
+        self.status = status
+        self.cardState = cardState
+        self.role = role
+        self.provider = provider
+        self.model = model
+        self.updatedAt = updatedAt
+        self.afRun = afRun
+    }
+
+    public var isActiveTurn: Bool {
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "running" || normalized == "starting" || normalized == "queued"
+    }
+}
+
+public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let role: BotChatRole
+    public let content: String
+    public let createdAt: Date?
+    public let isError: Bool
+
+    public init(
+        id: String,
+        role: BotChatRole,
+        content: String,
+        createdAt: Date? = nil,
+        isError: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+        self.isError = isError
+    }
+}
+
+public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
+    public let session: ProjectSessionSummary
+    public let messages: [ProjectSessionMessage]
+
+    public init(session: ProjectSessionSummary, messages: [ProjectSessionMessage] = []) {
+        self.session = session
+        self.messages = messages
+    }
+}
+
 public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let name: String
@@ -7,6 +81,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
     public let activeSessions: Int
     public let needsYouCount: Int
     public let cardState: CardState
+    public let defaultProvider: String?
+    public let defaultModel: String?
+    public let sessions: [ProjectSessionSummary]
 
     public init(
         id: String,
@@ -14,7 +91,10 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
         path: String,
         activeSessions: Int,
         needsYouCount: Int,
-        cardState: CardState
+        cardState: CardState,
+        defaultProvider: String? = nil,
+        defaultModel: String? = nil,
+        sessions: [ProjectSessionSummary] = []
     ) {
         self.id = id
         self.name = name
@@ -22,6 +102,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
         self.activeSessions = activeSessions
         self.needsYouCount = needsYouCount
         self.cardState = cardState
+        self.defaultProvider = defaultProvider
+        self.defaultModel = defaultModel
+        self.sessions = sessions
     }
 }
 

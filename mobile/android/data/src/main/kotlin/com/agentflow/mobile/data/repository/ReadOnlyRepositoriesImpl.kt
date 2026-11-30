@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RunDiffFile
@@ -30,6 +31,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
+import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -240,5 +242,52 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
             )
         }
         DeskMappers.mapResumeRecovery(body, sessionId)
+    }
+}
+
+@Singleton
+class ProjectSessionRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : ProjectSessionRepository {
+
+    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runCatching {
+        hostRepository.requireHost()
+        val response = api.getSessionDetail(sessionId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        DeskMappers.mapSessionDetail(body, sessionId)
+    }
+
+    override suspend fun sendMessage(sessionId: String, text: String): Result<String> = runCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("거부 — 보기만 권한에서는 메시지를 보낼 수 없습니다")
+        }
+        val trimmed = text.trim()
+        require(trimmed.isNotEmpty()) { "메시지를 입력하세요" }
+        val response = api.sendSessionMessage(sessionId, SendMessageRequestDto(SendMessageInputDto(trimmed)))
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val err = parseApiError(response.errorBody()?.string())
+            if (response.code() == 403) {
+                throw IllegalStateException(
+                    err?.message?.takeIf { it.isNotBlank() }
+                        ?: "거부 — 읽기 전용 세션에서는 메시지를 보낼 수 없습니다 (HTTP 403)",
+                )
+            }
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "메시지를 보내지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        response.body()?.status ?: "sent"
     }
 }

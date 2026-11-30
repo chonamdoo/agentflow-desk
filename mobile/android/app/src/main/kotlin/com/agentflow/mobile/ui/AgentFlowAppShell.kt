@@ -59,6 +59,7 @@ import com.agentflow.mobile.ui.screens.IncidentsScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
@@ -80,6 +81,7 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
+import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
@@ -124,6 +126,7 @@ fun AgentFlowAppShell(
     val connectorsViewModel: ConnectorsViewModel = hiltViewModel()
     val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
     val roomThreadViewModel: RoomThreadViewModel = hiltViewModel()
+    val projectSessionViewModel: ProjectSessionViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -146,6 +149,7 @@ fun AgentFlowAppShell(
     val connectorsState by connectorsViewModel.state.collectAsStateWithLifecycle()
     val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
     val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
+    val projectSessionState by projectSessionViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -309,6 +313,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    LaunchedEffect(projectSessionViewModel) {
+        projectSessionViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.roomMutated.collect { homeViewModel.refresh() }
     }
@@ -434,10 +441,43 @@ fun AgentFlowAppShell(
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
+                        projects = snapshot?.projects.orEmpty(),
+                        onOpenSession = { session, project ->
+                            projectSessionViewModel.openSession(
+                                sessionId = session.sessionId,
+                                projectName = project.name,
+                                cachedSession = session,
+                            )
+                            push(AppDestination.ProjectSession(session.sessionId, project.name))
+                        },
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
                         canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
                         onResumeSession = sessionRecoveryViewModel::resume,
+                    )
+                }
+                entry<AppDestination.ProjectSession> { key ->
+                    val cachedMatch = remember(snapshot?.projects, key.sessionId) {
+                        snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
+                            project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
+                        }
+                    }
+                    LaunchedEffect(key.sessionId) {
+                        projectSessionViewModel.openSession(
+                            sessionId = key.sessionId,
+                            projectName = cachedMatch?.first?.name ?: key.projectName,
+                            cachedSession = cachedMatch?.second,
+                        )
+                    }
+                    ProjectSessionScreen(
+                        state = projectSessionState,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        onEditInput = projectSessionViewModel::editInput,
+                        onSendMessage = projectSessionViewModel::sendMessage,
+                        onRetry = projectSessionViewModel::refresh,
+                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.Bots> {

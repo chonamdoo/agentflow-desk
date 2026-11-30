@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -113,6 +114,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
+    override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
     override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()

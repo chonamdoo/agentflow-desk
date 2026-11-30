@@ -267,6 +267,10 @@ data class EstopResponseDto(
 data class ProjectDto(
     val id: String,
     val name: String? = null,
+    val path: String = "",
+    val defaultProvider: String? = null,
+    val defaultModel: String? = null,
+    val archivedAt: String? = null,
 )
 
 @Serializable
@@ -274,9 +278,33 @@ data class SessionDto(
     val id: String,
     val projectId: String? = null,
     val title: String? = null,
+    val purpose: String? = null,
     val status: String = "idle",
     val role: String? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    val archivedAt: String? = null,
+    val updatedAt: String? = null,
+    val createdAt: String? = null,
     @SerialName("af_run") val afRun: String? = null,
+    @SerialName("afRun") val afRunCamel: String? = null,
+)
+
+@Serializable
+data class SessionItemDto(
+    val sessionId: String = "",
+    val threadId: String = "",
+    val turnId: String = "",
+    val position: Int = 0,
+    val item: JsonElement? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class SessionDetailResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
 )
 
 @Serializable

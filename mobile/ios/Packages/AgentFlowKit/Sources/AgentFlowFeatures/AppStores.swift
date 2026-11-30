@@ -21,6 +21,7 @@ public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, Evidenc
 public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostModeEffect>
 public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
+public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 
 @MainActor
 public final class AppStores {
@@ -29,6 +30,7 @@ public final class AppStores {
     public let bots: BotsStore
     public let roomDetail: RoomDetailStore
     public let projects: ProjectsStore
+    public let projectSession: ProjectSessionStore
     public let connection: ConnectionStore
     public let halt: HaltStore
     public let orchestrator: OrchestratorStore
@@ -502,6 +504,28 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.issuesLoaded([]))
+                    }
+                }
+            }
+        }
+
+        self.projectSession = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchSession(let sessionId):
+                    do {
+                        dispatch(.loaded(try await projectRepo.fetchSessionDetail(sessionId: sessionId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
+                case .postMessage(let sessionId, let text):
+                    do {
+                        _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text)
+                        dispatch(.messageSent)
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(Self.errorMessage(error)))
                     }
                 }
             }

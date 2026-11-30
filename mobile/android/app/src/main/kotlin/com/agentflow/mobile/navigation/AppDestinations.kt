@@ -66,6 +66,13 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data class ProjectSession(
+        val sessionId: String,
+        val projectName: String = "",
+    ) : AppDestination
+
+    @Immutable
+    @Serializable
     data class BotThread(val botId: String) : AppDestination
 
     @Immutable

@@ -1,0 +1,229 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.Response
+
+class ProjectSessionsSyncTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun snapshotMapsRegisteredPcProjectsAndActiveSessionsWithoutAfRuns() = runTest {
+        val rawSnapshot = """
+            {
+              "seq": 42,
+              "serverVersion": "0.8.0",
+              "generatedAt": "2026-11-30T02:50:00Z",
+              "projects": [
+                {
+                  "id": "proj-desk",
+                  "name": "agentflow-desk",
+                  "path": "/Users/dev/agentflow-desk",
+                  "defaultProvider": "claude",
+                  "defaultModel": "claude-sonnet-4",
+                  "archivedAt": null
+                },
+                {
+                  "id": "proj-trading",
+                  "name": "ai_bot_trading",
+                  "path": "/Users/dev/ai_bot_trading",
+                  "archivedAt": null
+                },
+                {
+                  "id": "proj-old",
+                  "name": "archived-proj",
+                  "path": "/Users/dev/archived",
+                  "archivedAt": "2026-11-29T00:00:00Z"
+                }
+              ],
+              "sessions": [
+                {
+                  "id": "sess-older",
+                  "projectId": "proj-desk",
+                  "title": "초기 설정",
+                  "status": "idle",
+                  "role": "agent",
+                  "provider": "claude",
+                  "updatedAt": "2026-11-30T01:00:00Z",
+                  "archivedAt": null
+                },
+                {
+                  "id": "sess-latest",
+                  "projectId": "proj-desk",
+                  "title": "하잉",
+                  "status": "running",
+                  "role": "pm",
+                  "provider": "codex",
+                  "model": "gpt-5",
+                  "updatedAt": "2026-11-30T02:45:00Z",
+                  "archivedAt": null
+                },
+                {
+                  "id": "sess-archived",
+                  "projectId": "proj-desk",
+                  "title": "보관된 대화",
+                  "status": "idle",
+                  "updatedAt": "2026-11-30T02:49:00Z",
+                  "archivedAt": "2026-11-30T02:49:30Z"
+                }
+              ],
+              "af": null
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString(SnapshotResponseDto.serializer(), rawSnapshot)
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(decoded)
+        }
+        val repo = DeskSnapshotRepositoryImpl(FakeHostRepo("mobile:standard"), api)
+        val snapshot = repo.fetchSnapshot().getOrThrow()
+
+        assertTrue(snapshot.evidence.isEmpty())
+        assertEquals(listOf("agentflow-desk", "ai_bot_trading"), snapshot.projects.map { it.name })
+        assertEquals(2, snapshot.projects[0].sessions.size)
+        assertEquals(listOf("하잉", "초기 설정"), snapshot.projects[0].sessions.map { it.title })
+        assertEquals(CardState.WORKING, snapshot.projects[0].sessions[0].cardState)
+        assertEquals("codex", snapshot.projects[0].sessions[0].provider)
+        assertEquals(CardState.IDLE, snapshot.projects[0].sessions[1].cardState)
+        assertTrue(snapshot.projects[1].sessions.isEmpty())
+    }
+
+    @Test
+    fun mapsSessionDetailMessagesAndHandlesSendAndReadonlyRefusal() = runTest {
+        val rawDetail = """
+            {
+              "session": {
+                "id": "sess-1",
+                "projectId": "proj-desk",
+                "title": "하잉",
+                "status": "idle",
+                "provider": "claude",
+                "model": "claude-sonnet-4"
+              },
+              "items": [
+                {
+                  "sessionId": "sess-1",
+                  "turnId": "t1",
+                  "position": 1,
+                  "item": { "id": "i1", "kind": "user_message", "input": { "text": "하잉" } },
+                  "createdAt": "2026-11-30T02:40:00Z"
+                },
+                {
+                  "sessionId": "sess-1",
+                  "turnId": "t1",
+                  "position": 2,
+                  "item": { "id": "i2", "kind": "tool_call", "text": "ignore-tool" }
+                },
+                {
+                  "sessionId": "sess-1",
+                  "turnId": "t1",
+                  "position": 3,
+                  "item": { "id": "i3", "kind": "assistant_message", "text": "안녕하세요! 무엇을 도와드릴까요?" },
+                  "createdAt": "2026-11-30T02:40:05Z"
+                },
+                {
+                  "sessionId": "sess-1",
+                  "turnId": "t2",
+                  "position": 4,
+                  "item": { "id": "i4", "kind": "error", "error": { "message": "시간 초과" } }
+                }
+              ]
+            }
+        """.trimIndent()
+        val detailDto = json.decodeFromString(SessionDetailResponseDto.serializer(), rawDetail)
+        var capturedRequest: SendMessageRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> {
+                assertEquals("sess-1", sessionId)
+                return Response.success(detailDto)
+            }
+
+            override suspend fun sendSessionMessage(
+                sessionId: String,
+                request: SendMessageRequestDto,
+            ): Response<SendMessageResponseDto> {
+                assertEquals("sess-1", sessionId)
+                capturedRequest = request
+                return Response.success(SendMessageResponseDto(status = "running"))
+            }
+        }
+
+        val standardRepo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:standard"), api)
+        val detail = standardRepo.loadSession("sess-1").getOrThrow()
+        assertEquals("하잉", detail.session.title)
+        assertEquals(3, detail.messages.size)
+        assertEquals(BotChatRole.USER, detail.messages[0].role)
+        assertEquals("하잉", detail.messages[0].content)
+        assertEquals(BotChatRole.ASSISTANT, detail.messages[1].role)
+        assertEquals("안녕하세요! 무엇을 도와드릴까요?", detail.messages[1].content)
+        assertEquals(BotChatRole.SYSTEM, detail.messages[2].role)
+        assertTrue(detail.messages[2].isError)
+        assertEquals("시간 초과", detail.messages[2].content)
+
+        val status = standardRepo.sendMessage("sess-1", "  계속 진행해줘  ").getOrThrow()
+        assertEquals("running", status)
+        assertEquals("계속 진행해줘", capturedRequest?.input?.text)
+        assertEquals("queue", capturedRequest?.whenBusy)
+
+        val readonlyRepo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:readonly"), api)
+        val readonlyResult = readonlyRepo.sendMessage("sess-1", "test")
+        assertTrue(readonlyResult.isFailure)
+        assertFalse(readonlyResult.exceptionOrNull()?.message.isNullOrBlank())
+    }
+
+    @Test
+    fun mapRegisteredProjectsUsesPurposeAndProjectFallbackTitle() {
+        val projects = listOf(ProjectDto(id = "p1", name = "", path = "/tmp/my-repo"))
+        val sessions = listOf(
+            SessionDto(id = "s1", projectId = "p1", title = null, purpose = "버그 조사"),
+            SessionDto(id = "s2", projectId = "p1", title = null, purpose = null),
+        )
+        val mapped = DeskMappers.mapRegisteredProjects(projects, sessions)
+        assertEquals(1, mapped.size)
+        assertEquals("my-repo", mapped[0].name)
+        assertEquals(setOf("버그 조사", "my-repo 대화"), mapped[0].sessions.map { it.title }.toSet())
+    }
+
+    private class FakeHostRepo(scope: String) : HostConnectionRepository {
+        private val profile = HostProfile(
+            id = "pair-1",
+            displayName = "desk.tail.ts.net",
+            baseUrl = "https://desk.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            scope = scope,
+            isActive = true,
+        )
+        override val profiles = MutableStateFlow(listOf(profile))
+        override val activeProfile = MutableStateFlow<HostProfile?>(profile)
+        override val vpnState = MutableStateFlow(VpnTransportState())
+        override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+        override suspend fun switchActiveHost(profileId: String) = profile
+        override suspend fun removeProfile(profileId: String) = Unit
+        override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) = Result.success(profile)
+        override suspend fun probeHost(baseUrl: String, bearerToken: String?) =
+            com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+        override suspend fun activeBearerToken(): String = "tok"
+        override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+        override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+    }
+}

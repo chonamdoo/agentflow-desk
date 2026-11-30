@@ -11,6 +11,7 @@ import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
 import com.agentflow.mobile.data.repository.DeviceRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
@@ -36,6 +37,7 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
@@ -115,6 +117,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindQuickInstructionRepository(impl: QuickInstructionRepositoryImpl): QuickInstructionRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindProjectSessionRepository(impl: ProjectSessionRepositoryImpl): ProjectSessionRepository
 
     @Binds
     @Singleton

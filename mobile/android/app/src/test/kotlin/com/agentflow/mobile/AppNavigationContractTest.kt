@@ -53,6 +53,7 @@ class AppNavigationContractTest {
             AppDestination.Bots,
             AppDestination.BotThread(botId = "bot-research"),
             AppDestination.EvidenceDetail(runId = "run_40a1"),
+            AppDestination.ProjectSession(sessionId = "sess_1", projectName = "agentflow-desk"),
             AppDestination.Approval(approvalId = "appr-1"),
             AppDestination.GlobalHalt,
             AppDestination.QaList,

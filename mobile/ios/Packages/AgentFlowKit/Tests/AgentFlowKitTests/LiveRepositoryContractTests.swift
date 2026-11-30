@@ -708,4 +708,169 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertTrue(paths.contains("/api/qa-evidence"))
         XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
     }
+
+    func testFetchProjectsDecodesRegisteredProjectsAndNonArchivedSessionsWithoutAfRuns() async throws {
+        let (repo, _) = try await makeRepository()
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/snapshot")
+            let json = #"""
+            {
+              "projects": [
+                {
+                  "id": "proj-desk",
+                  "name": "agentflow-desk",
+                  "path": "/Users/dev/agentflow-desk",
+                  "defaultProvider": "claude",
+                  "archivedAt": null
+                },
+                {
+                  "id": "proj-trading",
+                  "name": "ai_bot_trading",
+                  "path": "/Users/dev/ai_bot_trading",
+                  "archivedAt": null
+                },
+                {
+                  "id": "proj-old",
+                  "name": "archived-proj",
+                  "path": "/Users/dev/archived",
+                  "archivedAt": "2026-11-29T00:00:00Z"
+                }
+              ],
+              "sessions": [
+                {
+                  "id": "sess-older",
+                  "projectId": "proj-desk",
+                  "title": "초기 대화",
+                  "status": "idle",
+                  "role": "agent",
+                  "provider": "claude",
+                  "updatedAt": "2026-11-30T01:00:00Z",
+                  "archivedAt": null
+                },
+                {
+                  "id": "sess-latest",
+                  "projectId": "proj-desk",
+                  "title": "하잉",
+                  "status": "running",
+                  "role": "pm",
+                  "provider": "codex",
+                  "model": "gpt-5",
+                  "updatedAt": "2026-11-30T02:45:00Z",
+                  "archivedAt": null
+                },
+                {
+                  "id": "sess-archived",
+                  "projectId": "proj-desk",
+                  "title": "보관된 대화",
+                  "status": "idle",
+                  "updatedAt": "2026-11-30T02:49:00Z",
+                  "archivedAt": "2026-11-30T02:49:30Z"
+                }
+              ]
+            }
+            """#
+            return (try self.response(url), Data(json.utf8))
+        }
+
+        let projects = try await repo.fetchProjects()
+        XCTAssertEqual(projects.map(\.name), ["agentflow-desk", "ai_bot_trading"])
+        XCTAssertEqual(projects[0].activeSessions, 2)
+        XCTAssertEqual(projects[0].cardState, .working)
+        XCTAssertEqual(projects[0].sessions.map(\.title), ["하잉", "초기 대화"])
+        XCTAssertEqual(projects[0].sessions[0].cardState, .working)
+        XCTAssertEqual(projects[0].sessions[0].provider, "codex")
+        XCTAssertEqual(projects[0].sessions[1].cardState, .idle)
+        XCTAssertTrue(projects[1].sessions.isEmpty)
+        XCTAssertEqual(projects[1].cardState, .idle)
+    }
+
+    func testFetchSessionDetailAndSendSessionMessageWithReadonlyGuard() async throws {
+        let (repo, profileStore) = try await makeRepository()
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/sessions/sess-1", request.httpMethod == "GET" {
+                let json = #"""
+                {
+                  "session": {
+                    "id": "sess-1",
+                    "projectId": "proj-desk",
+                    "title": "하잉",
+                    "status": "idle",
+                    "provider": "claude",
+                    "model": "claude-sonnet-4"
+                  },
+                  "items": [
+                    {
+                      "sessionId": "sess-1",
+                      "turnId": "t1",
+                      "position": 1,
+                      "item": { "id": "i1", "kind": "user_message", "input": { "text": "하잉" } },
+                      "createdAt": "2026-11-30T02:40:00Z"
+                    },
+                    {
+                      "sessionId": "sess-1",
+                      "turnId": "t1",
+                      "position": 2,
+                      "item": { "id": "i2", "kind": "tool_call", "text": "skip" }
+                    },
+                    {
+                      "sessionId": "sess-1",
+                      "turnId": "t1",
+                      "position": 3,
+                      "item": { "id": "i3", "kind": "assistant_message", "text": "안녕하세요!" },
+                      "createdAt": "2026-11-30T02:40:05Z"
+                    },
+                    {
+                      "sessionId": "sess-1",
+                      "turnId": "t2",
+                      "position": 4,
+                      "item": { "id": "i4", "kind": "error", "error": { "message": "시간 초과" } }
+                    }
+                  ]
+                }
+                """#
+                return (try self.response(url), Data(json.utf8))
+            }
+            if url.path == "/api/sessions/sess-1/messages", request.httpMethod == "POST" {
+                let decoded = try self.jsonBody(request)
+                let input = try XCTUnwrap(decoded["input"] as? [String: Any])
+                XCTAssertEqual(input["text"] as? String, "이어서 진행해줘")
+                XCTAssertEqual(decoded["whenBusy"] as? String, "queue")
+                return (try self.response(url), Data(#"{"ok":true,"status":"running"}"#.utf8))
+            }
+            XCTFail("Unexpected endpoint \(request.httpMethod ?? "") \(url.path)")
+            throw URLError(.badURL)
+        }
+
+        let detail = try await repo.fetchSessionDetail(sessionId: "sess-1")
+        XCTAssertEqual(detail.session.title, "하잉")
+        XCTAssertEqual(detail.messages.count, 3)
+        XCTAssertEqual(detail.messages[0].role, .user)
+        XCTAssertEqual(detail.messages[0].content, "하잉")
+        XCTAssertEqual(detail.messages[1].role, .assistant)
+        XCTAssertEqual(detail.messages[1].content, "안녕하세요!")
+        XCTAssertEqual(detail.messages[2].role, .system)
+        XCTAssertTrue(detail.messages[2].isError)
+
+        let status = try await repo.sendSessionMessage(sessionId: "sess-1", text: "  이어서 진행해줘  ")
+        XCTAssertEqual(status, "running")
+
+        let roProfile = RemoteHostProfile(
+            id: "https://ro.tail.ts.net",
+            label: "RO Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://ro.tail.ts.net")),
+            scope: .readonly
+        )
+        try await profileStore.saveProfile(roProfile, bearerToken: "cds_ro")
+        _ = try await profileStore.selectProfile(id: roProfile.id)
+        do {
+            _ = try await repo.sendSessionMessage(sessionId: "sess-1", text: "blocked")
+            XCTFail("Expected readonly refusal")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "mobile_readonly")
+        }
+    }
 }
