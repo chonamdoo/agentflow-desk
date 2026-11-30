@@ -634,6 +634,10 @@ fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
     }
 }
 
+fn studios_think_entry_visible() -> bool {
+    false
+}
+
 fn resolve_active_session_selection(
     meta: &SessionModelMeta,
     picker_providers: &[PickerProvider],
@@ -7994,8 +7998,8 @@ impl DeskApp {
                 } else {
                     rgb(palette.fg2)
                 };
-                right = right
-                    .child(
+                if studios_think_entry_visible() {
+                    right = right.child(
                         div()
                             .id("home-open-studios-think-btn")
                             .flex()
@@ -8024,7 +8028,9 @@ impl DeskApp {
                                 Hsla::from(rgb(palette.fg2)),
                             ))
                             .child("스튜디오 · 생각"),
-                    )
+                    );
+                }
+                right = right
                     .child(
                         div()
                             .id("home-start-fresh-btn")
@@ -13349,5 +13355,10 @@ mod tests {
         assert!(!should_leave_bots_mode_after_delete(
             true, false, false, None
         ));
+    }
+
+    #[test]
+    fn studios_think_entry_is_hidden_while_scope_unfinalized() {
+        assert!(!studios_think_entry_visible());
     }
 }
