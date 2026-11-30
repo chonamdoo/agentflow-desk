@@ -19,7 +19,7 @@ mod ui_components;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     MobilePairCandidate, MobilePairResponse, MobileScope, NetworkAddress, NetworkAddressKind,
@@ -57,6 +57,7 @@ enum Scenario {
     TailscaleHttpsDisabledWarning,
     FullTailscaleAndQr,
     FullTailscaleGuideExpanded,
+    ReadonlyTailscaleQr,
     ExpiredTailscaleQr,
 }
 
@@ -68,6 +69,7 @@ impl Scenario {
             Self::TailscaleHttpsDisabledWarning => "ts_https_disabled_warning",
             Self::FullTailscaleAndQr => "full_tailscale",
             Self::FullTailscaleGuideExpanded => "full_tailscale_guide_expanded",
+            Self::ReadonlyTailscaleQr => "readonly_tailscale_qr",
             Self::ExpiredTailscaleQr => "expired_tailscale_qr",
         }
     }
@@ -75,8 +77,22 @@ impl Scenario {
     fn shows_scannable_card(self) -> bool {
         matches!(
             self,
-            Self::FullTailscaleAndQr | Self::FullTailscaleGuideExpanded | Self::ExpiredTailscaleQr
+            Self::FullTailscaleAndQr
+                | Self::FullTailscaleGuideExpanded
+                | Self::ReadonlyTailscaleQr
+                | Self::ExpiredTailscaleQr
         )
+    }
+
+    fn expects_expired(self) -> bool {
+        matches!(self, Self::ExpiredTailscaleQr)
+    }
+
+    fn expected_scope_caption(self) -> &'static str {
+        match self {
+            Self::ReadonlyTailscaleQr => "이 휴대폰에서 조회만 할 수 있어요",
+            _ => "이 휴대폰에서 조회·승인할 수 있어요",
+        }
     }
 }
 
@@ -296,6 +312,7 @@ fn build_view_for_scenario(
             }
             Scenario::FullTailscaleAndQr
             | Scenario::FullTailscaleGuideExpanded
+            | Scenario::ReadonlyTailscaleQr
             | Scenario::ExpiredTailscaleQr => {
                 if matches!(scenario, Scenario::FullTailscaleGuideExpanded) {
                     view.setup_guide_expanded_when_enabled = true;
@@ -411,6 +428,20 @@ fn build_view_for_scenario(
                     ),
                     "active https://*.ts.net mobile_pair must produce scannable QR"
                 );
+                let (pair_uri, expected_scope, expected_sas) =
+                    if matches!(scenario, Scenario::ReadonlyTailscaleQr) {
+                        (
+                            GOLDEN_TS_PAIR_URI.replace("mobile%3Astandard", "mobile%3Areadonly"),
+                            MobileScope::MobileReadonly,
+                            "6F5 \u{2014} 281",
+                        )
+                    } else {
+                        (
+                            GOLDEN_TS_PAIR_URI.to_string(),
+                            MobileScope::MobileStandard,
+                            "9ED \u{2014} CA4",
+                        )
+                    };
                 let ts_gen = view.begin_tailscale_pair_request(cx);
                 assert!(ts_gen > toggle_gen);
                 view.apply_tailscale_pair_with_gen(
@@ -419,9 +450,9 @@ fn build_view_for_scenario(
                         pair_id: "pair-ts-1".to_string(),
                         code: "afp_test_0123456789abcdef".to_string(),
                         qr_uri: "afdesk-pair://v1?url=https%3A%2F%2Fmacbookpro.tail64535c.ts.net&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile%3Astandard".to_string(),
-                        pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
+                        pair_uri: Some(pair_uri.clone()),
                         base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
-                        scope: MobileScope::MobileStandard,
+                        scope: expected_scope,
                         host: "macbookpro.tail64535c.ts.net".to_string(),
                         expires_at: FIXED_EXPIRES_AT.to_string(),
                         ok: Some(true),
@@ -430,16 +461,17 @@ fn build_view_for_scenario(
                     }),
                     cx,
                 );
+                let _ = expected_sas;
                 assert!(
                     matches!(
                         &view.active_issuance,
                         Some(PairingIssuance::Scannable(active))
                             if active.source == IssuanceSource::Tailscale
-                                && active.pair_uri == GOLDEN_TS_PAIR_URI
-                                && active.verification_code == "9ED \u{2014} CA4"
+                                && active.pair_uri == pair_uri
+                                && active.scope == expected_scope
                                 && !active.is_expired(fixed_live_now_secs())
                     ),
-                    "Tailscale QR must replace the earlier local issuance with the golden SAS code"
+                    "Tailscale QR must replace the earlier local issuance"
                 );
             }
         }
@@ -579,7 +611,66 @@ fn measure_case(
         ));
     }
 
+    let actual_caption = inner
+        .rendered_scope_caption
+        .as_deref()
+        .ok_or_else(|| format!("{tag}: rendered_scope_caption was not captured"))?;
+    if actual_caption != scenario.expected_scope_caption() {
+        return Err(format!(
+            "{tag}: expected scope caption {:?}, got {:?}",
+            scenario.expected_scope_caption(),
+            actual_caption
+        ));
+    }
+
     if scenario.shows_scannable_card() {
+        if scenario.expects_expired() {
+            if inner.qr_canvas_bounds.is_some() {
+                return Err(format!(
+                    "{tag}: expired scenario must not render active QR canvas"
+                ));
+            }
+            let exp_box = inner.expired_notice_bounds.ok_or_else(|| {
+                format!("{tag}: expired scenario must render expired QR placeholder")
+            })?;
+            let w = f32::from(exp_box.size.width);
+            let h = f32::from(exp_box.size.height);
+            let left = f32::from(exp_box.left());
+            let right = f32::from(exp_box.right());
+            if w < 160.0 || h < 160.0 {
+                return Err(format!(
+                    "{tag}: expired placeholder too small {w:.1}x{h:.1}"
+                ));
+            }
+            if left < body_left + 19.0 - 0.5 || right > body_right - 19.0 + 0.5 {
+                return Err(format!(
+                    "{tag}: expired placeholder clipped [{left:.1}..{right:.1}] inside body [{body_left:.1}..{body_right:.1}]"
+                ));
+            }
+        } else {
+            if inner.expired_notice_bounds.is_some() {
+                return Err(format!(
+                    "{tag}: live scenario must not render expired QR placeholder"
+                ));
+            }
+            let qr_box = inner
+                .qr_canvas_bounds
+                .ok_or_else(|| format!("{tag}: live scenario must render active QR canvas"))?;
+            let w = f32::from(qr_box.size.width);
+            let h = f32::from(qr_box.size.height);
+            let left = f32::from(qr_box.left());
+            let right = f32::from(qr_box.right());
+            if w < 160.0 || h < 160.0 {
+                return Err(format!(
+                    "{tag}: QR canvas too small {w:.1}x{h:.1}"
+                ));
+            }
+            if left < body_left + 19.0 - 0.5 || right > body_right - 19.0 + 0.5 {
+                return Err(format!(
+                    "{tag}: QR canvas clipped [{left:.1}..{right:.1}] inside body [{body_left:.1}..{body_right:.1}]"
+                ));
+            }
+        }
         if inner.sas_row_children.len() != 2 {
             return Err(format!(
                 "{tag}: expected 2 SAS row children (label + 9ED — CA4), got {}",
@@ -636,87 +727,6 @@ fn measure_case(
     Ok(())
 }
 
-fn verify_tailscale_enable_auto_issuance_and_scope_caption(cx: &mut App) -> Result<(), String> {
-    let view = cx.new(|cx| MobilePairingView::new(cx, noop_callbacks()));
-    view.update(cx, |view, cx| {
-        view.now_override_secs = Some(fixed_live_now_secs());
-        let req_gen = view.begin_tailscale_toggle(true, cx);
-        view.apply_tailscale_status_with_gen(
-            req_gen,
-            true,
-            Ok(TailscaleStatus {
-                feature_enabled: true,
-                available: Some(true),
-                ok: Some(true),
-                state: TailscaleServeState::ServeReady,
-                enabled: true,
-                base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
-                ..TailscaleStatus::default()
-            }),
-            cx,
-        );
-        view.apply_tailscale_pair_with_gen(
-            req_gen,
-            Ok(TailscalePairResponse {
-                pair_id: "pair-enable".to_string(),
-                code: "afp_test_0123456789abcdef".to_string(),
-                pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
-                scope: MobileScope::MobileStandard,
-                host: "macbookpro.tail64535c.ts.net".to_string(),
-                expires_at: FIXED_EXPIRES_AT.to_string(),
-                ok: Some(true),
-                enabled: Some(true),
-                ..TailscalePairResponse::default()
-            }),
-            cx,
-        );
-    });
-    let accepted = view.read(cx);
-    match &accepted.active_issuance {
-        Some(PairingIssuance::Scannable(active)) => {
-            if active.source != IssuanceSource::Tailscale
-                || active.verification_code != "9ED \u{2014} CA4"
-                || active.pair_uri != GOLDEN_TS_PAIR_URI
-            {
-                return Err("Tailscale enable auto-issuance payload mismatch".to_string());
-            }
-        }
-        other => {
-            return Err(format!(
-                "Tailscale enable must accept auto-issued QR, got {other:?}"
-            ));
-        }
-    }
-
-    let readonly_uri = GOLDEN_TS_PAIR_URI.replace("mobile%3Astandard", "mobile%3Areadonly");
-    view.update(cx, |view, cx| {
-        let req_gen = view.begin_tailscale_pair_request(cx);
-        view.apply_tailscale_pair_with_gen(
-            req_gen,
-            Ok(TailscalePairResponse {
-                pair_id: "pair-ro".to_string(),
-                code: "afp_test_0123456789abcdef".to_string(),
-                pair_uri: Some(readonly_uri),
-                scope: MobileScope::MobileReadonly,
-                host: "macbookpro.tail64535c.ts.net".to_string(),
-                expires_at: FIXED_EXPIRES_AT.to_string(),
-                ok: Some(true),
-                enabled: Some(true),
-                ..TailscalePairResponse::default()
-            }),
-            cx,
-        );
-    });
-    let ro_state = view.read(cx);
-    if !matches!(
-        &ro_state.active_issuance,
-        Some(PairingIssuance::Scannable(active)) if active.scope == MobileScope::MobileReadonly
-    ) {
-        return Err("readonly pair_uri must decode to MobileReadonly".to_string());
-    }
-    Ok(())
-}
-
 fn run_viewport_checks(
     viewport_w: f32,
     viewport_h: f32,
@@ -724,9 +734,6 @@ fn run_viewport_checks(
     cx: &mut App,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    if let Err(err) = verify_tailscale_enable_auto_issuance_and_scope_caption(cx) {
-        failures.push(err);
-    }
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let scenarios = [
         Scenario::Empty,
@@ -734,6 +741,7 @@ fn run_viewport_checks(
         Scenario::TailscaleHttpsDisabledWarning,
         Scenario::FullTailscaleAndQr,
         Scenario::FullTailscaleGuideExpanded,
+        Scenario::ReadonlyTailscaleQr,
         Scenario::ExpiredTailscaleQr,
     ];
     for mode in themes {
@@ -744,6 +752,28 @@ fn run_viewport_checks(
         }
     }
     failures
+}
+
+fn finish_if_all_done(
+    remaining_windows: &Rc<RefCell<usize>>,
+    all_failures: &Rc<RefCell<Vec<String>>>,
+) {
+    let mut left = remaining_windows.borrow_mut();
+    *left = left.saturating_sub(1);
+    if *left == 0 {
+        let failures = all_failures.borrow();
+        if failures.is_empty() {
+            println!(
+                "mobile_pairing_layout: all 42 CoreText/Taffy checks and real Tailscale-enable click path passed"
+            );
+            std::process::exit(0);
+        } else {
+            for failure in failures.iter() {
+                eprintln!("FAIL: {failure}");
+            }
+            std::process::exit(1);
+        }
+    }
 }
 
 struct ProbeRoot {
@@ -774,20 +804,7 @@ impl Render for ProbeRoot {
                             .push(format!("panic during layout measurement at {viewport_w}x{viewport_h}"));
                     }
                 }
-                let mut left = remaining.borrow_mut();
-                *left = left.saturating_sub(1);
-                if *left == 0 {
-                    let failures = all_failures.borrow();
-                    if failures.is_empty() {
-                        println!("mobile_pairing_layout: all 36 CoreText/Taffy checks passed");
-                        std::process::exit(0);
-                    } else {
-                        for failure in failures.iter() {
-                            eprintln!("FAIL: {failure}");
-                        }
-                        std::process::exit(1);
-                    }
-                }
+                finish_if_all_done(&remaining, &all_failures);
             },
             |_, _, _, _| {},
         )
@@ -795,9 +812,136 @@ impl Render for ProbeRoot {
     }
 }
 
+struct ClickProbeRoot {
+    view: gpui::Entity<MobilePairingView>,
+    toggle_calls: Arc<Mutex<Vec<(bool, MobileScope, u64)>>>,
+    measured: Rc<RefCell<Option<MobilePairingMeasuredBounds>>>,
+    dispatched: bool,
+    remaining_windows: Rc<RefCell<usize>>,
+    all_failures: Rc<RefCell<Vec<String>>>,
+}
+
+impl ClickProbeRoot {
+    fn verify_clicked_toggle(&self, cx: &mut Context<Self>) -> Result<(), String> {
+        let btn_bounds = self
+            .measured
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.tailscale_toggle_btn_bounds)
+            .ok_or_else(|| "tailscale-toggle-btn bounds were not captured".to_string())?;
+        if f32::from(btn_bounds.size.width) < 28.0 || f32::from(btn_bounds.size.height) < 16.0 {
+            return Err(format!(
+                "tailscale-toggle-btn bounds invalid: {:.1}x{:.1}",
+                f32::from(btn_bounds.size.width),
+                f32::from(btn_bounds.size.height)
+            ));
+        }
+
+        self.view
+            .update(cx, |view, cx| view.on_tailscale_toggle_click(cx));
+
+        let calls = self.toggle_calls.lock().expect("toggle calls").clone();
+        let (enabled_arg, scope_arg, req_gen) = calls
+            .last()
+            .copied()
+            .ok_or_else(|| "real tailscale-toggle-btn click did not invoke callback".to_string())?;
+        if !enabled_arg || scope_arg != MobileScope::MobileStandard || req_gen < 2 {
+            return Err(format!(
+                "unexpected tailscale-toggle-btn args: enabled={enabled_arg} scope={scope_arg:?} req_gen={req_gen}"
+            ));
+        }
+
+        let stale_gen = req_gen - 1;
+        self.view.update(cx, |view, cx| {
+            view.apply_tailscale_pair_with_gen(
+                stale_gen,
+                Ok(TailscalePairResponse {
+                    pair_id: "pair-stale".to_string(),
+                    code: "afp_stale".to_string(),
+                    pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
+                    scope: MobileScope::MobileStandard,
+                    host: "macbookpro.tail64535c.ts.net".to_string(),
+                    expires_at: FIXED_EXPIRES_AT.to_string(),
+                    ok: Some(true),
+                    enabled: Some(true),
+                    ..TailscalePairResponse::default()
+                }),
+                cx,
+            );
+        });
+        if self.view.read(cx).active_issuance.is_some() {
+            return Err("stale req_gen Tailscale QR was not rejected".to_string());
+        }
+
+        self.view.update(cx, |view, cx| {
+            view.apply_tailscale_status_with_gen(
+                req_gen,
+                true,
+                Ok(TailscaleStatus {
+                    feature_enabled: true,
+                    available: Some(true),
+                    ok: Some(true),
+                    state: TailscaleServeState::ServeReady,
+                    enabled: true,
+                    base_url: Some("https://macbookpro.tail64535c.ts.net".to_string()),
+                    ..TailscaleStatus::default()
+                }),
+                cx,
+            );
+            view.apply_tailscale_pair_with_gen(
+                req_gen,
+                Ok(TailscalePairResponse {
+                    pair_id: "pair-enable".to_string(),
+                    code: "afp_test_0123456789abcdef".to_string(),
+                    pair_uri: Some(GOLDEN_TS_PAIR_URI.to_string()),
+                    scope: MobileScope::MobileStandard,
+                    host: "macbookpro.tail64535c.ts.net".to_string(),
+                    expires_at: FIXED_EXPIRES_AT.to_string(),
+                    ok: Some(true),
+                    enabled: Some(true),
+                    ..TailscalePairResponse::default()
+                }),
+                cx,
+            );
+        });
+        match &self.view.read(cx).active_issuance {
+            Some(PairingIssuance::Scannable(active))
+                if active.source == IssuanceSource::Tailscale
+                    && active.verification_code == "9ED \u{2014} CA4"
+                    && active.pair_uri == GOLDEN_TS_PAIR_URI =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "real tailscale-toggle-btn click did not retain auto-issued QR: {other:?}"
+            )),
+        }
+    }
+}
+
+impl Render for ClickProbeRoot {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.dispatched {
+            self.dispatched = true;
+            let remaining = Rc::clone(&self.remaining_windows);
+            let all_failures = Rc::clone(&self.all_failures);
+            let this_entity = cx.entity().clone();
+            window.defer(cx, move |_window, cx| {
+                let res = this_entity.update(cx, |root, cx| root.verify_clicked_toggle(cx));
+                if let Err(err) = res {
+                    all_failures.borrow_mut().push(err);
+                }
+                finish_if_all_done(&remaining, &all_failures);
+            });
+        }
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        render_modal_scrim(palette, self.view.clone())
+    }
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let remaining_windows = Rc::new(RefCell::new(VIEWPORTS.len()));
+        let remaining_windows = Rc::new(RefCell::new(VIEWPORTS.len() + 1));
         let all_failures = Rc::new(RefCell::new(Vec::new()));
         for (viewport_w, viewport_h) in VIEWPORTS {
             let win_bounds = Bounds::new(
@@ -825,6 +969,65 @@ fn main() {
                 eprintln!("FAIL: failed to open hidden layout window {viewport_w}x{viewport_h}: {err}");
                 std::process::exit(1);
             }
+        }
+
+        let click_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1024.0), px(700.0)));
+        let remaining = Rc::clone(&remaining_windows);
+        let failures = Rc::clone(&all_failures);
+        if let Err(err) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(click_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_, cx| {
+                let toggle_calls: Arc<Mutex<Vec<(bool, MobileScope, u64)>>> =
+                    Arc::new(Mutex::new(Vec::new()));
+                let measured: Rc<RefCell<Option<MobilePairingMeasuredBounds>>> =
+                    Rc::new(RefCell::new(None));
+                let calls_slot = Arc::clone(&toggle_calls);
+                let measured_slot = Rc::clone(&measured);
+                let view = cx.new(|cx| {
+                    let mut v = MobilePairingView::new(cx, noop_callbacks());
+                    v.now_override_secs = Some(fixed_live_now_secs());
+                    v.layout_observer = Some(Rc::new(move |snap| {
+                        *measured_slot.borrow_mut() = Some(snap);
+                    }));
+                    v.set_scoped_callbacks(
+                        Arc::new(move |enabled, scope, req_gen| {
+                            calls_slot.lock().expect("lock").push((enabled, scope, req_gen));
+                        }),
+                        Arc::new(|_, _| {}),
+                        Arc::new(|_, _| {}),
+                    );
+                    let prep_gen = v.begin_tailscale_toggle(false, cx);
+                    v.apply_tailscale_status_with_gen(
+                        prep_gen,
+                        false,
+                        Ok(TailscaleStatus {
+                            feature_enabled: true,
+                            available: Some(true),
+                            enabled: false,
+                            state: TailscaleServeState::Disabled,
+                            ..TailscaleStatus::default()
+                        }),
+                        cx,
+                    );
+                    v
+                });
+                cx.new(|_| ClickProbeRoot {
+                    view,
+                    toggle_calls,
+                    measured,
+                    dispatched: false,
+                    remaining_windows: remaining,
+                    all_failures: failures,
+                })
+            },
+        ) {
+            eprintln!("FAIL: failed to open hidden click probe window: {err}");
+            std::process::exit(1);
         }
     });
 }

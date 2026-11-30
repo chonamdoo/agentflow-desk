@@ -1216,8 +1216,12 @@ pub struct MobilePairingMeasuredBounds {
     pub modal_children: Vec<Bounds<Pixels>>,
     pub scroll_children: Vec<Bounds<Pixels>>,
     pub body_sections: Vec<Bounds<Pixels>>,
+    pub qr_canvas_bounds: Option<Bounds<Pixels>>,
+    pub expired_notice_bounds: Option<Bounds<Pixels>>,
     pub sas_row_children: Vec<Bounds<Pixels>>,
     pub issuance_action_buttons: Vec<Bounds<Pixels>>,
+    pub tailscale_toggle_btn_bounds: Option<Bounds<Pixels>>,
+    pub rendered_scope_caption: Option<String>,
 }
 
 /// Observer callback invoked after prepaint when layout measurement probes are attached.
@@ -1381,8 +1385,7 @@ impl MobilePairingView {
         request_gen == 0 || self.requested_issuance == Some(source)
     }
 
-    /// Transitions view state for a local pairing QR request and returns its generation token.
-    pub fn begin_local_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
+    pub(super) fn begin_local_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
         let req_gen = self.next_mobile_pair_request_gen();
         self.requested_issuance = Some(IssuanceSource::Local);
         self.pair_busy = true;
@@ -1391,8 +1394,7 @@ impl MobilePairingView {
         req_gen
     }
 
-    /// Transitions view state for toggling Tailscale Serve and returns its generation token.
-    pub fn begin_tailscale_toggle(&mut self, enable: bool, cx: &mut Context<Self>) -> u64 {
+    pub(super) fn begin_tailscale_toggle(&mut self, enable: bool, cx: &mut Context<Self>) -> u64 {
         let req_gen = self.next_tailscale_request_gen();
         self.requested_issuance = enable.then_some(IssuanceSource::Tailscale);
         self.tailscale_busy = true;
@@ -1402,8 +1404,7 @@ impl MobilePairingView {
         req_gen
     }
 
-    /// Transitions view state for a Tailscale pairing QR request and returns its generation token.
-    pub fn begin_tailscale_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
+    pub(super) fn begin_tailscale_pair_request(&mut self, cx: &mut Context<Self>) -> u64 {
         let req_gen = self.next_tailscale_request_gen();
         self.requested_issuance = Some(IssuanceSource::Tailscale);
         self.tailscale_busy = true;
@@ -1411,6 +1412,17 @@ impl MobilePairingView {
         self.tailscale_error = None;
         cx.notify();
         req_gen
+    }
+
+    pub(super) fn on_tailscale_toggle_click(&mut self, cx: &mut Context<Self>) {
+        let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let enable = !ts_enabled;
+        let req_gen = self.begin_tailscale_toggle(enable, cx);
+        if let Some(cb) = self.on_toggle_tailscale_scoped.as_ref() {
+            cb(enable, ISSUED_PAIR_SCOPE, req_gen);
+        } else {
+            (self.callbacks.on_toggle_tailscale)(enable);
+        }
     }
 
     fn hide_active_issuance(&mut self, cx: &mut Context<Self>) {
@@ -1790,10 +1802,27 @@ impl MobilePairingView {
     ) -> gpui::Div {
         let expired = issuance.is_expired(now_secs);
         let ttl_text = format_remaining_ttl_ko(issuance.expires_at_secs, now_secs);
-        let qr_slot = if expired {
-            Self::render_expired_qr_placeholder(palette).into_any_element()
-        } else {
-            render_qr_canvas(&issuance.qr, ISSUANCE_QR_SIZE_PX, palette).into_any_element()
+        let qr_slot = {
+            let mut slot_wrapper = div().flex_shrink_0().child(if expired {
+                Self::render_expired_qr_placeholder(palette).into_any_element()
+            } else {
+                render_qr_canvas(&issuance.qr, ISSUANCE_QR_SIZE_PX, palette).into_any_element()
+            });
+            if let Some(slot) = measure_slot {
+                let slot_visual = Rc::clone(slot);
+                slot_wrapper = slot_wrapper.on_children_prepainted(move |children, _, _| {
+                    let mut guard = slot_visual.borrow_mut();
+                    let first = children.first().copied();
+                    if expired {
+                        guard.qr_canvas_bounds = None;
+                        guard.expired_notice_bounds = first;
+                    } else {
+                        guard.qr_canvas_bounds = first;
+                        guard.expired_notice_bounds = None;
+                    }
+                });
+            }
+            slot_wrapper
         };
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -2000,6 +2029,11 @@ impl MobilePairingView {
             "페어링 QR 발급"
         };
 
+        let scope_caption = self.active_scope_description();
+        if let Some(slot) = measure_slot {
+            slot.borrow_mut().rendered_scope_caption = Some(scope_caption.to_string());
+        }
+
         let mut section = div()
             .w_full()
             .min_w_0()
@@ -2086,7 +2120,7 @@ impl MobilePairingView {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
-                    .child(self.active_scope_description()),
+                    .child(scope_caption),
             );
 
         match self.active_issuance.as_ref() {
@@ -2225,6 +2259,7 @@ impl MobilePairingView {
     fn render_tailscale_section(
         &self,
         palette: &'static ThemePalette,
+        measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut section = div()
@@ -2266,9 +2301,7 @@ impl MobilePairingView {
         let ts_state = ts_status
             .map(|s| s.state)
             .unwrap_or(TailscaleServeState::Disabled);
-        let on_toggle = self.callbacks.on_toggle_tailscale.clone();
         let on_ts_pair = self.callbacks.on_issue_tailscale_pair.clone();
-        let on_toggle_scoped = self.on_toggle_tailscale_scoped.clone();
         let on_ts_pair_gen = self.on_issue_tailscale_pair_gen.clone();
         let phone_confirmed = phone_connection_confirmed(ts_status);
 
@@ -2290,6 +2323,30 @@ impl MobilePairingView {
         };
 
         let toggle_enabled = !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
+
+        let toggle_btn_wrap = {
+            let mut wrap = div().flex_shrink_0().child(Self::render_pill_button(
+                SharedString::from("tailscale-toggle-btn"),
+                if ts_enabled {
+                    "Tailscale 끄기"
+                } else {
+                    "Tailscale 켜기"
+                },
+                toggle_enabled,
+                palette,
+                move |this, cx| {
+                    this.on_tailscale_toggle_click(cx);
+                },
+                cx,
+            ));
+            if let Some(slot) = measure_slot {
+                let slot_btn = Rc::clone(slot);
+                wrap = wrap.on_children_prepainted(move |children, _, _| {
+                    slot_btn.borrow_mut().tailscale_toggle_btn_bounds = children.first().copied();
+                });
+            }
+            wrap
+        };
 
         section = section.child(
             div()
@@ -2341,25 +2398,7 @@ impl MobilePairingView {
                         .items_center()
                         .gap(px(8.0))
                         .flex_shrink_0()
-                        .child(Self::render_pill_button(
-                            SharedString::from("tailscale-toggle-btn"),
-                            if ts_enabled {
-                                "Tailscale 끄기"
-                            } else {
-                                "Tailscale 켜기"
-                            },
-                            toggle_enabled,
-                            palette,
-                            move |this, cx| {
-                                let req_gen = this.begin_tailscale_toggle(!ts_enabled, cx);
-                                if let Some(cb) = on_toggle_scoped.as_ref() {
-                                    cb(!ts_enabled, ISSUED_PAIR_SCOPE, req_gen);
-                                } else {
-                                    on_toggle(!ts_enabled);
-                                }
-                            },
-                            cx,
-                        ))
+                        .child(toggle_btn_wrap)
                         .when(ts_enabled, |row| {
                             row.child(Self::render_pill_button(
                                 SharedString::from("tailscale-pair-btn"),
@@ -3315,7 +3354,7 @@ impl Render for MobilePairingView {
 
         body_col = body_col
             .child(self.render_local_pairing_section(palette, now_secs, shared_measure.as_ref(), cx))
-            .child(self.render_tailscale_section(palette, cx))
+            .child(self.render_tailscale_section(palette, shared_measure.as_ref(), cx))
             .child(self.render_setup_guide_card(palette, cx))
             .child(self.render_network_addresses_section(palette, cx))
             .child(self.render_devices_section(palette, now_secs, cx));
