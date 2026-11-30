@@ -62,6 +62,13 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
+fn write_executable_script(path: &Path, script: &str) {
+    fs::write(path, script).expect("write stub script");
+    let mut perms = fs::metadata(path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
 fn write_stub_tailscale(
     dir: &Path,
     name: &str,
@@ -93,10 +100,7 @@ JSON\n\
         status_json,
         serve_status_json
     );
-    fs::write(&script_path, script).expect("write stub script");
-    let mut perms = fs::metadata(&script_path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).expect("chmod");
+    write_executable_script(&script_path, &script);
     script_path
 }
 
@@ -860,6 +864,175 @@ async fn tailscale_status_clears_stale_last_error_on_recovery_and_enables() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(disabled_status["enabled"], false);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_enable_auto_runs_up_when_stopped_and_logged_in() {
+    let root = temp_dir("autoup");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let up_flag = root.join("tailscale-is-up");
+
+    let stub_path = bin_dir.join("tailscale-autoup");
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{}\"\n\
+         if [ \"$1\" = \"up\" ]; then\n\
+           : > \"{}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           if [ -f \"{}\" ]; then\n\
+             cat <<'JSON'\n\
+{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\n\
+JSON\n\
+           else\n\
+             cat <<'JSON'\n\
+{{\"BackendState\":\"Stopped\",\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\n\
+JSON\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           cat <<'JSON'\n\
+{{}}\n\
+JSON\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        args_log.display(),
+        up_flag.display(),
+        up_flag.display()
+    );
+    write_executable_script(&stub_path, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub_path));
+
+    let (st, enabled_status) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_status["enabled"], true);
+    assert_eq!(enabled_status["baseUrl"], "https://desk-mac.tailnet.ts.net");
+
+    let logged_args = fs::read_to_string(&args_log).expect("read args log");
+    let lines: Vec<&str> = logged_args.lines().collect();
+    let up_idx = lines
+        .iter()
+        .position(|line| *line == "up")
+        .expect("args log must contain up");
+    let serve_idx = lines
+        .iter()
+        .position(|line| line.starts_with("serve --bg --yes --https=443"))
+        .expect("args log must contain serve --bg --yes --https=443");
+    assert!(up_idx < serve_idx);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_probe_retries_transient_unavailable_and_needs_login_skips_up() {
+    let root = temp_dir("unavailable-needs-login");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let probe_flag = root.join("probe-retried");
+
+    let transient_stub = bin_dir.join("tailscale-transient");
+    let transient_script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{}\"\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           if [ -f \"{}\" ]; then\n\
+             cat <<'JSON'\n\
+{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\n\
+JSON\n\
+           else\n\
+             : > \"{}\"\n\
+             cat <<'JSON'\n\
+{{\"BackendState\":\"Unavailable\"}}\n\
+JSON\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        args_log.display(),
+        probe_flag.display(),
+        probe_flag.display()
+    );
+    write_executable_script(&transient_stub, &transient_script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(transient_stub));
+
+    let (st, probe_res) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale/probe",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(probe_res["running"], true);
+    assert_eq!(probe_res["backendState"], "Running");
+
+    let needs_login_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-needs-login",
+        r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":[]}}"#,
+        "{}",
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(needs_login_stub));
+
+    let (st, enable_needs_login) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(enable_needs_login["error"]["code"], "tailscale_needs_login");
+
+    let logged_args = fs::read_to_string(&args_log).expect("read args log");
+    assert!(!logged_args.lines().any(|line| line == "up"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

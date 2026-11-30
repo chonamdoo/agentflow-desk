@@ -235,7 +235,16 @@ impl TailscaleServeManager {
                 "Tailscale CLI is not installed on this machine.",
             );
         };
-        let out = run_tailscale_command(&bin, &["status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await;
+        let first = self.probe_once(&bin).await;
+        if first.backend_state == "Unavailable" {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return self.probe_once(&bin).await;
+        }
+        first
+    }
+
+    async fn probe_once(&self, bin: &Path) -> TailscaleProbeResult {
+        let out = run_tailscale_command(bin, &["status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await;
         match out {
             Ok(cmd) if cmd.timed_out => unconfigured_probe(
                 true,
@@ -283,6 +292,23 @@ impl TailscaleServeManager {
                 }
             }
         }
+    }
+
+    async fn poll_until_running(
+        &self,
+        mut probe: TailscaleProbeResult,
+        sleep_before_first: bool,
+    ) -> TailscaleProbeResult {
+        for attempt in 0..5 {
+            if attempt > 0 || sleep_before_first {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            probe = self.probe().await;
+            if probe.running {
+                break;
+            }
+        }
+        probe
     }
 
     pub async fn status(
@@ -397,7 +423,25 @@ impl TailscaleServeManager {
         let Some(bin) = self.resolve_bin() else {
             return Err(TailscaleServeError::not_installed());
         };
-        let probe = self.probe().await;
+        let mut probe = self.probe().await;
+        if probe.available && probe.backend_state == "NeedsLogin" {
+            return Err(TailscaleServeError::new(
+                StatusCode::CONFLICT,
+                "tailscale_needs_login",
+                "Tailscale requires sign-in on this machine.",
+            ));
+        }
+        if probe.available && probe.backend_state == "Stopped" {
+            if let Ok(cmd) =
+                run_tailscale_command(&bin, &["up"], TAILSCALE_SERVE_TIMEOUT).await
+                && !cmd.timed_out
+                && cmd.exit_code == Some(0)
+            {
+                probe = self.poll_until_running(probe, false).await;
+            }
+        } else if probe.available && probe.backend_state == "Starting" {
+            probe = self.poll_until_running(probe, true).await;
+        }
         if !probe.available {
             return Err(TailscaleServeError::not_installed());
         }
