@@ -4244,7 +4244,9 @@ fn resolve_agy_acp_cost_and_next_state_on_conn(
         let next = AcpCostState {
             prev: baseline,
             last_turn_id: turn_id.to_string(),
-            last: raw_cost,
+            last: stored
+                .as_ref()
+                .map_or(raw_cost, |state| raw_cost.max(state.last)),
         };
         return Ok(unchanged(delta, Some((flag_key, next))));
     }
@@ -4260,18 +4262,11 @@ fn resolve_agy_acp_cost_and_next_state_on_conn(
                     let next = AcpCostState {
                         prev: Some(base),
                         last_turn_id: turn_id.to_string(),
-                        last: raw_cost,
+                        last: raw_cost.max(state.last),
                     };
                     Ok(unchanged(Some(raw_cost - base), Some((flag_key, next))))
                 }
-                Some(_) => {
-                    let next = AcpCostState {
-                        prev: Some(raw_cost),
-                        last_turn_id: turn_id.to_string(),
-                        last: raw_cost,
-                    };
-                    Ok(unchanged(None, Some((flag_key, next))))
-                }
+                Some(_) => Ok(unchanged(None, None)),
                 None => {
                     let next = AcpCostState {
                         prev: None,
@@ -6237,6 +6232,84 @@ done
         assert_eq!(rows[2].2, None);
         assert_eq!(rows[3].0, "turn-4");
         assert!((rows[3].2.unwrap_or_default() - 0.10).abs() < 1e-9);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn agy_acp_cumulative_cost_stays_monotonic_across_late_cancelled_turn() {
+        let dir = std::env::temp_dir().join(format!("af-acp-mono-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "agy",
+                "model": "gemini-4-neon",
+                "role": "pm",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create session");
+        let sid = sess.id;
+
+        let target_for = |turn_id: &str| super::UsagePersistenceTarget {
+            session_id: sid.clone(),
+            turn_id: turn_id.to_string(),
+            thread_id: "th-mono".to_string(),
+            project_id: None,
+            provider: "agy".to_string(),
+            account_id: Some("default:agy".to_string()),
+            model: Some("gemini-4-neon".to_string()),
+            role: "pm".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            codex_thread_id: None,
+            codex_is_resumed: false,
+        };
+
+        for (turn_id, is_resumed, cost) in [
+            ("turn-1", false, 0.10),
+            ("turn-2", true, 0.30),
+            ("turn-late-cancelled", true, 0.20),
+            ("turn-3", true, 0.40),
+        ] {
+            super::persist_usage_snapshot(
+                &db,
+                target_for(turn_id),
+                Some(&super::CliUsageSnapshot {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    reported_cost_usd: Some(cost),
+                    acp_session_id: Some("acp-mono-1".to_string()),
+                    acp_is_resumed: is_resumed,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+
+        let rows: Vec<(String, Option<f64>)> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, reported_cost_usd FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid ASC",
+                )?;
+                let mut out = Vec::new();
+                let mut iter = stmt.query([sid.as_str()])?;
+                while let Some(row) = iter.next()? {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+                Ok(out)
+            })
+            .expect("query ledger");
+        assert_eq!(rows.len(), 4, "rows: {rows:?}");
+        assert!((rows[0].1.unwrap_or_default() - 0.10).abs() < 1e-9);
+        assert!((rows[1].1.unwrap_or_default() - 0.20).abs() < 1e-9);
+        assert_eq!(rows[2].1, None);
+        assert!((rows[3].1.unwrap_or_default() - 0.10).abs() < 1e-9);
+        let total: f64 = rows.iter().filter_map(|(_, cost)| *cost).sum();
+        assert!((total - 0.40).abs() < 1e-9, "expected sum 0.40, got {total}");
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

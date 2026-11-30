@@ -846,6 +846,43 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         self.write_line(&line).await
     }
 
+    async fn drain_buffered_notifications<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        state: &mut TurnState<F>,
+    ) -> Result<(), AcpFailure> {
+        loop {
+            let wait = if !self.reader.buffer().is_empty() || !self.partial.is_empty() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(2)
+            };
+            let Ok(next) =
+                tokio::time::timeout(wait, read_bounded_line(&mut self.reader, &mut self.partial))
+                    .await
+            else {
+                break;
+            };
+            let Some(raw) = next? else {
+                break;
+            };
+            let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
+                let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
+                match message.get("id").filter(|request_id| !request_id.is_null()) {
+                    Some(request_id) => {
+                        let reply =
+                            state.answer_request(request_id, incoming_method, &incoming_params);
+                        self.write_line(&reply).await?;
+                    }
+                    None => state.handle_notification(incoming_method, &incoming_params),
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel_session<F: FnMut(CliProgressSignal)>(
         &mut self,
         state: &mut TurnState<F>,
@@ -1193,8 +1230,10 @@ where
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.resumed;
     state.sync_mode_from_setup(&opened.setup);
-    apply_read_only_mode(conn, state, &opened).await?;
     apply_model_selection(conn, state, &opened, plan).await?;
+    conn.drain_buffered_notifications(state).await?;
+    apply_read_only_mode(conn, state, &opened).await?;
+    conn.drain_buffered_notifications(state).await?;
     ensure_read_only_mode_confirmed(state)?;
     state.usage.model = effective_model(plan, &opened.setup);
     state.capture_updates = true;
@@ -1717,9 +1756,9 @@ mod tests {
                 "session/resume",
                 "session/load",
                 "session/new",
+                "session/set_config_option",
+                "session/set_config_option",
                 "session/set_mode",
-                "session/set_config_option",
-                "session/set_config_option",
                 "session/prompt",
                 "session/close",
             ]
@@ -1727,8 +1766,9 @@ mod tests {
         assert_eq!(log[0]["params"]["protocolVersion"], 1);
         assert_eq!(log[0]["params"]["clientInfo"]["name"], "agentflow-desk");
         assert_eq!(log[0]["params"]["clientCapabilities"]["terminal"], false);
-        assert_eq!(log[5]["params"], json!({"sessionId":"new-1","configId":"model","value":"gemini-4-neon"}));
-        assert_eq!(log[6]["params"], json!({"sessionId":"new-1","configId":"thought_level","value":"high"}));
+        assert_eq!(log[4]["params"], json!({"sessionId":"new-1","configId":"model","value":"gemini-4-neon"}));
+        assert_eq!(log[5]["params"], json!({"sessionId":"new-1","configId":"thought_level","value":"high"}));
+        assert_eq!(log[6]["params"], json!({"sessionId":"new-1","modeId":"plan"}));
         assert!(
             log[7]["params"]["prompt"][0]["text"]
                 .as_str()
@@ -1945,14 +1985,6 @@ mod tests {
                             Case::SetModeEmptyResult => {
                                 json!({"jsonrpc":"2.0","id":id,"result":{}})
                             }
-                            _ => json!({"jsonrpc":"2.0","id":id,"result":{"modeId":"plan"}}),
-                        },
-                        "session/set_config_option" => match case {
-                            Case::ConfigOptionStaysDefault => json!({
-                                "jsonrpc":"2.0","id":id,"result":{
-                                    "configOptions":[{"id":"mode","currentValue":"default"}]
-                                }
-                            }),
                             Case::ModeResetBeforePrompt => {
                                 extra = Some(json!({
                                     "jsonrpc":"2.0",
@@ -1962,26 +1994,36 @@ mod tests {
                                         "update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}
                                     }
                                 }));
-                                json!({"jsonrpc":"2.0","id":id,"result":{}})
+                                json!({"jsonrpc":"2.0","id":id,"result":{"modeId":"plan"}})
                             }
-                            Case::SetModeEmptyResult => {
+                            Case::ConfigOptionStaysDefault => {
+                                json!({"jsonrpc":"2.0","id":id,"result":{"modeId":"plan"}})
+                            }
+                        },
+                        "session/set_config_option" => match case {
+                            Case::ConfigOptionStaysDefault => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "configOptions":[{"id":"mode","currentValue":"default"}]
+                                }
+                            }),
+                            Case::ModeResetBeforePrompt | Case::SetModeEmptyResult => {
                                 json!({"jsonrpc":"2.0","id":id,"result":{}})
                             }
                         },
                         _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
                     };
+                    if agent_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     if let Some(notif) = extra
                         && agent_write
                             .write_all(format!("{notif}\n").as_bytes())
                             .await
                             .is_err()
-                    {
-                        break;
-                    }
-                    if agent_write
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .is_err()
                     {
                         break;
                     }
@@ -2008,6 +2050,97 @@ mod tests {
             assert!(!methods.iter().any(|method| method == "session/prompt"));
             assert!(matches!(err, AcpFailure::Protocol(_)));
         }
+    }
+
+    #[tokio::test]
+    async fn readonly_profile_reenforces_plan_when_model_selection_emits_default_after_reply() {
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut methods = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let method = msg["method"].as_str().unwrap_or_default().to_string();
+                let id = msg["id"].clone();
+                methods.push(method.clone());
+                let mut post_reply = None;
+                let reply = match method.as_str() {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}}),
+                    "session/new" => json!({
+                        "jsonrpc":"2.0","id":id,"result":{
+                            "sessionId":"ro-reenforce",
+                            "modes":{"currentModeId":"plan","availableModes":[{"id":"default"},{"id":"plan"}]},
+                            "configOptions":[
+                                {"id":"model","options":[{"value":"gemini-4-neon"}]}
+                            ]
+                        }
+                    }),
+                    "session/set_config_option" => {
+                        post_reply = Some(json!({
+                            "jsonrpc":"2.0",
+                            "method":"session/update",
+                            "params":{
+                                "sessionId":"ro-reenforce",
+                                "update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}
+                            }
+                        }));
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                    }
+                    "session/set_mode" => {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"modeId":"plan"}})
+                    }
+                    "session/prompt" => {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                };
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(notif) = post_reply
+                    && agent_write
+                        .write_all(format!("{notif}\n").as_bytes())
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            methods
+        });
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            sink,
+            Duration::from_secs(10),
+            |_| {},
+        );
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+        let mut req_plan = plan(ToolProfile::ReadOnlyExplorer);
+        req_plan.model = Some("gemini-4-neon".to_string());
+        let stop = drive_turn(&mut conn, &mut state, &req_plan, "/tmp")
+            .await
+            .expect("plan mode must be re-enforced after model selection");
+        assert_eq!(stop, "end_turn");
+        assert_eq!(state.active_mode.as_deref(), Some("plan"));
+        drop(conn);
+        let methods = agent_task.await.expect("agent");
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "session/new",
+                "session/set_config_option",
+                "session/set_mode",
+                "session/prompt",
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1130,7 +1130,14 @@ impl BotCliTurn {
         tool_profile: ToolProfile,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
+        let mut cancel_rx = cancel_ctx.cancel;
         check_bots_active(cancel_ctx.runtime, cancel_ctx.estop_epoch, &cancel_ctx.targets).await?;
+        if matches!(
+            cancel_rx.as_deref_mut().map(oneshot::Receiver::try_recv),
+            Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed))
+        ) {
+            return Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."));
+        }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let mut invocation = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
             provider: &self.provider,
@@ -1173,7 +1180,7 @@ impl BotCliTurn {
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let pass_outcome = {
             let cancelled = async {
-                if let Some(receiver) = cancel_ctx.cancel {
+                if let Some(receiver) = cancel_rx {
                     let _ = receiver.await;
                 } else {
                     pending::<()>().await;
@@ -5152,6 +5159,121 @@ done
         });
         assert!(saw_direct_cancel, "missing direct session/cancel in log:\n{logged}");
         assert!(saw_sub_cancel, "missing subagent session/cancel in log:\n{logged}");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_cancelled_bot_turn_exits_without_spawning_acp_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-precancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let spawned_marker = dir.join("spawned.marker");
+        let cli = dir.join("agy-probe");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexit 1\n",
+                spawned_marker.display()
+            ),
+        )
+        .expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "bot-agy-precancel",
+            "slug": "bot-agy-precancel",
+            "displayName": "AGY Precancel",
+            "agentHarness": "agy",
+        }))
+        .expect("create bot");
+        let (_, turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-precancel",
+            &json!({"content": "do not spawn"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+
+        let (sent_tx, mut sent_rx) = oneshot::channel::<()>();
+        let _ = sent_tx.send(());
+        let bot_cli = BotCliTurn::resolve(&runtime, &turn, None)
+            .await
+            .expect("resolve bot cli");
+        let direct_err = bot_cli
+            .run_cancellable_pass(
+                BotPassCancel::for_turn(&runtime, &turn, Some(&mut sent_rx)),
+                BotPassParams {
+                    thread_id: &turn.conversation_id,
+                    turn_id: turn.base_turn_id(),
+                    prompt: &turn.prompt,
+                    role_prompt: "helper",
+                    heartbeat_interval: Duration::from_secs(5),
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("pre-sent cancel must return cancelled error");
+        assert_eq!(direct_err.code, "turn_cancelled");
+        assert!(
+            !spawned_marker.exists(),
+            "pre-sent cancel must never spawn ACP process"
+        );
+
+        let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
+        drop(closed_tx);
+        let closed_err = bot_cli
+            .run_cancellable_pass(
+                BotPassCancel::for_turn(&runtime, &turn, Some(&mut closed_rx)),
+                BotPassParams {
+                    thread_id: &turn.conversation_id,
+                    turn_id: turn.base_turn_id(),
+                    prompt: &turn.prompt,
+                    role_prompt: "helper",
+                    heartbeat_interval: Duration::from_secs(5),
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("pre-closed cancel must return cancelled error");
+        assert_eq!(closed_err.code, "turn_cancelled");
+        assert!(
+            !spawned_marker.exists(),
+            "pre-closed cancel must never spawn ACP process"
+        );
+
+        let (sem_tx, mut sem_rx) = oneshot::channel::<()>();
+        let _ = sem_tx.send(());
+        let sem_err = execute_bot_turn_with_semaphore(
+            &runtime,
+            &turn,
+            Some(&mut sem_rx),
+            Arc::new(Semaphore::new(2)),
+        )
+        .await
+        .expect_err("pre-cancelled semaphore turn must fail closed");
+        assert_eq!(sem_err.code, "turn_cancelled");
+        assert!(
+            !spawned_marker.exists(),
+            "pre-cancelled semaphore turn must never spawn ACP process"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
