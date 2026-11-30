@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::{DbError, DeskDb, SessionRecord};
+use af_desk_db::{
+    DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionRecord,
+    normalize_provider_id,
+};
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -104,6 +107,37 @@ impl CliInvocation {
             );
         }
         self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliRateLimitWindow {
+    pub window_id: String,
+    pub status: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CliUsageSnapshot {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub reported_cost_usd: Option<f64>,
+    pub model: Option<String>,
+    pub rate_limits: Vec<CliRateLimitWindow>,
+}
+
+impl CliUsageSnapshot {
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
+            || self.reasoning_tokens > 0
+            || self.reported_cost_usd.is_some()
     }
 }
 
@@ -1433,6 +1467,639 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
+fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(i) = val.as_i64() {
+            return Some(i.max(0));
+        }
+        if let Some(u) = val.as_u64() {
+            return Some(i64::try_from(u).unwrap_or(i64::MAX));
+        }
+        if let Some(f) = val.as_f64()
+            && f.is_finite()
+            && f >= 0.0
+        {
+            return Some(f.round() as i64);
+        }
+    }
+    None
+}
+
+fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(f) = obj.get(*key).and_then(Value::as_f64)
+            && f.is_finite()
+        {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn parse_resets_at_value(val: Option<&Value>) -> Option<String> {
+    let val = val?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(num) = trimmed.parse::<f64>()
+            && num.is_finite()
+            && num > 0.0
+        {
+            return unix_to_rfc3339(num);
+        }
+        return Some(trimmed.to_string());
+    }
+    if let Some(num) = val.as_f64()
+        && num.is_finite()
+        && num > 0.0
+    {
+        return unix_to_rfc3339(num);
+    }
+    None
+}
+
+fn unix_to_rfc3339(raw: f64) -> Option<String> {
+    let millis = if raw >= 10_000_000_000.0 {
+        raw.round() as i64
+    } else {
+        (raw * 1000.0).round() as i64
+    };
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn normalize_claude_window_id(raw: &str) -> String {
+    match raw.trim() {
+        "five_hour" => "5h".to_string(),
+        "seven_day" => "weekly".to_string(),
+        "seven_day_opus" => "weekly-opus".to_string(),
+        "seven_day_sonnet" => "weekly-sonnet".to_string(),
+        "" => "unknown".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_codex_window_id(window_minutes: Option<i64>, fallback: &str) -> String {
+    match window_minutes {
+        Some(300) => "5h".to_string(),
+        Some(10_080) => "weekly".to_string(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
+        _ => fallback.to_string(),
+    }
+}
+
+fn normalize_rate_limit_status(raw: Option<&str>, used_percent: Option<f64>, reached: bool) -> String {
+    if let Some(status) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return match status.to_ascii_lowercase().as_str() {
+            "rejected" | "limited" => "limited".to_string(),
+            "allowed_warning" | "warning" => "warning".to_string(),
+            "allowed" | "ok" => "ok".to_string(),
+            other => other.to_string(),
+        };
+    }
+    if reached || used_percent.is_some_and(|p| p >= 100.0) {
+        "limited".to_string()
+    } else if used_percent.is_some_and(|p| p >= 80.0) {
+        "warning".to_string()
+    } else {
+        "ok".to_string()
+    }
+}
+
+fn upsert_rate_limit_entry(out: &mut Vec<CliRateLimitWindow>, entry: CliRateLimitWindow) {
+    if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
+        *existing = entry;
+    } else {
+        out.push(entry);
+    }
+}
+
+fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>) {
+    if !info.is_object() {
+        return;
+    }
+    let raw_id = non_empty_trimmed(info.get("rateLimitType"))
+        .or_else(|| non_empty_trimmed(info.get("rate_limit_type")))
+        .or_else(|| non_empty_trimmed(info.get("window_id")))
+        .or_else(|| non_empty_trimmed(info.get("windowId")))
+        .or_else(|| non_empty_trimmed(info.get("id")))
+        .unwrap_or_else(|| "unknown".to_string());
+    let window_id = normalize_claude_window_id(&raw_id);
+    let used_percent = if let Some(util) = json_f64(info, &["utilization"]) {
+        let pct = if util <= 1.0 { util * 100.0 } else { util };
+        Some(pct.clamp(0.0, 100.0))
+    } else {
+        json_f64(info, &["used_percent", "usedPercent"]).map(|pct| pct.clamp(0.0, 100.0))
+    };
+    let raw_status = non_empty_trimmed(info.get("status"));
+    let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
+    let resets_at = parse_resets_at_value(info.get("resetsAt").or_else(|| info.get("resets_at")));
+    upsert_rate_limit_entry(
+        out,
+        CliRateLimitWindow {
+            window_id,
+            status,
+            used_percent,
+            resets_at,
+        },
+    );
+}
+
+fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
+    if let Some(arr) = container.as_array() {
+        for item in arr {
+            if let Some(win_id) = non_empty_trimmed(item.get("window_id"))
+                .or_else(|| non_empty_trimmed(item.get("windowId")))
+                .or_else(|| non_empty_trimmed(item.get("id")))
+            {
+                let used_percent = json_f64(item, &["used_percent", "usedPercent"])
+                    .or_else(|| {
+                        json_f64(item, &["utilization"])
+                            .map(|u| if u <= 1.0 { u * 100.0 } else { u })
+                    })
+                    .map(|p| p.clamp(0.0, 100.0));
+                let raw_status = non_empty_trimmed(item.get("status"));
+                let status =
+                    normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
+                let resets_at =
+                    parse_resets_at_value(item.get("resets_at").or_else(|| item.get("resetsAt")));
+                upsert_rate_limit_entry(
+                    out,
+                    CliRateLimitWindow {
+                        window_id: normalize_claude_window_id(&win_id),
+                        status,
+                        used_percent,
+                        resets_at,
+                    },
+                );
+            }
+        }
+        return;
+    }
+
+    let Some(obj) = container.as_object() else {
+        return;
+    };
+    let reached = obj
+        .get("rate_limit_reached_type")
+        .or_else(|| obj.get("rateLimitReachedType"))
+        .is_some_and(|v| !v.is_null());
+    for slot in ["primary", "secondary"] {
+        if let Some(w) = obj.get(slot).filter(|v| v.is_object()) {
+            let used_percent = json_f64(w, &["used_percent", "usedPercent"])
+                .map(|p| p.clamp(0.0, 100.0));
+            let window_minutes = json_i64(
+                w,
+                &["window_minutes", "windowDurationMins", "window_duration_mins"],
+            );
+            let window_id = non_empty_trimmed(w.get("window_id"))
+                .or_else(|| non_empty_trimmed(w.get("windowId")))
+                .or_else(|| non_empty_trimmed(w.get("id")))
+                .unwrap_or_else(|| normalize_codex_window_id(window_minutes, slot));
+            let raw_status = non_empty_trimmed(w.get("status"));
+            let status =
+                normalize_rate_limit_status(raw_status.as_deref(), used_percent, reached);
+            let resets_at =
+                parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
+            upsert_rate_limit_entry(
+                out,
+                CliRateLimitWindow {
+                    window_id,
+                    status,
+                    used_percent,
+                    resets_at,
+                },
+            );
+        }
+    }
+    for (key, mapped) in [
+        ("five_hour", "5h"),
+        ("seven_day", "weekly"),
+        ("seven_day_opus", "weekly-opus"),
+        ("seven_day_sonnet", "weekly-sonnet"),
+    ] {
+        if let Some(w) = obj.get(key).filter(|v| v.is_object()) {
+            let used_percent = json_f64(w, &["used_percent", "usedPercent"])
+                .or_else(|| {
+                    json_f64(w, &["utilization"]).map(|u| if u <= 1.0 { u * 100.0 } else { u })
+                })
+                .map(|p| p.clamp(0.0, 100.0));
+            let raw_status = non_empty_trimmed(w.get("status"));
+            let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
+            let resets_at =
+                parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
+            upsert_rate_limit_entry(
+                out,
+                CliRateLimitWindow {
+                    window_id: mapped.to_string(),
+                    status,
+                    used_percent,
+                    resets_at,
+                },
+            );
+        }
+    }
+}
+
+fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
+    if let Some(info) = val.get("rate_limit_info") {
+        parse_claude_rate_limit_info(info, out);
+    } else if val.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
+        parse_claude_rate_limit_info(val, out);
+    }
+    if let Some(events) = val.get("rate_limit_events").and_then(Value::as_array) {
+        for ev in events {
+            collect_rate_limits_from_value(ev, out);
+        }
+    }
+    for container in [
+        Some(val),
+        val.get("payload"),
+        val.get("msg"),
+        val.get("info"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(limits) = container
+            .get("rate_limits")
+            .or_else(|| container.get("rateLimits"))
+        {
+            parse_generic_rate_limits(limits, out);
+        }
+    }
+}
+
+fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot) {
+    let Some(map) = model_usage.as_object() else {
+        return;
+    };
+    let mut best_model: Option<(i64, String)> = None;
+    let mut input = 0i64;
+    let mut output = 0i64;
+    let mut cache_read = 0i64;
+    let mut cache_write = 0i64;
+    let mut reasoning = 0i64;
+    let mut sum_cost = 0.0f64;
+    let mut any_cost = false;
+
+    for (model_name, entry) in map {
+        let e_in = json_i64(entry, &["inputTokens", "input_tokens"]).unwrap_or(0);
+        let e_out = json_i64(entry, &["outputTokens", "output_tokens"]).unwrap_or(0);
+        let e_cr = json_i64(
+            entry,
+            &["cacheReadInputTokens", "cache_read_input_tokens", "cacheReadTokens"],
+        )
+        .unwrap_or(0);
+        let e_cw = json_i64(
+            entry,
+            &[
+                "cacheCreationInputTokens",
+                "cache_creation_input_tokens",
+                "cacheWriteTokens",
+            ],
+        )
+        .unwrap_or(0);
+        let e_reas =
+            json_i64(entry, &["thinkingTokens", "thinking_tokens", "reasoningTokens"]).unwrap_or(0);
+        input += e_in;
+        output += e_out;
+        cache_read += e_cr;
+        cache_write += e_cw;
+        reasoning += e_reas;
+        if let Some(cost) = json_f64(entry, &["costUSD", "cost_usd", "total_cost_usd"])
+            && cost >= 0.0
+        {
+            sum_cost += cost;
+            any_cost = true;
+        }
+        let trimmed_name = model_name.trim();
+        if !trimmed_name.is_empty() {
+            let weight = e_in + e_out + e_cr + e_cw + e_reas;
+            if best_model
+                .as_ref()
+                .is_none_or(|(best_w, _)| weight > *best_w)
+            {
+                best_model = Some((weight, trimmed_name.to_string()));
+            }
+        }
+    }
+
+    if snapshot.model.is_none() {
+        snapshot.model = best_model.map(|(_, name)| name);
+    }
+    if !snapshot.has_tokens() && (input + output + cache_read + cache_write + reasoning) > 0 {
+        snapshot.input_tokens = input;
+        snapshot.output_tokens = output;
+        snapshot.cache_read_tokens = cache_read;
+        snapshot.cache_write_tokens = cache_write;
+        snapshot.reasoning_tokens = reasoning;
+    }
+    if snapshot.reported_cost_usd.is_none() && any_cost {
+        snapshot.reported_cost_usd = Some(sum_cost);
+    }
+}
+
+fn extract_claude_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
+    for val in values {
+        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
+        if val.get("type").and_then(Value::as_str) == Some("system")
+            && snapshot.model.is_none()
+        {
+            snapshot.model = non_empty_trimmed(val.get("model"));
+        }
+    }
+    let result_obj = values
+        .iter()
+        .rev()
+        .find(|val| val.get("type").and_then(Value::as_str) == Some("result"))
+        .or_else(|| {
+            values.iter().rev().find(|val| {
+                val.get("usage").is_some()
+                    || val.get("modelUsage").is_some()
+                    || val.get("total_cost_usd").is_some()
+                    || val.get("cost_usd").is_some()
+            })
+        });
+    if let Some(res) = result_obj {
+        if let Some(m) = non_empty_trimmed(res.get("model")) {
+            snapshot.model = Some(m);
+        }
+        if let Some(cost) = json_f64(res, &["total_cost_usd", "cost_usd", "costUsd"])
+            && cost >= 0.0
+        {
+            snapshot.reported_cost_usd = Some(cost);
+        }
+        if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
+            snapshot.input_tokens =
+                json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
+            snapshot.output_tokens =
+                json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
+            snapshot.cache_read_tokens = json_i64(
+                usage,
+                &[
+                    "cache_read_input_tokens",
+                    "cacheReadInputTokens",
+                    "cache_read_tokens",
+                    "cached_input_tokens",
+                ],
+            )
+            .unwrap_or(0);
+            snapshot.cache_write_tokens = json_i64(
+                usage,
+                &[
+                    "cache_creation_input_tokens",
+                    "cacheCreationInputTokens",
+                    "cache_write_tokens",
+                ],
+            )
+            .unwrap_or(0);
+            snapshot.reasoning_tokens = json_i64(
+                usage,
+                &["thinking_tokens", "thinkingTokens", "reasoning_tokens", "reasoningTokens"],
+            )
+            .unwrap_or(0);
+        }
+        if let Some(model_usage) = res.get("modelUsage") {
+            apply_claude_model_usage(model_usage, snapshot);
+        }
+    }
+}
+
+fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
+    let raw_input = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
+    let cached = json_i64(
+        usage,
+        &[
+            "cached_input_tokens",
+            "cachedInputTokens",
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let output = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
+    let reasoning = json_i64(
+        usage,
+        &[
+            "reasoning_output_tokens",
+            "reasoningOutputTokens",
+            "reasoning_tokens",
+            "reasoningTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_write = json_i64(
+        usage,
+        &[
+            "cache_write_input_tokens",
+            "cacheWriteInputTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    snapshot.input_tokens = raw_input.saturating_sub(cached);
+    snapshot.output_tokens = output;
+    snapshot.cache_read_tokens = cached;
+    snapshot.cache_write_tokens = cache_write;
+    snapshot.reasoning_tokens = reasoning;
+}
+
+fn extract_codex_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
+    for val in values {
+        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
+        if snapshot.model.is_none() {
+            snapshot.model = non_empty_trimmed(val.get("model")).or_else(|| {
+                val.get("info")
+                    .and_then(|info| non_empty_trimmed(info.get("model")))
+            });
+        }
+    }
+    let completed = values
+        .iter()
+        .rev()
+        .find(|val| {
+            val.get("type").and_then(Value::as_str) == Some("turn.completed")
+                && val.get("usage").is_some_and(Value::is_object)
+        });
+    if let Some(ev) = completed {
+        if let Some(m) = non_empty_trimmed(ev.get("model")) {
+            snapshot.model = Some(m);
+        }
+        if let Some(cost) = json_f64(ev, &["total_cost_usd", "cost_usd", "costUsd"])
+            && cost >= 0.0
+        {
+            snapshot.reported_cost_usd = Some(cost);
+        }
+        if let Some(usage) = ev.get("usage") {
+            apply_codex_usage_object(usage, snapshot);
+        }
+        return;
+    }
+
+    let token_count_usage = values.iter().rev().find_map(|val| {
+        let is_token_count = val.get("type").and_then(Value::as_str) == Some("token_count")
+            || val
+                .pointer("/payload/type")
+                .and_then(Value::as_str)
+                == Some("token_count")
+            || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count");
+        if !is_token_count {
+            return None;
+        }
+        val.pointer("/payload/info/last_token_usage")
+            .or_else(|| val.pointer("/payload/info/total_token_usage"))
+            .or_else(|| val.pointer("/info/last_token_usage"))
+            .or_else(|| val.pointer("/info/total_token_usage"))
+            .or_else(|| val.pointer("/msg/info/last_token_usage"))
+            .or_else(|| val.get("usage"))
+            .filter(|u| u.is_object())
+    });
+    if let Some(usage) = token_count_usage {
+        apply_codex_usage_object(usage, snapshot);
+    }
+}
+
+fn apply_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
+    let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
+    let raw_input = prompt_tokens
+        .or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]))
+        .unwrap_or(0);
+    let cached = json_i64(
+        meta,
+        &[
+            "cachedContentTokenCount",
+            "cached_content_token_count",
+            "cache_read_input_tokens",
+            "cached_input_tokens",
+            "cacheReadTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let output = json_i64(
+        meta,
+        &[
+            "candidatesTokenCount",
+            "candidates_token_count",
+            "output_tokens",
+            "outputTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let thoughts = json_i64(
+        meta,
+        &[
+            "thoughtsTokenCount",
+            "thoughts_token_count",
+            "reasoning_tokens",
+            "thinking_tokens",
+            "reasoningTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_write = json_i64(
+        meta,
+        &[
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "cacheWriteTokens",
+        ],
+    )
+    .unwrap_or(0);
+    snapshot.input_tokens = if prompt_tokens.is_some() {
+        raw_input.saturating_sub(cached)
+    } else {
+        raw_input
+    };
+    snapshot.output_tokens = output;
+    snapshot.cache_read_tokens = cached;
+    snapshot.cache_write_tokens = cache_write;
+    snapshot.reasoning_tokens = thoughts;
+}
+
+fn extract_agy_or_gemini_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
+    for val in values {
+        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
+    }
+    for val in values.iter().rev() {
+        if snapshot.model.is_none() {
+            snapshot.model = non_empty_trimmed(val.get("model"))
+                .or_else(|| non_empty_trimmed(val.get("modelVersion")))
+                .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")));
+        }
+        if snapshot.reported_cost_usd.is_none()
+            && let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
+            && cost >= 0.0
+        {
+            snapshot.reported_cost_usd = Some(cost);
+        }
+        let meta = val
+            .get("usageMetadata")
+            .or_else(|| val.pointer("/response/usageMetadata"))
+            .or_else(|| val.pointer("/result/usageMetadata"))
+            .or_else(|| val.get("usage"))
+            .filter(|v| v.is_object());
+        if let Some(m) = meta {
+            apply_gemini_usage_object(m, snapshot);
+            if snapshot.has_tokens() {
+                break;
+            }
+        }
+        if let Some(models) = val.pointer("/stats/models").and_then(Value::as_object) {
+            let mut inp = 0i64;
+            let mut outp = 0i64;
+            let mut cached = 0i64;
+            let mut thoughts = 0i64;
+            for (model_name, entry) in models {
+                if snapshot.model.is_none() && !model_name.trim().is_empty() {
+                    snapshot.model = Some(model_name.trim().to_string());
+                }
+                if let Some(tokens) = entry.get("tokens") {
+                    let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
+                    let c = json_i64(tokens, &["cached"]).unwrap_or(0);
+                    inp += p.saturating_sub(c);
+                    cached += c;
+                    outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
+                    thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
+                }
+            }
+            if inp + outp + cached + thoughts > 0 {
+                snapshot.input_tokens = inp;
+                snapshot.output_tokens = outp;
+                snapshot.cache_read_tokens = cached;
+                snapshot.reasoning_tokens = thoughts;
+                break;
+            }
+        }
+    }
+}
+
+pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
+    let values = parse_json_values_fwd(stdout);
+    if values.is_empty() {
+        return None;
+    }
+    let mut snapshot = CliUsageSnapshot::default();
+    match normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
+        "claude" => extract_claude_usage(&values, &mut snapshot),
+        "codex" => extract_codex_usage(&values, &mut snapshot),
+        "agy" | "gemini" => extract_agy_or_gemini_usage(&values, &mut snapshot),
+        _ => {
+            extract_claude_usage(&values, &mut snapshot);
+            if !snapshot.has_tokens() {
+                extract_agy_or_gemini_usage(&values, &mut snapshot);
+            }
+        }
+    }
+    (snapshot.has_tokens() || !snapshot.rate_limits.is_empty()).then_some(snapshot)
+}
+
 fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1739,6 +2406,7 @@ pub(crate) struct CliTurnError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     pub(crate) resets_at: Option<String>,
+    pub(crate) usage: Option<Box<CliUsageSnapshot>>,
 }
 
 impl CliTurnError {
@@ -1747,6 +2415,7 @@ impl CliTurnError {
             code,
             message: message.into(),
             resets_at: None,
+            usage: None,
         }
     }
 
@@ -1786,6 +2455,7 @@ fn classify_error_from_parts(
             code: "usage_limit_reached",
             message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
             resets_at: reason.split_once(" · resets ").and_then(|(_, hint)| reset_hint(hint)),
+            usage: None,
         };
     }
 
@@ -1811,6 +2481,7 @@ fn classify_error_from_parts(
             code: "auth_required",
             message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
             resets_at: None,
+            usage: None,
         };
     }
 
@@ -1821,6 +2492,7 @@ fn classify_error_from_parts(
         code: fallback_code,
         message: truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
         resets_at: None,
+        usage: None,
     }
 }
 
@@ -2177,6 +2849,7 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
     pub(crate) machine_fallback: bool,
+    pub(crate) usage: Option<CliUsageSnapshot>,
 }
 
 /// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
@@ -2424,6 +3097,7 @@ impl ProviderCli {
             }
         };
 
+        let usage = extract_cli_usage_snapshot(provider, &stdout);
         if status.success() && !is_cli_error_output(provider, &stdout) {
             let parsed = parse_cli_output(provider, &stdout);
             let machine_fallback =
@@ -2431,14 +3105,17 @@ impl ProviderCli {
             return Ok(ProviderCliOutput {
                 parsed,
                 machine_fallback,
+                usage,
             });
         }
-        Err(classify_cli_turn_error(
+        let mut err = classify_cli_turn_error(
             provider,
             &stdout,
             &String::from_utf8_lossy(&stderr_bytes),
             status.code(),
-        ))
+        );
+        err.usage = usage.map(Box::new);
+        Err(err)
     }
 }
 
@@ -2802,6 +3479,152 @@ async fn route_session_bot_mention(
     true
 }
 
+pub(crate) struct UsagePersistenceTarget {
+    pub(crate) session_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) thread_id: String,
+    pub(crate) project_id: Option<String>,
+    pub(crate) provider: String,
+    pub(crate) account_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) role: String,
+    pub(crate) source: String,
+    pub(crate) automation_id: Option<String>,
+}
+
+pub(crate) async fn persist_usage_snapshot(
+    db: &Arc<DeskDb>,
+    target: UsagePersistenceTarget,
+    snapshot: Option<&CliUsageSnapshot>,
+) {
+    let Some(snapshot) = snapshot.cloned() else {
+        return;
+    };
+    let norm_provider = normalize_provider_id(&target.provider.trim().to_ascii_lowercase()).to_string();
+    let provider = if norm_provider.is_empty() {
+        "unknown".to_string()
+    } else {
+        norm_provider
+    };
+    let account_id = target
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("default:{provider}"));
+    let model = snapshot
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            target
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default")
+        .to_string();
+    let session_id = target.session_id;
+    let turn_id = target.turn_id;
+    let thread_id = target.thread_id;
+    let project_id = target.project_id;
+    let role = target.role;
+    let source = target.source;
+    let automation_id = target.automation_id;
+
+    if let Err(err) = run_db(db, move |d| {
+        if snapshot.has_tokens() {
+            d.record_turn_usage(RecordTurnUsageInput {
+                session_id: session_id.clone(),
+                turn_id,
+                thread_id,
+                project_id,
+                provider: provider.clone(),
+                account_id: Some(account_id.clone()),
+                model,
+                role,
+                source,
+                automation_id,
+                input_tokens: snapshot.input_tokens,
+                output_tokens: snapshot.output_tokens,
+                cache_read_tokens: snapshot.cache_read_tokens,
+                cache_write_tokens: snapshot.cache_write_tokens,
+                reasoning_tokens: snapshot.reasoning_tokens,
+                reported_cost_usd: snapshot.reported_cost_usd,
+                ts: None,
+            })?;
+        }
+        for window in snapshot.rate_limits {
+            d.upsert_rate_limit_window(RecordRateLimitWindowInput {
+                account_id: account_id.clone(),
+                provider: provider.clone(),
+                window_id: window.window_id,
+                status: window.status,
+                used_percent: window.used_percent,
+                resets_at: window.resets_at,
+                observed_at: None,
+                session_id: Some(session_id.clone()),
+            })?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        eprintln!("Failed to persist turn usage: {err}");
+    }
+}
+
+async fn persist_session_turn_usage(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    thread_id: &str,
+    turn_id: &str,
+    snapshot: Option<&CliUsageSnapshot>,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let sid = session.id.clone();
+    let attr = run_db(db, move |d| d.session_usage_attribution(&sid))
+        .await
+        .ok()
+        .flatten();
+    let target = match attr {
+        Some(a) => UsagePersistenceTarget {
+            session_id: session.id.clone(),
+            turn_id: turn_id.to_string(),
+            thread_id: thread_id.to_string(),
+            project_id: a.project_id,
+            provider: a.provider,
+            account_id: Some(a.account_id),
+            model: Some(a.model),
+            role: a.role,
+            source: a.source,
+            automation_id: a.automation_id,
+        },
+        None => UsagePersistenceTarget {
+            session_id: session.id.clone(),
+            turn_id: turn_id.to_string(),
+            thread_id: thread_id.to_string(),
+            project_id: session.project_id.clone(),
+            provider: session.provider.clone(),
+            account_id: session
+                .account_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(format!("default:{}", session.provider))),
+            model: session.model.clone(),
+            role: session.role.clone(),
+            source: "user".to_string(),
+            automation_id: None,
+        },
+    };
+    persist_usage_snapshot(db, target, Some(snapshot)).await;
+}
+
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(params: SpawnTurnParams) {
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -2976,6 +3799,14 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
         }
         match outcome {
             Ok(output) => {
+                persist_session_turn_usage(
+                    &db,
+                    &session,
+                    &thread_id,
+                    &turn_id,
+                    output.usage.as_ref(),
+                )
+                .await;
                 complete_turn_and_notify(
                     &db,
                     &realtime,
@@ -2986,6 +3817,14 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 .await;
             }
             Err(error) => {
+                persist_session_turn_usage(
+                    &db,
+                    &session,
+                    &thread_id,
+                    &turn_id,
+                    error.usage.as_deref(),
+                )
+                .await;
                 fail_turn_and_notify(
                     &db,
                     &realtime,

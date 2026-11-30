@@ -20,12 +20,16 @@ pub mod write;
 pub mod write_bots;
 pub mod write_realtime;
 pub mod write_sessions;
+pub mod write_usage;
 
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use write::CreateQaRequestOutcome;
+pub use write_usage::{
+    RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
+};
 pub use rusqlite;
 pub use settings::{
     KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
