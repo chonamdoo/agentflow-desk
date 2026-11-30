@@ -12,8 +12,9 @@ use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::thread_pane::humanize_approval_reason_ko;
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, badge_for_inbox_kind,
-    danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
+    MONO_FONT_FAMILY, StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
+    badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, status_badge,
+    status_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,7 +130,6 @@ pub struct InboxPane {
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
     scroll_handle: ScrollHandle,
-    bot_scroll_handle: ScrollHandle,
     detail_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
@@ -159,7 +159,6 @@ impl InboxPane {
             busy_item_id: None,
             gate_blocked: false,
             scroll_handle: ScrollHandle::new(),
-            bot_scroll_handle: ScrollHandle::new(),
             detail_scroll_handle: ScrollHandle::new(),
             on_decide,
             on_dismiss,
@@ -489,52 +488,33 @@ impl Render for InboxPane {
                     .child("선택한 필터에 맞는 항목이 없습니다."),
             );
         } else {
-            if !visible_bot_cards.is_empty() {
-                let mut body_col = div()
-                    .w_full()
-                    .px(px(24.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0));
-                for (ix, card) in visible_bot_cards.into_iter().enumerate() {
-                    body_col =
-                        body_col.child(render_bot_approval_inbox_card(ix, card, self, palette));
-                }
-                let mut bot_cards_col = div()
-                    .id("inbox-bot-approvals-list")
-                    .block()
-                    .track_scroll(&self.bot_scroll_handle)
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(body_col);
-                if filtered_count > 0 {
-                    bot_cards_col = bot_cards_col.flex_shrink_0().max_h(px(340.0));
-                } else {
-                    bot_cards_col = bot_cards_col.flex_1().min_h_0();
-                }
-                list_col = list_col.child(bot_cards_col);
-            }
-            if filtered_count > 0 {
-                let mut rows_col = div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .pb(px(36.0));
-                for (ix, item) in filtered.iter().enumerate() {
-                    rows_col = rows_col.child(render_inbox_row(ix, item.clone(), self, palette, cx));
-                }
-                list_col = list_col.child(
-                    div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(24.0)).child(
-                        crate::ui_components::render_block_scroll_viewport(
-                            "inbox-items-list",
-                            &self.scroll_handle,
-                            rows_col,
-                        ),
-                    ),
+            let mut queue_col = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .pb(px(36.0));
+            for (ix, card) in visible_bot_cards.into_iter().enumerate() {
+                queue_col = queue_col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pb(px(10.0))
+                        .child(render_bot_approval_inbox_card(ix, card, self, palette)),
                 );
             }
+            for (ix, item) in filtered.iter().enumerate() {
+                queue_col = queue_col.child(render_inbox_row(ix, item.clone(), self, palette, cx));
+            }
+            list_col = list_col.child(
+                div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(24.0)).child(
+                    crate::ui_components::render_block_scroll_viewport(
+                        "inbox-items-list",
+                        &self.scroll_handle,
+                        queue_col,
+                    ),
+                ),
+            );
         }
 
         let mut split = div()
@@ -606,6 +586,133 @@ fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
         )
 }
 
+fn looks_like_diff_preview(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let has_hunk_or_header = lines.iter().any(|line| {
+        line.starts_with("@@ ")
+            || line.starts_with("diff --git ")
+            || line.starts_with("+++ ")
+            || line.starts_with("--- ")
+    });
+    if has_hunk_or_header {
+        return true;
+    }
+    let plus_or_minus = lines
+        .iter()
+        .filter(|line| {
+            (line.starts_with('+') && !line.starts_with("++"))
+                || (line.starts_with('-') && !line.starts_with("--"))
+        })
+        .count();
+    plus_or_minus >= 2
+}
+
+fn build_inbox_context_rows(item: &InboxItemView) -> Vec<(&'static str, String)> {
+    let kind_spec = inbox_kind_spec(&item.kind);
+    let prio_spec = priority_badge_spec(&item.priority);
+    let mut rows = vec![
+        ("유형", kind_spec.label.to_string()),
+        ("우선순위", prio_spec.label.to_string()),
+        (
+            "처리 구분",
+            if item.is_af_managed() {
+                "읽기 전용 기록".to_string()
+            } else {
+                "사용자 확인 필요".to_string()
+            },
+        ),
+    ];
+    if let Some(req_id) = item.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rows.push((
+            "요청",
+            crate::ui_components::truncate_utf8_preview(req_id, 28, "…"),
+        ));
+    }
+    if let Some(proj_id) = item.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rows.push((
+            "프로젝트",
+            crate::ui_components::truncate_utf8_preview(proj_id, 28, "…"),
+        ));
+    }
+    if let Some(sess_id) = item.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rows.push((
+            "대화",
+            crate::ui_components::truncate_utf8_preview(sess_id, 28, "…"),
+        ));
+    }
+    rows
+}
+
+fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette) -> gpui::Div {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return div()
+            .text_size(px(11.5))
+            .line_height(px(18.5))
+            .text_color(rgb(palette.fg3))
+            .child("추가 설명이 없습니다.");
+    }
+    let normalized = humanize_approval_reason_ko(trimmed);
+    if !looks_like_diff_preview(&normalized) {
+        return div()
+            .w_full()
+            .min_w_0()
+            .text_size(px(12.0))
+            .line_height(px(19.0))
+            .text_color(rgb(palette.fg2))
+            .child(normalized);
+    }
+
+    let mut diff_box = div()
+        .w_full()
+        .min_w_0()
+        .p(px(10.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(11.0))
+        .line_height(px(17.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.5));
+
+    for line in normalized.lines().take(60) {
+        let (line_bg, line_fg) = if line.starts_with("@@") {
+            (
+                Some(palette.tint_bg(palette.needs)),
+                rgb(palette.needs),
+            )
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            (Some(palette.tint_bg(palette.done)), rgb(palette.done))
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            (
+                Some(palette.tint_bg(palette.failed)),
+                rgb(palette.failed),
+            )
+        } else {
+            (None, rgb(palette.fg2))
+        };
+        let mut row = div()
+            .w_full()
+            .min_w_0()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(radius::XS))
+            .text_color(line_fg)
+            .child(line.to_string());
+        if let Some(bg) = line_bg {
+            row = row.bg(bg);
+        }
+        diff_box = diff_box.child(row);
+    }
+    diff_box
+}
+
 fn render_inbox_detail(
     item: InboxItemView,
     detail_width: f32,
@@ -618,7 +725,6 @@ fn render_inbox_detail(
     let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
     let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
-    let prio_spec = priority_badge_spec(&item.priority);
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let item_for_approve = item.clone();
@@ -628,16 +734,16 @@ fn render_inbox_detail(
     let avatar_idx = inbox_avatar_index(&item);
     let avatar_hue = palette.agent_color(avatar_idx);
     let pip_hex = palette.tone_hex(kind_spec.tone);
+    let context_rows = build_inbox_context_rows(&item);
+    let has_diff_preview = looks_like_diff_preview(&humanize_approval_reason_ko(&item.body));
 
-    let authority_box = div()
-        .relative()
+    let mut context_section = div()
         .flex_shrink_0()
         .p(px(13.0))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(palette.authority_border())
-        .shadow(palette.lift_1())
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -656,22 +762,14 @@ fn render_inbox_detail(
                         .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg2))
-                        .child("검증 요약"),
+                        .child("맥락 및 검증 요약"),
                 ),
-        )
-        .child(render_authority_kv("유형", kind_spec.label, palette))
-        .child(render_authority_kv("우선순위", prio_spec.label, palette))
-        .child(render_authority_kv(
-            "처리 구분",
-            if af_managed {
-                "읽기 전용 기록"
-            } else {
-                "사용자 확인 필요"
-            },
-            palette,
-        ));
+        );
+    for (label, value) in context_rows {
+        context_section = context_section.child(render_authority_kv(label, value, palette));
+    }
 
-    let bot_prose_box = div()
+    let question_and_preview = div()
         .flex_shrink_0()
         .p(px(13.0))
         .rounded(px(radius::LG))
@@ -680,35 +778,37 @@ fn render_inbox_detail(
         .border_color(palette.bot_prose_border())
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             div()
                 .text_size(px(10.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg4))
-                .child("상세 내용 (참고용)"),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .line_height(px(18.5))
-                .text_color(rgb(palette.fg2))
-                .max_h(px(180.0))
-                .overflow_hidden()
-                .child(if item.body.trim().is_empty() {
-                    "추가 설명이 없습니다.".to_string()
+                .child(if has_diff_preview {
+                    "질문 및 변경 미리보기"
                 } else {
-                    humanize_approval_reason_ko(&item.body)
+                    "질문 및 상세 내용"
                 }),
-        );
+        )
+        .child(render_inbox_body_or_diff_preview(&item.body, palette));
 
-    let card = amber_rimmed_card(palette)
+    let base_card = if af_managed {
+        div()
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+    } else {
+        amber_rimmed_card(palette)
+    };
+
+    let card = base_card
         .w_full()
         .p(px(16.0))
         .shadow(palette.lift_2())
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             div()
                 .flex_shrink_0()
@@ -736,13 +836,13 @@ fn render_inbox_detail(
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .truncate()
                                         .text_size(px(13.5))
+                                        .line_height(px(19.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(item.title.clone()),
@@ -785,11 +885,14 @@ fn render_inbox_detail(
                         )),
                 ),
         )
-        .child(authority_box)
-        .child(bot_prose_box)
+        .child(question_and_preview)
+        .child(context_section)
         .child(
             div()
                 .flex_shrink_0()
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -906,7 +1009,7 @@ fn render_inbox_detail(
                     } else if is_busy {
                         "요청을 처리하고 있습니다…"
                     } else {
-                        "검증 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
+                        "질문 내용과 맥락 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
                     },
                 )),
         );
@@ -944,27 +1047,32 @@ fn render_inbox_detail(
 
 fn render_authority_kv(
     label: &'static str,
-    value: &'static str,
+    value: impl Into<gpui::SharedString>,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(px(11.0))
                 .text_color(rgb(palette.fg3))
                 .child(label),
         )
         .child(
             div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .min_w_0()
+                .truncate()
+                .font_family(MONO_FONT_FAMILY)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
-                .child(value),
+                .child(value.into()),
         )
 }
 
@@ -1250,6 +1358,69 @@ fn render_inbox_row(
         )
 }
 
+fn bot_approval_badge_spec(card: &BotApprovalCard) -> (&'static str, &'static str, StatusTone) {
+    if card.send_preview.is_some() {
+        ("◉", "외부 전송 승인", StatusTone::Needs)
+    } else if card.kind.trim().eq_ignore_ascii_case("question") {
+        ("?", "질문 응답", StatusTone::Needs)
+    } else {
+        ("◉", "봇 확인 필요", StatusTone::Needs)
+    }
+}
+
+fn collect_bot_approval_context_rows(card: &BotApprovalCard) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(preview) = card.send_preview.as_ref() {
+        rows.push(("채널", connector_kind_label(preview.kind).to_string()));
+        let targets = preview.recipients_or_target.join(", ");
+        if !targets.trim().is_empty() {
+            rows.push(("대상", targets));
+        }
+        if let Some(subj) = preview.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rows.push(("제목", subj.to_string()));
+        }
+    }
+    let tool = card.descriptor.tool.trim();
+    if !tool.is_empty() {
+        rows.push(("도구", tool.to_string()));
+    }
+    let target = card.descriptor.target.trim();
+    if !target.is_empty() && card.send_preview.is_none() {
+        rows.push(("대상", target.to_string()));
+    }
+    if let Some(file) = card
+        .descriptor
+        .artifact_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rows.push(("첨부", file.to_string()));
+    }
+    if let Some(amount) = card
+        .descriptor
+        .amount_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rows.push(("금액", amount.to_string()));
+    }
+    if let Some(count) = card.descriptor.recipient_count
+        && count > 0
+    {
+        rows.push(("수신자", format!("{count}명")));
+    }
+    let run_id = card.run_id.trim();
+    if !run_id.is_empty() {
+        rows.push((
+            "작업",
+            crate::ui_components::truncate_utf8_preview(run_id, 24, "…"),
+        ));
+    }
+    rows
+}
+
 fn render_bot_approval_inbox_card(
     ix: usize,
     card: BotApprovalCard,
@@ -1265,24 +1436,23 @@ fn render_bot_approval_inbox_card(
     } else {
         card.bot_name.clone()
     };
-    let mut detail = format_bot_approval_prompt(&card, &[]);
-    if let Some(preview) = card.send_preview.as_ref() {
-        let kind = connector_kind_label(preview.kind);
-        let targets = preview.recipients_or_target.join(", ");
-        let subj = preview.subject.as_deref().unwrap_or("");
-        detail = format!("[{kind}] {targets} · {subj} · {}", preview.body_preview);
-    }
+    let question_text = format_bot_approval_prompt(&card, &[]);
+    let context_rows = collect_bot_approval_context_rows(&card);
+    let preview_body = card
+        .send_preview
+        .as_ref()
+        .map(|p| p.body_preview.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_context_panel =
+        !context_rows.is_empty() || preview_body.is_some() || !card.question_options.is_empty();
+
     let approve_card = card.clone();
     let deny_card = card.clone();
     let on_decide_approve = pane.on_decide_bot_approval.clone();
     let on_decide_deny = pane.on_decide_bot_approval.clone();
-    let badge_text = if card.send_preview.is_some() {
-        "외부 전송 승인"
-    } else {
-        "봇 확인 필요"
-    };
+    let (badge_glyph, badge_text, badge_tone) = bot_approval_badge_spec(&card);
 
-    amber_rimmed_card(palette)
+    let mut card_el = amber_rimmed_card(palette)
         .id(("inbox-bot-approval", ix))
         .w_full()
         .flex_shrink_0()
@@ -1315,7 +1485,7 @@ fn render_bot_approval_inbox_card(
                                 .flex_shrink_0()
                                 .text_size(px(13.0))
                                 .text_color(rgb(palette.needs))
-                                .child("◉"),
+                                .child(badge_glyph),
                         )
                         .child(
                             div()
@@ -1330,9 +1500,9 @@ fn render_bot_approval_inbox_card(
                 )
                 .child(div().flex_shrink_0().child(status_pill(
                     palette,
-                    "◉",
+                    badge_glyph,
                     gpui::SharedString::from(badge_text),
-                    StatusTone::Needs,
+                    badge_tone,
                 ))),
         )
         .child(
@@ -1341,70 +1511,144 @@ fn render_bot_approval_inbox_card(
                 .min_w_0()
                 .text_size(px(12.5))
                 .line_height(px(19.0))
-                .text_color(rgb(palette.fg2))
-                .child(detail),
-        )
-        .child(
-            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .child(question_text),
+        );
+
+    if has_context_panel {
+        let mut context_panel = div()
+            .w_full()
+            .min_w_0()
+            .p(px(11.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+        for (label, value) in context_rows {
+            context_panel = context_panel.child(render_authority_kv(label, value, palette));
+        }
+        if let Some(body) = preview_body {
+            context_panel = context_panel.child(
+                div()
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .child(render_inbox_body_or_diff_preview(&body, palette)),
+            );
+        }
+        if !card.question_options.is_empty() {
+            let mut opts_row = div()
                 .w_full()
-                .flex_shrink_0()
+                .min_w_0()
+                .pt(px(4.0))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id(("inbox-bot-approve", ix))
-                        .h(px(32.0))
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .rounded(px(radius::MD))
-                        .bg(action_bg)
-                        .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
-                        .shadow(palette.lift_1())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(action_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            if !gate_blocked {
-                                (on_decide_approve)(approve_card.clone(), true);
-                            }
-                        })
-                        .child(if pane.bot_action_busy { "처리 중…" } else { "승인" }),
-                )
-                .child(
-                    div()
-                        .id(("inbox-bot-deny", ix))
-                        .h(px(32.0))
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .rounded(px(radius::MD))
-                        .bg(danger_bg)
-                        .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
-                        .border_1()
-                        .border_color(danger_border)
-                        .shadow(palette.lift_1())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(danger_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            if !gate_blocked {
-                                (on_decide_deny)(deny_card.clone(), false);
-                            }
-                        })
-                        .child("거절"),
-                ),
-        )
+                .gap(px(6.0));
+            for opt in card.question_options.iter().take(6) {
+                let trimmed = opt.trim();
+                if !trimmed.is_empty() {
+                    opts_row = opts_row.child(status_pill(
+                        palette,
+                        "•",
+                        trimmed.to_string(),
+                        StatusTone::Idle,
+                    ));
+                }
+            }
+            context_panel = context_panel.child(opts_row);
+        }
+        card_el = card_el.child(context_panel);
+    }
+
+    card_el.child(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(("inbox-bot-approve", ix))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                            .shadow(palette.lift_1())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !gate_blocked {
+                                    (on_decide_approve)(approve_card.clone(), true);
+                                }
+                            })
+                            .child(if pane.bot_action_busy { "처리 중…" } else { "승인" }),
+                    )
+                    .child(
+                        div()
+                            .id(("inbox-bot-deny", ix))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                            .border_1()
+                            .border_color(danger_border)
+                            .shadow(palette.lift_1())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !gate_blocked {
+                                    (on_decide_deny)(deny_card.clone(), false);
+                                }
+                            })
+                            .child("거절"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg4))
+                    .child(if pane.bot_action_busy {
+                        "응답을 전달하고 있습니다…"
+                    } else if pane.gate_blocked {
+                        "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
+                    } else {
+                        "질문과 맥락을 확인한 뒤 선택하세요."
+                    }),
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -1487,5 +1731,60 @@ mod tests {
         assert!(InboxFilter::Approval.matches(&sample_item("x", "approval", "open")));
         cards.clear();
         assert_eq!(cards.len(), 0);
+    }
+
+    #[test]
+    fn unified_qa_panel_collects_context_metadata_and_detects_diff_previews() {
+        use crate::theme::{DARK_PALETTE, LIGHT_PALETTE};
+
+        let diff_item = InboxItemView {
+            id: "inbox-diff-1".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "파일 수정 승인".to_string(),
+            body: "@@ -10,3 +10,3 @@\n-old_line()\n+new_line()".to_string(),
+            project_id: Some("proj-1".to_string()),
+            session_id: Some("sess-1".to_string()),
+            request_id: Some("req-1".to_string()),
+        };
+        assert!(looks_like_diff_preview(&diff_item.body));
+        assert!(!looks_like_diff_preview("단순한 안내 문구입니다."));
+
+        let ctx_rows = build_inbox_context_rows(&diff_item);
+        assert!(ctx_rows.iter().any(|(k, v)| *k == "유형" && v == "확인 필요"));
+        assert!(ctx_rows.iter().any(|(k, v)| *k == "요청" && v == "req-1"));
+        assert!(ctx_rows.iter().any(|(k, v)| *k == "프로젝트" && v == "proj-1"));
+        assert!(ctx_rows.iter().any(|(k, v)| *k == "대화" && v == "sess-1"));
+        let _dark_body = render_inbox_body_or_diff_preview(&diff_item.body, &DARK_PALETTE);
+        let _light_body = render_inbox_body_or_diff_preview(&diff_item.body, &LIGHT_PALETTE);
+
+        let card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "needs_you:run_1",
+            "approvalId": "needs_you:run_1",
+            "kind": "question",
+            "botId": "bot-1",
+            "botName": "코딩",
+            "runId": "run_1",
+            "descriptor": {
+                "tool": "write_file",
+                "actionClass": "write_scoped",
+                "target": "src/main.rs",
+                "artifactFilename": "patch.diff"
+            },
+            "questionOptions": ["진행", "취소"],
+            "payloadSha256": "b".repeat(64),
+            "policyEpoch": 1,
+            "source": "needs_you_run"
+        }))
+        .expect("parse bot approval card");
+        let (glyph, badge, _) = bot_approval_badge_spec(&card);
+        assert_eq!(glyph, "?");
+        assert_eq!(badge, "질문 응답");
+        let bot_ctx = collect_bot_approval_context_rows(&card);
+        assert!(bot_ctx.iter().any(|(k, v)| *k == "도구" && v == "write_file"));
+        assert!(bot_ctx.iter().any(|(k, v)| *k == "대상" && v == "src/main.rs"));
+        assert!(bot_ctx.iter().any(|(k, v)| *k == "첨부" && v == "patch.diff"));
+        assert!(bot_ctx.iter().any(|(k, v)| *k == "작업" && v == "run_1"));
     }
 }
