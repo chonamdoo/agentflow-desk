@@ -52,32 +52,267 @@ pub enum AddBotModalMode {
     CreateRoom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomPresetBotTemplate {
+    pub slug_base: &'static str,
+    pub display_name: &'static str,
+    pub agent_harness: &'static str,
+    pub role: &'static str,
+    pub instructions: &'static str,
+    pub execution_mode: &'static str,
+}
+
+impl RoomPresetBotTemplate {
+    pub fn to_spec(self, avatar_index: usize) -> PresetBotSpec {
+        PresetBotSpec {
+            slug_base: self.slug_base.to_string(),
+            display_name: self.display_name.to_string(),
+            agent_harness: self.agent_harness.to_string(),
+            role: self.role.to_string(),
+            instructions_md: self.instructions.to_string(),
+            execution_mode: self.execution_mode.to_string(),
+            avatar_seed: format!("preset:{}", avatar_index % 7),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetBotSpec {
+    pub slug_base: String,
+    pub display_name: String,
+    pub agent_harness: String,
+    pub role: String,
+    pub instructions_md: String,
+    pub execution_mode: String,
+    pub avatar_seed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetRoomProvisionPlan {
+    pub room_name: String,
+    pub mode: RoomMode,
+    pub max_hops: Option<u32>,
+    pub starter_prompt: Option<String>,
+    pub helper_bots: Vec<PresetBotSpec>,
+    pub member_bots: Vec<PresetBotSpec>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomPresetStarter {
     pub title: &'static str,
     pub mode: RoomMode,
     pub description: &'static str,
     pub starter: &'static str,
+    pub helper_bots: &'static [RoomPresetBotTemplate],
+    pub member_bots: &'static [RoomPresetBotTemplate],
 }
 
-pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 3] = [
+impl RoomPresetStarter {
+    pub fn is_team_preset(&self) -> bool {
+        !self.member_bots.is_empty()
+    }
+}
+
+const PRESET_DEEP_DRILL_HELPER: [RoomPresetBotTemplate; 1] = [RoomPresetBotTemplate {
+    slug_base: DEEP_DRILL_SLUG,
+    display_name: "딥 드릴",
+    agent_harness: "claude",
+    role: "심층 리서치 전담",
+    instructions: "시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.",
+    execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
+}];
+
+const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
+    RoomPresetBotTemplate {
+        slug_base: "market-research",
+        display_name: "시장조사 봇",
+        agent_harness: "claude",
+        role: "시장·경쟁 분석",
+        instructions: "경쟁 제품 3~5개, 가격·불만 리뷰, 출처 URL을 정리합니다. 심층 검증이 필요하면 @딥드릴에게 위임하세요.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "redteam-verifier",
+        display_name: "레드팀 검증 봇",
+        agent_harness: "codex",
+        role: "리스크·반론 검증",
+        instructions: "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "ui-design-bot",
+        display_name: "UI 디자인 봇",
+        agent_harness: "claude",
+        role: "목업·UX 설계",
+        instructions: "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
+    RoomPresetBotTemplate {
+        slug_base: "spec-drafter",
+        display_name: "스펙 초안 봇",
+        agent_harness: "claude",
+        role: "1페이지 PRD 작성",
+        instructions: "목표·비목표·수락 기준·엣지 케이스를 1페이지 PRD로 고정합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "arch-security-critic",
+        display_name: "아키텍처·보안 비평 봇",
+        agent_harness: "claude",
+        role: "구조·보안·비용 점검",
+        instructions: "데이터 모델·권한 경계·성능 병목·비용 누수를 점검하고 보완점을 제시합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "impl-task-splitter",
+        display_name: "구현·태스크 분해 봇",
+        agent_harness: "codex",
+        role: "파일 단위 작업·테스트 분해",
+        instructions: "앞 단계 합의를 파일 단위 작업 목록과 검증 테스트 케이스로 변환합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
+    RoomPresetBotTemplate {
+        slug_base: "ui-design-bot",
+        display_name: "UI 디자인 봇",
+        agent_harness: "claude",
+        role: "시안·목업 생성",
+        instructions: "요구사항에 맞는 UI 초안 시안과 캡처를 생성하고, 비평 지적 항목만 반영한 수정본을 만듭니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "usability-a11y-critic",
+        display_name: "사용성·접근성 비평 봇",
+        agent_harness: "codex",
+        role: "접근성·사용성 비평",
+        instructions: "색 대비(4.5:1), 44px 터치 타깃, 정보 위계, 모바일 좁은 폭 깨짐만 구체적으로 지적하고 @UI 디자인 봇에게 수정본을 요청합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
+    RoomPresetBotTemplate {
+        slug_base: "feedback-summary",
+        display_name: "피드백 요약 봇",
+        agent_harness: "claude",
+        role: "VOC·이슈 클러스터링",
+        instructions: "고객 피드백과 이슈를 빈도와 심각도별로 묶어 핵심 패턴을 요약합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "support-bug-triage",
+        display_name: "지원·버그 분류 봇",
+        agent_harness: "claude",
+        role: "치명적 결함 분리",
+        instructions: "당장 사용자 이탈을 부르는 치명적 결함과 재현 조건을 최우선으로 분리합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "product-strategy-pm",
+        display_name: "제품 전략(PM) 봇",
+        agent_harness: "claude",
+        role: "주간 우선순위 확정",
+        instructions: "요약과 결함 분석을 바탕으로 이번 주 Top 3 우선순위와 보류 목록을 확정합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
+    RoomPresetBotTemplate {
+        slug_base: "qa-verifier",
+        display_name: "QA 검증 봇",
+        agent_harness: "claude",
+        role: "핵심 플로우·회귀 점검",
+        instructions: "핵심 사용자 흐름, 빌드 상태, 회귀 테스트 결과를 근거로 출시 가능 여부를 점검합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "sec-ops-risk",
+        display_name: "보안·운영 리스크 봇",
+        agent_harness: "codex",
+        role: "보안·롤백·장애 점검",
+        instructions: "권한·비밀 노출, 오류 복구, 롤백 계획을 점검하고 치명적 차단 요인을 보고합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "launch-decision-pm",
+        display_name: "출시 판정(PM) 봇",
+        agent_harness: "claude",
+        role: "Go / No-Go 최종 판정",
+        instructions: "앞 보고를 종합해 Go / 조건부 Go / No-Go 판정과 남은 필수 조치만 정리합니다.",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 8] = [
+    RoomPresetStarter {
+        title: "신사업·기능 검증 파이프라인",
+        mode: RoomMode::Pipeline,
+        description: "시장 조사부터 반론 검증, 화면 시안까지 한 번에 이어서 검토합니다.",
+        starter: "신사업 또는 신규 기능 아이디어를 입력하면 시장 조사, 리스크 반론 검증, 핵심 화면 시안 순서로 검토해 주세요.",
+        helper_bots: &PRESET_DEEP_DRILL_HELPER,
+        member_bots: &PRESET_NEW_BIZ_MEMBERS,
+    },
+    RoomPresetStarter {
+        title: "아이디어 → PRD → 구현 리뷰 파이프라인",
+        mode: RoomMode::Pipeline,
+        description: "아이디어를 1페이지 기획서로 묶고 구조·보안 점검 뒤 작업 목록으로 나눕니다.",
+        starter: "구현하려는 기능 아이디어를 바탕으로 1페이지 PRD, 구조·보안 점검, 파일 단위 작업과 테스트 목록을 순서대로 정리해 주세요.",
+        helper_bots: &[],
+        member_bots: &PRESET_PRD_REVIEW_MEMBERS,
+    },
+    RoomPresetStarter {
+        title: "UI/UX 시안 교차 고도화 루프",
+        mode: RoomMode::Pipeline,
+        description: "시안 제작 봇과 사용성·접근성 비평 봇이 번갈아 시안을 다듬습니다.",
+        starter: "대상 화면의 목적과 주요 동작을 확인해 초안 시안을 만들고, 접근성·좁은 화면 비평을 반영해 다듬어 주세요.",
+        helper_bots: &[],
+        member_bots: &PRESET_UI_LOOP_MEMBERS,
+    },
+    RoomPresetStarter {
+        title: "고객 피드백 → 우선순위 → 릴리스 기획 회의",
+        mode: RoomMode::Standup,
+        description: "고객 의견과 결함 보고를 모아 이번 주 우선순위를 정합니다.",
+        starter: "최근 고객 피드백과 버그 보고를 모아 반복 문제, 치명적 결함, 이번 주 Top 3 우선순위를 순서대로 보고해 주세요.",
+        helper_bots: &[],
+        member_bots: &PRESET_VOC_PRIORITY_MEMBERS,
+    },
+    RoomPresetStarter {
+        title: "런칭 전 최종 점검실 (Go / No-Go)",
+        mode: RoomMode::Standup,
+        description: "QA, 보안·운영 위험, 최종 출시 판정까지 한 자리에서 점검합니다.",
+        starter: "출시 대상 변경 사항에 대해 기능 회귀, 보안·복구 계획, 최종 출시 판정(Go / 조건부 Go / No-Go)을 차례로 보고해 주세요.",
+        helper_bots: &[],
+        member_bots: &PRESET_LAUNCH_GONOGO_MEMBERS,
+    },
     RoomPresetStarter {
         title: "버그 조사 → 코딩 → 릴리스",
         mode: RoomMode::Pipeline,
         description: "원인 파악부터 수정·QA 검증까지 봇이 순서대로 이어받습니다.",
         starter: "원인을 조사한 뒤 수정 방향과 릴리스 전 확인 사항을 순서대로 정리해 주세요.",
+        helper_bots: &[],
+        member_bots: &[],
     },
     RoomPresetStarter {
         title: "주간 리뷰",
         mode: RoomMode::Standup,
         description: "참여한 모든 봇이 한 번씩 진행 현황과 막힌 점을 보고합니다.",
         starter: "이번 주 진행한 작업, 막힌 점, 다음 주 우선순위를 각자 한 번씩 공유해 주세요.",
+        helper_bots: &[],
+        member_bots: &[],
     },
     RoomPresetStarter {
         title: "모바일 QA · 수정 연계",
         mode: RoomMode::Pipeline,
         description: "모바일 QA 결과를 바탕으로 원인 분석과 재검증 순서를 이어갑니다.",
         starter: "모바일 QA 결과를 확인하고 필요한 수정과 재실행 순서를 이어서 정리해 주세요.",
+        helper_bots: &[],
+        member_bots: &[],
     },
 ];
 
@@ -342,6 +577,7 @@ pub struct AddBotModalState {
     pub room_starter_composer: ComposerBuffer,
     pub room_mode: RoomMode,
     pub room_member_ids: Vec<String>,
+    pub selected_room_preset: Option<usize>,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -384,6 +620,7 @@ impl Default for AddBotModalState {
             room_starter_composer: ComposerBuffer::default(),
             room_mode: RoomMode::Pipeline,
             room_member_ids: Vec::new(),
+            selected_room_preset: None,
             submitting: false,
             error_message: None,
         }
@@ -692,6 +929,7 @@ impl AddBotModalState {
         self.room_starter_composer.clear();
         self.room_mode = RoomMode::Pipeline;
         self.room_member_ids.clear();
+        self.selected_room_preset = None;
         self.submitting = false;
         self.error_message = None;
         self.ensure_valid_picker_selection();
@@ -700,6 +938,7 @@ impl AddBotModalState {
     pub fn open_create_room(&mut self) {
         self.mode = AddBotModalMode::CreateRoom;
         self.active_field = AddBotField::RoomName;
+        self.selected_room_preset = None;
         self.error_message = None;
         if self.room_member_ids.is_empty() {
             self.room_member_ids = self
@@ -715,6 +954,7 @@ impl AddBotModalState {
         let Some(preset) = ROOM_PRESET_STARTERS.get(idx) else {
             return;
         };
+        self.selected_room_preset = Some(idx);
         self.room_mode = preset.mode.clone();
         self.room_name_composer.clear();
         self.room_name_composer
@@ -725,13 +965,73 @@ impl AddBotModalState {
         self.error_message = None;
     }
 
+    pub fn active_team_preset(&self) -> Option<&'static RoomPresetStarter> {
+        self.selected_room_preset
+            .and_then(|idx| ROOM_PRESET_STARTERS.get(idx))
+            .filter(|preset| preset.is_team_preset())
+    }
+
+    pub fn has_existing_bot_for_preset(&self, display_name: &str) -> bool {
+        match_existing_bot_id(
+            self.existing_bots
+                .iter()
+                .map(|bot| (bot.bot_id.as_str(), bot.name.as_str(), bot.state.as_str())),
+            display_name,
+        )
+        .is_some()
+    }
+
     pub fn toggle_room_member(&mut self, bot_id: &str) {
+        if self.active_team_preset().is_some() {
+            self.selected_room_preset = None;
+        }
         if let Some(pos) = self.room_member_ids.iter().position(|id| id == bot_id) {
             self.room_member_ids.remove(pos);
         } else {
             self.room_member_ids.push(bot_id.to_string());
         }
         self.error_message = None;
+    }
+
+    pub fn build_room_provision_plan(&mut self) -> Result<PresetRoomProvisionPlan, String> {
+        let Some(preset) = self.active_team_preset() else {
+            return Err("자동 구성할 팀 워크플로 프리셋을 선택해 주세요.".to_string());
+        };
+        self.room_name_composer.unmark_text();
+        self.room_starter_composer.unmark_text();
+        let room_name = self.room_name_composer.text().trim().to_string();
+        if room_name.is_empty() {
+            return Err("그룹 대화 이름을 입력해 주세요.".to_string());
+        }
+        let mode = self.room_mode.clone();
+        let starter = self.room_starter_composer.text().trim();
+        let starter_prompt = (!starter.is_empty()).then(|| starter.to_string());
+        let max_hops = match &mode {
+            RoomMode::Pipeline => Some(6),
+            RoomMode::Coordinator => Some(4),
+            _ => None,
+        };
+        let helper_bots = preset
+            .helper_bots
+            .iter()
+            .enumerate()
+            .map(|(ix, bot)| bot.to_spec(ix + 1))
+            .collect();
+        let member_offset = preset.helper_bots.len() + 1;
+        let member_bots = preset
+            .member_bots
+            .iter()
+            .enumerate()
+            .map(|(ix, bot)| bot.to_spec(member_offset + ix))
+            .collect();
+        Ok(PresetRoomProvisionPlan {
+            room_name,
+            mode,
+            max_hops,
+            starter_prompt,
+            helper_bots,
+            member_bots,
+        })
     }
 
     pub fn build_room_request(&mut self) -> Result<CreateRoomRequest, String> {
@@ -922,6 +1222,17 @@ pub fn next_available_display_name(base: &str, existing: &[PickerBotEntry]) -> S
 }
 
 pub fn next_available_slug(base_slug: &str, existing: &[PickerBotEntry]) -> String {
+    next_available_slug_from_strs(base_slug, existing.iter().map(|bot| bot.slug.as_str()))
+}
+
+pub fn next_available_slug_from_strs<'a>(
+    base_slug: &str,
+    existing_slugs: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let taken: Vec<String> = existing_slugs
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
     let clean = slugify_ascii(base_slug);
     let trimmed_base: String = clean
         .chars()
@@ -935,9 +1246,8 @@ pub fn next_available_slug(base_slug: &str, existing: &[PickerBotEntry]) -> Stri
         trimmed_base
     };
     let is_taken = |candidate: &str| {
-        existing
-            .iter()
-            .any(|bot| bot.slug.trim().eq_ignore_ascii_case(candidate))
+        let lower = candidate.to_ascii_lowercase();
+        taken.iter().any(|s| s == &lower)
     };
     if !is_taken(&base) {
         return base;
@@ -969,6 +1279,47 @@ fn normalize_match_key(input: &str) -> String {
         .trim()
         .to_lowercase()
         .replace([' ', '_', '-', '·'], "")
+}
+
+pub fn bot_display_name_matches(existing_name: &str, target_name: &str) -> bool {
+    let a = existing_name.trim();
+    let b = target_name.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a.eq_ignore_ascii_case(b) || normalize_match_key(a) == normalize_match_key(b)
+}
+
+pub fn match_existing_bot_id<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    target_display_name: &str,
+) -> Option<String> {
+    let target_trimmed = target_display_name.trim();
+    if target_trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized_match: Option<String> = None;
+    for (bot_id, display_name, state) in candidates {
+        if state.trim().eq_ignore_ascii_case("archived") {
+            continue;
+        }
+        let trimmed = display_name.trim();
+        if trimmed.eq_ignore_ascii_case(target_trimmed) {
+            return Some(bot_id.to_string());
+        }
+        if normalized_match.is_none() && bot_display_name_matches(trimmed, target_trimmed) {
+            normalized_match = Some(bot_id.to_string());
+        }
+    }
+    normalized_match
+}
+
+fn harness_display_label(agent_harness: &str) -> &'static str {
+    match agent_harness.trim().to_ascii_lowercase().as_str() {
+        "codex" => "Codex",
+        "agy" => "AGY",
+        _ => "Claude",
+    }
 }
 
 fn current_epoch_millis() -> u128 {
@@ -1022,6 +1373,7 @@ fn slugify_ascii(input: &str) -> String {
 
 pub type SubmitBotHandler = Arc<dyn Fn(CreateBotRequest) + Send + Sync>;
 pub type CreateRoomHandler = Arc<dyn Fn(CreateRoomRequest) + Send + Sync>;
+pub type CreateRoomPresetHandler = Arc<dyn Fn(PresetRoomProvisionPlan) + Send + Sync>;
 pub type CloseAddBotHandler = Arc<dyn Fn() + Send + Sync>;
 pub type OpenBotHandler = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -1041,6 +1393,7 @@ pub struct AddBotModal {
     on_save_instructions: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     on_submit: SubmitBotHandler,
     on_create_room: Option<CreateRoomHandler>,
+    on_create_room_preset: Option<CreateRoomPresetHandler>,
     on_close: CloseAddBotHandler,
     on_open_bot: Option<OpenBotHandler>,
     import_handlers: AddBotImportHandlers,
@@ -1068,6 +1421,7 @@ impl AddBotModal {
             on_save_instructions: None,
             on_submit,
             on_create_room: None,
+            on_create_room_preset: None,
             on_close,
             on_open_bot: None,
             import_handlers: AddBotImportHandlers::default(),
@@ -1134,6 +1488,10 @@ impl AddBotModal {
 
     pub fn set_on_create_room(&mut self, handler: CreateRoomHandler) {
         self.on_create_room = Some(handler);
+    }
+
+    pub fn set_on_create_room_preset(&mut self, handler: CreateRoomPresetHandler) {
+        self.on_create_room_preset = Some(handler);
     }
 
     pub fn set_on_open_bot(&mut self, handler: OpenBotHandler) {
@@ -1414,6 +1772,23 @@ impl AddBotModal {
 
     fn submit_room(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
+            return;
+        }
+        if self.state.active_team_preset().is_some() {
+            match self.state.build_room_provision_plan() {
+                Ok(plan) => {
+                    self.state.submitting = true;
+                    self.state.error_message = None;
+                    if let Some(handler) = &self.on_create_room_preset {
+                        handler(plan);
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.state.error_message = Some(err);
+                    cx.notify();
+                }
+            }
             return;
         }
         match self.state.build_room_request() {
@@ -4950,6 +5325,63 @@ impl AddBotModal {
         )
     }
 
+    fn render_preset_bot_preview_row(
+        &self,
+        prefix_order: Option<usize>,
+        bot: &RoomPresetBotTemplate,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let already_exists = self.state.has_existing_bot_for_preset(bot.display_name);
+        let title = match prefix_order {
+            Some(order) => format!("{order}. {}", bot.display_name),
+            None => bot.display_name.to_string(),
+        };
+        let status_badge = if already_exists {
+            crate::theme::status_pill(palette, "✓", "이미 있음", StatusTone::Done)
+        } else {
+            crate::theme::status_pill(palette, "+", "자동 생성", StatusTone::Needs)
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .py_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(title),
+                    )
+                    .child(render_bot_model_badge(
+                        harness_display_label(bot.agent_harness),
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .min_w(px(120.0))
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(bot.role),
+                    ),
+            )
+            .child(status_badge)
+    }
+
     fn render_create_room_view(
         &self,
         is_focused: bool,
@@ -4959,26 +5391,57 @@ impl AddBotModal {
     ) -> gpui::Stateful<gpui::Div> {
         let on_close_header = self.on_close.clone();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let active_team_preset = self.state.active_team_preset();
+        let has_members = active_team_preset.is_some() || !self.state.room_member_ids.is_empty();
         let can_submit = !self.state.submitting
             && !self.state.room_name_composer.text().trim().is_empty()
-            && !self.state.room_member_ids.is_empty();
+            && has_members;
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
+        let missing_preset_bots = active_team_preset
+            .map(|preset| {
+                preset
+                    .helper_bots
+                    .iter()
+                    .chain(preset.member_bots.iter())
+                    .filter(|bot| !self.state.has_existing_bot_for_preset(bot.display_name))
+                    .count()
+            })
+            .unwrap_or(0);
 
         let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
         for (ix, preset) in ROOM_PRESET_STARTERS.iter().enumerate() {
+            let is_selected = self.state.selected_room_preset == Some(ix);
             presets_row = presets_row.child(
                 div()
                     .id(("add-room-preset", ix))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2p5()
                     .py_1()
                     .rounded(px(radius::PILL))
-                    .bg(rgb(palette.s2))
+                    .bg(if is_selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
-                    .border_color(rgba(palette.line2))
+                    .border_color(if is_selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg2))
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.state.apply_room_preset(ix);
@@ -5020,7 +5483,7 @@ impl AddBotModal {
                 div()
                     .id(("add-room-mode", ix))
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(140.0))
                     .p_2p5()
                     .rounded(px(radius::LG))
                     .bg(if active {
@@ -5064,7 +5527,70 @@ impl AddBotModal {
         }
 
         let mut members_box = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
-        if self.state.existing_bots.is_empty() {
+        if let Some(preset) = active_team_preset {
+            let total_bots = preset.helper_bots.len() + preset.member_bots.len();
+            let existing_count = total_bots.saturating_sub(missing_preset_bots);
+            let summary_line = if missing_preset_bots > 0 {
+                format!(
+                    "한 번에 준비: 이미 있는 봇 {existing_count}개 사용 · 새 봇 {missing_preset_bots}개 자동 생성"
+                )
+            } else {
+                format!(
+                    "필요한 봇 {existing_count}개가 모두 준비되어 있어 바로 그룹 대화를 만듭니다."
+                )
+            };
+
+            let mut team_col = div().w_full().flex().flex_col().gap_2();
+            if !preset.helper_bots.is_empty() {
+                let mut helper_card = div()
+                    .w_full()
+                    .p_2p5()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("보조 봇 (자동 준비 · 대화 중 @멘션으로 호출)"),
+                    );
+                for bot in preset.helper_bots {
+                    helper_card = helper_card.child(
+                        self.render_preset_bot_preview_row(None, bot, palette),
+                    );
+                }
+                team_col = team_col.child(helper_card);
+            }
+
+            let mut members_card = div()
+                .w_full()
+                .p_2p5()
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(summary_line),
+                );
+            for (ix, bot) in preset.member_bots.iter().enumerate() {
+                members_card = members_card.child(
+                    self.render_preset_bot_preview_row(Some(ix + 1), bot, palette),
+                );
+            }
+            team_col = team_col.child(members_card);
+            members_box = members_box.child(team_col);
+        } else if self.state.existing_bots.is_empty() {
             members_box = members_box.child(
                 div()
                     .w_full()
@@ -5075,7 +5601,7 @@ impl AddBotModal {
                     .border_color(rgba(palette.line))
                     .text_xs()
                     .text_color(rgb(palette.fg3))
-                    .child("등록된 봇이 없습니다. 먼저 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."),
+                    .child("등록된 봇이 없습니다. 위의 팀 프리셋 5종 중 하나를 고르면 필요한 봇과 그룹 대화를 한 번에 만들 수 있습니다."),
             );
         } else {
             for (ix, bot) in self.state.existing_bots.iter().enumerate() {
@@ -5126,6 +5652,8 @@ impl AddBotModal {
                     ))
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -5144,15 +5672,86 @@ impl AddBotModal {
                 }
                 members_box = members_box.child(chip);
             }
+            if self.state.room_member_ids.len() == 1 {
+                members_box = members_box.child(
+                    div()
+                        .w_full()
+                        .pt(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.needs))
+                        .child("멀티 봇 협업은 서로 다른 봇 2개 이상 선택을 권장합니다."),
+                );
+            }
         }
-        if self.state.room_member_ids.len() == 1 {
-            members_box = members_box.child(
+
+        let selected_preset_desc = self
+            .state
+            .selected_room_preset
+            .and_then(|ix| ROOM_PRESET_STARTERS.get(ix))
+            .map(|preset| preset.description);
+
+        let mut presets_section = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
                 div()
-                    .w_full()
-                    .pt(px(2.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
+                    .child("빠른 프리셋"),
+            )
+            .child(presets_row);
+        if let Some(desc) = selected_preset_desc {
+            presets_section = presets_section.child(
+                div()
                     .text_size(px(11.0))
-                    .text_color(rgb(palette.needs))
-                    .child("멀티 봇 협업은 서로 다른 봇 2개 이상 선택을 권장합니다."),
+                    .text_color(rgb(palette.fg3))
+                    .child(desc),
+            );
+        }
+
+        let mut members_header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
+                    .child(if active_team_preset.is_some() {
+                        "참여 봇 (순서대로 발언)"
+                    } else {
+                        "참여 봇 (누른 순서대로 발언)"
+                    }),
+            );
+        if active_team_preset.is_some() && !self.state.existing_bots.is_empty() {
+            members_header = members_header.child(
+                div()
+                    .id("room-switch-manual-members")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.selected_room_preset = None;
+                        cx.notify();
+                    }))
+                    .child("직접 봇 고르기"),
             );
         }
 
@@ -5162,21 +5761,7 @@ impl AddBotModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("빠른 프리셋"),
-                    )
-                    .child(presets_row),
-            )
+            .child(presets_section)
             .child(
                 div()
                     .flex_shrink_0()
@@ -5192,7 +5777,7 @@ impl AddBotModal {
                     )
                     .child(self.render_input_box(
                         AddBotField::RoomName,
-                        "예: 버그 조사 → 코딩 → 릴리스",
+                        "예: 신사업·기능 검증 파이프라인",
                         palette,
                         is_focused,
                         caret_visible,
@@ -5220,13 +5805,7 @@ impl AddBotModal {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("참여 봇 (누른 순서대로 발언)"),
-                    )
+                    .child(members_header)
                     .child(members_box),
             )
             .child(
@@ -5267,6 +5846,18 @@ impl AddBotModal {
                     .child(err.clone()),
             );
         }
+
+        let submit_label = if self.state.submitting {
+            if active_team_preset.is_some() {
+                "봇과 그룹 대화를 만드는 중…".to_string()
+            } else {
+                "만드는 중…".to_string()
+            }
+        } else if active_team_preset.is_some() && missing_preset_bots > 0 {
+            format!("봇 {missing_preset_bots}개 생성 후 그룹 대화 만들기")
+        } else {
+            "그룹 대화 만들기".to_string()
+        };
 
         let scroll = crate::ui_components::render_block_scroll_viewport(
             "add-room-form-scroll",
@@ -5372,7 +5963,7 @@ impl AddBotModal {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.0))
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg4))
                             .child("순환 방지를 위해 최대 6홉 또는 1회 순회 후 자동 멈춥니다"),
@@ -5394,11 +5985,7 @@ impl AddBotModal {
                                     this.submit_room(cx);
                                 }))
                             })
-                            .child(if self.state.submitting {
-                                "만드는 중…"
-                            } else {
-                                "그룹 대화 만들기"
-                            }),
+                            .child(submit_label),
                     ),
             )
     }
@@ -5807,7 +6394,11 @@ mod tests {
         assert_eq!(req_pipe.max_hops, Some(6));
         assert_eq!(req_pipe.member_bot_ids, vec!["bot-a", "bot-b"]);
 
-        state.apply_room_preset(1);
+        let standup_idx = ROOM_PRESET_STARTERS
+            .iter()
+            .position(|p| p.mode == RoomMode::Standup)
+            .expect("standup preset");
+        state.apply_room_preset(standup_idx);
         assert_eq!(state.room_mode, RoomMode::Standup);
         state.toggle_room_member("bot-a");
         assert_eq!(state.room_member_ids, vec!["bot-b"]);
@@ -5823,6 +6414,185 @@ mod tests {
         let req_coord = state.build_room_request().expect("coordinator room");
         assert_eq!(req_coord.mode, "coordinator");
         assert_eq!(req_coord.max_hops, Some(4));
+    }
+
+    #[test]
+    fn five_team_room_presets_build_provision_plans_with_zero_existing_bots() {
+        assert_eq!(ROOM_PRESET_STARTERS.len(), 8);
+
+        let expected_titles = [
+            ("신사업·기능 검증 파이프라인", RoomMode::Pipeline, Some(6), 1usize, 3usize),
+            ("아이디어 → PRD → 구현 리뷰 파이프라인", RoomMode::Pipeline, Some(6), 0, 3),
+            ("UI/UX 시안 교차 고도화 루프", RoomMode::Pipeline, Some(6), 0, 2),
+            ("고객 피드백 → 우선순위 → 릴리스 기획 회의", RoomMode::Standup, None, 0, 3),
+            ("런칭 전 최종 점검실 (Go / No-Go)", RoomMode::Standup, None, 0, 3),
+        ];
+
+        for (idx, (title, mode, max_hops, helper_len, member_len)) in
+            expected_titles.iter().enumerate()
+        {
+            let mut state = AddBotModalState::default();
+            assert!(state.existing_bots.is_empty());
+            state.open_create_room();
+            assert!(state.room_member_ids.is_empty());
+            assert!(state.active_team_preset().is_none());
+
+            state.apply_room_preset(idx);
+            let preset = state.active_team_preset().expect("team preset active");
+            assert_eq!(preset.title, *title);
+            assert_eq!(state.room_mode, *mode);
+
+            let plan = state
+                .build_room_provision_plan()
+                .expect("zero-bot provision plan should succeed");
+            assert_eq!(plan.room_name, *title);
+            assert_eq!(plan.mode, *mode);
+            assert_eq!(plan.max_hops, *max_hops);
+            assert!(plan.starter_prompt.is_some());
+            assert_eq!(plan.helper_bots.len(), *helper_len);
+            assert_eq!(plan.member_bots.len(), *member_len);
+
+            for bot in plan.helper_bots.iter().chain(plan.member_bots.iter()) {
+                assert!(
+                    is_valid_server_slug(&bot.slug_base),
+                    "invalid slug_base {} for {}",
+                    bot.slug_base,
+                    bot.display_name
+                );
+                assert!(
+                    matches!(bot.agent_harness.as_str(), "claude" | "codex"),
+                    "unexpected harness {} for {}",
+                    bot.agent_harness,
+                    bot.display_name
+                );
+                assert!(!bot.role.trim().is_empty());
+                assert!(!bot.instructions_md.trim().is_empty());
+            }
+        }
+
+        let mut state = AddBotModalState::default();
+        state.open_create_room();
+        state.apply_room_preset(0);
+        let plan_0 = state.build_room_provision_plan().expect("preset 0");
+        assert_eq!(plan_0.helper_bots[0].display_name, "딥 드릴");
+        assert_eq!(plan_0.helper_bots[0].agent_harness, "claude");
+        let member_names_0: Vec<&str> = plan_0
+            .member_bots
+            .iter()
+            .map(|b| b.display_name.as_str())
+            .collect();
+        assert_eq!(
+            member_names_0,
+            vec!["시장조사 봇", "레드팀 검증 봇", "UI 디자인 봇"]
+        );
+        assert_eq!(plan_0.member_bots[0].agent_harness, "claude");
+        assert_eq!(plan_0.member_bots[1].agent_harness, "codex");
+        assert_eq!(plan_0.member_bots[2].agent_harness, "claude");
+
+        state.apply_room_preset(1);
+        let plan_1 = state.build_room_provision_plan().expect("preset 1");
+        assert_eq!(
+            plan_1
+                .member_bots
+                .iter()
+                .map(|b| (b.display_name.as_str(), b.agent_harness.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("스펙 초안 봇", "claude"),
+                ("아키텍처·보안 비평 봇", "claude"),
+                ("구현·태스크 분해 봇", "codex"),
+            ]
+        );
+
+        state.apply_room_preset(2);
+        let plan_2 = state.build_room_provision_plan().expect("preset 2");
+        assert_eq!(
+            plan_2
+                .member_bots
+                .iter()
+                .map(|b| (b.display_name.as_str(), b.agent_harness.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("UI 디자인 봇", "claude"),
+                ("사용성·접근성 비평 봇", "codex"),
+            ]
+        );
+
+        state.apply_room_preset(3);
+        let plan_3 = state.build_room_provision_plan().expect("preset 3");
+        assert_eq!(
+            plan_3
+                .member_bots
+                .iter()
+                .map(|b| (b.display_name.as_str(), b.agent_harness.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("피드백 요약 봇", "claude"),
+                ("지원·버그 분류 봇", "claude"),
+                ("제품 전략(PM) 봇", "claude"),
+            ]
+        );
+
+        state.apply_room_preset(4);
+        let plan_4 = state.build_room_provision_plan().expect("preset 4");
+        assert_eq!(
+            plan_4
+                .member_bots
+                .iter()
+                .map(|b| (b.display_name.as_str(), b.agent_harness.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("QA 검증 봇", "claude"),
+                ("보안·운영 리스크 봇", "codex"),
+                ("출시 판정(PM) 봇", "claude"),
+            ]
+        );
+
+        state.apply_room_preset(5);
+        assert!(state.active_team_preset().is_none());
+        assert!(state.build_room_provision_plan().is_err());
+    }
+
+    #[test]
+    fn preset_bot_matching_reuses_existing_by_display_name_and_skips_archived() {
+        let mut state = AddBotModalState::default();
+        state.set_existing_bots(vec![
+            picker_bot("b-dd", "deep-drill", "딥 드릴", "active"),
+            picker_bot("b-ui-old", "ui-design", "UI 디자인", "active"),
+            picker_bot("b-ui-arch", "ui-design-bot-arch", "UI 디자인 봇", "archived"),
+            picker_bot("b-ui-bot", "ui-design-bot", "UI 디자인 봇", "active"),
+            picker_bot("b-qa", "qa-verifier", "QA 검증 봇", "idle"),
+        ]);
+
+        assert!(state.has_existing_bot_for_preset("딥 드릴"));
+        assert!(state.has_existing_bot_for_preset("딥드릴"));
+        assert!(state.has_existing_bot_for_preset("UI 디자인 봇"));
+        assert!(state.has_existing_bot_for_preset("ui디자인봇"));
+        assert!(state.has_existing_bot_for_preset("QA 검증 봇"));
+        assert!(!state.has_existing_bot_for_preset("시장조사 봇"));
+        assert!(!state.has_existing_bot_for_preset("레드팀 검증 봇"));
+
+        let matched_ui = match_existing_bot_id(
+            state
+                .existing_bots
+                .iter()
+                .map(|b| (b.bot_id.as_str(), b.name.as_str(), b.state.as_str())),
+            "UI 디자인 봇",
+        );
+        assert_eq!(matched_ui.as_deref(), Some("b-ui-bot"));
+
+        let matched_only_ui_design = match_existing_bot_id(
+            [("b-ui-old", "UI 디자인", "active")],
+            "UI 디자인 봇",
+        );
+        assert_eq!(matched_only_ui_design, None);
+
+        let slug = next_available_slug_from_strs(
+            "ui-design-bot",
+            state.existing_bots.iter().map(|b| b.slug.as_str()),
+        );
+        assert_eq!(slug, "ui-design-bot-2");
+        assert!(is_valid_server_slug(&slug));
     }
 
     fn picker_bot(bot_id: &str, slug: &str, name: &str, state: &str) -> PickerBotEntry {
