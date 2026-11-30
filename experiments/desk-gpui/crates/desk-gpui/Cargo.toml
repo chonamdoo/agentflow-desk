@@ -49,3 +49,7 @@ harness = false
 [[test]]
 name = "ops_workbench_layout"
 harness = false
+
+[[test]]
+name = "channels_agents_layout"
+harness = false

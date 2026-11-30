@@ -26,39 +26,24 @@ use desk_protocol::{
     McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
     MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
     OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-<<<<<<< HEAD
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
     QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail,
     RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SendExecuteRequest, SendRoomMessageRequest,
-    SessionSnapshot, SessionStatus, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
-    SettingsDocument,
-    StartSessionOutcome, StartSessionRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, VoiceInventoryResponse,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
+    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, StartSessionOutcome,
+    StartSessionRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
+    TailscaleVpnProbe, ToolCallItemFields, TranscriptSearchQuery, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UpsertBotBindingRequest,
+    UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse,
+    UsageLimitsResponse, UsageProjectSummary, UsageReportQuery, UsageReportResponse,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, VoiceInventoryResponse,
     WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse,
     WorkflowRunRecord, WorkflowRunStepsResponse, classify_project_remove_blocker,
     classify_project_remove_op, parse_af_abort_outcome, parse_project_remove_http_blocker,
-=======
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectRemoveBlocker, ProviderAccountsListResponse,
-    ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
-    RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
-    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest,
-    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
-    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateRoomRequest,
-    UpdateSessionRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
->>>>>>> b81ba6ccdad873d409ac316ead73f89a59ed8488
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -795,6 +780,10 @@ impl BackendController {
 
     pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
         self.client_slot.lock().expect("client slot").clone()
+    }
+
+    pub(crate) fn shared_client_slot(&self) -> Arc<Mutex<Option<DeskClient>>> {
+        self.client_slot.clone()
     }
 
     pub fn connect_client(&self, client: DeskClient) {

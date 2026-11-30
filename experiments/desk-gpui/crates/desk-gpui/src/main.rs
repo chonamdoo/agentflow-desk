@@ -6,6 +6,7 @@ mod add_project_modal;
 mod af_start_modal;
 mod af_workflow_codec;
 mod af_workflow_modal;
+mod agent_config_pane;
 mod automations_pane;
 mod backend;
 mod banners;
@@ -14,6 +15,7 @@ mod bench;
 mod bot_avatars;
 mod bot_import_views;
 mod bots_pane;
+mod channels_ops_view;
 mod cli;
 mod composer;
 mod connect_wizard_modal;
@@ -85,7 +87,12 @@ use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
 use crate::af_start_modal::{AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal};
 use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste};
+use crate::agent_config_pane::{
+    AgentConfigCopy, AgentConfigPane, AgentConfigPaste, AgentConfigProjectRef,
+    AgentConfigSessionRef,
+};
 use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
+use crate::channels_ops_view::{ChannelsOpsCopy, ChannelsOpsPaste};
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, ResolvedConnection, open_in_browser,
@@ -200,6 +207,7 @@ enum CenterMode {
     FactoryIncidents,
     StudiosThink,
     Settings,
+    AgentConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -687,6 +695,7 @@ struct DeskApp {
     inbox_pane: Entity<InboxPane>,
     bots_pane: Entity<BotsPane>,
     connections_pane: Entity<ConnectionsPane>,
+    agent_config_pane: Entity<AgentConfigPane>,
     diff_pane: Entity<DiffPane>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
@@ -831,6 +840,7 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
             initial_connection_mode,
             ConnectionMode::Local {
@@ -1489,8 +1499,10 @@ impl DeskApp {
         let backend_conn_delete = backend.clone();
         let conn_wizard_tx = backend.ui_tx.clone();
         let conn_mobile_tx = backend.ui_tx.clone();
+        let conn_client_slot = client_slot.clone();
+        let conn_runtime = backend.runtime.clone();
         let connections_pane = cx.new(|cx| {
-            ConnectionsPane::new(
+            let mut pane = ConnectionsPane::new(
                 cx,
                 ConnectionsPaneCallbacks {
                     on_refresh: Arc::new(move || {
@@ -1512,7 +1524,21 @@ impl DeskApp {
                         backend_conn_delete.delete_connector(id);
                     }),
                 },
-            )
+            );
+            pane.set_backend_context(conn_client_slot, conn_runtime, cx);
+            pane
+        });
+
+        let agent_cfg_client_slot = client_slot.clone();
+        let agent_cfg_runtime = backend.runtime.clone();
+        let agent_cfg_back_tx = backend.ui_tx.clone();
+        let agent_config_pane = cx.new(|cx| {
+            let mut pane = AgentConfigPane::new(cx);
+            pane.set_on_back_to_settings(Arc::new(move |_, _| {
+                let _ = agent_cfg_back_tx.try_send(BackendMsg::NavigateSettings);
+            }));
+            pane.set_backend_context(agent_cfg_client_slot, agent_cfg_runtime, cx);
+            pane
         });
 
         let mobile_refresh_backend = backend.clone();
@@ -2270,6 +2296,7 @@ impl DeskApp {
             inbox_pane,
             bots_pane,
             connections_pane,
+            agent_config_pane,
             diff_pane,
             qa_pane,
             new_session_modal,
@@ -2425,6 +2452,7 @@ impl DeskApp {
                     .update(cx, |p, cx| p.focus_composer(window, cx));
             }
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
+            CenterMode::AgentConfig => app.agent_config_pane.read(cx).focus_handle.focus(window),
             CenterMode::Schedule => app.schedule_pane.read(cx).focus_handle.focus(window),
             CenterMode::Reports => app.reports_pane.read(cx).focus_handle.focus(window),
             CenterMode::Automations => app.automations_pane.read(cx).focus_handle.focus(window),
@@ -3348,6 +3376,19 @@ impl DeskApp {
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
+                if self.center_mode == CenterMode::Connections
+                    && self.connections_pane.read(cx).active_tab
+                        != crate::connections_pane::ConnectionsTab::Connectors
+                {
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.reload_ops(cx);
+                    });
+                }
+                if self.center_mode == CenterMode::AgentConfig {
+                    self.agent_config_pane.update(cx, |pane, cx| {
+                        pane.reload_all(cx);
+                    });
+                }
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -3798,6 +3839,7 @@ impl DeskApp {
                         | CenterMode::Confirm
                         | CenterMode::Bots
                         | CenterMode::Connections
+                        | CenterMode::AgentConfig
                         | CenterMode::Schedule
                         | CenterMode::Reports
                         | CenterMode::Settings
@@ -7045,6 +7087,34 @@ impl DeskApp {
             .is_some_and(|snap| snap.runner.state == desk_protocol::RunnerState::Connected);
 
         self.projects = project_overviews;
+        let agent_cfg_projects: Vec<AgentConfigProjectRef> = self
+            .projects
+            .iter()
+            .map(|p| AgentConfigProjectRef {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .collect();
+        let agent_cfg_sessions: Vec<AgentConfigSessionRef> = sessions
+            .iter()
+            .map(|s| AgentConfigSessionRef {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                provider: sessions_meta
+                    .get(&s.id)
+                    .map(|m| m.provider.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let active_sid_for_cfg = self.active_session_id.clone();
+        self.agent_config_pane.update(cx, |pane, cx| {
+            pane.sync_workspace_context(
+                agent_cfg_projects,
+                agent_cfg_sessions,
+                active_sid_for_cfg.as_deref(),
+                cx,
+            );
+        });
         prune_pending_delete_confirm(&mut self.pending_delete_confirm, &self.projects);
 
         let active_project_missing = self
@@ -7391,7 +7461,9 @@ impl DeskApp {
             CenterMode::Connections => SidebarSelection::Connections,
             CenterMode::Schedule | CenterMode::Automations => SidebarSelection::Schedule,
             CenterMode::FactoryIncidents | CenterMode::StudiosThink => SidebarSelection::Home,
-            CenterMode::Reports | CenterMode::Settings => SidebarSelection::Settings,
+            CenterMode::Reports | CenterMode::AgentConfig | CenterMode::Settings => {
+                SidebarSelection::Settings
+            }
         };
         self.task_pane.update(cx, |pane, cx| {
             if pane.active_selection != selection {
@@ -7467,6 +7539,12 @@ impl DeskApp {
                     pane.set_context(client, cx);
                 });
                 self.studios_think_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::AgentConfig => {
+                self.agent_config_pane.update(cx, |pane, cx| {
+                    pane.reload_all(cx);
+                });
+                self.agent_config_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
@@ -7626,6 +7704,10 @@ impl DeskApp {
             cx.notify();
         });
         self.connections_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.agent_config_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -10055,6 +10137,65 @@ impl DeskApp {
                 )
         };
 
+        let agent_config_card = {
+            let (btn_bg, btn_fg) = primary_action_style(palette, true);
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("에이전트 구성"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 세션 로드 구성 · 훅 · 스킬 편집"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-open-agent-config")
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.5))
+                        .rounded(px(radius::MD))
+                        .bg(btn_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(btn_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::AgentConfig, window, cx);
+                        }))
+                        .child("구성 편집 →"),
+                )
+        };
+
         let mut settings_column = div()
             .flex_1()
             .min_w_0()
@@ -10064,6 +10205,7 @@ impl DeskApp {
             .gap(px(14.0))
             .child(coding_workflow_card)
             .child(reports_card)
+            .child(agent_config_card)
             .child(provider_accounts_section)
             .child(connections_card)
             .child(mobile_pairing_card)
@@ -10305,6 +10447,13 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.studios_think_pane.clone()),
+            CenterMode::AgentConfig => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.agent_config_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, cx),
         };
 
@@ -10721,6 +10870,7 @@ fn resolve_context_label(
         CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),
         CenterMode::StudiosThink => "스튜디오 · 생각".to_string(),
         CenterMode::Settings => "설정".to_string(),
+        CenterMode::AgentConfig => "에이전트 구성".to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
                 return name.to_string();
@@ -11434,6 +11584,10 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
         KeyBinding::new("secondary-v", DiffFilterPaste, Some("DiffPane")),
         KeyBinding::new("secondary-v", SettingsPanePaste, Some("SettingsPane")),
+        KeyBinding::new("secondary-v", ChannelsOpsPaste, Some("ChannelsOpsView")),
+        KeyBinding::new("secondary-c", ChannelsOpsCopy, Some("ChannelsOpsView")),
+        KeyBinding::new("secondary-v", AgentConfigPaste, Some("AgentConfigPane")),
+        KeyBinding::new("secondary-c", AgentConfigCopy, Some("AgentConfigPane")),
     ];
 
     #[cfg(not(target_os = "macos"))]
@@ -11919,6 +12073,10 @@ mod tests {
         assert_eq!(
             resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
             "설정"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::AgentConfig, None, None, None, None, 0),
+            "에이전트 구성"
         );
         assert_eq!(
             resolve_context_label(
@@ -12718,6 +12876,7 @@ mod tests {
             CenterMode::Automations,
             CenterMode::FactoryIncidents,
             CenterMode::StudiosThink,
+            CenterMode::AgentConfig,
             CenterMode::WorkspaceEmpty,
         ] {
             assert!(!should_enter_workspace_empty_on_project_remove(
@@ -12768,6 +12927,7 @@ mod tests {
             CenterMode::Automations,
             CenterMode::FactoryIncidents,
             CenterMode::StudiosThink,
+            CenterMode::AgentConfig,
             CenterMode::WorkspaceEmpty,
         ] {
             assert_eq!(
