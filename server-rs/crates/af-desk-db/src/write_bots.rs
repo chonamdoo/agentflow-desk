@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, inspect_json_for_persistence,
-    inspect_text_for_persistence,
+    inspect_text_for_persistence, redact_sensitive_text_untruncated, truncate_preview,
 };
 use af_skill_bundle::qa_summary::assert_safe_qa_request_id;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1385,6 +1385,25 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                if let Some(ref rid) = routine_id {
+                    let active_run: Option<String> = tx
+                        .query_row(
+                            "SELECT run_id FROM bot_runs \
+                             WHERE bot_id = ?1 AND routine_id = ?2 \
+                               AND finished_at IS NULL \
+                               AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                             LIMIT 1",
+                            params![bid, rid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if active_run.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "routine_run_active",
+                            message: format!("Routine {rid} already has an active run"),
+                        });
+                    }
+                }
                 tx.execute(
                     "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, \
                      authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
@@ -1439,6 +1458,137 @@ impl DeskDb {
                     "policyEpoch": policy_epoch,
                     "createdAt": now,
                     "updatedAt": now
+                }))
+            })
+        })
+    }
+
+    /// Transitions an unfinished bot run to a terminal state (`DONE`, `FAILED`, `CANCELLED`, or `ESTOPPED`) and appends completion events.
+    pub fn finish_bot_run(
+        &self,
+        run_id: &str,
+        terminal_state: &str,
+        error_summary: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let target_state = normalize_terminal_bot_run_state(terminal_state)?;
+        let sanitized_error = sanitize_bot_run_error(error_summary);
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                struct BotRunFinishRow {
+                    bot_id: String,
+                    routine_id: Option<String>,
+                    domain: String,
+                    state: String,
+                    policy_epoch: i64,
+                    created_at: i64,
+                    finished_at: Option<i64>,
+                }
+                let row: Option<BotRunFinishRow> = tx
+                    .query_row(
+                        "SELECT bot_id, routine_id, domain, state, policy_epoch, created_at, finished_at \
+                         FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                        [run_id],
+                        |r| {
+                            Ok(BotRunFinishRow {
+                                bot_id: r.get(0)?,
+                                routine_id: r.get(1)?,
+                                domain: r.get(2)?,
+                                state: r.get(3)?,
+                                policy_epoch: r.get(4)?,
+                                created_at: r.get(5)?,
+                                finished_at: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(row) = row else {
+                    return Err(DbError::NotFound {
+                        code: "bot_run_not_found",
+                        message: format!("Bot run {run_id} not found"),
+                    });
+                };
+                if row.finished_at.is_some() || is_terminal_bot_run_state(&row.state) {
+                    return Ok(json!({
+                        "runId": run_id,
+                        "botId": row.bot_id,
+                        "routineId": row.routine_id,
+                        "domain": row.domain,
+                        "state": row.state,
+                        "policyEpoch": row.policy_epoch,
+                        "createdAt": row.created_at,
+                        "updatedAt": now,
+                        "finishedAt": row.finished_at.unwrap_or(now),
+                        "error": sanitized_error,
+                        "alreadyTerminal": true
+                    }));
+                }
+                tx.execute(
+                    "UPDATE bot_runs SET state = ?2, updated_at = ?3, finished_at = ?3 \
+                     WHERE run_id = ?1 AND finished_at IS NULL",
+                    params![run_id, target_state, now],
+                )?;
+                let step_state = if target_state == "DONE" {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                tx.execute(
+                    "UPDATE bot_run_steps SET state = ?2, ended_at = COALESCE(ended_at, ?3) \
+                     WHERE run_id = ?1 AND ended_at IS NULL",
+                    params![run_id, step_state, now],
+                )?;
+                let bot_event_type = match target_state {
+                    "DONE" => "bot.run.completed",
+                    "CANCELLED" => "bot.run.cancelled",
+                    "ESTOPPED" => "bot.run.estopped",
+                    _ => "bot.run.failed",
+                };
+                let event_payload = json!({
+                    "runId": run_id,
+                    "botId": row.bot_id,
+                    "routineId": row.routine_id,
+                    "state": target_state,
+                    "finishedAt": now,
+                    "error": sanitized_error,
+                });
+                append_bot_run_event_on_conn(
+                    tx,
+                    run_id,
+                    bot_event_type,
+                    &event_payload,
+                    Some(now),
+                )?;
+                append_event_on_conn(tx, None, bot_event_type, &event_payload)?;
+                if row.routine_id.is_some() {
+                    let schedule_action = if target_state == "DONE" {
+                        "routine_run_completed"
+                    } else {
+                        "routine_run_failed"
+                    };
+                    append_schedule_updated_on_conn(
+                        tx,
+                        &ScheduleUpdatedEvent {
+                            action: schedule_action,
+                            bot_id: Some(&row.bot_id),
+                            routine_id: row.routine_id.as_deref(),
+                            run_id: Some(run_id),
+                            paused: None,
+                            estop: None,
+                        },
+                    )?;
+                }
+                Ok(json!({
+                    "runId": run_id,
+                    "botId": row.bot_id,
+                    "routineId": row.routine_id,
+                    "domain": row.domain,
+                    "state": target_state,
+                    "policyEpoch": row.policy_epoch,
+                    "createdAt": row.created_at,
+                    "updatedAt": now,
+                    "finishedAt": now,
+                    "error": sanitized_error
                 }))
             })
         })
@@ -5729,6 +5879,37 @@ fn unique_bot_display_name(conn: &Connection, requested: &str) -> Result<String,
 fn unique_bot_slug(conn: &Connection, requested: &str) -> Result<String, DbError> {
     let existing = collect_existing_bot_column(conn, "SELECT slug FROM bots")?;
     Ok(deduplicate_bot_label(requested, &existing, "-"))
+}
+
+fn normalize_terminal_bot_run_state(raw: &str) -> Result<&'static str, DbError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "DONE" | "COMPLETED" => Ok("DONE"),
+        "FAILED" | "ERROR" => Ok("FAILED"),
+        "CANCELLED" => Ok("CANCELLED"),
+        "ESTOPPED" => Ok("ESTOPPED"),
+        other => Err(DbError::InvalidInput {
+            code: "invalid_run_state",
+            message: format!("Unsupported terminal bot run state: {other}"),
+        }),
+    }
+}
+
+fn is_terminal_bot_run_state(state: &str) -> bool {
+    matches!(
+        state,
+        "DONE" | "FAILED" | "CANCELLED" | "ESTOPPED" | "QUIET_SKIP"
+    )
+}
+
+fn sanitize_bot_run_error(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let redacted = redact_sensitive_text_untruncated(trimmed);
+    let preview = truncate_preview(&redacted, 400);
+    if inspect_text_for_persistence(&preview) == SecretVerdict::Clean {
+        Some(preview)
+    } else {
+        Some("Routine execution failed".to_string())
+    }
 }
 
 #[cfg(test)]

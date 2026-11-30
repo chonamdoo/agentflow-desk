@@ -2768,10 +2768,29 @@ async fn handle_bot_subroute(
             && !routine_id.contains('/')
             && *method == Method::POST
         {
-            let rid = routine_id.to_string();
-            let res = run_db(ctx.db, move |db| {
-                db.create_bot_run(&bot_id, &json!({ "domain": "custom", "routineId": rid }))
-            })
+            let body = match ctx.parse_json_or_empty() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let prompt_override = body
+                .get("prompt")
+                .or_else(|| body.get("promptMd"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let runtime = BotChatRuntime {
+                db: Arc::clone(ctx.db),
+                state: Arc::clone(ctx.state),
+                realtime: Arc::clone(ctx.realtime),
+                data_dir: ctx.data_dir.to_path_buf(),
+            };
+            let res = crate::schedule::dispatch_bot_routine_run(
+                runtime,
+                bot_id,
+                routine_id.to_string(),
+                prompt_override,
+            )
             .await;
             return Some(match res {
                 Ok(run) => {
