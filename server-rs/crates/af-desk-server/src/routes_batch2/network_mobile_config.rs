@@ -14,8 +14,8 @@ use url::Url;
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
     Batch2Context, PairExchangeError, PairExchangeInput, PairExchangeTxError,
-    SCOPE_MOBILE_STANDARD, hosts_match, is_valid_mobile_scope, parse_json_body,
-    parse_json_body_or_empty_obj,
+    SCOPE_MOBILE_STANDARD, hosts_match, is_loopback_bound_host, is_valid_mobile_scope,
+    parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::static_web::resolve_environment_id;
@@ -798,6 +798,13 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
     let paired_count = ctx.state.mobile_session_count();
     let has_active_pairing = ctx.state.active_pair_code_count() > 0;
     let status = manager.status(paired_count, has_active_pairing).await;
+    if status
+        .last_error
+        .as_ref()
+        .is_some_and(|e| e.code == "tailscale_funnel_enabled")
+    {
+        ctx.state.revoke_non_loopback_pair_codes();
+    }
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
 }
 
@@ -847,13 +854,18 @@ async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
     let paired_count = ctx.state.mobile_session_count();
     match manager.enable(server_state, serve_port, paired_count).await {
         Ok(status) => json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp),
-        Err(err) => json_error_opts(
-            err.status,
-            err.code,
-            &err.message,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Err(err) => {
+            if err.code == "tailscale_funnel_enabled" {
+                ctx.state.revoke_non_loopback_pair_codes();
+            }
+            json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
     }
 }
 
@@ -869,14 +881,28 @@ async fn handle_tailscale_disable(ctx: &Batch2Context<'_>) -> Response<Full<Byte
     };
     let paired_count = ctx.state.mobile_session_count();
     match manager.disable(paired_count).await {
-        Ok(status) => json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp),
-        Err(err) => json_error_opts(
-            err.status,
-            err.code,
-            &err.message,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(status) => {
+            if status
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.code == "tailscale_funnel_enabled")
+            {
+                ctx.state.revoke_non_loopback_pair_codes();
+            }
+            json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => {
+            if err.code == "tailscale_funnel_enabled" {
+                ctx.state.revoke_non_loopback_pair_codes();
+            }
+            json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
     }
 }
 
@@ -906,6 +932,9 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
     };
 
     let Some(snap) = manager.verified_active_snapshot().await else {
+        if manager.last_error_code().as_deref() == Some("tailscale_funnel_enabled") {
+            ctx.state.revoke_non_loopback_pair_codes();
+        }
         return json_error_opts(
             StatusCode::CONFLICT,
             "tailscale_not_enabled",
@@ -989,42 +1018,45 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     let server_version = env!("CARGO_PKG_VERSION");
     let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
 
-    if let Some(manager) = ctx.tailscale_serve
-        && let Some(snap) = manager.verified_active_snapshot().await
-    {
-        let issued = ctx
-            .state
-            .issue_pair_code(snap.host, env_id.clone(), scope.clone());
-        let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope)
-        else {
-            return Some(json_error_opts(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "Failed to construct pairing URI",
+    if let Some(manager) = ctx.tailscale_serve {
+        if let Some(snap) = manager.verified_active_snapshot().await {
+            let issued = ctx
+                .state
+                .issue_pair_code(snap.host, env_id.clone(), scope.clone());
+            let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope)
+            else {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Failed to construct pairing URI",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "recommendedBaseUrl": snap.base_url,
+                    "pairUri": pair_uri,
+                    "code": issued.code,
+                    "scope": issued.scope,
+                    "expiresAt": issued.expires_at,
+                    "environmentId": env_id,
+                    "loopbackOnly": false,
+                    "tailscaleHttpsEnabled": true,
+                    "tailscaleDnsName": snap.magic_dns_host,
+                    "candidates": [
+                        { "kind": "tailscale_serve", "baseUrl": snap.base_url },
+                        { "kind": "local", "baseUrl": local_base_url },
+                    ],
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        };
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "recommendedBaseUrl": snap.base_url,
-                "pairUri": pair_uri,
-                "code": issued.code,
-                "scope": issued.scope,
-                "expiresAt": issued.expires_at,
-                "environmentId": env_id,
-                "loopbackOnly": false,
-                "tailscaleHttpsEnabled": true,
-                "tailscaleDnsName": snap.magic_dns_host,
-                "candidates": [
-                    { "kind": "tailscale_serve", "baseUrl": snap.base_url },
-                    { "kind": "local", "baseUrl": local_base_url },
-                ],
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        }
+        if manager.last_error_code().as_deref() == Some("tailscale_funnel_enabled") {
+            ctx.state.revoke_non_loopback_pair_codes();
+        }
     }
 
     let probe = match ctx.tailscale_serve {
@@ -1154,24 +1186,28 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    if ctx.tailscale_ingress_host.is_some()
-        || ctx
-            .tailscale_serve
-            .is_some_and(|m| m.active_magic_dns_host().is_some())
-    {
+    let grant_bound_host = ctx.state.peek_pair_code_bound_host(&code);
+    let is_remote_grant = grant_bound_host
+        .as_deref()
+        .is_some_and(|h| !is_loopback_bound_host(h));
+
+    if ctx.tailscale_ingress_host.is_some() || is_remote_grant {
         let Some(manager) = ctx.tailscale_serve else {
             return json_error_opts(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "tailscale_unavailable",
-                "Tailscale Serve manager is unavailable.",
+                "Remote HTTPS Serve manager is unavailable.",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
         };
         if let Err(err) = manager
-            .verify_pair_exchange_safe(ctx.tailscale_ingress_host)
+            .verify_pair_exchange_safe(ctx.tailscale_ingress_host.or(grant_bound_host.as_deref()))
             .await
         {
+            if err.code == "tailscale_funnel_enabled" {
+                ctx.state.revoke_non_loopback_pair_codes();
+            }
             return json_error_opts(
                 err.status,
                 err.code,

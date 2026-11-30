@@ -382,6 +382,13 @@ impl TailscaleServeManager {
         self.active_dns_name()
     }
 
+    pub fn last_error_code(&self) -> Option<String> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.last_error.as_ref().map(|e| e.code.clone()))
+    }
+
     pub async fn reconcile_stale_route(&self) {
         let _guard = self.transition_lock.lock().await;
         let Some(owner) = self.read_owner_file() else {
@@ -495,10 +502,7 @@ impl TailscaleServeManager {
             let _ = self.drop_stale_active_if_generation(snap.generation);
             if matches!(
                 holder,
-                ServeRootHolder::None
-                    | ServeRootHolder::Other
-                    | ServeRootHolder::Funnel
-                    | ServeRootHolder::Dead
+                ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead
             ) {
                 self.remove_owner_file_if_matches(snap.serve_port, snap.ingress_port);
             }
@@ -564,7 +568,7 @@ impl TailscaleServeManager {
             return Err(TailscaleServeError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "tailscale_unavailable",
-                "Tailscale CLI is unavailable to verify pairing boundary.",
+                "Remote HTTPS CLI is unavailable to verify pairing boundary.",
             ));
         };
 
@@ -579,13 +583,13 @@ impl TailscaleServeManager {
                 return Err(TailscaleServeError::new(
                     StatusCode::BAD_GATEWAY,
                     "tailscale_status_unreadable",
-                    "Tailscale status could not be verified before pairing exchange.",
+                    "Remote HTTPS status could not be verified before pairing exchange.",
                 ));
             }
             return Err(TailscaleServeError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "tailscale_unavailable",
-                "Tailscale daemon is not running.",
+                "Remote HTTPS daemon is not running.",
             ));
         }
 
@@ -615,16 +619,15 @@ impl TailscaleServeManager {
                     Err(TailscaleServeError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "tailscale_unavailable",
-                        "Tailscale Serve ingress is no longer active.",
+                        "Remote HTTPS Serve ingress is no longer active.",
                     ))
                 } else {
                     Ok(())
                 }
             }
             ServeRootHolder::Funnel => {
-                if let Some((generation, ingress_port)) = active_generation {
+                if let Some((generation, _)) = active_generation {
                     let _ = self.drop_stale_active_if_generation(generation);
-                    self.remove_owner_file_if_matches(serve_port, ingress_port);
                 }
                 let err = TailscaleServeError::funnel_enabled(serve_port);
                 if let Ok(mut guard) = self.runtime.lock() {
@@ -639,7 +642,7 @@ impl TailscaleServeManager {
             ServeRootHolder::Unreadable => Err(TailscaleServeError::new(
                 StatusCode::BAD_GATEWAY,
                 "tailscale_status_unreadable",
-                "Tailscale Serve status could not be verified before pairing exchange.",
+                "Remote HTTPS Serve status could not be verified before pairing exchange.",
             )),
             ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead => {
                 if let Some((generation, ingress_port)) = active_generation {
@@ -650,7 +653,7 @@ impl TailscaleServeManager {
                     Err(TailscaleServeError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "tailscale_unavailable",
-                        "Tailscale Serve ingress is no longer active.",
+                        "Remote HTTPS Serve ingress is no longer active.",
                     ))
                 } else {
                     Ok(())
@@ -876,10 +879,7 @@ impl TailscaleServeManager {
                 let _ = self.drop_stale_active_if_generation(snap.generation);
                 if matches!(
                     holder,
-                    ServeRootHolder::None
-                        | ServeRootHolder::Other
-                        | ServeRootHolder::Funnel
-                        | ServeRootHolder::Dead
+                    ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead
                 ) {
                     self.remove_owner_file_if_matches(snap.serve_port, snap.ingress_port);
                 }
@@ -903,7 +903,21 @@ impl TailscaleServeManager {
                 && !self.is_owner_active(&owner)
                 && let Some(bin) = self.resolve_bin()
             {
-                self.reconcile_stale_owner(&bin, &owner).await.is_ok()
+                match self.reconcile_stale_owner(&bin, &owner).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if err.code == "tailscale_funnel_enabled"
+                            && let Ok(mut guard) = self.runtime.lock()
+                        {
+                            guard.last_error = Some(TailscaleLastError {
+                                code: err.code.to_string(),
+                                message: err.message,
+                            });
+                            guard.last_error_serve_port = Some(owner.serve_port);
+                        }
+                        false
+                    }
+                }
             } else {
                 false
             }

@@ -427,6 +427,27 @@ impl Batch2State {
         codes.len()
     }
 
+    pub fn peek_pair_code_bound_host(&self, code: &str) -> Option<String> {
+        let trimmed_code = code.trim();
+        if !trimmed_code.starts_with("afp_") || trimmed_code.len() <= 4 {
+            return None;
+        }
+        let candidate_digest = sha256_digest(trimmed_code.as_bytes());
+        let now = Instant::now();
+        let mut map = self.pair_codes.lock().ok()?;
+        map.retain(|_, g| g.expires_at > now);
+        map.values()
+            .find(|g| bool::from(g.code_digest.ct_eq(&candidate_digest)))
+            .map(|g| g.bound_host.clone())
+    }
+
+    pub fn revoke_non_loopback_pair_codes(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.pair_codes.lock() {
+            map.retain(|_, g| g.expires_at > now && is_loopback_bound_host(&g.bound_host));
+        }
+    }
+
     pub fn load_mobile_sessions(&self, data_dir: &Path) {
         let path = data_dir.join("remote-access.json");
         let Ok(raw) = fs::read_to_string(path) else {
@@ -501,6 +522,11 @@ impl Batch2State {
 
 pub fn is_valid_mobile_scope(scope: &str) -> bool {
     matches!(scope, SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY)
+}
+
+pub fn is_loopback_bound_host(host: &str) -> bool {
+    let (hostname, _) = split_authority(host);
+    matches!(hostname.as_str(), "127.0.0.1" | "[::1]" | "::1" | "localhost")
 }
 
 pub fn hosts_match(bound_host: &str, request_host: &str) -> bool {

@@ -2596,6 +2596,19 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         u16::try_from(reenabled_1["tsIngressPort"].as_u64().expect("ingress port 2"))
             .expect("u16 ingress port 2");
 
+    let (st, pair_resp_2) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_2 = pair_resp_2["code"].as_str().expect("pair code 2").to_string();
+
     fs::write(&unreadable_flag, "1").expect("enable unreadable flag");
     let (st, unreadable_exchange) = send_http_with_headers(
         ingress_port_2,
@@ -2605,7 +2618,7 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         None,
         &[("Tailscale-User-Login", "alice@example.com")],
         Some(&json!({
-            "code": code,
+            "code": code_2,
             "deviceName": "Blocked Unreadable Phone",
             "platform": "ios",
             "env": env_id,
@@ -2630,7 +2643,7 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         None,
         &[("Tailscale-User-Login", "alice@example.com")],
         Some(&json!({
-            "code": code,
+            "code": code_2,
             "deviceName": "Blocked FG Funnel Phone",
             "platform": "ios",
             "env": env_id,
@@ -2658,6 +2671,19 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         u16::try_from(reenabled_2["tsIngressPort"].as_u64().expect("ingress port 3"))
             .expect("u16 ingress port 3");
 
+    let (st, pair_resp_3) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_3 = pair_resp_3["code"].as_str().expect("pair code 3").to_string();
+
     fs::write(&fg_funnel_flag, "1").expect("enable foreground funnel flag for main port check");
     let (st, fg_funnel_main_exchange) = send_http_with_headers(
         main_port,
@@ -2667,7 +2693,7 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         None,
         &[],
         Some(&json!({
-            "code": code,
+            "code": code_3,
             "deviceName": "Blocked Main FG Funnel Phone",
             "platform": "ios",
             "env": env_id,
@@ -2699,6 +2725,19 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         u16::try_from(reenabled_3["tsIngressPort"].as_u64().expect("ingress port 4"))
             .expect("u16 ingress port 4");
 
+    let (st, pair_resp_4) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code_4 = pair_resp_4["code"].as_str().expect("pair code 4").to_string();
+
     let (st, ok_exchange) = send_http_with_headers(
         ingress_port_4,
         "POST",
@@ -2707,7 +2746,7 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
         None,
         &[("Tailscale-User-Login", "alice@example.com")],
         Some(&json!({
-            "code": code,
+            "code": code_4,
             "deviceName": "Allowed Clean Phone",
             "platform": "ios",
             "env": env_id,
@@ -2722,6 +2761,442 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     );
 
     let _ = ingress_port_3;
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn funnel_revokes_remote_codes_preserves_owner_and_blocks_reissue_and_port_switch() {
+    let root = temp_dir("funnel-revoke-preserve-owner");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let serve_state = root.join("serve-state.txt");
+    let funnel_flag = root.join("funnel-active");
+    let owner_path = data_dir.join("tailscale-serve-owner.json");
+
+    let stub = bin_dir.join("tailscale-funnel-revoke");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             if [ -f \"{flag}\" ]; then\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}},\"AllowFunnel\":{{\"desk-mac.tailnet.ts.net:%s\":true}}}}\\n' \"$sp\" \"$tgt\" \"$sp\"\n\
+             else\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+             fi\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        state = serve_state.display(),
+        flag = funnel_flag.display(),
+    );
+    write_executable_script(&stub, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, enabled_8443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 8443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port = u16::try_from(enabled_8443["tsIngressPort"].as_u64().expect("ingress"))
+        .expect("u16 ingress");
+    assert!(owner_path.is_file());
+
+    let (st, remote_pair) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let remote_code = remote_pair["code"].as_str().expect("remote code").to_string();
+
+    let (st, remote_pair_2) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let remote_code_2 = remote_pair_2["code"]
+        .as_str()
+        .expect("remote code 2")
+        .to_string();
+    let env_id = remote_pair_2["environmentId"]
+        .as_str()
+        .expect("env id")
+        .to_string();
+
+    fs::write(&funnel_flag, "1").expect("enable funnel");
+
+    let (st, first_exchange) = send_http_with_headers(
+        ingress_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some("desk-mac.tailnet.ts.net:8443"),
+        None,
+        &[("Tailscale-User-Login", "alice@example.com")],
+        Some(&json!({
+            "code": remote_code,
+            "deviceName": "Blocked First Phone",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(first_exchange["error"]["code"], "tailscale_funnel_enabled");
+    assert!(first_exchange.get("sessionToken").is_none());
+
+    assert!(owner_path.is_file());
+    let owner_after_funnel: Value =
+        serde_json::from_str(&fs::read_to_string(&owner_path).expect("read owner"))
+            .expect("parse owner");
+    assert_eq!(owner_after_funnel["serve_port"], 8443);
+
+    let (st, second_exchange_while_funnel) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": remote_code,
+            "deviceName": "Replay On Main While Funnel",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        second_exchange_while_funnel["error"]["code"],
+        "invalid_pair_code"
+    );
+    assert!(second_exchange_while_funnel.get("sessionToken").is_none());
+
+    let (st, other_code_after_revocation) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": remote_code_2,
+            "deviceName": "Second Remote Code After Funnel",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        other_code_after_revocation["error"]["code"],
+        "invalid_pair_code"
+    );
+
+    let (st, enable_diff_port) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(enable_diff_port["error"]["code"], "tailscale_funnel_enabled");
+    assert!(owner_path.is_file());
+
+    fs::remove_file(&funnel_flag).expect("clear funnel flag");
+
+    let (st, exchange_after_funnel_cleared) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": remote_code,
+            "deviceName": "Replay After Funnel Cleared",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        exchange_after_funnel_cleared["error"]["code"],
+        "invalid_pair_code"
+    );
+    assert!(!data_dir.join("remote-access.json").exists());
+
+    let (st, enabled_after_clear) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pre_status_remote_pair) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pre_status_code = pre_status_remote_pair["code"]
+        .as_str()
+        .expect("pre status code")
+        .to_string();
+
+    fs::write(&funnel_flag, "1").expect("re-enable funnel");
+    let (st, status_on_funnel) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        status_on_funnel["lastError"]["code"],
+        "tailscale_funnel_enabled"
+    );
+    assert!(owner_path.is_file());
+
+    let (st, post_status_exchange) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": pre_status_code,
+            "deviceName": "Revoked By Status",
+            "platform": "ios",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_status_exchange["error"]["code"], "invalid_pair_code");
+    let _ = enabled_after_clear;
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn local_loopback_pairing_succeeds_when_serve_status_is_unreadable_or_malformed() {
+    let root = temp_dir("local-pair-unreadable-serve");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let serve_state = root.join("serve-state.txt");
+    let mode_file = root.join("serve-status-mode");
+
+    let stub = bin_dir.join("tailscale-unreadable-mode");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           mode=\"$(cat \"{mode}\" 2>/dev/null || printf 'ok')\"\n\
+           if [ \"$mode\" = \"error\" ]; then\n\
+             printf 'simulated serve ipc failure\\n' >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ \"$mode\" = \"malformed\" ]; then\n\
+             printf '{{not-valid-json'\n\
+             exit 0\n\
+           fi\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        mode = mode_file.display(),
+        state = serve_state.display(),
+    );
+    write_executable_script(&stub, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled["enabled"], true);
+
+    fs::write(&mode_file, "error").expect("set unreadable mode");
+
+    let (st, local_pair_1) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(local_pair_1["loopbackOnly"], true);
+    let local_code_1 = local_pair_1["code"]
+        .as_str()
+        .expect("local code 1")
+        .to_string();
+
+    let (st, local_ex_1) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": local_code_1,
+            "deviceName": "Local Phone Unreadable",
+            "platform": "ios",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        local_ex_1["sessionToken"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("cds_"))
+    );
+
+    fs::write(&mode_file, "malformed").expect("set malformed mode");
+
+    let (st, local_pair_2) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(local_pair_2["loopbackOnly"], true);
+    let local_code_2 = local_pair_2["code"]
+        .as_str()
+        .expect("local code 2")
+        .to_string();
+
+    let (st, local_ex_2) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": local_code_2,
+            "deviceName": "Local Phone Malformed",
+            "platform": "android",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        local_ex_2["sessionToken"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("cds_"))
+    );
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
