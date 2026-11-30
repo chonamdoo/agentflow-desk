@@ -1108,6 +1108,7 @@ where
             )
             .await?;
         state.sync_mode_from_setup(&resp);
+        conn.drain_buffered_notifications(state).await?;
         return ensure_read_only_mode_confirmed(state);
     }
     if available_mode_ids(&opened.setup)
@@ -1122,6 +1123,7 @@ where
             )
             .await?;
         state.sync_mode_from_setup(&resp);
+        conn.drain_buffered_notifications(state).await?;
         return ensure_read_only_mode_confirmed(state);
     }
     Err(AcpFailure::Protocol(
@@ -2141,6 +2143,111 @@ mod tests {
                 "session/prompt",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_profile_accepts_empty_ack_followed_by_plan_notification() {
+        for use_config_option in [false, true] {
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                let mut methods = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let id = msg["id"].clone();
+                    methods.push(method.clone());
+                    let mut post_reply = None;
+                    let reply = match method.as_str() {
+                        "initialize" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                        }
+                        "session/new" => {
+                            if use_config_option {
+                                json!({
+                                    "jsonrpc":"2.0","id":id,"result":{
+                                        "sessionId":"ro-ack",
+                                        "configOptions":[
+                                            {"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}
+                                        ]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc":"2.0","id":id,"result":{
+                                        "sessionId":"ro-ack",
+                                        "modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}
+                                    }
+                                })
+                            }
+                        }
+                        "session/set_config_option" => {
+                            post_reply = Some(json!({
+                                "jsonrpc":"2.0",
+                                "method":"session/update",
+                                "params":{
+                                    "sessionId":"ro-ack",
+                                    "update":{
+                                        "sessionUpdate":"config_option_update",
+                                        "configOptions":[{"id":"mode","currentValue":"plan"}]
+                                    }
+                                }
+                            }));
+                            json!({"jsonrpc":"2.0","id":id,"result":{}})
+                        }
+                        "session/set_mode" => {
+                            post_reply = Some(json!({
+                                "jsonrpc":"2.0",
+                                "method":"session/update",
+                                "params":{
+                                    "sessionId":"ro-ack",
+                                    "update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}
+                                }
+                            }));
+                            json!({"jsonrpc":"2.0","id":id,"result":{}})
+                        }
+                        "session/prompt" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                        }
+                        _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                    };
+                    if agent_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(notif) = post_reply
+                        && agent_write
+                            .write_all(format!("{notif}\n").as_bytes())
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                methods
+            });
+            let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+            let mut state = TurnState::new(
+                ToolProfile::ReadOnlyExplorer,
+                sink,
+                Duration::from_secs(10),
+                |_| {},
+            );
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+            let stop = drive_turn(&mut conn, &mut state, &plan(ToolProfile::ReadOnlyExplorer), "/tmp")
+                .await
+                .expect("empty ack plus buffered plan notification must confirm plan");
+            assert_eq!(stop, "end_turn");
+            assert_eq!(state.active_mode.as_deref(), Some("plan"));
+            drop(conn);
+            let methods = agent_task.await.expect("agent");
+            assert!(methods.iter().any(|method| method == "session/prompt"));
+        }
     }
 
     #[tokio::test]

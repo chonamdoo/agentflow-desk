@@ -445,7 +445,7 @@ fn record_turn_usage_on_conn(
             cache_read_tokens = excluded.cache_read_tokens,
             cache_write_tokens = excluded.cache_write_tokens,
             reasoning_tokens = excluded.reasoning_tokens,
-            reported_cost_usd = excluded.reported_cost_usd,
+            reported_cost_usd = COALESCE(excluded.reported_cost_usd, usage_ledger.reported_cost_usd),
             updated_at = excluded.updated_at",
         params![
             session_id,

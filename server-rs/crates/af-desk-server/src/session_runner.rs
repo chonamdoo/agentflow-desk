@@ -6314,6 +6314,87 @@ done
     }
 
     #[tokio::test]
+    async fn agy_acp_stale_turn_resave_preserves_ledger_cost_and_totals_cleanly() {
+        let dir = std::env::temp_dir().join(format!("af-acp-resave-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "agy",
+                "model": "gemini-4-neon",
+                "role": "pm",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create session");
+        let sid = sess.id;
+
+        let target_for = |turn_id: &str| super::UsagePersistenceTarget {
+            session_id: sid.clone(),
+            turn_id: turn_id.to_string(),
+            thread_id: "th-resave".to_string(),
+            project_id: None,
+            provider: "agy".to_string(),
+            account_id: Some("default:agy".to_string()),
+            model: Some("gemini-4-neon".to_string()),
+            role: "pm".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            codex_thread_id: None,
+            codex_is_resumed: false,
+        };
+
+        for (turn_id, is_resumed, cost) in [
+            ("T1", false, 0.10),
+            ("T2", true, 0.20),
+            ("T3", true, 0.30),
+            ("T2", true, 0.20),
+            ("T4", true, 0.40),
+        ] {
+            super::persist_usage_snapshot(
+                &db,
+                target_for(turn_id),
+                Some(&super::CliUsageSnapshot {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    reported_cost_usd: Some(cost),
+                    acp_session_id: Some("acp-resave-1".to_string()),
+                    acp_is_resumed: is_resumed,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+
+        let rows: Vec<(String, Option<f64>)> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, reported_cost_usd FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid ASC",
+                )?;
+                let mut out = Vec::new();
+                let mut iter = stmt.query([sid.as_str()])?;
+                while let Some(row) = iter.next()? {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+                Ok(out)
+            })
+            .expect("query ledger");
+        assert_eq!(rows.len(), 4, "rows: {rows:?}");
+        for (turn_id, cost) in &rows {
+            assert!(
+                (cost.unwrap_or_default() - 0.10).abs() < 1e-9,
+                "turn {turn_id} expected 0.10, got {cost:?}"
+            );
+        }
+        let total: f64 = rows.iter().filter_map(|(_, cost)| *cost).sum();
+        assert!((total - 0.40).abs() < 1e-9, "expected sum 0.40, got {total}");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
     async fn resolve_role_prompt_preserves_pm_instructions_for_agy_resume_fallback() {
         let dir = std::env::temp_dir().join(format!("af-acp-role-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");

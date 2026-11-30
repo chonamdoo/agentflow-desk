@@ -5275,6 +5275,40 @@ done
             "pre-cancelled semaphore turn must never spawn ACP process"
         );
 
+        *state.test_provider_bin.lock().expect("lock") =
+            Some(dir.join("definitely-missing-agy-binary"));
+        let missing_cli = BotCliTurn::resolve(&runtime, &turn, None)
+            .await
+            .expect("resolve missing path without spawning");
+        let (missing_sent_tx, mut missing_sent_rx) = oneshot::channel::<()>();
+        let _ = missing_sent_tx.send(());
+        let missing_pass_err = missing_cli
+            .run_cancellable_pass(
+                BotPassCancel::for_turn(&runtime, &turn, Some(&mut missing_sent_rx)),
+                BotPassParams {
+                    thread_id: &turn.conversation_id,
+                    turn_id: turn.base_turn_id(),
+                    prompt: &turn.prompt,
+                    role_prompt: "helper",
+                    heartbeat_interval: Duration::from_secs(5),
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("pre-cancelled turn with nonexistent path must return turn_cancelled");
+        assert_eq!(missing_pass_err.code, "turn_cancelled");
+        let (missing_sem_tx, mut missing_sem_rx) = oneshot::channel::<()>();
+        let _ = missing_sem_tx.send(());
+        let missing_sem_err = execute_bot_turn_with_semaphore(
+            &runtime,
+            &turn,
+            Some(&mut missing_sem_rx),
+            Arc::new(Semaphore::new(2)),
+        )
+        .await
+        .expect_err("pre-cancelled semaphore turn with nonexistent path must return turn_cancelled");
+        assert_eq!(missing_sem_err.code, "turn_cancelled");
+
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
     }
