@@ -221,7 +221,7 @@ pub async fn handle(
         ));
     }
     if path == "/auth/pair/exchange" && *method == Method::POST {
-        return Some(handle_pair_exchange(ctx));
+        return Some(handle_pair_exchange(ctx).await);
     }
     if matches!(
         path,
@@ -1066,7 +1066,7 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     ))
 }
 
-fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let body = match parse_json_body(ctx.body, ctx) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -1153,6 +1153,34 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+
+    if ctx.tailscale_ingress_host.is_some()
+        || ctx
+            .tailscale_serve
+            .is_some_and(|m| m.active_magic_dns_host().is_some())
+    {
+        let Some(manager) = ctx.tailscale_serve else {
+            return json_error_opts(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tailscale_unavailable",
+                "Tailscale Serve manager is unavailable.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        };
+        if let Err(err) = manager
+            .verify_pair_exchange_safe(ctx.tailscale_ingress_host)
+            .await
+        {
+            return json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    }
 
     let output = match ctx.state.exchange_pair_code_with_persist(
         PairExchangeInput {

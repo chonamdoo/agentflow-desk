@@ -2447,3 +2447,281 @@ async fn tailscale_status_preserves_live_ingress_on_transient_unreadable_status(
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_poll() {
+    let root = temp_dir("funnel-pair-exchange-boundary");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let serve_state = root.join("serve-state.txt");
+    let top_funnel_flag = root.join("top-funnel");
+    let fg_funnel_flag = root.join("fg-funnel");
+    let unreadable_flag = root.join("serve-unreadable");
+
+    let stub = bin_dir.join("tailscale-pair-funnel-stub");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -f \"{unreadable}\" ]; then\n\
+             printf 'simulated serve ipc failure\\n' >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             if [ -f \"{top_funnel}\" ]; then\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}},\"AllowFunnel\":{{\"desk-mac.tailnet.ts.net:%s\":true}}}}\\n' \"$sp\" \"$tgt\" \"$sp\"\n\
+             elif [ -f \"{fg_funnel}\" ]; then\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}},\"Foreground\":{{\"fg-funnel\":{{\"AllowFunnel\":{{\"%s\":true}}}}}}}}\\n' \"$sp\" \"$tgt\" \"$sp\"\n\
+             else\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+             fi\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        state = serve_state.display(),
+        top_funnel = top_funnel_flag.display(),
+        fg_funnel = fg_funnel_flag.display(),
+        unreadable = unreadable_flag.display(),
+    );
+    write_executable_script(&stub, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port = u16::try_from(enabled["tsIngressPort"].as_u64().expect("ingress port"))
+        .expect("u16 ingress port");
+
+    let (st, pair_resp) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let code = pair_resp["code"].as_str().expect("pair code").to_string();
+    let env_id = pair_resp["environmentId"]
+        .as_str()
+        .expect("environmentId")
+        .to_string();
+
+    fs::write(&top_funnel_flag, "1").expect("enable top-level funnel flag");
+
+    let (st, top_funnel_exchange) = send_http_with_headers(
+        ingress_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some("desk-mac.tailnet.ts.net"),
+        None,
+        &[("Tailscale-User-Login", "alice@example.com")],
+        Some(&json!({
+            "code": code,
+            "deviceName": "Blocked Top Funnel Phone",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(top_funnel_exchange["error"]["code"], "tailscale_funnel_enabled");
+    assert!(top_funnel_exchange.get("sessionToken").is_none());
+
+    let (st, devices_after_top) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/mobile/devices",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        devices_after_top["devices"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert!(!data_dir.join("remote-access.json").exists());
+
+    fs::remove_file(&top_funnel_flag).expect("clear top-level funnel flag");
+    let (st, reenabled_1) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port_2 =
+        u16::try_from(reenabled_1["tsIngressPort"].as_u64().expect("ingress port 2"))
+            .expect("u16 ingress port 2");
+
+    fs::write(&unreadable_flag, "1").expect("enable unreadable flag");
+    let (st, unreadable_exchange) = send_http_with_headers(
+        ingress_port_2,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some("desk-mac.tailnet.ts.net"),
+        None,
+        &[("Tailscale-User-Login", "alice@example.com")],
+        Some(&json!({
+            "code": code,
+            "deviceName": "Blocked Unreadable Phone",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_GATEWAY || st == StatusCode::SERVICE_UNAVAILABLE,
+        "expected 502/503 on unreadable serve status, got {st}"
+    );
+    assert!(unreadable_exchange.get("sessionToken").is_none());
+    assert!(!data_dir.join("remote-access.json").exists());
+
+    fs::remove_file(&unreadable_flag).expect("clear unreadable flag");
+    fs::write(&fg_funnel_flag, "1").expect("enable foreground funnel flag");
+
+    let (st, fg_funnel_exchange) = send_http_with_headers(
+        ingress_port_2,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some("desk-mac.tailnet.ts.net"),
+        None,
+        &[("Tailscale-User-Login", "alice@example.com")],
+        Some(&json!({
+            "code": code,
+            "deviceName": "Blocked FG Funnel Phone",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(fg_funnel_exchange["error"]["code"], "tailscale_funnel_enabled");
+    assert!(fg_funnel_exchange.get("sessionToken").is_none());
+    assert!(!data_dir.join("remote-access.json").exists());
+
+    fs::remove_file(&fg_funnel_flag).expect("clear foreground funnel flag");
+    let (st, reenabled_2) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port_3 =
+        u16::try_from(reenabled_2["tsIngressPort"].as_u64().expect("ingress port 3"))
+            .expect("u16 ingress port 3");
+
+    fs::write(&fg_funnel_flag, "1").expect("enable foreground funnel flag for main port check");
+    let (st, fg_funnel_main_exchange) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": code,
+            "deviceName": "Blocked Main FG Funnel Phone",
+            "platform": "ios",
+            "env": env_id,
+            "host": "desk-mac.tailnet.ts.net",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        fg_funnel_main_exchange["error"]["code"],
+        "tailscale_funnel_enabled"
+    );
+    assert!(fg_funnel_main_exchange.get("sessionToken").is_none());
+    assert!(!data_dir.join("remote-access.json").exists());
+
+    fs::remove_file(&fg_funnel_flag).expect("clear foreground funnel flag");
+    let (st, reenabled_3) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port_4 =
+        u16::try_from(reenabled_3["tsIngressPort"].as_u64().expect("ingress port 4"))
+            .expect("u16 ingress port 4");
+
+    let (st, ok_exchange) = send_http_with_headers(
+        ingress_port_4,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some("desk-mac.tailnet.ts.net"),
+        None,
+        &[("Tailscale-User-Login", "alice@example.com")],
+        Some(&json!({
+            "code": code,
+            "deviceName": "Allowed Clean Phone",
+            "platform": "ios",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        ok_exchange["sessionToken"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("cds_"))
+    );
+
+    let _ = ingress_port_3;
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

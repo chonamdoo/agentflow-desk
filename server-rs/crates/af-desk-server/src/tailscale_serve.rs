@@ -378,6 +378,10 @@ impl TailscaleServeManager {
             .and_then(|g| g.active.as_ref().map(|a| a.magic_dns_host.clone()))
     }
 
+    pub fn active_magic_dns_host(&self) -> Option<String> {
+        self.active_dns_name()
+    }
+
     pub async fn reconcile_stale_route(&self) {
         let _guard = self.transition_lock.lock().await;
         let Some(owner) = self.read_owner_file() else {
@@ -406,13 +410,11 @@ impl TailscaleServeManager {
         )
         .await;
         match holder {
-            ServeRootHolder::None
-            | ServeRootHolder::Other
-            | ServeRootHolder::Funnel
-            | ServeRootHolder::Dead => {
+            ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead => {
                 self.remove_owner_file_if_matches(owner.serve_port, owner.ingress_port);
                 Ok(())
             }
+            ServeRootHolder::Funnel => Err(TailscaleServeError::funnel_enabled(owner.serve_port)),
             ServeRootHolder::Unreadable => Err(TailscaleServeError::new(
                 StatusCode::BAD_GATEWAY,
                 "tailscale_disable_serve_failed",
@@ -528,6 +530,133 @@ impl TailscaleServeManager {
             serve_port: snap.serve_port,
             ingress_port: snap.ingress_port,
         })
+    }
+
+    pub async fn verify_pair_exchange_safe(
+        &self,
+        ingress_host: Option<&str>,
+    ) -> Result<(), TailscaleServeError> {
+        let snap_opt = self.snapshot_active().filter(|snap| {
+            if snap.task_finished {
+                let _ = self.drop_stale_active_if_generation(snap.generation);
+                false
+            } else {
+                true
+            }
+        });
+
+        let (magic_dns_host, serve_port, our_ingress_port, active_generation) =
+            if let Some(ref snap) = snap_opt {
+                (
+                    snap.magic_dns_host.clone(),
+                    snap.serve_port,
+                    Some(snap.ingress_port),
+                    Some((snap.generation, snap.ingress_port)),
+                )
+            } else if let Some(raw_host) = ingress_host {
+                let (host, port) = parse_tailscale_host_and_port(raw_host);
+                (host, port, None, None)
+            } else {
+                return Ok(());
+            };
+
+        let Some(bin) = self.resolve_bin() else {
+            return Err(TailscaleServeError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tailscale_unavailable",
+                "Tailscale CLI is unavailable to verify pairing boundary.",
+            ));
+        };
+
+        let probe = self.probe().await;
+        if !probe.running {
+            if probe.backend_state != "Unavailable"
+                && let Some((generation, _)) = active_generation
+            {
+                let _ = self.drop_stale_active_if_generation(generation);
+            }
+            if probe.backend_state == "Unavailable" {
+                return Err(TailscaleServeError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "tailscale_status_unreadable",
+                    "Tailscale status could not be verified before pairing exchange.",
+                ));
+            }
+            return Err(TailscaleServeError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tailscale_unavailable",
+                "Tailscale daemon is not running.",
+            ));
+        }
+
+        let holder = check_serve_root_holder_raw(
+            &bin,
+            &magic_dns_host,
+            serve_port,
+            DEFAULT_SERVE_PATH,
+            our_ingress_port,
+        )
+        .await;
+
+        match holder {
+            ServeRootHolder::Ours => {
+                if let Some((generation, _)) = active_generation {
+                    let still_same = self.runtime.lock().ok().is_some_and(|guard| {
+                        guard
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.generation == generation && !a.task.is_finished())
+                    });
+                    if still_same {
+                        return Ok(());
+                    }
+                }
+                if ingress_host.is_some() {
+                    Err(TailscaleServeError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "tailscale_unavailable",
+                        "Tailscale Serve ingress is no longer active.",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            ServeRootHolder::Funnel => {
+                if let Some((generation, ingress_port)) = active_generation {
+                    let _ = self.drop_stale_active_if_generation(generation);
+                    self.remove_owner_file_if_matches(serve_port, ingress_port);
+                }
+                let err = TailscaleServeError::funnel_enabled(serve_port);
+                if let Ok(mut guard) = self.runtime.lock() {
+                    guard.last_error = Some(TailscaleLastError {
+                        code: err.code.to_string(),
+                        message: err.message.clone(),
+                    });
+                    guard.last_error_serve_port = Some(serve_port);
+                }
+                Err(err)
+            }
+            ServeRootHolder::Unreadable => Err(TailscaleServeError::new(
+                StatusCode::BAD_GATEWAY,
+                "tailscale_status_unreadable",
+                "Tailscale Serve status could not be verified before pairing exchange.",
+            )),
+            ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead => {
+                if let Some((generation, ingress_port)) = active_generation {
+                    let _ = self.drop_stale_active_if_generation(generation);
+                    self.remove_owner_file_if_matches(serve_port, ingress_port);
+                }
+                if ingress_host.is_some() {
+                    Err(TailscaleServeError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "tailscale_unavailable",
+                        "Tailscale Serve ingress is no longer active.",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     pub async fn probe(&self) -> TailscaleProbeResult {
@@ -1804,6 +1933,16 @@ pub fn format_tailscale_host(magic_dns_name: &str, serve_port: u16) -> String {
     }
 }
 
+fn parse_tailscale_host_and_port(raw: &str) -> (String, u16) {
+    if let Some((host, port_str)) = raw.rsplit_once(':')
+        && let Ok(port) = port_str.trim().parse::<u16>()
+        && port > 0
+    {
+        return (normalize_magic_dns_host(host), port);
+    }
+    (normalize_magic_dns_host(raw), DEFAULT_TAILSCALE_SERVE_PORT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServeRootHolder {
     None,
@@ -2024,7 +2163,7 @@ async fn inspect_serve_block(
     let Some(target) = parse_loopback_proxy_target(proxy) else {
         return ServeRootHolder::Other;
     };
-    if our_ingress_port == Some(target.port) && target.family != LoopbackFamily::Ipv6 {
+    if our_ingress_port == Some(target.port) && target.family == LoopbackFamily::Ipv4 {
         return ServeRootHolder::Ours;
     }
     if is_loopback_port_alive(target).await {
@@ -2234,7 +2373,7 @@ mod tests {
         );
         assert_eq!(
             parse_serve_path_holder(&localhost_v6_json, host, 443, "/", Some(v6_port)).await,
-            ServeRootHolder::Ours
+            ServeRootHolder::Other
         );
         assert_eq!(
             parse_serve_path_holder(&localhost_v6_json, host, 443, "/", None).await,
@@ -2251,12 +2390,24 @@ mod tests {
             ServeRootHolder::Dead
         );
 
+        let v4_ours_json = format!(
+            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{v4_port}"}}}}}}}}}}"#
+        );
+        assert_eq!(
+            parse_serve_path_holder(&v4_ours_json, host, 443, "/", Some(v4_port)).await,
+            ServeRootHolder::Ours
+        );
+        assert_eq!(
+            parse_serve_path_holder(&v4_ours_json, host, 443, "/", None).await,
+            ServeRootHolder::Other
+        );
+
         let localhost_v4_json = format!(
             r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v4_port}"}}}}}}}}}}"#
         );
         assert_eq!(
             parse_serve_path_holder(&localhost_v4_json, host, 443, "/", Some(v4_port)).await,
-            ServeRootHolder::Ours
+            ServeRootHolder::Other
         );
         assert_eq!(
             parse_serve_path_holder(&localhost_v4_json, host, 443, "/", None).await,
@@ -2264,6 +2415,10 @@ mod tests {
         );
         drop(v4_listener);
 
+        assert_eq!(
+            parse_serve_path_holder(&localhost_v4_json, host, 443, "/", Some(v4_port)).await,
+            ServeRootHolder::Dead
+        );
         assert_eq!(
             parse_serve_path_holder(&localhost_v4_json, host, 443, "/", None).await,
             ServeRootHolder::Dead
@@ -2436,6 +2591,196 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn enable_timeout_with_localhost_target_does_not_call_off() {
+        let root = test_temp_dir("enable-timeout-localhost");
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let config = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            version: "0.7.10-ts-unit".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            instance_id: "inst-ts-unit".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
+            ),
+        };
+        let state = Arc::new(
+            ServerState::from_config(config, 0, None)
+                .await
+                .expect("server state"),
+        );
+
+        let args_log = root.join("args.log");
+        let state_file = root.join("serve.txt");
+        let stub = bin_dir.join("tailscale-timeout-localhost");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+               if [ -s \"{state}\" ]; then\n\
+                 IFS='|' read -r sp tgt < \"{state}\"\n\
+                 printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+               else\n\
+                 printf '{{}}\\n'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+               sp=\"${{4#--https=}}\"\n\
+               port=\"${{5##*:}}\"\n\
+               printf '%s|http://localhost:%s\\n' \"$sp\" \"$port\" > \"{state}\"\n\
+               sleep 1\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ]; then\n\
+               rm -f \"{state}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            log = args_log.display(),
+            state = state_file.display(),
+        );
+        write_test_script(&stub, &script);
+
+        let manager = TailscaleServeManager::with_data_dir(Some(data_dir));
+        manager.set_test_serve_timeout(Some(Duration::from_millis(150)));
+        manager.set_test_binary(Some(stub));
+
+        let err = manager
+            .enable(Arc::clone(&state), 443, 0)
+            .await
+            .expect_err("timeout with localhost holder must fail");
+        assert_eq!(err.code, "tailscale_serve_failed");
+        let log = fs::read_to_string(&args_log).expect("read log");
+        assert!(
+            !log.contains(" off"),
+            "timeout must not invoke off when localhost route owns /: {log}"
+        );
+        assert!(state_file.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reconcile_stale_owner_preserves_owner_and_aborts_enable_when_funnel_enabled() {
+        let root = test_temp_dir("stale-owner-funnel");
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let config = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            version: "0.7.10-ts-unit".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            instance_id: "inst-ts-unit".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
+            ),
+        };
+        let state = Arc::new(
+            ServerState::from_config(config, 0, None)
+                .await
+                .expect("server state"),
+        );
+
+        let args_log = root.join("args.log");
+        let stub = bin_dir.join("tailscale-stale-funnel");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{log}\"\n\
+             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:8443\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"http://127.0.0.1:45678\"}}}}}}}},\"AllowFunnel\":{{\"desk-mac.tailnet.ts.net:8443\":true}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            log = args_log.display(),
+        );
+        write_test_script(&stub, &script);
+
+        let stale_owner = TailscaleServeOwner {
+            host: "desk-mac.tailnet.ts.net".to_string(),
+            serve_port: 8443,
+            path: "/".to_string(),
+            ingress_port: 45678,
+            pid: 999_999,
+        };
+        let owner_path = data_dir.join(TAILSCALE_OWNER_FILE);
+        write_json_atomic_durable(&owner_path, &stale_owner, true).expect("write stale owner");
+        let owner_before = fs::read_to_string(&owner_path).expect("read owner before");
+
+        let manager = TailscaleServeManager::with_data_dir(Some(data_dir.clone()));
+        manager.set_test_binary(Some(stub.clone()));
+
+        let reconcile_err = manager
+            .reconcile_stale_owner(&stub, &stale_owner)
+            .await
+            .expect_err("reconcile_stale_owner must fail when Funnel is enabled");
+        assert_eq!(reconcile_err.status, StatusCode::CONFLICT);
+        assert_eq!(reconcile_err.code, "tailscale_funnel_enabled");
+        assert!(owner_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&owner_path).expect("read owner after reconcile"),
+            owner_before
+        );
+
+        let enable_err = manager
+            .enable(Arc::clone(&state), 443, 0)
+            .await
+            .expect_err("enable must abort when stale owned route has Funnel enabled");
+        assert_eq!(enable_err.status, StatusCode::CONFLICT);
+        assert_eq!(enable_err.code, "tailscale_funnel_enabled");
+        assert!(owner_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&owner_path).expect("read owner after enable"),
+            owner_before
+        );
+
+        let log = fs::read_to_string(&args_log).expect("read log");
+        assert!(
+            !log.contains("serve --bg"),
+            "enable must abort before configuring a new serve route: {log}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
