@@ -1585,7 +1585,7 @@ impl SettingsPane {
         let mut ops_card = Self::render_section_card(
             palette,
             "백그라운드 · 작업트리 · 업데이트",
-            Some("자동화 마스터 스위치, 글로벌 킬 스위치, 작업트리 정리 및 업데이트 정책입니다."),
+            Some("자동 실행 켜기/끄기, 전체 긴급 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다."),
         );
         ops_card = ops_card
             .child(Self::render_setting_row(
@@ -1611,8 +1611,8 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "팩토리 글로벌 킬 스위치",
-                Some("모든 프로젝트의 자동 팩토리 루프와 세션을 즉시 중단합니다.".to_string()),
+                "자동 작업 전체 긴급 정지",
+                Some("모든 프로젝트의 자동 작업과 실행 중인 세션을 즉시 중단합니다.".to_string()),
                 Self::render_toggle_button(
                     "settings-factory-kill-switch",
                     kill_switch_on,
@@ -1760,11 +1760,11 @@ impl SettingsPane {
             .af_state
             .as_ref()
             .and_then(|s| s.state_root_warning.clone())
-            .unwrap_or_else(|| "호스트 상태 뿌리와 af 상태 뿌리가 일치하지 않습니다.".to_string());
+            .unwrap_or_else(|| "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다.".to_string());
         let mut af_card = Self::render_section_card(
             palette,
-            "AgentFlow 상태 뿌리",
-            Some("작업 원장 및 상태가 저장되는 루트 디렉터리입니다 (읽기 전용)."),
+            "AgentFlow 데이터 폴더",
+            Some("작업 기록과 앱 상태가 저장되는 기본 폴더입니다. (읽기 전용)"),
         );
         if mismatch {
             let (warn_fg, warn_bg, warn_border) = danger_pill_colors(palette);
@@ -1783,7 +1783,7 @@ impl SettingsPane {
         }
         af_card = af_card.child(Self::render_setting_row(
             palette,
-            "상태 뿌리 경로",
+            "저장 폴더 경로",
             Some(root_path),
             Self::render_action_button(
                 "settings-af-state-refresh",
@@ -2127,8 +2127,8 @@ impl SettingsPane {
 
         let mut hosts_card = Self::render_section_card(
             palette,
-            "원격 HTTPS 엔드포인트 허용 호스트",
-            Some("원격 모델 프로바이더에 허용할 공개 DNS 호스트명을 관리합니다."),
+            "허용된 외부 모델 주소(HTTPS)",
+            Some("외부 AI 모델 연결에 허용할 공개 도메인(호스트명)을 관리합니다."),
         );
         if !self.settings.providers.http_endpoint_hosts.is_empty() {
             let mut host_chips = div().w_full().flex().flex_wrap().gap(px(6.0));
@@ -4314,5 +4314,21 @@ mod tests {
         let forbidden_brand = concat!("code", "den");
         assert!(!prod_src.contains(forbidden_noun));
         assert!(!prod_src.to_ascii_lowercase().contains(forbidden_brand));
+        for stale in [
+            "상태 뿌리",
+            "루트 디렉터리",
+            "글로벌 킬 스위치",
+            "원격 HTTPS 엔드포인트",
+        ] {
+            assert!(!prod_src.contains(stale), "stale literal copy: {stale}");
+        }
+        for required in [
+            "AgentFlow 데이터 폴더",
+            "저장 폴더 경로",
+            "자동 작업 전체 긴급 정지",
+            "허용된 외부 모델 주소(HTTPS)",
+        ] {
+            assert!(prod_src.contains(required), "missing updated copy: {required}");
+        }
     }
 }

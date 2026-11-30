@@ -545,7 +545,7 @@ pub fn render_provider_accounts_settings_observed(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
-                                .child("프로바이더 및 계정"),
+                                .child("AI 제공자 및 계정"),
                         )
                         .child(
                             div()
@@ -614,7 +614,7 @@ pub fn render_provider_accounts_settings_observed(
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(palette.text_tertiary))
-                .child("등록된 프로바이더 계정이 없습니다."),
+                .child("등록된 AI 제공자 계정이 없습니다."),
         );
     } else {
         for (idx, item) in state.accounts.iter().enumerate() {
@@ -1119,13 +1119,13 @@ pub fn render_provider_accounts_settings_observed(
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child("설치된 프로바이더"),
+                        .child("설치된 AI 제공자"),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(palette.text_tertiary))
-                        .child("새 작업과 자동 선택에 사용할 프로바이더를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
+                        .child("새 작업과 자동 선택에 사용할 AI 제공자를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
                 ),
         );
 

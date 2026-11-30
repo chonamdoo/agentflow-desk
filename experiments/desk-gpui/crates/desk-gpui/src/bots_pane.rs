@@ -6041,7 +6041,7 @@ impl BotsPane {
                         div()
                             .text_size(px(11.0))
                             .text_color(danger_fg)
-                            .child("재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
+                            .child("재개 대기 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
                     );
                 }
 
@@ -7659,7 +7659,7 @@ impl BotsPane {
         let placeholder: SharedString = if !self.connected {
             "원격 연결이 끊겨 새 봇 요청이 잠겨 있습니다.".into()
         } else if self.host_mode == HostMode::BootHold {
-            "재개 대기(boot-hold) 중이라 새 봇 실행이 잠겨 있습니다. 상단에서 먼저 재개해 주세요."
+            "재개 대기 중이라 새 봇 실행이 잠겨 있습니다. 상단에서 먼저 재개해 주세요."
                 .into()
         } else if matches!(self.host_mode, HostMode::Quarantine | HostMode::Adopting) {
             "격리 모드(읽기 전용)에서는 봇을 실행할 수 없습니다.".into()
@@ -9286,7 +9286,7 @@ impl BotsPane {
             let msg = if self.estop_active {
                 "전체 봇 멈춤 활성 — 예약 실행과 재개가 차단되었습니다."
             } else {
-                "재개 대기(boot-hold) — 호스트 재개 전까지 예약 실행이 차단됩니다."
+                "재개 대기 — 호스트 재개 전까지 예약 실행이 차단됩니다."
             };
             card = card.child(
                 div()
@@ -12630,7 +12630,7 @@ fn room_composer_placeholder(
         return "원격 연결이 끊겨 그룹 대화가 잠겨 있습니다.".to_string();
     }
     if host_mode == HostMode::BootHold {
-        return "재개 대기(boot-hold) 중이라 그룹 대화가 잠겨 있습니다.".to_string();
+        return "재개 대기 중이라 그룹 대화가 잠겨 있습니다.".to_string();
     }
     if matches!(host_mode, HostMode::Quarantine | HostMode::Adopting) {
         return "격리 모드(읽기 전용)에서는 그룹 대화에 입력할 수 없습니다.".to_string();
@@ -14099,7 +14099,7 @@ mod tests {
         assert!(disconnected_placeholder.contains("연결이 끊겨"));
         let boot_hold_placeholder =
             room_composer_placeholder(true, HostMode::BootHold, false, &completed_room);
-        assert!(boot_hold_placeholder.contains("boot-hold"));
+        assert!(boot_hold_placeholder.contains("재개 대기"));
         let quarantine_placeholder =
             room_composer_placeholder(true, HostMode::Quarantine, false, &completed_room);
         assert!(quarantine_placeholder.contains("격리"));

@@ -1094,7 +1094,7 @@ impl ChannelsOpsView {
                     Ok(resp) => {
                         view.email_preview_result = Some(resp);
                         view.status_banner =
-                            Some("인바운드 이메일 읽기 전용 미리보기를 생성했습니다.".to_string());
+                            Some("수신 이메일 읽기 전용 미리보기를 생성했습니다.".to_string());
                     }
                     Err(err) => {
                         view.error_message = Some(err);
@@ -1150,7 +1150,7 @@ impl ChannelsOpsView {
                     Ok(resp) => {
                         view.inbound_test_result = Some(resp);
                         view.status_banner =
-                            Some("인바운드 명령 게이트 평가를 완료했습니다.".to_string());
+                            Some("수신 명령 허용 여부를 확인했습니다.".to_string());
                     }
                     Err(err) => {
                         view.error_message = Some(err);
@@ -2045,7 +2045,7 @@ impl ChannelsOpsView {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg3))
-                            .child("발급된 티켓은 1회용이며 발신자 바인딩 및 만료 시 자동 차단됩니다."),
+                            .child("발급된 코드는 1회용이며 지정한 발신자만 쓸 수 있고 만료되면 자동 차단됩니다."),
                     )
                     .child(
                         div()
@@ -2118,7 +2118,7 @@ impl ChannelsOpsView {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child("인바운드 수신 · 채널 상태"),
+                            .child("외부 수신 · 채널 상태"),
                     )
                     .child(
                         div()
@@ -2130,7 +2130,7 @@ impl ChannelsOpsView {
                                 palette,
                                 if ingress_ok { "✓" } else { "●" },
                                 if ingress_ok {
-                                    "게이트 정상"
+                                    "보안 검사 정상"
                                 } else {
                                     "확인 필요"
                                 },
@@ -2161,7 +2161,7 @@ impl ChannelsOpsView {
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
-                        "등록된 인바운드 채널 {}개 · 인바운드 이메일은 항상 읽기/초안 전용 트리거(authorityCeiling=1)로만 처리됩니다.",
+                        "등록된 외부 채널 {}개 · 들어오는 이메일은 항상 읽기·초안 작성까지만 허용됩니다.",
                         channel_count
                     )),
             );
@@ -2178,7 +2178,7 @@ impl ChannelsOpsView {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
-                    .child("인바운드 이메일 트리거 미리보기"),
+                    .child("수신 이메일 미리보기"),
             )
             .child(
                 div()
@@ -2336,7 +2336,7 @@ impl ChannelsOpsView {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child("오프라인 인바운드 명령 게이트 테스터"),
+                            .child("수신 명령 허용 여부 테스트"),
                     )
                     .child(render_small_pill(
                         "inbound-provider-cycle",
@@ -2413,7 +2413,7 @@ impl ChannelsOpsView {
                                     this.submit_inbound_test(cx);
                                 }))
                             })
-                            .child("명령 게이트 평가"),
+                            .child("허용 여부 확인"),
                     ),
             );
 

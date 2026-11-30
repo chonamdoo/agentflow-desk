@@ -1194,7 +1194,7 @@ impl Render for RoutineModal {
             let reason = if self.state.estop_active {
                 "전체 봇 멈춤 활성 상태입니다. 저장 시 일시정지 상태로 기록됩니다."
             } else {
-                "재개 대기(boot-hold) 상태입니다. 저장 시 일시정지 상태로 기록되며 재개 후 실행됩니다."
+                "재개 대기 상태입니다. 저장 시 일시정지 상태로 기록되며 재개 후 실행됩니다."
             };
             form_scroll = form_scroll.child(
                 div()

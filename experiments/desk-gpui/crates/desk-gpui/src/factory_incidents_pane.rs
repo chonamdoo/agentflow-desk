@@ -419,9 +419,9 @@ impl FactoryIncidentsPane {
                         Ok(_) => {
                             pane.global_kill_switch = next;
                             pane.status_message = Some(if next {
-                                "전역 팩토리 킬 스위치를 작동했습니다.".to_string()
+                                "모든 자동 작업을 긴급 정지했습니다.".to_string()
                             } else {
-                                "전역 팩토리 킬 스위치를 해제했습니다.".to_string()
+                                "전체 긴급 정지를 해제했습니다.".to_string()
                             });
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -1046,9 +1046,9 @@ impl FactoryIncidentsPane {
                                 this.toggle_global_kill_switch(cx);
                             }))
                             .child(if self.global_kill_switch {
-                                "전역 킬 스위치: 작동 중"
+                                "전체 긴급 정지: 켜짐"
                             } else {
-                                "전역 킬 스위치"
+                                "전체 긴급 정지"
                             }),
                     )
                     .child(

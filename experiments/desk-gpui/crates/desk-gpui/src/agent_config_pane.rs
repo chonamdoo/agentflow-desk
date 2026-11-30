@@ -79,7 +79,7 @@ impl AgentConfigTab {
         match self {
             Self::Files => "메모리 · 파일",
             Self::Mcp => "MCP 서버",
-            Self::Loaded => "세션 로드 구성",
+            Self::Loaded => "적용된 설정",
             Self::Hooks => "훅",
             Self::Skills => "스킬",
         }
@@ -2122,7 +2122,7 @@ impl AgentConfigPane {
                                         this.load_session_config(sid, cx);
                                     }))
                                 })
-                                .child("로드된 구성 조회"),
+                                .child("적용된 설정 보기"),
                         ),
                 ),
         );
@@ -2173,7 +2173,7 @@ impl AgentConfigPane {
                     .p(px(16.0))
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("세션을 선택하고 '로드된 구성 조회'를 누르면 해당 세션의 프로바이더와 MCP 서버 구성을 확인합니다."),
+                    .child("세션을 선택하고 '적용된 설정 보기'를 누르면 사용 중인 AI 제공자와 MCP 서버 목록을 확인합니다."),
             );
         }
         root
@@ -2415,7 +2415,7 @@ impl AgentConfigPane {
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(palette.fg3))
-                            .child("CLAUDE.md · AGENTS.md · MCP 서버 · 세션 로드 구성 · 훅 · 스킬을 직접 편집합니다."),
+                            .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬을 직접 편집합니다."),
                     ),
             )
             .child(
