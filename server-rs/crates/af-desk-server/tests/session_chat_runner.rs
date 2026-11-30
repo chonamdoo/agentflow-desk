@@ -772,22 +772,25 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
     );
     assert_eq!(
         agy_inv.args,
-        vec![
-            "-p",
-            "안녕",
-            "--output-format",
-            "json",
-            "--disable-slash-commands",
-            "--resume",
-            "conv-55",
-            "--effort",
-            "medium"
-        ]
+        af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec()
     );
+    assert!(!agy_inv.args.iter().any(|arg| arg == "-p" || arg == "--print"));
     assert_eq!(
         agy_inv.env.get("AGY_HOME").map(String::as_str),
         Some("/tmp/agy-profile")
     );
+    assert_eq!(
+        agy_inv
+            .env
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
+        Some("true")
+    );
+    let agy_plan = agy_inv.acp_turn.expect("agy acp plan");
+    assert_eq!(agy_plan.prompt, "안녕");
+    assert_eq!(agy_plan.fallback_prompt.as_deref(), Some("안녕"));
+    assert_eq!(agy_plan.resume_session_id.as_deref(), Some("conv-55"));
+    assert_eq!(agy_plan.effort.as_deref(), Some("medium"));
     let agy_out = parse_cli_output(
         "antigravity",
         r#"{"response":"반가워요","conversation_id":"conv-88"}"#,
@@ -809,12 +812,41 @@ async fn agy_session_injects_resolved_agy_home_env_into_spawned_cli() {
     fs::write(agy_profile.join("settings.json"), "{}").expect("marker");
 
     let captured_env_file = root.join("captured_agy_home.txt");
+    let captured_args_file = root.join("captured_agy_args.txt");
     let fake_cli = root.join("fake-agy");
     let script = format!(
-        "#!/bin/sh\n\
-         echo \"$AGY_HOME\" > \"{}\"\n\
-         echo '{{\"result\":\"AGY 응답\",\"conversation_id\":\"agy-conv-1\"}}'\n",
-        captured_env_file.display()
+        r#"#!/bin/sh
+set -eu
+printf '%s
+' "$*" > "{args}"
+if [ "$1" != "acp" ]; then
+  exit 64
+fi
+printf '%s
+' "$AGY_HOME" > "{env}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
+' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-conv-1"}}}}
+' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-conv-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY 응답"}}}}}}}}
+'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}
+' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+        args = captured_args_file.display(),
+        env = captured_env_file.display()
     );
     write_executable(&fake_cli, &script);
 
@@ -877,6 +909,8 @@ async fn agy_session_injects_resolved_agy_home_env_into_spawned_cli() {
     assert_eq!(snap["items"][1]["item"]["text"], "AGY 응답");
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
+    let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
+    assert_eq!(args.trim(), "acp --stdio --process-per-session");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

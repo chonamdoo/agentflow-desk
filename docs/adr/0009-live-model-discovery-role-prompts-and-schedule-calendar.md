@@ -40,8 +40,9 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
    - **비차단 `/api/snapshot` 재검증:** `GET /api/snapshot`은 `cache.snapshot_providers`로 즉시 현재 캐시를 반환하고, 바이너리 지문이 바뀌었거나 `is_entry_stale`인 항목에 한해 `cache.trigger_background_refresh_if_needed`를 호출해 `in_flight` 중복 방지 가드 아래 백그라운드 재탐색을 시작한다.
    - **직전 정상 캐시 보존 (Last-Known-Good):** 백그라운드 재검증 중 일시적 오류가 나더라도 기존 캐시가 `status == "live"`, 동일 지문, 비어 있지 않은 모델 목록을 갖고 있으면 덮어쓰지 않고 유지하며 `failed_revalidation_cooldowns`에 60초 쿨다운만 기록한다.
    - **수동 즉시 갱신:** `POST /api/providers/:id/refresh-models`(`routes_batch2/providers_secrets.rs`, `desk-protocol` `refresh_provider_models`)를 통해 사용자가 모델 피커 팝오버 헤더 인라인 새로고침 버튼(`model_picker.rs` `on_refresh`)이나 워크플로우·시작 모달에서 즉시 재탐색을 트리거할 수 있다.
-4. **`agy` 내장 강도 충돌 방지 및 `codex exec --skip-git-repo-check` (`session_runner.rs`)**
-   - `agy_model_has_embedded_effort`가 모델 ID 접미사(`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-ultra`, `-none`)를 감지하면 `build_cli_turn_invocation`(및 호환 래퍼 `build_cli_invocation`)은 `agy` 호출에서 `--effort` 플래그를 생략한다.
+4. **`agy` ACP v1 stdio JSON-RPC 실행 및 `codex exec --skip-git-repo-check` (`agy_acp.rs`, `session_runner.rs`)**
+   - `agy` 턴 실행은 헤드리스 `-p`/`--print` 경로를 완전히 제거하고 네이티브 Rust ACP v1 클라이언트(`server-rs/crates/af-desk-server/src/agy_acp.rs`)로 `agy acp --stdio --process-per-session`을 통해 수행한다(`AGY_HOME` 보존, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, 개인 구독 캐시 로그인 사용).
+   - `session/new`가 반환하는 `configOptions`(`id="model"` 기본 모델 ID, `id="thought_level"`)를 읽어, 결합형 모델 ID(예: `gemini-4-neon-high`)는 접미사를 분리해 `model`과 `thought_level`을 `session/set_config_option`으로 각각 설정하고, 일반 모델이나 미등록 조합은 `session/set_config_option` 또는 `session/set_model`로 폴백한다.
    - `codex` 호출은 홈 오케스트레이터(`~/.agentflow-desk/orchestrator`)와 비-Git 프로젝트 폴더에서도 신뢰 디렉터리 검사로 실패하지 않도록 신규 `codex exec`와 재개 `codex exec resume` 모두에 `--skip-git-repo-check`를 포함한다(스웜 결정 `#325`).
 
 ### 계약·불변식 (Contracts & Invariants)
@@ -50,7 +51,7 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 - `GET /api/snapshot`은 CLI 하위 프로세스 완료를 기다리며 블로킹되지 않는다.
 - 바이너리 교체(`fileSizeBytes`/`mtimeUnixSecs` 변경) 또는 활성 `agy` 홈 경로(`activeAgyHome`) 변경 시 기존 캐시는 즉시 무효화(`pending`)되고 백그라운드 재탐색 대상이 된다.
 - 일시적 네트워크·CLI 오류가 이미 검증된 `live` 모델 목록을 비우지 않는다.
-- `agy` 모델은 UI 메타에서 `efforts: []`·`defaultEffort: null`을 유지하며, 내장 강도 접미사가 있는 모델에는 `--effort`를 전달하지 않는다.
+- `agy` 모델은 탐색 UI 메타에서 `efforts: []`·`defaultEffort: null`을 유지하며, 실행 시에는 `agy acp --stdio --process-per-session`의 `configOptions`(`model`·`thought_level`) 또는 `session/set_model`을 통해 모델과 사고 강도를 전달하고 `-p`/`--print`를 호출하지 않는다.
 
 ### 결과 (Consequences)
 
@@ -109,7 +110,8 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
    - `CliTurnInvocationInput<'a>`(`provider`, `prompt`, `resume_token`, `model`, `effort`, `agy_env`, `role_prompt`)와 `build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation`을 정본 진입점으로 두고 기존 `build_cli_invocation`은 얇은 호환 래퍼로 유지한다(`ADR-0001` 원칙 4).
    - `spawn_session_turn`은 `ADR-0001` 원칙 6(가드 절)에 따라 `codex`·`agy`의 재개 턴(`resume_token` 존재)에서는 불필요한 DB 조회를 건너뛰고, 역할 프롬프트가 필요한 경우에만 `run_db`로 비차단 프로젝트명(`pm`) 또는 등록 프로젝트 목록(`orchestrator`)을 조회해 `role_prompt`를 생성한다.
    - `claude`: `--append-system-prompt <role_prompt>` 플래그로 최초 턴과 재개(`--resume`) 턴 모두에 네이티브 주입한다.
-   - `codex`·`agy`: `resume_token`이 없는 첫 턴(또는 프로바이더 전환 직후 첫 턴)에만 CLI 프롬프트 인자 앞에 `[Role & Workspace Context]\n{role_prompt}\n\n[User Message]\n{prompt}` 형식으로 결합하고, 재개 턴(`resume_token: Some(...)`)에서는 중복 주입하지 않는다.
+   - `codex`: `resume_token`이 없는 첫 턴(또는 프로바이더 전환 직후 첫 턴)에만 CLI 프롬프트 인자 앞에 `[Role & Workspace Context]\n{role_prompt}\n\n[User Message]\n{prompt}` 형식으로 결합하고, 재개 턴(`resume_token: Some(...)`)에서는 중복 주입하지 않는다.
+   - `agy`: `AcpTurnPlan`을 통해 첫 턴의 `session/prompt`에는 `[Role & Workspace Context]\n{role_prompt}\n\n[User Message]\n{prompt}`를 전달하고, `resume_session_id` 재개 턴(`session/resume` → `session/load`)이 실패해 `session/new`로 폴백할 때만 `fallback_prompt`에 역할·핸드오프 컨텍스트를 포함해 문맥을 보존한다.
 3. **DB 저장 원문 불변성**
    - SQLite `items` 테이블에는 사용자가 입력한 원문(`prompt`)만 그대로 기록하며, 역할 프롬프트 결합은 CLI 실행 인자 조립 단계에만 한정한다.
 

@@ -108,6 +108,8 @@ const CLAUDE_BOT_ISOLATION_ARGS: &[&str] = &[
     "--no-session-persistence",
 ];
 const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
+const AUTO_FALLBACK_PROVIDERS: &[&str] = &["codex", "claude"];
+const EXPLICIT_ONLY_PROVIDER: &str = "agy";
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -272,7 +274,7 @@ pub fn resolve_bot_provider(
     {
         return Ok((harness.to_owned(), pref.model, pref.account_id));
     }
-    let fallback = resolve_enabled_provider(None, &disabled, PROVIDERS)?;
+    let fallback = resolve_enabled_provider(None, &disabled, AUTO_FALLBACK_PROVIDERS)?;
     let model = if requested.is_none() {
         pref.model
     } else {
@@ -1890,6 +1892,10 @@ fn is_same_subscription(
     }
 }
 
+fn is_auto_poolable_harness(harness: &str) -> bool {
+    harness != EXPLICIT_ONLY_PROVIDER
+}
+
 fn build_auto_account_slots(
     eligible_accounts: &[EligibleAccount],
     primary_provider: &str,
@@ -1903,7 +1909,10 @@ fn build_auto_account_slots(
     });
     let mut non_primary = Vec::new();
     let mut matching_primary = Vec::new();
-    for acc in eligible_accounts {
+    for acc in eligible_accounts
+        .iter()
+        .filter(|acc| is_auto_poolable_harness(&acc.harness))
+    {
         let slot = ResolvedSubagentSlot {
             slot: 0,
             harness: acc.harness.clone(),
@@ -2004,6 +2013,10 @@ fn resolve_subagent_pool_on_db(
     );
     let auto_slots =
         build_auto_account_slots(&eligible_accounts, primary_provider, primary_account_id);
+    let auto_poolable_accounts = eligible_accounts
+        .iter()
+        .filter(|acc| is_auto_poolable_harness(&acc.harness))
+        .count();
 
     let slots = match config.mode.as_str() {
         SUBAGENT_MODE_MANUAL => explicit_slots.clone(),
@@ -2011,12 +2024,12 @@ fn resolve_subagent_pool_on_db(
             if !config.sub_agents.is_empty() {
                 if !explicit_slots.is_empty() {
                     explicit_slots.clone()
-                } else if eligible_accounts.len() >= 2 {
+                } else if auto_poolable_accounts >= 2 {
                     auto_slots.clone()
                 } else {
                     Vec::new()
                 }
-            } else if eligible_accounts.len() >= 2 {
+            } else if auto_poolable_accounts >= 2 {
                 auto_slots.clone()
             } else {
                 Vec::new()
@@ -2026,7 +2039,11 @@ fn resolve_subagent_pool_on_db(
     };
 
     let mut failover_candidates = Vec::new();
-    for candidate in explicit_slots.into_iter().chain(auto_slots) {
+    for candidate in explicit_slots
+        .into_iter()
+        .chain(auto_slots)
+        .filter(|candidate| is_auto_poolable_harness(&candidate.harness))
+    {
         let already = failover_candidates.iter().any(|existing: &ResolvedSubagentSlot| {
             existing.harness == candidate.harness
                 && existing.account_id == candidate.account_id
@@ -3534,6 +3551,15 @@ mod tests {
             &json!({"providers": {"disabled": ["claude", "codex"]}}),
         )
         .expect("disable providers");
+        assert!(matches!(
+            resolve_bot_provider(&db, "drill"),
+            Err(DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            })
+        ));
+        db.update_bot("drill", &json!({"agentHarness": "agy", "model": null}))
+            .expect("explicit agy preference");
         assert_eq!(
             resolve_bot_provider(&db, "drill").ok(),
             Some(("agy".to_string(), None, None))
@@ -3722,28 +3748,16 @@ mod tests {
             None,
             ToolProfile::NoTools,
         );
+        assert_eq!(agy.args, crate::agy_acp::AGY_ACP_ARGS.to_vec());
+        assert!(!agy.args.iter().any(|arg| arg == "-p" || arg == "--print"));
+        let plan = agy.acp_turn.expect("agy runs over ACP");
         assert_eq!(
-            agy.args,
-            vec![
-                "-p",
-                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
-                "--output-format",
-                "json",
-                "--disable-slash-commands",
-                "--model",
-                "gemini-4-neon",
-                "--mode",
-                "plan",
-                "--sandbox",
-            ]
+            plan.prompt,
+            "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger"
         );
-        assert_eq!(
-            agy.args
-                .iter()
-                .filter(|arg| *arg == "--disable-slash-commands")
-                .count(),
-            1
-        );
+        assert_eq!(plan.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(plan.tool_profile, ToolProfile::NoTools);
+        assert!(plan.resume_session_id.is_none());
     }
 
     #[test]
@@ -4375,6 +4389,91 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
+    fn subagent_pool_never_auto_pools_or_fails_over_onto_agy_but_keeps_manual_agy_slots() {
+        let dir = std::env::temp_dir().join(format!("bot-agy-pool-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+        db.create_bot(&json!({"botId": "agy-pool", "slug": "agy-pool", "agentHarness": "codex"}))
+            .expect("bot");
+        for (id, kind) in [
+            ("acc-codex-1", "codex"),
+            ("acc-agy-1", "agy"),
+            ("acc-agy-2", "agy"),
+        ] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": kind,
+                "label": id,
+                "authMode": "subscription_cli"
+            }))
+            .expect("account");
+        }
+        let no_agy = |slots: &[ResolvedSubagentSlot]| slots.iter().all(|slot| slot.harness != "agy");
+
+        let codex_with_agy_accounts =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("auto pool");
+        assert!(codex_with_agy_accounts.slots.is_empty());
+        assert!(no_agy(&codex_with_agy_accounts.failover_candidates));
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-1",
+            "providerKind": "claude",
+            "label": "Claude",
+            "authMode": "subscription_cli"
+        }))
+        .expect("claude account");
+        let mixed_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("mixed auto pool");
+        assert_eq!(mixed_pool.slots.len(), 2);
+        assert!(no_agy(&mixed_pool.slots));
+        assert!(no_agy(&mixed_pool.failover_candidates));
+        assert!(!build_auto_account_slots(
+            &collect_eligible_accounts(
+                &db.list_provider_accounts().expect("accounts"),
+                &[],
+                &[],
+                &BTreeMap::new(),
+                0,
+            ),
+            "agy",
+            Some("acc-agy-1"),
+        )
+        .iter()
+        .any(|slot| slot.harness == "agy"));
+
+        db.update_bot(
+            "agy-pool",
+            &json!({
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        { "harness": "agy", "model": "gemini-4-neon", "accountId": "acc-agy-2", "role": "조사" },
+                        { "harness": "claude", "role": "검토" }
+                    ]
+                }
+            }),
+        )
+        .expect("manual agy");
+        let manual_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("manual pool");
+        assert_eq!(manual_pool.slots.len(), 2);
+        assert_eq!(manual_pool.slots[0].harness, "agy");
+        assert_eq!(manual_pool.slots[0].account_id.as_deref(), Some("acc-agy-2"));
+        assert!(no_agy(&manual_pool.failover_candidates));
+        assert!(!manual_pool.failover_candidates.is_empty());
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn bot_invocation_forwards_effort_per_provider() {
         let codex = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
             provider: "codex",
@@ -4416,7 +4515,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             handoff_context: None,
             tool_profile: ToolProfile::NoTools,
         });
-        assert!(agy.args.windows(2).any(|w| w == ["--effort", "medium"]));
+        let agy_plan = agy.acp_turn.expect("agy runs over ACP");
+        assert_eq!(agy_plan.effort.as_deref(), Some("medium"));
+        assert_eq!(agy_plan.model.as_deref(), Some("gemini-4-neon"));
     }
 
     #[test]
@@ -4742,7 +4843,10 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 None,
                 ToolProfile::NoTools,
             );
-            let joined = inv.args.join(" ");
+            let joined = inv
+                .acp_turn
+                .as_ref()
+                .map_or_else(|| inv.args.join(" "), |plan| plan.prompt.clone());
             assert!(
                 joined.contains("<subagent_handback>"),
                 "{harness} missing handback instructions: {joined}"
@@ -4757,8 +4861,11 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     assert!(inv.args.iter().any(|a| a == "--sandbox"));
                 }
                 "agy" => {
-                    assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
-                    assert!(inv.args.iter().any(|a| a == "--sandbox"));
+                    assert_eq!(inv.args, crate::agy_acp::AGY_ACP_ARGS.to_vec());
+                    assert_eq!(
+                        inv.acp_turn.as_ref().map(|plan| plan.tool_profile),
+                        Some(ToolProfile::NoTools)
+                    );
                 }
                 "cursor" => {
                     assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));

@@ -1,0 +1,1492 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::validation::truncate_utf8_chars;
+use af_redact::redact_sensitive_text_untruncated;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::session_runner::{
+    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, MAX_CLI_STDERR_BYTES,
+    MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProcessGroupGuard, ProviderCliOutput,
+    ToolProfile, UsageSnapshotSink, append_capped_chunk, finalize_capped_stream_bytes,
+    format_auth_required_message, format_usage_limit_message, pgid_reap_grace_duration,
+    push_activity_event, reap_child_process_group, summarize_tool_input, text_indicates_auth_error,
+    text_indicates_rate_limit, turn_timeout_duration,
+};
+
+/// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
+pub const AGY_ACP_ARGS: [&str; 3] = ["acp", "--stdio", "--process-per-session"];
+/// Environment keys removed from the agy ACP child so it uses the user's cached subscription login.
+pub const AGY_ACP_STRIP_ENV_KEYS: [&str; 4] = [
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "CHROME_CRASHPAD_PIPE_NAME",
+];
+/// Environment defaults applied to every agy ACP child.
+pub const AGY_ACP_ENV_DEFAULTS: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+/// The only ACP protocol version this client speaks.
+pub const ACP_PROTOCOL_VERSION: u64 = 1;
+
+const ACP_PROVIDER: &str = "agy";
+const ACP_CLIENT_NAME: &str = "agentflow-desk";
+const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+const ACP_CLIENT_VERSION: &str = "0.7.10";
+const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACP_ERROR_CHARS: usize = 2000;
+const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
+const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
+const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
+const PLAN_MODE_ID: &str = "plan";
+const MODEL_CONFIG_ID: &str = "model";
+const MODE_CONFIG_ID: &str = "mode";
+const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
+const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
+const INTERACTION_TOOL_PREFIX: &str = "interaction_";
+
+/// One agy turn executed over ACP: the prompt, optional resume target, and session settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpTurnPlan {
+    pub prompt: String,
+    pub fallback_prompt: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub tool_profile: ToolProfile,
+}
+
+/// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
+pub fn build_agy_acp_invocation(
+    plan: AcpTurnPlan,
+    account_env: Option<&BTreeMap<String, String>>,
+) -> CliInvocation {
+    let mut env = account_env.cloned().unwrap_or_default();
+    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+        env.insert(key.to_string(), value.to_string());
+    }
+    CliInvocation {
+        args: AGY_ACP_ARGS.iter().map(ToString::to_string).collect(),
+        env,
+        env_remove: AGY_ACP_STRIP_ENV_KEYS
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        acp_turn: Some(plan),
+    }
+}
+
+pub(crate) struct AcpTurnRequest<'a> {
+    pub(crate) plan: &'a AcpTurnPlan,
+    pub(crate) cwd: &'a Path,
+    pub(crate) heartbeat_interval: Duration,
+    pub(crate) usage_sink: Option<UsageSnapshotSink>,
+}
+
+#[derive(Debug)]
+enum AcpFailure {
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    Exited,
+    Protocol(String),
+    Io(std::io::Error),
+}
+
+impl AcpFailure {
+    fn from_rpc_error(error: &Value) -> Self {
+        Self::Rpc {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            data: error.get("data").filter(|data| !data.is_null()).cloned(),
+        }
+    }
+
+    fn is_method_not_found(&self) -> bool {
+        matches!(self, Self::Rpc { code, .. } if *code == JSONRPC_METHOD_NOT_FOUND)
+    }
+
+    fn is_rpc(&self) -> bool {
+        matches!(self, Self::Rpc { .. })
+    }
+
+    fn describe(&self, stderr: &str) -> String {
+        match self {
+            Self::Rpc { message, data, .. } => {
+                let detail = match data {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                [message.trim(), detail.trim()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            Self::Exited => {
+                let tail = tail_chars(stderr.trim(), MAX_ACP_ERROR_CHARS);
+                if tail.is_empty() {
+                    "agy acp 프로세스가 응답 전에 종료되었습니다".to_string()
+                } else {
+                    format!("agy acp 프로세스가 응답 전에 종료되었습니다: {tail}")
+                }
+            }
+            Self::Protocol(message) => message.clone(),
+            Self::Io(err) => format!("agy acp 통신 오류: {err}"),
+        }
+    }
+}
+
+fn tolerate_rpc(result: Result<Value, AcpFailure>) -> Result<Option<Value>, AcpFailure> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(failure) if failure.is_rpc() => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text;
+    }
+    let (offset, _) = text
+        .char_indices()
+        .nth(count - max_chars)
+        .unwrap_or((0, ' '));
+    &text[offset..]
+}
+
+fn text_indicates_acp_auth(lower: &str) -> bool {
+    text_indicates_auth_error(lower)
+        || lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| {
+                word.starts_with("auth")
+                    || word.starts_with("unauthori")
+                    || word.starts_with("credential")
+                    || word == "forbidden"
+            })
+        || ["log in required", "sign in", "signin", "api key"]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+}
+
+fn text_indicates_context_full(lower: &str) -> bool {
+    [
+        "context window",
+        "context length",
+        "maximum context",
+        "prompt is too long",
+        "too long",
+        "token limit",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn text_indicates_quota(lower: &str) -> bool {
+    text_indicates_rate_limit(lower)
+        || [
+            "quota",
+            "out of credits",
+            "out of requests",
+            "limit reached",
+            "limit exceeded",
+            "resource_exhausted",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn text_indicates_timeout(lower: &str) -> bool {
+    ["timed out", "timeout", "deadline exceeded"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn parse_iso_candidate(candidate: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(candidate) {
+        return Some(parsed.with_timezone(&chrono::Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(candidate, "%Y-%m-%dT%H:%MZ")
+        .ok()
+        .map(|naive| naive.and_utc())
+}
+
+fn is_iso_prefix(bytes: &[u8]) -> bool {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd";
+    bytes.len() >= SHAPE.len()
+        && SHAPE.iter().zip(bytes).all(|(shape, byte)| match shape {
+            b'd' => byte.is_ascii_digit(),
+            other => other == byte,
+        })
+}
+
+/// Extracts the first UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM[:SS[.fff]]Z`) and normalizes it to milliseconds.
+pub fn extract_iso_reset_timestamp(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).find_map(|start| {
+        if (start > 0 && bytes[start - 1].is_ascii_digit()) || !is_iso_prefix(&bytes[start..]) {
+            return None;
+        }
+        let window_end = (start + 32).min(bytes.len());
+        let zulu = bytes[start..window_end].iter().position(|b| *b == b'Z')?;
+        let candidate = text.get(start..=start + zulu)?;
+        parse_iso_candidate(candidate)
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    })
+}
+
+/// Classifies an agy ACP failure text into the shared turn error codes.
+pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
+    let redacted = redact_sensitive_text_untruncated(raw.trim());
+    let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
+    let reason = if reason.is_empty() {
+        "agy acp 실행 중 오류가 발생했습니다".to_string()
+    } else {
+        reason
+    };
+    let lower = reason.to_ascii_lowercase();
+    if text_indicates_acp_auth(&lower) {
+        return CliTurnError::new(
+            "auth_required",
+            format_auth_required_message(ACP_PROVIDER, &reason),
+        );
+    }
+    if text_indicates_context_full(&lower) {
+        return CliTurnError::new(
+            "context_full",
+            format!("AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."),
+        );
+    }
+    if text_indicates_quota(&lower) {
+        let mut error = CliTurnError::new(
+            "usage_limit_reached",
+            format_usage_limit_message(ACP_PROVIDER, &reason),
+        );
+        error.resets_at = extract_iso_reset_timestamp(raw);
+        return error;
+    }
+    if text_indicates_timeout(&lower) {
+        return CliTurnError::new("cli_timeout", reason);
+    }
+    CliTurnError::new("cli_failed", reason)
+}
+
+fn config_option_values(setup: &Value, config_id: &str) -> Option<Vec<String>> {
+    let option = setup
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option
+                .get("id")
+                .or_else(|| option.get("configId"))
+                .and_then(Value::as_str)
+                == Some(config_id)
+        })?;
+    let mut values = Vec::new();
+    for entry in option.get("options").and_then(Value::as_array)? {
+        if let Some(value) = entry.get("value").and_then(Value::as_str) {
+            values.push(value.to_string());
+        }
+        for nested in entry
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(value) = nested.get("value").and_then(Value::as_str) {
+                values.push(value.to_string());
+            }
+        }
+    }
+    Some(values)
+}
+
+fn available_mode_ids(setup: &Value) -> Vec<String> {
+    setup
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|mode| mode.get("id").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelSelection<'a> {
+    Config {
+        model: &'a str,
+        thought_level: Option<&'a str>,
+    },
+    Direct(&'a str),
+}
+
+fn resolve_model_selection<'a>(
+    model: &'a str,
+    effort: Option<&'a str>,
+    models: &[String],
+    levels: &[String],
+) -> ModelSelection<'a> {
+    let lists = |values: &[String], wanted: &str| values.iter().any(|value| value == wanted);
+    if lists(models, model) {
+        return ModelSelection::Config {
+            model,
+            thought_level: effort.filter(|level| lists(levels, level)),
+        };
+    }
+    if let Some((base, suffix)) = model.rsplit_once('-')
+        && lists(models, base)
+        && lists(levels, suffix)
+    {
+        return ModelSelection::Config {
+            model: base,
+            thought_level: Some(suffix),
+        };
+    }
+    ModelSelection::Direct(model)
+}
+
+fn select_permission_option<'a>(options: &'a [Value], kinds: &[&str]) -> Option<&'a str> {
+    kinds.iter().find_map(|kind| {
+        options
+            .iter()
+            .find(|option| option.get("kind").and_then(Value::as_str) == Some(*kind))
+            .and_then(|option| option.get("optionId").and_then(Value::as_str))
+    })
+}
+
+fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let tool_call_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let is_interaction = tool_call_id.starts_with(INTERACTION_TOOL_PREFIX);
+    let options: &[Value] = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    let cancelled = json!({ "outcome": "cancelled" });
+    let allow = match profile {
+        ToolProfile::NoTools => false,
+        ToolProfile::ReadOnlyExplorer => !is_interaction && READ_ONLY_TOOL_KINDS.contains(&kind),
+        ToolProfile::WriteWorker if is_interaction => return cancelled,
+        ToolProfile::WriteWorker => true,
+    };
+    let kinds: &[&str] = if allow {
+        &["allow_once", "allow_always"]
+    } else {
+        &["reject_once", "reject_always"]
+    };
+    select_permission_option(options, kinds).map_or(cancelled, |option_id| {
+        json!({ "outcome": "selected", "optionId": option_id })
+    })
+}
+
+fn json_i64_field(obj: &Value, key: &str) -> i64 {
+    obj.get(key)
+        .and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)))
+        .unwrap_or(0)
+        .max(0)
+}
+
+struct TurnState<F> {
+    tool_profile: ToolProfile,
+    session_id: Option<String>,
+    capture_updates: bool,
+    text: String,
+    tool_events: Vec<Value>,
+    seen_tool_calls: HashSet<String>,
+    usage: CliUsageSnapshot,
+    sink: UsageSnapshotSink,
+    saw_output: bool,
+    last_output_progress: Option<tokio::time::Instant>,
+    output_throttle: Duration,
+    on_progress: F,
+}
+
+impl<F: FnMut(CliProgressSignal)> TurnState<F> {
+    fn new(
+        tool_profile: ToolProfile,
+        sink: UsageSnapshotSink,
+        heartbeat_interval: Duration,
+        on_progress: F,
+    ) -> Self {
+        let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+        Self {
+            tool_profile,
+            session_id: None,
+            capture_updates: false,
+            text: String::new(),
+            tool_events: Vec::new(),
+            seen_tool_calls: HashSet::new(),
+            usage: CliUsageSnapshot::default(),
+            sink,
+            saw_output: false,
+            last_output_progress: None,
+            output_throttle: (effective / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL),
+            on_progress,
+        }
+    }
+
+    fn emit_heartbeat(&mut self) {
+        (self.on_progress)(CliProgressSignal {
+            heartbeat: true,
+            has_output: self.saw_output,
+        });
+    }
+
+    fn emit_output_progress(&mut self) {
+        self.saw_output = true;
+        let due = self
+            .last_output_progress
+            .is_none_or(|at| at.elapsed() >= self.output_throttle);
+        if due {
+            (self.on_progress)(CliProgressSignal {
+                heartbeat: false,
+                has_output: true,
+            });
+            self.last_output_progress = Some(tokio::time::Instant::now());
+        }
+    }
+
+    fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
+        let reply = match method {
+            "session/request_permission" => json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": { "outcome": permission_outcome(self.tool_profile, params) },
+            }),
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": { "code": JSONRPC_METHOD_NOT_FOUND, "message": format!("Method not found: {other}") },
+            }),
+        };
+        reply.to_string()
+    }
+
+    fn handle_notification(&mut self, method: &str, params: &Value) {
+        if method != "session/update" || !self.capture_updates {
+            return;
+        }
+        if params.get("sessionId").and_then(Value::as_str) != self.session_id.as_deref() {
+            return;
+        }
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("agent_message_chunk") => self.absorb_message_chunk(update),
+            Some("tool_call" | "tool_call_update") => self.absorb_tool_call(update),
+            Some("usage_update") => self.absorb_usage_update(update),
+            _ => {}
+        }
+    }
+
+    fn absorb_message_chunk(&mut self, update: &Value) {
+        let content = update.get("content").unwrap_or(&Value::Null);
+        let blocks: Vec<&Value> = match content {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut appended = false;
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                self.text.push_str(text);
+                appended = true;
+            }
+        }
+        if appended {
+            self.emit_output_progress();
+        }
+    }
+
+    fn absorb_tool_call(&mut self, update: &Value) {
+        let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        if self.seen_tool_calls.contains(tool_call_id) {
+            return;
+        }
+        let Some(name) = update
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| update.get("kind").and_then(Value::as_str))
+        else {
+            return;
+        };
+        let mut detail = summarize_tool_input(update.get("rawInput"));
+        if detail.is_empty()
+            && let Some(path) = update
+                .pointer("/locations/0/path")
+                .and_then(Value::as_str)
+        {
+            detail = path.to_string();
+        }
+        self.seen_tool_calls.insert(tool_call_id.to_string());
+        push_activity_event(&mut self.tool_events, "tool", name, &detail);
+        self.emit_output_progress();
+    }
+
+    fn absorb_usage_update(&mut self, update: &Value) {
+        let Some(cost) = update.get("cost") else {
+            return;
+        };
+        let currency = cost
+            .get("currency")
+            .and_then(Value::as_str)
+            .unwrap_or("USD");
+        if let Some(amount) = cost.get("amount").and_then(Value::as_f64)
+            && currency.eq_ignore_ascii_case("USD")
+        {
+            self.usage.reported_cost_usd = Some(amount);
+            self.publish_usage();
+        }
+    }
+
+    fn absorb_prompt_usage(&mut self, result: &Value) {
+        let Some(usage) = result.get("usage").filter(|usage| usage.is_object()) else {
+            return;
+        };
+        self.usage.input_tokens = json_i64_field(usage, "inputTokens");
+        self.usage.output_tokens = json_i64_field(usage, "outputTokens");
+        self.usage.reasoning_tokens = json_i64_field(usage, "thoughtTokens");
+        self.usage.cache_read_tokens = json_i64_field(usage, "cachedReadTokens");
+        self.usage.cache_write_tokens = json_i64_field(usage, "cachedWriteTokens");
+        self.publish_usage();
+    }
+
+    fn publish_usage(&self) {
+        if !self.usage.has_usage() {
+            return;
+        }
+        if let Ok(mut guard) = self.sink.lock() {
+            *guard = Some(self.usage.clone());
+        }
+    }
+
+    fn usage_snapshot(&self) -> Option<CliUsageSnapshot> {
+        self.usage.has_usage().then(|| self.usage.clone())
+    }
+
+    fn attach_usage(&self, mut error: CliTurnError) -> CliTurnError {
+        error.usage = self.usage_snapshot().map(Box::new);
+        error
+    }
+
+    fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+        match stop_reason {
+            "refusal" => Err(self.attach_usage(CliTurnError::new(
+                "refusal",
+                "AGY가 이번 요청에 대한 응답을 거절했습니다.",
+            ))),
+            "cancelled" => Err(self.attach_usage(CliTurnError::new(
+                "cancelled",
+                "AGY 응답이 취소되었습니다.",
+            ))),
+            _ => {
+                let usage = self.usage_snapshot();
+                let machine_fallback = self.text.trim().is_empty();
+                Ok(ProviderCliOutput {
+                    parsed: ParsedCliOutput {
+                        text: self.text,
+                        resume_token: self.session_id,
+                        tool_events: self.tool_events,
+                    },
+                    machine_fallback,
+                    usage,
+                })
+            }
+        }
+    }
+}
+
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    partial: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, AcpFailure> {
+    loop {
+        let available = reader.fill_buf().await.map_err(AcpFailure::Io)?;
+        if available.is_empty() {
+            return Ok((!partial.is_empty()).then(|| std::mem::take(partial)));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if partial.len() + take > MAX_ACP_LINE_BYTES + 1 {
+            reader.consume(take);
+            partial.clear();
+            return Err(AcpFailure::Protocol(format!(
+                "agy acp가 {MAX_ACP_LINE_BYTES}바이트를 넘는 메시지를 보냈습니다"
+            )));
+        }
+        partial.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            let mut line = std::mem::take(partial);
+            while line.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
+                line.pop();
+            }
+            return Ok(Some(line));
+        }
+    }
+}
+
+struct AcpConnection<W, R> {
+    writer: Option<W>,
+    reader: BufReader<R>,
+    partial: Vec<u8>,
+    next_id: u64,
+    heartbeat: tokio::time::Interval,
+}
+
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
+    fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
+        let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + effective, effective);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            writer: Some(writer),
+            reader: BufReader::new(reader),
+            partial: Vec::new(),
+            next_id: 1,
+            heartbeat,
+        }
+    }
+
+    async fn write_line(&mut self, line: &str) -> Result<(), AcpFailure> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(AcpFailure::Exited);
+        };
+        let mut framed = String::with_capacity(line.len() + 1);
+        framed.push_str(line);
+        framed.push('\n');
+        writer
+            .write_all(framed.as_bytes())
+            .await
+            .map_err(|_| AcpFailure::Exited)?;
+        writer.flush().await.map_err(|_| AcpFailure::Exited)
+    }
+
+    async fn request<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        method: &str,
+        params: Value,
+        state: &mut TurnState<F>,
+    ) -> Result<Value, AcpFailure> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":{},\"params\":{params}}}",
+            Value::from(method)
+        );
+        self.write_line(&line).await?;
+        loop {
+            let incoming = tokio::select! {
+                line = read_bounded_line(&mut self.reader, &mut self.partial) => line?,
+                _ = self.heartbeat.tick() => {
+                    state.emit_heartbeat();
+                    continue;
+                }
+            };
+            let Some(raw) = incoming else {
+                return Err(AcpFailure::Exited);
+            };
+            let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
+                let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
+                match message.get("id").filter(|request_id| !request_id.is_null()) {
+                    Some(request_id) => {
+                        let reply = state.answer_request(request_id, incoming_method, &incoming_params);
+                        self.write_line(&reply).await?;
+                    }
+                    None => state.handle_notification(incoming_method, &incoming_params),
+                }
+                continue;
+            }
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+                return Err(AcpFailure::from_rpc_error(error));
+            }
+            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
+        let Some(session_id) = state.session_id.clone() else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            SESSION_CLOSE_GRACE,
+            self.request("session/close", json!({ "sessionId": session_id }), state),
+        )
+        .await;
+    }
+
+    fn close_stdin(&mut self) {
+        self.writer = None;
+    }
+}
+
+struct OpenedSession {
+    session_id: String,
+    setup: Value,
+    prompt: String,
+}
+
+fn verify_protocol_version(init: &Value) -> Result<(), AcpFailure> {
+    match init.get("protocolVersion").and_then(Value::as_u64) {
+        Some(ACP_PROTOCOL_VERSION) => Ok(()),
+        other => Err(AcpFailure::Protocol(format!(
+            "agy acp가 지원하지 않는 ACP 프로토콜 버전({})으로 응답했습니다. 지원 버전: {ACP_PROTOCOL_VERSION}",
+            other.map_or_else(|| "없음".to_string(), |version| version.to_string())
+        ))),
+    }
+}
+
+async fn resume_session<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    params: Value,
+    can_load: bool,
+) -> Result<Value, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    match conn.request("session/resume", params.clone(), state).await {
+        Err(failure) if failure.is_method_not_found() && can_load => {
+            conn.request("session/load", params, state).await
+        }
+        other => other,
+    }
+}
+
+async fn open_session<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    plan: &AcpTurnPlan,
+    cwd: &str,
+    can_load: bool,
+) -> Result<OpenedSession, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    if let Some(resume_id) = plan.resume_session_id.as_deref() {
+        let params = json!({ "sessionId": resume_id, "cwd": cwd, "mcpServers": [] });
+        if let Some(setup) = tolerate_rpc(resume_session(conn, state, params, can_load).await)? {
+            let session_id = setup
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(resume_id)
+                .to_string();
+            return Ok(OpenedSession {
+                session_id,
+                setup,
+                prompt: plan.prompt.clone(),
+            });
+        }
+    }
+    let setup = conn
+        .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), state)
+        .await?;
+    let session_id = setup
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| AcpFailure::Protocol("agy acp가 세션 ID를 돌려주지 않았습니다".to_string()))?
+        .to_string();
+    let prompt = match (&plan.resume_session_id, &plan.fallback_prompt) {
+        (Some(_), Some(fallback)) => fallback.clone(),
+        _ => plan.prompt.clone(),
+    };
+    Ok(OpenedSession {
+        session_id,
+        setup,
+        prompt,
+    })
+}
+
+async fn set_config_option<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Result<Option<Value>, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    tolerate_rpc(
+        conn.request(
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": config_id, "value": value }),
+            state,
+        )
+        .await,
+    )
+}
+
+async fn apply_read_only_mode<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    opened: &OpenedSession,
+) -> Result<(), AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    if state.tool_profile == ToolProfile::WriteWorker {
+        return Ok(());
+    }
+    let offers_plan_option = config_option_values(&opened.setup, MODE_CONFIG_ID)
+        .is_some_and(|values| values.iter().any(|value| value == PLAN_MODE_ID));
+    if offers_plan_option
+        && set_config_option(conn, state, &opened.session_id, MODE_CONFIG_ID, PLAN_MODE_ID)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    if available_mode_ids(&opened.setup)
+        .iter()
+        .any(|mode| mode == PLAN_MODE_ID)
+    {
+        tolerate_rpc(
+            conn.request(
+                "session/set_mode",
+                json!({ "sessionId": opened.session_id, "modeId": PLAN_MODE_ID }),
+                state,
+            )
+            .await,
+        )?;
+    }
+    Ok(())
+}
+
+async fn apply_model_selection<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    opened: &OpenedSession,
+    plan: &AcpTurnPlan,
+) -> Result<(), AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    let models = config_option_values(&opened.setup, MODEL_CONFIG_ID).unwrap_or_default();
+    let levels = config_option_values(&opened.setup, THOUGHT_LEVEL_CONFIG_ID).unwrap_or_default();
+    let effort = plan.effort.as_deref();
+    let session_id = opened.session_id.as_str();
+    let Some(model) = plan.model.as_deref() else {
+        if let Some(level) = effort.filter(|level| levels.iter().any(|value| value == level)) {
+            set_config_option(conn, state, session_id, THOUGHT_LEVEL_CONFIG_ID, level).await?;
+        }
+        return Ok(());
+    };
+    if let ModelSelection::Config {
+        model: base,
+        thought_level,
+    } = resolve_model_selection(model, effort, &models, &levels)
+    {
+        let model_set = set_config_option(conn, state, session_id, MODEL_CONFIG_ID, base)
+            .await?
+            .is_some();
+        let level_set = match thought_level {
+            Some(level) if model_set => {
+                set_config_option(conn, state, session_id, THOUGHT_LEVEL_CONFIG_ID, level)
+                    .await?
+                    .is_some()
+            }
+            _ => model_set,
+        };
+        if model_set && level_set {
+            return Ok(());
+        }
+    }
+    conn.request(
+        "session/set_model",
+        json!({ "sessionId": session_id, "modelId": model }),
+        state,
+    )
+    .await
+    .map(|_| ())
+}
+
+fn effective_model(plan: &AcpTurnPlan, setup: &Value) -> Option<String> {
+    plan.model.clone().or_else(|| {
+        setup
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+async fn drive_turn<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    plan: &AcpTurnPlan,
+    cwd: &str,
+) -> Result<String, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    let init = conn
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                },
+                "clientInfo": {
+                    "name": ACP_CLIENT_NAME,
+                    "title": ACP_CLIENT_TITLE,
+                    "version": ACP_CLIENT_VERSION,
+                },
+            }),
+            state,
+        )
+        .await?;
+    verify_protocol_version(&init)?;
+    let can_load = init
+        .pointer("/agentCapabilities/loadSession")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let opened = open_session(conn, state, plan, cwd, can_load).await?;
+    state.session_id = Some(opened.session_id.clone());
+    apply_read_only_mode(conn, state, &opened).await?;
+    apply_model_selection(conn, state, &opened, plan).await?;
+    state.usage.model = effective_model(plan, &opened.setup);
+    state.capture_updates = true;
+    let result = conn
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": opened.session_id,
+                "prompt": [{ "type": "text", "text": opened.prompt }],
+            }),
+            state,
+        )
+        .await;
+    state.capture_updates = false;
+    let result = result?;
+    state.absorb_prompt_usage(&result);
+    Ok(result
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .unwrap_or("end_turn")
+        .to_string())
+}
+
+async fn drain_bounded_stderr<R: AsyncRead + Unpin>(mut pipe: R) -> String {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    while let Ok(read) = pipe.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        append_capped_chunk(&mut kept, &mut truncated, MAX_CLI_STDERR_BYTES, &chunk[..read]);
+    }
+    finalize_capped_stream_bytes(&kept, MAX_CLI_STDERR_BYTES, truncated, "stderr")
+}
+
+async fn collect_stderr(task: Option<tokio::task::JoinHandle<String>>) -> String {
+    let Some(task) = task else {
+        return String::new();
+    };
+    match tokio::time::timeout(STDERR_COLLECT_GRACE, task).await {
+        Ok(Ok(text)) => text,
+        _ => String::new(),
+    }
+}
+
+async fn settle_child(child: &mut tokio::process::Child, child_pgid: Option<u32>, grace: Duration) {
+    let _ = tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()).await;
+    reap_child_process_group(child_pgid, grace).await;
+}
+
+fn absolute_cwd(cwd: &Path) -> PathBuf {
+    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+/// Runs one agy turn over ACP v1 stdio JSON-RPC 2.0 and returns the assistant text, session id, tool activity, and usage.
+pub(crate) async fn run_agy_acp_turn<F>(
+    mut command: Command,
+    request: AcpTurnRequest<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|err| {
+        CliTurnError::new("cli_spawn_failed", format!("Failed to start agy acp: {err}"))
+    })?;
+    let child_pgid = child.id();
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(CliTurnError::new(
+            "cli_failed",
+            "agy acp 표준 입출력을 열 수 없습니다",
+        ));
+    };
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(drain_bounded_stderr(pipe)));
+    let sink = request
+        .usage_sink
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
+    let mut state = TurnState::new(
+        request.plan.tool_profile,
+        sink,
+        request.heartbeat_interval,
+        on_progress,
+    );
+    let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
+    let cwd = absolute_cwd(request.cwd).display().to_string();
+    let timeout = turn_timeout_duration();
+    let driven = tokio::time::timeout(
+        timeout,
+        drive_turn(&mut conn, &mut state, request.plan, &cwd),
+    )
+    .await;
+    let outcome = match driven {
+        Ok(Ok(stop_reason)) => {
+            conn.close_session(&mut state).await;
+            Ok(stop_reason)
+        }
+        Ok(Err(failure)) => {
+            if !matches!(failure, AcpFailure::Exited | AcpFailure::Io(_)) {
+                conn.close_session(&mut state).await;
+            }
+            Err(Some(failure))
+        }
+        Err(_) => Err(None),
+    };
+    conn.close_stdin();
+    if outcome.is_ok() || matches!(outcome, Err(Some(_))) {
+        settle_child(&mut child, child_pgid, reap_grace).await;
+    } else {
+        reap_child_process_group(child_pgid, reap_grace).await;
+    }
+    pgid_guard.disarm();
+    match outcome {
+        Ok(stop_reason) => state.finish(&stop_reason),
+        Err(Some(failure)) => {
+            let stderr = collect_stderr(stderr_task).await;
+            Err(state.attach_usage(classify_acp_error_text(&failure.describe(&stderr))))
+        }
+        Err(None) => Err(state.attach_usage(CliTurnError::new(
+            "cli_timeout",
+            format!("AGY 응답이 {}초 안에 끝나지 않았습니다", timeout.as_secs()),
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(profile: ToolProfile) -> AcpTurnPlan {
+        AcpTurnPlan {
+            prompt: "hello".to_string(),
+            fallback_prompt: None,
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            tool_profile: profile,
+        }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn invocation_uses_acp_stdio_args_strips_env_and_preserves_agy_home() {
+        let mut account_env = BTreeMap::new();
+        account_env.insert("AGY_HOME".to_string(), "/tmp/agy-home".to_string());
+        let invocation = build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&account_env));
+        assert_eq!(invocation.args, strings(&["acp", "--stdio", "--process-per-session"]));
+        assert!(!invocation.args.iter().any(|arg| arg == "-p" || arg == "--print"));
+        assert_eq!(invocation.env.get("AGY_HOME").map(String::as_str), Some("/tmp/agy-home"));
+        assert_eq!(
+            invocation.env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            Some("true")
+        );
+        assert!(!invocation.env.contains_key("GEMINI_API_KEY"));
+        for key in AGY_ACP_STRIP_ENV_KEYS {
+            assert!(invocation.env_remove.iter().any(|removed| removed == key));
+        }
+        assert!(!invocation.env_remove.iter().any(|removed| removed == "AGY_HOME"));
+        assert_eq!(invocation.acp_turn, Some(plan(ToolProfile::WriteWorker)));
+    }
+
+    #[test]
+    fn model_selection_splits_combined_ids_and_falls_back_to_set_model() {
+        let models = strings(&["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
+        let levels = strings(&["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            resolve_model_selection("gemini-4-neon", Some("high"), &models, &levels),
+            ModelSelection::Config {
+                model: "gemini-4-neon",
+                thought_level: Some("high")
+            }
+        );
+        assert_eq!(
+            resolve_model_selection("gemini-4-neon", Some("ultra"), &models, &levels),
+            ModelSelection::Config {
+                model: "gemini-4-neon",
+                thought_level: None
+            }
+        );
+        assert_eq!(
+            resolve_model_selection("gemini-4-neon-high", None, &models, &levels),
+            ModelSelection::Config {
+                model: "gemini-4-neon",
+                thought_level: Some("high")
+            }
+        );
+        assert_eq!(
+            resolve_model_selection("gemini-3.8-flash-xhigh", Some("low"), &models, &levels),
+            ModelSelection::Config {
+                model: "gemini-3.8-flash",
+                thought_level: Some("xhigh")
+            }
+        );
+        assert_eq!(
+            resolve_model_selection("gemini-9-unknown-high", None, &models, &levels),
+            ModelSelection::Direct("gemini-9-unknown-high")
+        );
+        assert_eq!(
+            resolve_model_selection("gemini-4-neon-high", None, &[], &[]),
+            ModelSelection::Direct("gemini-4-neon-high")
+        );
+    }
+
+    #[test]
+    fn config_option_values_reads_flat_and_grouped_options() {
+        let setup = json!({
+            "configOptions": [
+                { "id": "model", "options": [
+                    { "value": "gemini-4-neon" },
+                    { "group": "fast", "options": [{ "value": "gemini-3.8-flash" }] }
+                ]},
+                { "configId": "thought_level", "options": [{ "value": "low" }, { "value": "high" }] }
+            ],
+            "modes": { "availableModes": [{ "id": "default" }, { "id": "plan" }] }
+        });
+        assert_eq!(
+            config_option_values(&setup, "model"),
+            Some(strings(&["gemini-4-neon", "gemini-3.8-flash"]))
+        );
+        assert_eq!(
+            config_option_values(&setup, "thought_level"),
+            Some(strings(&["low", "high"]))
+        );
+        assert_eq!(config_option_values(&setup, "mode"), None);
+        assert_eq!(available_mode_ids(&setup), strings(&["default", "plan"]));
+    }
+
+    fn permission_params(tool_call_id: &str, kind: &str) -> Value {
+        json!({
+            "sessionId": "s-1",
+            "toolCall": { "toolCallId": tool_call_id, "kind": kind },
+            "options": [
+                { "optionId": "allow-1", "kind": "allow_once" },
+                { "optionId": "allow-all", "kind": "allow_always" },
+                { "optionId": "reject-1", "kind": "reject_once" }
+            ]
+        })
+    }
+
+    #[test]
+    fn permission_policy_follows_tool_profile_and_never_blocks_on_interaction() {
+        let selected = |id: &str| json!({ "outcome": "selected", "optionId": id });
+        let cancelled = json!({ "outcome": "cancelled" });
+        assert_eq!(
+            permission_outcome(ToolProfile::NoTools, &permission_params("t1", "read")),
+            selected("reject-1")
+        );
+        assert_eq!(
+            permission_outcome(ToolProfile::ReadOnlyExplorer, &permission_params("t2", "search")),
+            selected("allow-1")
+        );
+        assert_eq!(
+            permission_outcome(ToolProfile::ReadOnlyExplorer, &permission_params("t3", "edit")),
+            selected("reject-1")
+        );
+        assert_eq!(
+            permission_outcome(
+                ToolProfile::ReadOnlyExplorer,
+                &permission_params("interaction_ask", "read")
+            ),
+            selected("reject-1")
+        );
+        assert_eq!(
+            permission_outcome(ToolProfile::WriteWorker, &permission_params("t4", "execute")),
+            selected("allow-1")
+        );
+        assert_eq!(
+            permission_outcome(
+                ToolProfile::WriteWorker,
+                &permission_params("interaction_question", "other")
+            ),
+            cancelled
+        );
+        let only_always = json!({
+            "toolCall": { "toolCallId": "t5", "kind": "edit" },
+            "options": [{ "optionId": "always", "kind": "allow_always" }]
+        });
+        assert_eq!(
+            permission_outcome(ToolProfile::WriteWorker, &only_always),
+            selected("always")
+        );
+        let no_reject = json!({
+            "toolCall": { "toolCallId": "t6", "kind": "edit" },
+            "options": [{ "optionId": "always", "kind": "allow_always" }]
+        });
+        assert_eq!(permission_outcome(ToolProfile::NoTools, &no_reject), cancelled);
+    }
+
+    #[test]
+    fn error_classification_maps_auth_quota_context_timeout_and_fallback() {
+        let auth = classify_acp_error_text("Authentication required");
+        assert_eq!(auth.code, "auth_required");
+        assert!(auth.message.contains("agy acp --login"));
+        let quota = classify_acp_error_text(
+            "Quota exceeded for this account; resets at 2026-12-01T09:30:00Z",
+        );
+        assert_eq!(quota.code, "usage_limit_reached");
+        assert_eq!(quota.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
+        let short_iso = classify_acp_error_text("rate limit exceeded until 2026-12-01T09:30Z");
+        assert_eq!(short_iso.code, "usage_limit_reached");
+        assert_eq!(short_iso.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
+        assert_eq!(
+            classify_acp_error_text("prompt is too long for the context window").code,
+            "context_full"
+        );
+        assert_eq!(classify_acp_error_text("request timed out").code, "cli_timeout");
+        assert_eq!(classify_acp_error_text("model backend crashed").code, "cli_failed");
+        assert_eq!(extract_iso_reset_timestamp("no timestamp"), None);
+        assert_eq!(extract_iso_reset_timestamp("12026-12-01T09:30:00Z"), None);
+    }
+
+    #[test]
+    fn protocol_version_must_be_one() {
+        assert!(verify_protocol_version(&json!({ "protocolVersion": 1 })).is_ok());
+        assert!(verify_protocol_version(&json!({ "protocolVersion": 2 })).is_err());
+        assert!(verify_protocol_version(&json!({})).is_err());
+    }
+
+    async fn fake_agent_reply(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        log: &mut Vec<Value>,
+    ) -> Option<Value> {
+        let line = lines.next_line().await.ok()??;
+        let message: Value = serde_json::from_str(&line).ok()?;
+        log.push(message.clone());
+        let id = message["id"].clone();
+        let method = message["method"].as_str().unwrap_or_default().to_string();
+        let send = |value: Value| format!("{value}\n");
+        let mut out = String::new();
+        match method.as_str() {
+            "initialize" => out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}))),
+            "session/resume" => out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}))),
+            "session/load" => {
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAYED"}}}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"session not found"}})));
+            }
+            "session/new" => out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{
+                "sessionId":"new-1",
+                "modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},
+                "models":{"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon"},{"modelId":"gemini-4-neon-high"}]},
+                "configOptions":[
+                    {"id":"model","options":[{"value":"gemini-4-neon"},{"value":"gemini-3.8-flash"}]},
+                    {"id":"thought_level","options":[{"value":"low"},{"value":"high"}]}
+                ]
+            }}))),
+            "session/set_mode" | "session/set_config_option" | "session/close" => {
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{}})));
+            }
+            "session/prompt" => {
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"new-1","toolCall":{"toolCallId":"call-1","kind":"edit"},"options":[{"optionId":"ok","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":901,"method":"fs/read_text_file","params":{"sessionId":"new-1","path":"/etc/hosts"}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read file","kind":"read","rawInput":{"path":"src/lib.rs"}}}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"안녕"}}}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LEAK"}}}})));
+                out.push_str("not json noise\n");
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"하세요"}}}})));
+                out.push_str(&send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new-1","update":{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":0.25,"currency":"USD"}}}})));
+                writer.write_all(out.as_bytes()).await.ok()?;
+                out.clear();
+                for _ in 0..2 {
+                    let reply = lines.next_line().await.ok()??;
+                    log.push(serde_json::from_str(&reply).ok()?);
+                }
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":30,"thoughtTokens":7,"cachedReadTokens":40,"cachedWriteTokens":5,"totalTokens":202}}})));
+            }
+            _ => out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"nope"}}))),
+        }
+        writer.write_all(out.as_bytes()).await.ok()?;
+        Some(message)
+    }
+
+    #[tokio::test]
+    async fn drive_turn_resumes_with_load_fallback_then_new_session_and_collects_output() {
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut log = Vec::new();
+            while let Some(message) = fake_agent_reply(&mut lines, &mut agent_write, &mut log).await {
+                if message["method"] == "session/close" {
+                    break;
+                }
+            }
+            log
+        });
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut progress = Vec::new();
+        let mut state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            Arc::clone(&sink),
+            Duration::from_secs(30),
+            |signal| progress.push(signal),
+        );
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+        let turn_plan = AcpTurnPlan {
+            prompt: "후속 질문".to_string(),
+            fallback_prompt: Some("[Previous Conversation Handoff]\nUser: 처음\n\n[User Message]\n후속 질문".to_string()),
+            resume_session_id: Some("old-1".to_string()),
+            model: Some("gemini-4-neon-high".to_string()),
+            effort: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        };
+        let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
+            .await
+            .expect("turn completes");
+        assert_eq!(stop, "end_turn");
+        conn.close_session(&mut state).await;
+        conn.close_stdin();
+        let log = agent_task.await.expect("agent task");
+        let methods: Vec<&str> = log
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "session/resume",
+                "session/load",
+                "session/new",
+                "session/set_mode",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+                "session/close",
+            ]
+        );
+        assert_eq!(log[0]["params"]["protocolVersion"], 1);
+        assert_eq!(log[0]["params"]["clientInfo"]["name"], "agentflow-desk");
+        assert_eq!(log[0]["params"]["clientCapabilities"]["terminal"], false);
+        assert_eq!(log[5]["params"], json!({"sessionId":"new-1","configId":"model","value":"gemini-4-neon"}));
+        assert_eq!(log[6]["params"], json!({"sessionId":"new-1","configId":"thought_level","value":"high"}));
+        assert!(
+            log[7]["params"]["prompt"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[Previous Conversation Handoff]"))
+        );
+        let permission_reply = log.iter().find(|message| message["id"] == 900).expect("permission reply");
+        assert_eq!(permission_reply["result"]["outcome"]["optionId"], "no");
+        let unknown_reply = log.iter().find(|message| message["id"] == 901).expect("unknown reply");
+        assert_eq!(unknown_reply["error"]["code"], -32601);
+
+        let output = state.finish(&stop).expect("output");
+        assert_eq!(output.parsed.text, "안녕하세요");
+        assert_eq!(output.parsed.resume_token.as_deref(), Some("new-1"));
+        assert!(!output.machine_fallback);
+        assert_eq!(output.parsed.tool_events.len(), 1);
+        assert_eq!(output.parsed.tool_events[0]["name"], "Read file");
+        assert_eq!(output.parsed.tool_events[0]["detail"], "src/lib.rs");
+        let usage = output.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 7);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_write_tokens, 5);
+        assert_eq!(usage.reported_cost_usd, Some(0.25));
+        assert_eq!(usage.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(sink.lock().expect("sink").as_ref(), Some(&usage));
+        assert!(progress.iter().any(|signal| signal.has_output && !signal.heartbeat));
+    }
+
+    #[test]
+    fn stop_reasons_map_refusal_and_cancelled_to_errors() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let refusal = TurnState::new(ToolProfile::NoTools, Arc::clone(&sink), Duration::from_secs(1), |_| {});
+        assert_eq!(refusal.finish("refusal").err().map(|err| err.code), Some("refusal"));
+        let cancelled = TurnState::new(ToolProfile::NoTools, Arc::clone(&sink), Duration::from_secs(1), |_| {});
+        assert_eq!(cancelled.finish("cancelled").err().map(|err| err.code), Some("cancelled"));
+        let mut empty = TurnState::new(ToolProfile::NoTools, sink, Duration::from_secs(1), |_| {});
+        empty.session_id = Some("s-9".to_string());
+        let output = empty.finish("max_tokens").expect("completed");
+        assert!(output.machine_fallback);
+        assert_eq!(output.parsed.resume_token.as_deref(), Some("s-9"));
+    }
+}

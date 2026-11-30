@@ -429,18 +429,50 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
         ),
     );
 
+    let agy_rpc_log = fx.root.join("agy-rpc.log");
     write_executable(
         &fx.bin_dir.join("agy"),
         &format!(
-            "#!/bin/sh\n\
-             set -eu\n\
-             printf 'agy:%s\\n' \"$*\" >> \"{}\"\n\
-             printf '%s' \"$*\" > \"{}/agy-$$.txt\"\n\
-             {}\n\
-             printf '%s\\n' '{{\"response\":\"AGY 교차 검증 완료\",\"usage\":{{\"input_tokens\":140,\"output_tokens\":45}}}}'\n",
-            argv_log.display(),
-            sub_prompts_dir.display(),
-            barrier_block("agy")
+            r#"#!/bin/sh
+set -eu
+printf 'agy:%s
+' "$*" >> "{argv_log}"
+if [ "$1" != "acp" ]; then
+  echo "unexpected agy args: $*" >&2
+  exit 64
+fi
+{barrier}
+while IFS= read -r line; do
+  printf '%s
+' "$line" >> "{rpc_log}"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
+' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-sub-1","configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"medium"}},{{"value":"high"}}]}}]}}}}
+' "$id" ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s' "$line" > "{sub_prompts}/agy-$$.txt"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sub-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY 교차 검증 완료"}}}}}}}}
+'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":140,"outputTokens":45}}}}}}
+' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+            argv_log = argv_log.display(),
+            rpc_log = agy_rpc_log.display(),
+            sub_prompts = sub_prompts_dir.display(),
+            barrier = barrier_block("agy")
         ),
     );
 
@@ -604,7 +636,11 @@ async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_pare
 
     let argv_all = fs::read_to_string(&argv_log).expect("argv log");
     assert!(argv_all.contains("claude:") && argv_all.contains("--model claude-sonnet-5-5") && argv_all.contains("--effort high"), "{argv_all}");
-    assert!(argv_all.contains("agy:") && argv_all.contains("--model gemini-4-neon") && argv_all.contains("--effort medium"), "{argv_all}");
+    assert!(argv_all.contains("agy:acp --stdio --process-per-session"), "{argv_all}");
+    assert!(!argv_all.contains("agy:-p") && !argv_all.contains("agy:--print"), "{argv_all}");
+    let agy_rpc = fs::read_to_string(&agy_rpc_log).expect("agy rpc log");
+    assert!(agy_rpc.contains(r#""configId":"model","value":"gemini-4-neon""#) || agy_rpc.contains(r#""value":"gemini-4-neon""#), "{agy_rpc}");
+    assert!(agy_rpc.contains(r#""configId":"thought_level","value":"medium""#) || agy_rpc.contains(r#""value":"medium""#), "{agy_rpc}");
     assert!(argv_all.contains("codex:") && argv_all.contains("-m gpt-6.2-sol") && argv_all.contains("model_reasoning_effort=low"), "{argv_all}");
 
     let (st, csv_body) = fx
@@ -671,11 +707,13 @@ exit 0
         ),
     );
 
+    let agy_failover_marker = fx.root.join("agy-should-not-run");
     write_executable(
         &fx.bin_dir.join("agy"),
-        "#!/bin/sh\n\
-         set -eu\n\
-         printf '%s\\n' '{\"response\":\"AGY 백업 응답\"}'\n",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nexit 64\n",
+            agy_failover_marker.display()
+        ),
     );
 
     for acc in [
@@ -758,6 +796,7 @@ exit 0
         assert!(!ev["summary"].as_str().unwrap_or("").contains("0단계"));
     }
     assert!(backup_log.exists(), "backup codex binary must have been invoked");
+    assert!(!agy_failover_marker.exists(), "agy must never run as auto-failover backup");
 
     let (st, _) = fx
         .api(

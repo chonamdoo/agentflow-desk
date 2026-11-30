@@ -19,6 +19,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_acp::{AcpTurnPlan, AcpTurnRequest, build_agy_acp_invocation, run_agy_acp_turn};
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot, prepare_bot_chat_turn,
     resolve_mentioned_bot,
@@ -95,6 +96,7 @@ pub struct CliInvocation {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
+    pub acp_turn: Option<AcpTurnPlan>,
 }
 
 impl CliInvocation {
@@ -167,6 +169,13 @@ pub struct SpawnTurnParams {
     pub turn_id: String,
     pub prompt: String,
     pub is_queued_recovery: bool,
+}
+
+pub(crate) fn is_agy_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "agy" | "antigravity"
+    )
 }
 
 fn canonical_provider_bin_name(provider: &str) -> Option<&'static str> {
@@ -343,19 +352,6 @@ pub fn resolve_provider_binary_with_system_dirs(
     resolve_provider_binary_in_dirs(provider, home_dir, env_path, system_dirs)
 }
 
-/// Returns `true` when an Antigravity model ID already encodes an effort tier suffix.
-pub fn agy_model_has_embedded_effort(model_id: &str) -> bool {
-    let lower = model_id.trim().to_ascii_lowercase();
-    const SUFFIXES: &[&str] = &[
-        "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-none",
-    ];
-    SUFFIXES.iter().any(|suffix| {
-        lower
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| !prefix.is_empty())
-    })
-}
-
 fn is_safe_effort_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
@@ -464,8 +460,6 @@ const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     "-c",
     r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
 ];
-
-const AGY_SESSION_ISOLATION_ARGS: &[&str] = &["--disable-slash-commands"];
 
 /// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
 pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
@@ -733,17 +727,6 @@ fn append_codex_tool_profile_args(
     }
 }
 
-fn append_agy_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
-    match profile {
-        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
-            args.push("--mode".to_string());
-            args.push("plan".to_string());
-            args.push("--sandbox".to_string());
-        }
-        ToolProfile::WriteWorker => {}
-    }
-}
-
 fn append_gemini_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
     match profile {
         ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
@@ -768,7 +751,6 @@ fn append_cursor_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile)
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     let mut args = Vec::new();
-    let mut env = BTreeMap::new();
     let clean_resume = input.resume_token.map(str::trim).filter(|s| !s.is_empty());
     let clean_model = input
         .model
@@ -776,10 +758,11 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     let clean_effort = input.effort.map(str::trim).filter(|s| !s.is_empty());
     let clean_role_prompt = input.role_prompt.map(str::trim).filter(|s| !s.is_empty());
-    let handoff_context = input
+    let available_handoff = input
         .handoff_context
         .map(str::trim)
-        .filter(|context| input.resume_token.is_none() && !context.is_empty());
+        .filter(|context| !context.is_empty());
+    let handoff_context = available_handoff.filter(|_| input.resume_token.is_none());
     let prefixed_role_prompt = clean_role_prompt.filter(|_| clean_resume.is_none());
 
     match input.provider.trim().to_ascii_lowercase().as_str() {
@@ -843,39 +826,19 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
             ));
         }
         "agy" | "antigravity" => {
-            args.push("-p".to_string());
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
-            args.push("--output-format".to_string());
-            args.push("json".to_string());
-            args.extend(
-                AGY_SESSION_ISOLATION_ARGS
-                    .iter()
-                    .map(|arg| (*arg).to_string()),
+            return build_agy_acp_invocation(
+                AcpTurnPlan {
+                    prompt: format_cli_prompt(input.prompt, prefixed_role_prompt, handoff_context),
+                    fallback_prompt: clean_resume.map(|_| {
+                        format_cli_prompt(input.prompt, clean_role_prompt, available_handoff)
+                    }),
+                    resume_session_id: clean_resume.map(str::to_string),
+                    model: clean_model.map(str::to_string),
+                    effort: clean_effort.map(str::to_string),
+                    tool_profile: input.tool_profile,
+                },
+                input.agy_env,
             );
-            if let Some(tok) = clean_resume {
-                args.push("--resume".to_string());
-                args.push(tok.to_string());
-            }
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            if let Some(e) = clean_effort
-                && !clean_model.is_some_and(agy_model_has_embedded_effort)
-            {
-                args.push("--effort".to_string());
-                args.push(e.to_string());
-            }
-            append_agy_tool_profile_args(&mut args, input.tool_profile);
-            if let Some(extra) = input.agy_env {
-                for (k, v) in extra {
-                    env.insert(k.clone(), v.clone());
-                }
-            }
         }
         "gemini" => {
             args.push("-p".to_string());
@@ -931,8 +894,9 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
 
     CliInvocation {
         args,
-        env,
+        env: BTreeMap::new(),
         env_remove: Vec::new(),
+        acp_turn: None,
     }
 }
 
@@ -1215,7 +1179,7 @@ pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value])
     }
 }
 
-fn summarize_tool_input(input: Option<&Value>) -> String {
+pub(crate) fn summarize_tool_input(input: Option<&Value>) -> String {
     let Some(val) = input else {
         return String::new();
     };
@@ -2750,7 +2714,7 @@ fn extract_http_status_code(val: &Value) -> Option<i64> {
         })
 }
 
-fn text_indicates_rate_limit(text: &str) -> bool {
+pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("usage limit")
         || lower.contains("rate limit")
@@ -2766,7 +2730,7 @@ fn text_indicates_rate_limit(text: &str) -> bool {
         || lower.contains("error 429")
 }
 
-fn text_indicates_auth_error(text: &str) -> bool {
+pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("unauthorized")
         || lower.contains("authentication")
@@ -2818,7 +2782,7 @@ fn provider_login_hint(provider: &str) -> &'static str {
     }
 }
 
-fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
+pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
     let label = provider_display_label(provider);
     let alts = provider_switch_alternatives(provider);
     format!(
@@ -2826,7 +2790,7 @@ fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
     )
 }
 
-fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
+pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
     let label = provider_display_label(provider);
     let login_hint = provider_login_hint(provider);
     format!(
@@ -3079,7 +3043,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     }
 }
 
-fn turn_timeout_duration() -> Duration {
+pub(crate) fn turn_timeout_duration() -> Duration {
     let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -3088,7 +3052,7 @@ fn turn_timeout_duration() -> Duration {
     Duration::from_secs(secs)
 }
 
-fn pgid_reap_grace_duration() -> Duration {
+pub(crate) fn pgid_reap_grace_duration() -> Duration {
     let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -3190,20 +3154,29 @@ async fn reap_process_group_async(pgid: u32, grace: Duration) {
     finish_reap_process_group_async(pgid, grace).await;
 }
 
-struct ProcessGroupGuard {
+pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        reap_process_group_async(pgid, grace).await;
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, grace);
+}
+
+pub(crate) struct ProcessGroupGuard {
     pgid: Option<u32>,
     grace: Duration,
 }
 
 impl ProcessGroupGuard {
-    fn new(pgid: Option<u32>, grace: Duration) -> Self {
+    pub(crate) fn new(pgid: Option<u32>, grace: Duration) -> Self {
         Self {
             pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
             grace,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.pgid = None;
     }
 }
@@ -3297,7 +3270,7 @@ pub fn finalize_capped_stream_bytes(
     text
 }
 
-fn append_capped_chunk(kept: &mut Vec<u8>, truncated: &mut bool, cap: usize, chunk: &[u8]) {
+pub(crate) fn append_capped_chunk(kept: &mut Vec<u8>, truncated: &mut bool, cap: usize, chunk: &[u8]) {
     if kept.len() < cap {
         let take = (cap - kept.len()).min(chunk.len());
         kept.extend_from_slice(&chunk[..take]);
@@ -3514,17 +3487,7 @@ impl ProviderCli {
         })
     }
 
-    pub(crate) async fn run_with_progress_and_usage_sink<F>(
-        &self,
-        provider: &str,
-        invocation: &CliInvocation,
-        heartbeat_interval: Duration,
-        external_sink: Option<UsageSnapshotSink>,
-        on_progress: F,
-    ) -> Result<ProviderCliOutput, CliTurnError>
-    where
-        F: FnMut(CliProgressSignal),
-    {
+    fn command(&self, invocation: &CliInvocation) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.args(&invocation.args).env("PATH", &self.path);
         for key in &invocation.env_remove {
@@ -3542,7 +3505,40 @@ impl ProviderCli {
         if self.cwd.is_dir() {
             cmd.current_dir(&self.cwd);
         }
+        cmd
+    }
 
+    pub(crate) async fn run_with_progress_and_usage_sink<F>(
+        &self,
+        provider: &str,
+        invocation: &CliInvocation,
+        heartbeat_interval: Duration,
+        external_sink: Option<UsageSnapshotSink>,
+        on_progress: F,
+    ) -> Result<ProviderCliOutput, CliTurnError>
+    where
+        F: FnMut(CliProgressSignal),
+    {
+        if let Some(plan) = invocation.acp_turn.as_ref() {
+            return run_agy_acp_turn(
+                self.command(invocation),
+                AcpTurnRequest {
+                    plan,
+                    cwd: &self.cwd,
+                    heartbeat_interval,
+                    usage_sink: external_sink,
+                },
+                on_progress,
+            )
+            .await;
+        }
+        if is_agy_provider(provider) {
+            return Err(CliTurnError::new(
+                "agy_acp_required",
+                "AGY는 `agy acp --stdio` 연결로만 실행할 수 있습니다.",
+            ));
+        }
+        let mut cmd = self.command(invocation);
         let child = cmd.spawn().map_err(|err| {
             CliTurnError::new(
                 "cli_spawn_failed",
@@ -3577,10 +3573,7 @@ impl ProviderCli {
                 output
             }
             Ok(Err(err)) => {
-                #[cfg(unix)]
-                if let Some(pgid) = child_pgid {
-                    reap_process_group_async(pgid, reap_grace).await;
-                }
+                reap_child_process_group(child_pgid, reap_grace).await;
                 pgid_guard.disarm();
                 let mut cli_err = CliTurnError::new(
                     "cli_wait_failed",
@@ -3594,10 +3587,7 @@ impl ProviderCli {
                 return Err(cli_err);
             }
             Err(_) => {
-                #[cfg(unix)]
-                if let Some(pgid) = child_pgid {
-                    reap_process_group_async(pgid, reap_grace).await;
-                }
+                reap_child_process_group(child_pgid, reap_grace).await;
                 pgid_guard.disarm();
                 let mut cli_err = CliTurnError::new(
                     "turn_timeout",
@@ -3916,7 +3906,7 @@ async fn resolve_handoff_context_for_session(
     session: &SessionRecord,
     turn_id: &str,
 ) -> Result<Option<String>, DbError> {
-    if session.resume_token.is_some() {
+    if session.resume_token.is_some() && !is_agy_provider(&session.provider) {
         return Ok(None);
     }
     load_session_handoff_context(db, &session.id, turn_id).await
@@ -4477,10 +4467,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let is_agy = matches!(
-            session.provider.trim().to_ascii_lowercase().as_str(),
-            "agy" | "antigravity"
-        );
+        let is_agy = is_agy_provider(&session.provider);
         let (account_env, account_env_remove) = match resolve_session_account_isolation(
             &db,
             &data_dir,
@@ -4659,12 +4646,31 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AGY_SESSION_ISOLATION_ARGS, CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS,
+        CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS, CliInvocation,
         CliTurnInvocationInput, InvocationTrace, RolePromptContext, ToolProfile,
-        agy_model_has_embedded_effort, build_cli_invocation, build_cli_turn_invocation,
-        build_conversation_handoff_context, build_role_system_prompt, classify_cli_turn_error,
-        current_utc_date_instruction, resolve_workflow_step_invocation, session_needs_role_prompt,
+        build_cli_invocation, build_cli_turn_invocation, build_conversation_handoff_context,
+        build_role_system_prompt, classify_cli_turn_error, current_utc_date_instruction,
+        resolve_workflow_step_invocation, session_needs_role_prompt,
     };
+    use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
+
+    fn acp_plan(invocation: &CliInvocation) -> &AcpTurnPlan {
+        assert_eq!(invocation.args, AGY_ACP_ARGS.to_vec());
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg == "-p" || arg == "--print")
+        );
+        invocation.acp_turn.as_ref().expect("agy turn runs over ACP")
+    }
+
+    fn invocation_prompts(invocation: &CliInvocation) -> Vec<String> {
+        match invocation.acp_turn.as_ref() {
+            Some(plan) => vec![plan.prompt.clone()],
+            None => invocation.args.clone(),
+        }
+    }
 
     fn with_slice<'a>(prefix: &[&'a str], middle: &[&'a str], suffix: &[&'a str]) -> Vec<&'a str> {
         prefix
@@ -4733,7 +4739,8 @@ mod tests {
                 tool_profile: ToolProfile::WriteWorker,
             };
             let fresh = build_cli_turn_invocation(&input);
-            let prompt = fresh.args.iter().find(|arg| arg.contains(handoff)).unwrap();
+            let prompts = invocation_prompts(&fresh);
+            let prompt = prompts.iter().find(|arg| arg.contains(handoff)).unwrap();
             assert!(prompt.ends_with("\n\n[User Message]\ncurrent"));
             if provider == "claude" {
                 assert!(fresh.args.windows(2).any(|args| args == ["--append-system-prompt", "role instructions"]));
@@ -4746,7 +4753,21 @@ mod tests {
                     resume_token: Some(token),
                     ..input
                 });
-                assert!(resumed.args.iter().all(|arg| !arg.contains(handoff)));
+                assert!(invocation_prompts(&resumed).iter().all(|arg| !arg.contains(handoff)));
+                if provider == "agy" {
+                    let fallback = resumed
+                        .acp_turn
+                        .as_ref()
+                        .and_then(|plan| plan.fallback_prompt.as_deref());
+                    if token.is_empty() {
+                        assert_eq!(fallback, None);
+                    } else {
+                        let fallback = fallback.expect("agy resume keeps a handoff fallback prompt");
+                        assert!(fallback.starts_with("[Role & Workspace Context]\nrole instructions\n\n"));
+                        assert!(fallback.contains(handoff));
+                        assert!(fallback.ends_with("\n\n[User Message]\ncurrent"));
+                    }
+                }
             }
         }
     }
@@ -4767,21 +4788,8 @@ mod tests {
     }
 
     #[test]
-    fn agy_embedded_effort_detection_and_invocation_omission() {
-        assert!(agy_model_has_embedded_effort("gemini-4-neon-high"));
-
-        assert!(agy_model_has_embedded_effort("gemini-5-pro-xhigh"));
-        assert!(agy_model_has_embedded_effort("claude-sonnet-5-5-medium"));
-        assert!(agy_model_has_embedded_effort("MODEL-MAX"));
-        assert!(agy_model_has_embedded_effort("model-minimal"));
-        assert!(agy_model_has_embedded_effort("model-low"));
-        assert!(agy_model_has_embedded_effort("model-ultra"));
-        assert!(agy_model_has_embedded_effort("model-none"));
-        assert!(!agy_model_has_embedded_effort("-high"));
-        assert!(!agy_model_has_embedded_effort("gemini-4-neon"));
-        assert!(!agy_model_has_embedded_effort("default"));
-
-        let agy_embedded = build_cli_invocation(
+    fn agy_invocation_carries_model_and_effort_in_the_acp_plan() {
+        let embedded = build_cli_invocation(
             "agy",
             "solve",
             None,
@@ -4789,16 +4797,14 @@ mod tests {
             Some("medium"),
             None,
         );
-        assert_eq!(
-            agy_embedded.args,
-            with_slice(
-                &["-p", "solve", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--model", "gemini-4-neon-high"],
-            )
-        );
+        let plan = acp_plan(&embedded);
+        assert_eq!(plan.prompt, "solve");
+        assert_eq!(plan.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(plan.effort.as_deref(), Some("medium"));
+        assert_eq!(plan.resume_session_id, None);
+        assert_eq!(plan.fallback_prompt, None);
 
-        let agy_future_embedded = build_cli_invocation(
+        let alias = build_cli_invocation(
             "antigravity",
             "solve",
             None,
@@ -4806,33 +4812,9 @@ mod tests {
             Some("low"),
             None,
         );
-        assert_eq!(
-            agy_future_embedded.args,
-            with_slice(
-                &["-p", "solve", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--model", "gemini-5-pro-xhigh"],
-            )
-        );
+        assert_eq!(acp_plan(&alias).model.as_deref(), Some("gemini-5-pro-xhigh"));
 
-        let agy_plain = build_cli_invocation(
-            "agy",
-            "solve",
-            None,
-            Some("gemini-4-neon"),
-            Some("medium"),
-            None,
-        );
-        assert_eq!(
-            agy_plain.args,
-            with_slice(
-                &["-p", "solve", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--model", "gemini-4-neon", "--effort", "medium"],
-            )
-        );
-
-        let agy_default_with_effort = build_cli_invocation(
+        let default_with_effort = build_cli_invocation(
             "agy",
             "solve",
             None,
@@ -4840,13 +4822,15 @@ mod tests {
             Some("high"),
             None,
         );
+        let default_plan = acp_plan(&default_with_effort);
+        assert_eq!(default_plan.model, None);
+        assert_eq!(default_plan.effort.as_deref(), Some("high"));
         assert_eq!(
-            agy_default_with_effort.args,
-            with_slice(
-                &["-p", "solve", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--effort", "high"],
-            )
+            default_with_effort
+                .env
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("true")
         );
 
         let codex_future_effort = build_cli_invocation(
@@ -4906,7 +4890,7 @@ mod tests {
 
         let agy_default =
             build_cli_invocation("agy", "hello", None, Some("default"), None, None);
-        assert!(!agy_default.args.iter().any(|a| a == "--model"));
+        assert_eq!(acp_plan(&agy_default).model, None);
 
         let codex_default_effort =
             build_cli_invocation("codex", "fix", None, Some("default"), Some("HIGH"), None);
@@ -5187,14 +5171,10 @@ mod tests {
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
         });
-        assert_eq!(
-            agy_fresh.args,
-            with_slice(
-                &["-p", expected_prefixed.as_str(), "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--effort", "medium"],
-            )
-        );
+        let agy_fresh_plan = acp_plan(&agy_fresh);
+        assert_eq!(agy_fresh_plan.prompt, expected_prefixed);
+        assert_eq!(agy_fresh_plan.effort.as_deref(), Some("medium"));
+        assert_eq!(agy_fresh_plan.resume_session_id, None);
 
         let agy_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "antigravity",
@@ -5207,13 +5187,12 @@ mod tests {
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
         });
+        let agy_resume_plan = acp_plan(&agy_resume);
+        assert_eq!(agy_resume_plan.prompt, "후속 질문");
+        assert_eq!(agy_resume_plan.resume_session_id.as_deref(), Some("conv-9"));
         assert_eq!(
-            agy_resume.args,
-            with_slice(
-                &["-p", "후속 질문", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--resume", "conv-9"],
-            )
+            agy_resume_plan.fallback_prompt.as_deref(),
+            Some(expected_prefixed.replace("너 pm역할하는거지?", "후속 질문").as_str())
         );
 
         let claude_blank_role = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -5296,17 +5275,11 @@ mod tests {
         );
 
         let agy = build_cli_invocation("agy", "inspect repo", None, None, None, None);
-        assert_eq!(
-            agy.args,
-            vec![
-                "-p",
-                "inspect repo",
-                "--output-format",
-                "json",
-                "--disable-slash-commands",
-            ]
-        );
-        assert!(!agy.args.iter().any(|arg| arg == "--mode" || arg == "--sandbox"));
+        assert_eq!(acp_plan(&agy).prompt, "inspect repo");
+        assert_eq!(acp_plan(&agy).tool_profile, ToolProfile::WriteWorker);
+        for key in crate::agy_acp::AGY_ACP_STRIP_ENV_KEYS {
+            assert!(agy.env_remove.iter().any(|removed| removed == key));
+        }
     }
 
     #[test]
@@ -5376,14 +5349,10 @@ mod tests {
         assert_eq!(survey_model.model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(survey_model.effort.as_deref(), Some("medium"));
         assert!(!survey_model.inherited);
-        assert_eq!(
-            survey_inv.args,
-            with_slice(
-                &["-p", "run survey", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &["--model", "gemini-4-neon-high"],
-            )
-        );
+        let survey_plan = acp_plan(&survey_inv);
+        assert_eq!(survey_plan.prompt, "run survey");
+        assert_eq!(survey_plan.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(survey_plan.effort.as_deref(), Some("medium"));
 
         let (review_model, review_inv) = resolve_workflow_step_invocation(
             &settings,
@@ -5420,14 +5389,9 @@ mod tests {
         assert!(fallback_model.model.is_none());
         assert!(fallback_model.effort.is_none());
         assert!(fallback_model.inherited);
-        assert_eq!(
-            fallback_inv.args,
-            with_slice(
-                &["-p", "run plan", "--output-format", "json"],
-                AGY_SESSION_ISOLATION_ARGS,
-                &[],
-            )
-        );
+        let fallback_plan = acp_plan(&fallback_inv);
+        assert_eq!(fallback_plan.prompt, "run plan");
+        assert_eq!(fallback_plan.model, None);
     }
 
     #[tokio::test]
@@ -5540,6 +5504,227 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             count_at_cancel,
             "zero heartbeats may fire after cancellation"
         );
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    const ACP_MOCK_TEMPLATE: &str = r#"#!/bin/sh
+LOG='__LOG__'
+printf 'ARGS %s\n' "$*" >> "$LOG"
+printf 'ENV AGY_HOME=%s AUTO_UPDATE=%s\n' "$AGY_HOME" "$AGY_CLI_DISABLE_AUTO_UPDATE" >> "$LOG"
+if [ "$1" != "acp" ]; then
+  echo "unexpected agy invocation: $*" >&2
+  exit 64
+fi
+while IFS= read -r line; do
+  printf 'RPC %s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"session not found"}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '__NEW__\n' "$id" ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"acp-new-1","toolCall":{"toolCallId":"interaction_ask","kind":"other"},"options":[{"optionId":"yes","kind":"allow_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-new-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Search code","kind":"search","rawInput":{"query":"needle"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-new-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP 응답"}}}}\n'
+      /bin/sleep 0.12
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":21,"outputTokens":9,"thoughtTokens":4,"cachedReadTokens":3,"cachedWriteTokens":2}}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+    *'"method":'*)
+      if [ -n "$id" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"not found"}}\n' "$id"; fi ;;
+  esac
+done
+"#;
+
+    const ACP_NEW_SESSION_OK: &str = r#"{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-new-1","configOptions":[{"id":"model","options":[{"value":"gemini-4-neon"}]},{"id":"thought_level","options":[{"value":"low"},{"value":"high"}]}]}}"#;
+
+    fn write_acp_mock(dir: &std::path::Path, new_session_reply: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("acp.log");
+        let script = dir.join("agy");
+        std::fs::write(
+            &script,
+            ACP_MOCK_TEMPLATE
+                .replace("__LOG__", &log.display().to_string())
+                .replace("__NEW__", new_session_reply),
+        )
+        .expect("write acp mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod acp mock");
+        (script, log)
+    }
+
+    #[tokio::test]
+    async fn provider_cli_runs_agy_over_acp_stdio_with_resume_fallback_permissions_and_usage() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("af-acp-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (script, log) = write_acp_mock(&dir, ACP_NEW_SESSION_OK);
+        let cli = super::ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let mut agy_env = std::collections::BTreeMap::new();
+        agy_env.insert("AGY_HOME".to_string(), "/tmp/agy-acp-home".to_string());
+        let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "후속 질문",
+            resume_token: Some("acp-old-1"),
+            model: Some("gemini-4-neon-high"),
+            effort: None,
+            agy_env: Some(&agy_env),
+            role_prompt: None,
+            handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
+            tool_profile: ToolProfile::WriteWorker,
+        });
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let signal_sink = Arc::clone(&signals);
+        let usage_sink: super::UsageSnapshotSink = Arc::new(Mutex::new(None));
+        let output = cli
+            .run_with_progress_and_usage_sink(
+                "agy",
+                &invocation,
+                std::time::Duration::from_millis(20),
+                Some(Arc::clone(&usage_sink)),
+                move |signal| signal_sink.lock().expect("signals").push(signal),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("acp turn failed: {} {}", err.code, err.message));
+
+        assert_eq!(output.parsed.text, "ACP 응답");
+        assert_eq!(output.parsed.resume_token.as_deref(), Some("acp-new-1"));
+        assert!(!output.machine_fallback);
+        assert_eq!(output.parsed.tool_events[0]["name"], "Search code");
+        assert_eq!(output.parsed.tool_events[0]["detail"], "needle");
+        let usage = output.usage.expect("usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (21, 9));
+        assert_eq!(usage.reasoning_tokens, 4);
+        assert_eq!((usage.cache_read_tokens, usage.cache_write_tokens), (3, 2));
+        assert_eq!(usage_sink.lock().expect("sink").as_ref(), Some(&usage));
+        let recorded = signals.lock().expect("signals").clone();
+        assert!(recorded.iter().any(|signal| signal.heartbeat));
+        assert!(recorded.iter().any(|signal| signal.has_output && !signal.heartbeat));
+
+        let transcript = std::fs::read_to_string(&log).expect("acp log");
+        assert!(transcript.contains("ARGS acp --stdio --process-per-session\n"));
+        assert!(!transcript.contains("ARGS -p") && !transcript.contains("--print"));
+        assert!(transcript.contains("ENV AGY_HOME=/tmp/agy-acp-home AUTO_UPDATE=true"));
+        let methods: Vec<&str> = transcript
+            .lines()
+            .filter_map(|line| line.strip_prefix("RPC "))
+            .filter_map(|line| {
+                line.split("\"method\":\"").nth(1)?.split('"').next()
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "session/resume",
+                "session/new",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+                "session/close",
+            ]
+        );
+        assert!(transcript.contains(r#""configId":"model","sessionId":"acp-new-1","value":"gemini-4-neon""#)
+            || transcript.contains(r#""sessionId":"acp-new-1","configId":"model","value":"gemini-4-neon""#));
+        assert!(transcript.contains(r#""value":"high""#));
+        let prompt_line = transcript
+            .lines()
+            .find(|line| line.contains("\"method\":\"session/prompt\""))
+            .expect("prompt rpc");
+        assert!(prompt_line.contains("[Previous Conversation Handoff]"));
+        assert!(prompt_line.contains("후속 질문"));
+        assert!(transcript.contains(r#"RPC {"id":77,"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}}}"#)
+            || transcript.contains(r#""id":77"#) && transcript.contains(r#""outcome":"cancelled""#));
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn provider_cli_reports_agy_acp_auth_errors_with_login_hint() {
+        let dir = std::env::temp_dir().join(format!("af-acp-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (script, log) = write_acp_mock(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}"#,
+        );
+        let cli = super::ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let invocation = build_cli_invocation("agy", "hello", None, None, None, None);
+        let err = match cli
+            .run_with_progress_and_usage_sink(
+                "agy",
+                &invocation,
+                std::time::Duration::from_millis(50),
+                None,
+                |_| {},
+            )
+            .await
+        {
+            Ok(_) => panic!("auth failure must not succeed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "auth_required");
+        assert!(err.message.contains("agy acp --login"));
+        let transcript = std::fs::read_to_string(&log).expect("acp log");
+        assert!(!transcript.contains("\"method\":\"authenticate\""));
+        assert!(!transcript.contains("\"method\":\"session/prompt\""));
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn provider_cli_fails_closed_for_agy_without_an_acp_plan() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-closed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let marker = dir.join("spawned");
+        let script = dir.join("agy");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
+            .expect("write mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock");
+        let cli = super::ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let headless = CliInvocation {
+            args: vec!["-p".to_string(), "hello".to_string()],
+            env: std::collections::BTreeMap::new(),
+            env_remove: Vec::new(),
+            acp_turn: None,
+        };
+        for provider in ["agy", "antigravity"] {
+            let err = match cli
+                .run_with_progress_and_usage_sink(
+                    provider,
+                    &headless,
+                    std::time::Duration::from_millis(50),
+                    None,
+                    |_| {},
+                )
+                .await
+            {
+                Ok(_) => panic!("headless agy must be refused"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, "agy_acp_required");
+        }
+        assert!(!marker.exists());
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
@@ -5720,8 +5905,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             handoff_context: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
         });
-        assert!(agy_ro.args.windows(2).any(|w| w == ["--mode", "plan"]));
-        assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
+        assert_eq!(acp_plan(&agy_ro).tool_profile, ToolProfile::ReadOnlyExplorer);
     }
 
     #[test]

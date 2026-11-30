@@ -268,8 +268,30 @@ case "$*" in
         ;;
     esac
     ;;
-  *--approval-mode\ plan*|*--output-format\ json*agy*|*agy-thinking-turn*)
-    printf '%s\n' '{{"model":"gemini-4-neon","response":{{"usageMetadata":{{"promptTokenCount":900,"candidatesTokenCount":150,"cachedContentTokenCount":300,"thoughtsTokenCount":40}}}},"result":"agy thinking ok"}}'
+  acp\ --stdio\ --process-per-session*)
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
+' "$id" ;;
+        *'"method":"session/new"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-usage-1","models":{{"currentModelId":"gemini-4-neon"}}}}}}
+' "$id" ;;
+        *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id" ;;
+        *'"method":"session/prompt"'*)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-usage-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy thinking ok"}}}}}}}}
+'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":600,"outputTokens":150,"thoughtTokens":40,"cachedReadTokens":300,"cachedWriteTokens":0}}}}}}
+' "$id" ;;
+        *'"method":"session/close"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id"
+          exit 0 ;;
+      esac
+    done
     ;;
 esac
 "#

@@ -317,11 +317,47 @@ fn write_recording_turn_cli(path: &Path, log_file: &Path) {
     let script = format!(
         r#"#!/bin/sh
 LOG_FILE="{}"
-printf '%s\n' "===TURN===" >> "$LOG_FILE"
-printf 'PWD=%s\n' "$(pwd)" >> "$LOG_FILE"
+printf '%s
+' "===TURN===" >> "$LOG_FILE"
+printf 'PWD=%s
+' "$(pwd)" >> "$LOG_FILE"
 for arg in "$@"; do
-  printf 'ARG=%s\n' "$arg" >> "$LOG_FILE"
+  printf 'ARG=%s
+' "$arg" >> "$LOG_FILE"
 done
+if [ "$1" = "acp" ]; then
+  while IFS= read -r line; do
+    printf 'RPC=%s
+' "$line" >> "$LOG_FILE"
+    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
+        ;;
+      *'"method":"session/new"'*)
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-resume-tok-1\",\"configOptions\":[{{\"id\":\"model\",\"options\":[{{\"value\":\"gemini-4-neon\"}}]}},{{\"id\":\"thought_level\",\"options\":[{{\"value\":\"low\"}},{{\"value\":\"medium\"}},{{\"value\":\"high\"}}]}}]}}}}"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '%s
+' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-resume-tok-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-acp-ok"}}}}}}}}'
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+        ;;
+      *'"method":"session/close"'*)
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        exit 0
+        ;;
+    esac
+  done
+  exit 0
+fi
 if [ "$1" = "exec" ]; then
   HAS_SKIP=0
   for arg in "$@"; do
@@ -333,11 +369,14 @@ if [ "$1" = "exec" ]; then
     echo "missing --skip-git-repo-check" >&2
     exit 1
   fi
-  printf '%s\n' '{{"type":"thread.started","thread_id":"codex-resume-tok-1"}}'
-  printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex-ok"}}}}'
+  printf '%s
+' '{{"type":"thread.started","thread_id":"codex-resume-tok-1"}}'
+  printf '%s
+' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex-ok"}}}}'
   exit 0
 fi
-printf '%s\n' '{{"result":"provider-ok","session_id":"cli-resume-tok-1","conversation_id":"agy-resume-tok-1"}}'
+printf '%s
+' '{{"result":"provider-ok","session_id":"cli-resume-tok-1","conversation_id":"agy-resume-tok-1"}}'
 "#,
         log_file.display()
     );
@@ -360,6 +399,8 @@ fn read_recorded_turns(log_file: &Path) -> Vec<(String, Vec<String>)> {
             current_args = Vec::new();
         } else if let Some(pwd) = line.strip_prefix("PWD=") {
             current_pwd = pwd.to_string();
+        } else if line.starts_with("RPC=") {
+            continue;
         } else if let Some(arg) = line.strip_prefix("ARG=") {
             current_args.push(arg.to_string());
         } else if let Some(last) = current_args.last_mut() {
@@ -369,6 +410,30 @@ fn read_recorded_turns(log_file: &Path) -> Vec<(String, Vec<String>)> {
     }
     if in_turn {
         turns.push((current_pwd, current_args));
+    }
+    turns
+}
+
+fn read_recorded_turn_rpcs(log_file: &Path) -> Vec<Vec<Value>> {
+    let raw = fs::read_to_string(log_file).unwrap_or_default();
+    let mut turns = Vec::new();
+    let mut current = Vec::new();
+    let mut in_turn = false;
+    for line in raw.lines() {
+        if line == "===TURN===" {
+            if in_turn {
+                turns.push(current);
+            }
+            in_turn = true;
+            current = Vec::new();
+        } else if let Some(payload) = line.strip_prefix("RPC=")
+            && let Ok(val) = serde_json::from_str::<Value>(payload)
+        {
+            current.push(val);
+        }
+    }
+    if in_turn {
+        turns.push(current);
     }
     turns
 }
@@ -498,16 +563,27 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     }
 
     let turns = read_recorded_turns(&log_file);
+    let rpcs = read_recorded_turn_rpcs(&log_file);
     assert_eq!(turns.len(), 2);
-    for (_, args) in &turns {
+    assert_eq!(rpcs.len(), 2);
+    for ((_, args), turn_rpcs) in turns.iter().zip(&rpcs) {
+        assert_eq!(args, &["acp", "--stdio", "--process-per-session"]);
+        assert!(!args.iter().any(|a| a == "-p" || a == "--print" || a == "--effort"));
         assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--model" && w[1] == "gemini-4-neon-high"),
-            "expected --model gemini-4-neon-high in args: {args:?}"
+            turn_rpcs.iter().any(|rpc| {
+                rpc["method"] == "session/set_config_option"
+                    && rpc["params"]["configId"] == "model"
+                    && rpc["params"]["value"] == "gemini-4-neon"
+            }),
+            "expected split model config option in rpcs: {turn_rpcs:?}"
         );
         assert!(
-            !args.iter().any(|a| a == "--effort"),
-            "agy model with embedded effort must NEVER receive --effort: {args:?}"
+            turn_rpcs.iter().any(|rpc| {
+                rpc["method"] == "session/set_config_option"
+                    && rpc["params"]["configId"] == "thought_level"
+                    && rpc["params"]["value"] == "high"
+            }),
+            "expected embedded thought_level=high in rpcs: {turn_rpcs:?}"
         );
     }
 
@@ -1100,6 +1176,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     wait_for_turn_completed(port, worker_id, 1).await;
 
     let turns = read_recorded_turns(&log_file);
+    let rpcs = read_recorded_turn_rpcs(&log_file);
     assert_eq!(turns.len(), 8);
 
     let pm_claude_args = &turns[0].1;
@@ -1118,7 +1195,12 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     let pm_codex_resumed = turns[2].1.join("\n");
     assert!(!pm_codex_resumed.contains("[Role & Workspace Context]"));
 
-    let pm_agy_first = turns[3].1.join("\n");
+    assert_eq!(turns[3].1, vec!["acp", "--stdio", "--process-per-session"]);
+    let pm_agy_first = rpcs[3]
+        .iter()
+        .find(|rpc| rpc["method"] == "session/prompt")
+        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
+        .expect("agy PM prompt rpc");
     assert!(pm_agy_first.contains("[Role & Workspace Context]"));
     assert!(pm_agy_first.contains("AgentFlow Project Manager (PM)"));
     assert!(pm_agy_first.contains("Alpha Service"));
@@ -1132,13 +1214,22 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(orch_claude_args[osys_idx + 1].contains("Alpha Service"));
     assert!(orch_claude_args[osys_idx + 1].contains("Beta Mobile"));
 
-    for idx in [5usize, 6usize] {
-        let joined = turns[idx].1.join("\n");
-        assert!(joined.contains("[Role & Workspace Context]"));
-        assert!(joined.contains("AgentFlow Home Orchestrator"));
-        assert!(joined.contains("Alpha Service"));
-        assert!(joined.contains("Beta Mobile"));
-    }
+    let orch_codex = turns[5].1.join("\n");
+    assert!(orch_codex.contains("[Role & Workspace Context]"));
+    assert!(orch_codex.contains("AgentFlow Home Orchestrator"));
+    assert!(orch_codex.contains("Alpha Service"));
+    assert!(orch_codex.contains("Beta Mobile"));
+
+    assert_eq!(turns[6].1, vec!["acp", "--stdio", "--process-per-session"]);
+    let orch_agy = rpcs[6]
+        .iter()
+        .find(|rpc| rpc["method"] == "session/prompt")
+        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
+        .expect("agy orchestrator prompt rpc");
+    assert!(orch_agy.contains("[Role & Workspace Context]"));
+    assert!(orch_agy.contains("AgentFlow Home Orchestrator"));
+    assert!(orch_agy.contains("Alpha Service"));
+    assert!(orch_agy.contains("Beta Mobile"));
 
     let worker_args = &turns[7].1;
     assert!(!worker_args.iter().any(|a| a == "--append-system-prompt"));
@@ -1958,11 +2049,40 @@ if [ "$IS_CLAUDE" -eq 1 ]; then
   fi
   exit 1
 fi
-case "$2" in
-  *'[Previous Conversation Handoff]'*'Assistant: earlier answer'*'[User Message]'*'trigger weekly limit agy') ;;
-  *) printf '%s\n' 'missing context or retry prompt' >&2; exit 1 ;;
-esac
-printf '%s\n' '{"result":"agy-step-ok","conversation_id":"agy-wf-1"}'
+if [ "$1" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+        ;;
+      *'"method":"session/new"'*)
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-wf-1\"}}"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+        ;;
+      *'"method":"session/prompt"'*)
+        case "$line" in
+          *'[Previous Conversation Handoff]'*'Assistant: earlier answer'*'[User Message]'*'trigger weekly limit agy'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-wf-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy-step-ok"}}}}'
+            printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+            ;;
+          *)
+            printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"missing context or retry prompt\"}}"
+            ;;
+        esac
+        ;;
+      *'"method":"session/close"'*)
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+        exit 0
+        ;;
+    esac
+  done
+  exit 0
+fi
+printf '%s\n' 'unexpected non-acp fallback invocation' >&2
+exit 64
 "#,
     );
 
@@ -2104,17 +2224,15 @@ printf '%s\n' '{"result":"agy-step-ok","conversation_id":"agy-wf-1"}'
         None,
     );
     assert_eq!(plan_model.provider, "agy");
-    assert!(
-        plan_inv
-            .args
-            .windows(2)
-            .any(|w| w[0] == "--model" && w[1] == "gemini-4-neon-high")
+    assert_eq!(
+        plan_inv.args,
+        af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec()
     );
-    assert!(
-        !plan_inv.args.iter().any(|a| a == "--effort"),
-        "agy embedded-effort step must omit --effort: {:?}",
-        plan_inv.args
-    );
+    assert!(!plan_inv.args.iter().any(|a| a == "-p" || a == "--print" || a == "--effort"));
+    let plan_acp = plan_inv.acp_turn.expect("agy workflow step runs over ACP");
+    assert_eq!(plan_acp.prompt, "Draft plan");
+    assert_eq!(plan_acp.model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(plan_acp.effort.as_deref(), Some("medium"));
 
     let (work_model, work_inv) = resolve_workflow_step_invocation(
         &settings_body,

@@ -222,8 +222,8 @@ for arg in "$@"; do
 done
 if [ "$provider" = "unknown" ]; then
     case "$*" in
+        *"acp --stdio --process-per-session"*) provider="agy" ;;
         *"--tools"*) provider="claude" ;;
-        *"--mode plan"*) provider="agy" ;;
         *) provider="codex" ;;
     esac
 fi
@@ -298,7 +298,31 @@ elif [ "$provider" = "claude" ]; then
             ;;
     esac
 else
-    printf '%s\n' "{\"conversation_id\":\"agy-conv-$count\",\"result\":\"AGY_REPLY_V$count\"}"
+    printf '%s' "$provider" > "$root/call-$count.provider"
+    while IFS= read -r line; do
+        id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+        case "$line" in
+            *'"method":"initialize"'*)
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+                ;;
+            *'"method":"session/new"'*)
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\"}}"
+                ;;
+            *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+                ;;
+            *'"method":"session/prompt"'*)
+                printf '%s' "$line" > "$root/call-$count.prompt"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"AGY_REPLY_V$count\"}}}}"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":15,\"outputTokens\":5}}}"
+                ;;
+            *'"method":"session/close"'*)
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+                exit 0
+                ;;
+        esac
+    done
+    exit 0
 fi
 "#,
     )
@@ -993,5 +1017,62 @@ async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly
     }
 
     drop(ws);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
+    let fixture = Fixture::start().await;
+    let (st, created_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy",
+                "slug": "bot-agy",
+                "displayName": "아기 봇",
+                "role": "researcher",
+                "state": "active",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+
+    let (st, created_room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": "room-agy",
+                "name": "AGY Room",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-agy"],
+                "maxHops": 1
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-agy/messages",
+            json!({ "content": "AGY 방 응답 확인" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+
+    let room = fixture.wait_for_room_state("room-agy", "COMPLETED").await;
+    let msgs = room["messages"].as_array().expect("messages");
+    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
+    assert_eq!(msgs[1]["provider"], "agy");
+    assert_eq!(msgs[1]["content"], "AGY_REPLY_V1");
+
+    let argv = fixture.invocation(1, "argv");
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!(args, vec!["acp", "--stdio", "--process-per-session"]);
+    assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
     fixture.finish().await;
 }
