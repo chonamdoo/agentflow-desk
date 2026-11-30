@@ -338,7 +338,17 @@ if [ "$1" = "acp" ]; then
       *'"method":"session/new"'*)
         printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-resume-tok-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}},\"configOptions\":[{{\"id\":\"model\",\"options\":[{{\"value\":\"gemini-4-neon\"}}]}},{{\"id\":\"thought_level\",\"options\":[{{\"value\":\"low\"}},{{\"value\":\"medium\"}},{{\"value\":\"high\"}}]}}]}}}}"
         ;;
-      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      *'"method":"session/set_mode"'*)
+        printf '%s
+' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"modeId\":\"plan\"}}}}"
+        ;;
+      *'"method":"session/set_config_option"'*)
+        case "$line" in
+          *'"configId":"mode"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"mode\",\"currentValue\":\"plan\"}}]}}}}" ;;
+          *) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
+        esac
+        ;;
+      *'"method":"session/set_model"'*)
         printf '%s
 ' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
         ;;

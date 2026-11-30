@@ -308,7 +308,16 @@ else
             *'"method":"session/new"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}"
                 ;;
-            *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+            *'"method":"session/set_mode"'*)
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"modeId\":\"plan\"}}"
+                ;;
+            *'"method":"session/set_config_option"'*)
+                case "$line" in
+                    *'"configId":"mode"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"mode\",\"currentValue\":\"plan\"}]}}" ;;
+                    *) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+                esac
+                ;;
+            *'"method":"session/set_model"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
                 ;;
             *'"method":"session/prompt"'*)

@@ -138,6 +138,14 @@ fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbE
 }
 
 impl DeskDb {
+    /// Runs `f` inside an immediate SQLite write transaction on the connection mutex.
+    pub fn with_write_tx<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.with_conn(|conn| with_write_tx(conn, f))
+    }
+
     pub fn append_event(
         &self,
         session_id: Option<&str>,

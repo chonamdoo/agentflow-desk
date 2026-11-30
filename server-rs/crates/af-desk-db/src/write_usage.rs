@@ -624,27 +624,35 @@ impl DeskDb {
         codex_cumulative: Option<CodexCumulativeContext>,
         limits: Vec<RecordRateLimitWindowInput>,
     ) -> Result<(), DbError> {
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                if let Some(mut usage_input) = usage {
-                    let should_write = if let Some(ref ctx) = codex_cumulative
-                        && normalize_ledger_provider(&usage_input.provider) == "codex"
-                    {
-                        apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
-                    } else {
-                        true
-                    };
-                    if should_write {
-                        record_turn_usage_on_conn(tx, &usage_input)?;
-                    }
-                }
-                for window in &limits {
-                    upsert_rate_limit_window_on_conn(tx, window)?;
-                }
-                Ok(())
-            })
+        self.with_write_tx(|tx| {
+            record_turn_usage_and_limits_on_conn(tx, usage, codex_cumulative, &limits)
         })
     }
+}
+
+/// Persists turn usage and rate-limit windows inside an existing SQLite write transaction.
+pub fn record_turn_usage_and_limits_on_conn(
+    tx: &Connection,
+    usage: Option<RecordTurnUsageInput>,
+    codex_cumulative: Option<CodexCumulativeContext>,
+    limits: &[RecordRateLimitWindowInput],
+) -> Result<(), DbError> {
+    if let Some(mut usage_input) = usage {
+        let should_write = if let Some(ref ctx) = codex_cumulative
+            && normalize_ledger_provider(&usage_input.provider) == "codex"
+        {
+            apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
+        } else {
+            true
+        };
+        if should_write {
+            record_turn_usage_on_conn(tx, &usage_input)?;
+        }
+    }
+    for window in limits {
+        upsert_rate_limit_window_on_conn(tx, window)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

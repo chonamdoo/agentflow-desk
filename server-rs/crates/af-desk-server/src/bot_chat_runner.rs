@@ -27,10 +27,10 @@ use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, UsagePersistenceTarget,
-    UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
-    format_utc_date_instruction, isolated_subscription_env_removals, merge_activity_events,
-    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ProviderCliOutput, ToolProfile,
+    UsagePersistenceTarget, UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress,
+    format_conversation_handoff, format_utc_date_instruction, isolated_subscription_env_removals,
+    merge_activity_events, persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
     resolve_isolated_profile_env,
 };
 
@@ -1123,42 +1123,23 @@ impl BotCliTurn {
         .await;
     }
 
-    async fn persist_pending_usage_on_interrupt(&self) {
-        let pending = self
-            .pending_usage
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(state) = pending {
-            if state.persisted.load(Ordering::Acquire) {
-                return;
-            }
-            let last_usage = state.sink.lock().ok().and_then(|g| g.clone());
-            if last_usage.is_some() {
-                persist_usage_snapshot(&self.db, state.target, last_usage.as_ref()).await;
-                state.persisted.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    async fn run_pass_with_profile(
+    async fn run_cancellable_pass_with_profile(
         &self,
-        usage_target: (&str, &str),
-        prompt: &str,
-        role_prompt: &str,
+        cancel_ctx: BotPassCancel<'_>,
+        pass: BotPassParams<'_>,
         tool_profile: ToolProfile,
-        heartbeat_interval: Duration,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
-        let (thread_id, turn_id) = usage_target;
+        check_bots_active(cancel_ctx.runtime, cancel_ctx.estop_epoch, &cancel_ctx.targets).await?;
+        let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let mut invocation = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
             provider: &self.provider,
-            prompt,
+            prompt: pass.prompt,
             resume_token: None,
             model: self.model.as_deref(),
             effort: self.effort.as_deref(),
             agy_env: self.agy_env.as_ref(),
-            role_prompt: Some(role_prompt),
+            role_prompt: Some(pass.role_prompt),
             handoff_context: self.context.as_deref(),
             tool_profile,
         })
@@ -1183,21 +1164,79 @@ impl BotCliTurn {
                 managed_by_registry,
             });
         }
-        let outcome = self
-            .cli
-            .run_with_progress_and_usage_sink(
+        enum BotPassOutcome {
+            Cancelled,
+            Stopped(CliTurnError),
+            Finished(Result<ProviderCliOutput, CliTurnError>),
+        }
+        let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
+        let mut acp_cancel_tx = Some(acp_cancel_tx);
+        let pass_outcome = {
+            let cancelled = async {
+                if let Some(receiver) = cancel_ctx.cancel {
+                    let _ = receiver.await;
+                } else {
+                    pending::<()>().await;
+                }
+            };
+            let mut cli_fut = std::pin::pin!(self.cli.run_with_progress_and_usage_sink_with_cancel(
                 &self.provider,
                 &invocation,
-                heartbeat_interval,
+                pass.heartbeat_interval,
                 Some(Arc::clone(&usage_sink)),
+                Some(acp_cancel_rx),
                 on_progress,
-            )
-            .await;
+            ));
+            tokio::select! {
+                biased;
+                _ = cancelled => {
+                    if let Some(tx) = acp_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if invocation.acp_turn.is_some() {
+                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                    }
+                    BotPassOutcome::Cancelled
+                }
+                error = wait_for_bots_stop(
+                    cancel_ctx.runtime,
+                    cancel_ctx.estop_epoch,
+                    cancel_ctx.targets,
+                ) => {
+                    if let Some(tx) = acp_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if invocation.acp_turn.is_some() {
+                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                    }
+                    BotPassOutcome::Stopped(error)
+                }
+                result = &mut cli_fut => BotPassOutcome::Finished(result),
+            }
+        };
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
         }
-        match outcome {
-            Ok(output) => {
+        match pass_outcome {
+            BotPassOutcome::Cancelled => {
+                let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
+                if !persisted.load(Ordering::Acquire) && fallback.is_some() {
+                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
+                        .await;
+                    persisted.store(true, Ordering::Release);
+                }
+                Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."))
+            }
+            BotPassOutcome::Stopped(err) => {
+                let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
+                if !persisted.load(Ordering::Acquire) && fallback.is_some() {
+                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
+                        .await;
+                    persisted.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+            BotPassOutcome::Finished(Ok(output)) => {
                 if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
                     self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
                         .await;
@@ -1211,7 +1250,7 @@ impl BotCliTurn {
                 }
                 Ok((output.parsed.text, output.parsed.tool_events))
             }
-            Err(err) => {
+            BotPassOutcome::Finished(Err(err)) => {
                 let fallback = err
                     .usage
                     .as_deref()
@@ -1227,24 +1266,44 @@ impl BotCliTurn {
         }
     }
 
-    async fn run_pass(
+    async fn run_cancellable_pass(
         &self,
-        thread_id: &str,
-        turn_id: &str,
-        prompt: &str,
-        role_prompt: &str,
-        heartbeat_interval: Duration,
+        cancel_ctx: BotPassCancel<'_>,
+        pass: BotPassParams<'_>,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
-        self.run_pass_with_profile(
-            (thread_id, turn_id),
-            prompt,
-            role_prompt,
-            self.tool_profile,
-            heartbeat_interval,
-            on_progress,
-        )
-        .await
+        self.run_cancellable_pass_with_profile(cancel_ctx, pass, self.tool_profile, on_progress)
+            .await
+    }
+}
+
+struct BotPassParams<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    prompt: &'a str,
+    role_prompt: &'a str,
+    heartbeat_interval: Duration,
+}
+
+struct BotPassCancel<'a> {
+    runtime: &'a BotChatRuntime,
+    estop_epoch: i64,
+    targets: Vec<(String, Value)>,
+    cancel: Option<&'a mut oneshot::Receiver<()>>,
+}
+
+impl<'a> BotPassCancel<'a> {
+    fn for_turn(
+        runtime: &'a BotChatRuntime,
+        turn: &BotChatTurn,
+        cancel: Option<&'a mut oneshot::Receiver<()>>,
+    ) -> Self {
+        Self {
+            runtime,
+            estop_epoch: turn.estop_epoch,
+            targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+            cancel,
+        }
     }
 }
 
@@ -1336,39 +1395,6 @@ fn build_deep_drill_pass2_role_prompt(identity: &str) -> String {
     format!("{identity}\n\n{DEEP_DRILL_PASS2_BOUNDARY}")
 }
 
-async fn run_cancellable_pass<T>(
-    runtime: &BotChatRuntime,
-    estop_epoch: i64,
-    targets: Vec<(String, Value)>,
-    cancel: Option<&mut oneshot::Receiver<()>>,
-    cli_pass: impl Future<Output = Result<T, CliTurnError>>,
-) -> Result<T, CliTurnError> {
-    check_bots_active(runtime, estop_epoch, &targets).await?;
-    let cancelled = async {
-        if let Some(receiver) = cancel {
-            let _ = receiver.await;
-        } else {
-            pending::<()>().await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
-        error = wait_for_bots_stop(runtime, estop_epoch, targets) => Err(error),
-        result = cli_pass => result,
-    }
-}
-
-async fn run_pass<T>(
-    runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
-    cancel: Option<&mut oneshot::Receiver<()>>,
-    cli_pass: impl Future<Output = Result<T, CliTurnError>>,
-) -> Result<T, CliTurnError> {
-    let targets = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
-    run_cancellable_pass(runtime, turn.estop_epoch, targets, cancel, cli_pass).await
-}
-
 fn combine_passes(pass1: &str, pass2: &str) -> String {
     format!(
         "### 1단계 · 심화 분석 및 재작성 프롬프트\n{pass1}\n\n---\n\n### 2단계 · 자동 실행 결과\n{pass2}"
@@ -1425,30 +1451,26 @@ async fn run_delegated_bot_turn(
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        let (raw, events) = match run_cancellable_pass(
-            runtime,
-            host_turn.estop_epoch,
-            targets,
-            cancel,
-            cli.run_pass(
-                &host_turn.conversation_id,
-                &delegated_turn_base,
-                task,
-                &role_prompt,
-                heartbeat_interval,
+        let (raw, events) = cli
+            .run_cancellable_pass(
+                BotPassCancel {
+                    runtime,
+                    estop_epoch: host_turn.estop_epoch,
+                    targets,
+                    cancel,
+                },
+                BotPassParams {
+                    thread_id: &host_turn.conversation_id,
+                    turn_id: &delegated_turn_base,
+                    prompt: task,
+                    role_prompt: &role_prompt,
+                    heartbeat_interval,
+                },
                 |signal| {
                     emit_bot_progress(runtime, host_turn, &trace, "single", &single_label, signal);
                 },
-            ),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                cli.persist_pending_usage_on_interrupt().await;
-                return Err(err);
-            }
-        };
+            )
+            .await?;
         merge_activity_events(&mut delegated_events, &events);
         return Ok((
             redact_bot_response(&strip_rewritten_prompt_tags(&raw)),
@@ -1468,30 +1490,27 @@ async fn run_delegated_bot_turn(
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
-    let (raw_analysis, pass1_events) = match run_cancellable_pass(
-        runtime,
-        host_turn.estop_epoch,
-        targets.clone(),
-        cancel.as_deref_mut(),
-        cli.run_pass_with_profile(
-            (&host_turn.conversation_id, &pass1_turn_id),
-            task,
-            &rewrite_prompt,
+    let (raw_analysis, pass1_events) = cli
+        .run_cancellable_pass_with_profile(
+            BotPassCancel {
+                runtime,
+                estop_epoch: host_turn.estop_epoch,
+                targets: targets.clone(),
+                cancel: cancel.as_deref_mut(),
+            },
+            BotPassParams {
+                thread_id: &host_turn.conversation_id,
+                turn_id: &pass1_turn_id,
+                prompt: task,
+                role_prompt: &rewrite_prompt,
+                heartbeat_interval,
+            },
             ToolProfile::NoTools,
-            heartbeat_interval,
             |signal| {
                 emit_bot_progress(runtime, host_turn, &trace, "pass1", &pass1_label, signal);
             },
-        ),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            cli.persist_pending_usage_on_interrupt().await;
-            return Err(err);
-        }
-    };
+        )
+        .await?;
     merge_activity_events(&mut delegated_events, &pass1_events);
     let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&raw_analysis));
     let rewritten = redact_bot_response(if extracted.is_empty() {
@@ -1511,30 +1530,26 @@ async fn run_delegated_bot_turn(
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
     let pass2_turn_id = format!("{delegated_turn_base}:pass2");
-    let (raw_result, pass2_events) = match run_cancellable_pass(
-        runtime,
-        host_turn.estop_epoch,
-        targets,
-        cancel,
-        cli.run_pass(
-            &host_turn.conversation_id,
-            &pass2_turn_id,
-            &rewritten,
-            &pass2_role_prompt,
-            heartbeat_interval,
+    let (raw_result, pass2_events) = cli
+        .run_cancellable_pass(
+            BotPassCancel {
+                runtime,
+                estop_epoch: host_turn.estop_epoch,
+                targets,
+                cancel,
+            },
+            BotPassParams {
+                thread_id: &host_turn.conversation_id,
+                turn_id: &pass2_turn_id,
+                prompt: &rewritten,
+                role_prompt: &pass2_role_prompt,
+                heartbeat_interval,
+            },
             |signal| {
                 emit_bot_progress(runtime, host_turn, &trace, "pass2", &pass2_label, signal);
             },
-        ),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            cli.persist_pending_usage_on_interrupt().await;
-            return Err(err);
-        }
-    };
+        )
+        .await?;
     merge_activity_events(&mut delegated_events, &pass2_events);
     Ok((
         redact_bot_response(&strip_rewritten_prompt_tags(&raw_result)),
@@ -2513,20 +2528,20 @@ async fn run_pass_with_failover(
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, CliTurnError> {
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
-    let first_attempt = run_pass(
-        runtime,
-        turn,
-        cancel.as_deref_mut(),
-        primary_cli.run_pass_with_profile(
-            (req.thread_id, req.turn_id),
-            req.prompt,
-            req.role_prompt,
+    let first_attempt = primary_cli
+        .run_cancellable_pass_with_profile(
+            BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
+            BotPassParams {
+                thread_id: req.thread_id,
+                turn_id: req.turn_id,
+                prompt: req.prompt,
+                role_prompt: req.role_prompt,
+                heartbeat_interval,
+            },
             req.tool_profile,
-            heartbeat_interval,
             |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
-        ),
-    )
-    .await;
+        )
+        .await;
 
     let first_err = match first_attempt {
         Ok((text, cli_events)) => {
@@ -2540,10 +2555,7 @@ async fn run_pass_with_failover(
                 failover_cli: None,
             });
         }
-        Err(err) => {
-            primary_cli.persist_pending_usage_on_interrupt().await;
-            err
-        }
+        Err(err) => err,
     };
 
     if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
@@ -2578,20 +2590,20 @@ async fn run_pass_with_failover(
             continue;
         };
         let failover_turn_id = format!("{}:failover", req.turn_id);
-        let backup_attempt = run_pass(
-            runtime,
-            turn,
-            cancel,
-            backup_cli.run_pass_with_profile(
-                (req.thread_id, &failover_turn_id),
-                req.prompt,
-                req.role_prompt,
+        let backup_attempt = backup_cli
+            .run_cancellable_pass_with_profile(
+                BotPassCancel::for_turn(runtime, turn, cancel),
+                BotPassParams {
+                    thread_id: req.thread_id,
+                    turn_id: &failover_turn_id,
+                    prompt: req.prompt,
+                    role_prompt: req.role_prompt,
+                    heartbeat_interval,
+                },
                 req.tool_profile,
-                heartbeat_interval,
                 |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
-            ),
-        )
-        .await;
+            )
+            .await;
         match backup_attempt {
             Ok((text, cli_events)) => {
                 let failover_event = build_failover_tool_event(
@@ -2613,7 +2625,6 @@ async fn run_pass_with_failover(
                 });
             }
             Err(backup_err) => {
-                backup_cli.persist_pending_usage_on_interrupt().await;
                 return Err(backup_err);
             }
         }
@@ -2641,6 +2652,7 @@ async fn run_single_subagent_task(
     turn: &BotChatTurn,
     pool: &SubagentPoolResolution,
     req: SingleSubagentTaskRequest,
+    cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<SubagentTaskOutcome, CliTurnError> {
     let SingleSubagentTaskRequest {
         task_call,
@@ -2649,6 +2661,9 @@ async fn run_single_subagent_task(
         skill_events,
         pending_registry,
     } = req;
+    if cancel_rx.try_recv().is_ok() {
+        return Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."));
+    }
     check_bot_active(runtime, turn).await?;
     let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
     let sub_attr = BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin);
@@ -2686,12 +2701,15 @@ async fn run_single_subagent_task(
             Ok(mut cli) => {
                 cli.subagent_pending = Some(pending_registry.clone());
                 let res = cli
-                    .run_pass(
-                        &sub_thread_id,
-                        &sub_turn_id,
-                        &task_call.task,
-                        &role_prompt,
-                        heartbeat_interval,
+                    .run_cancellable_pass(
+                        BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
+                        BotPassParams {
+                            thread_id: &sub_thread_id,
+                            turn_id: &sub_turn_id,
+                            prompt: &task_call.task,
+                            role_prompt: &role_prompt,
+                            heartbeat_interval,
+                        },
                         |signal| {
                             emit_bot_progress(
                                 runtime,
@@ -2704,9 +2722,6 @@ async fn run_single_subagent_task(
                         },
                     )
                     .await;
-                if res.is_err() {
-                    cli.persist_pending_usage_on_interrupt().await;
-                }
                 (
                     res,
                     cli.provider.clone(),
@@ -2762,12 +2777,15 @@ async fn run_single_subagent_task(
                     backup_cli.subagent_pending = Some(pending_registry.clone());
                     let failover_turn_id = format!("{sub_turn_id}:failover");
                     let backup_res = backup_cli
-                        .run_pass(
-                            &sub_thread_id,
-                            &failover_turn_id,
-                            &task_call.task,
-                            &role_prompt,
-                            heartbeat_interval,
+                        .run_cancellable_pass(
+                            BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
+                            BotPassParams {
+                                thread_id: &sub_thread_id,
+                                turn_id: &failover_turn_id,
+                                prompt: &task_call.task,
+                                role_prompt: &role_prompt,
+                                heartbeat_interval,
+                            },
                             |signal| {
                                 emit_bot_progress(
                                     runtime,
@@ -2780,9 +2798,6 @@ async fn run_single_subagent_task(
                             },
                         )
                         .await;
-                    if backup_res.is_err() {
-                        backup_cli.persist_pending_usage_on_interrupt().await;
-                    }
                     failover_from = Some((
                         used_provider.clone(),
                         used_model.clone(),
@@ -2885,11 +2900,13 @@ async fn run_subagent_fanout_and_synthesis(
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     tool_events: &mut Vec<Value>,
 ) -> Result<String, CliTurnError> {
-    check_bot_active(runtime, turn).await?;
+    let targets = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
+    check_bots_active(runtime, turn.estop_epoch, &targets).await?;
     let max_conc = usize::from(pool.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8));
     let sem = Arc::new(Semaphore::new(max_conc));
     let total_tasks = req.tasks.len();
     let pending_registry = SubagentPendingRegistry::default();
+    let mut sub_cancel_txs = Vec::with_capacity(total_tasks);
     let mut join_set = JoinSet::new();
     for (idx, task_call) in req.tasks.into_iter().enumerate() {
         let sem = Arc::clone(&sem);
@@ -2899,13 +2916,21 @@ async fn run_subagent_fanout_and_synthesis(
         let base_instructions = primary_cli.instructions.clone();
         let skill_events = primary_cli.skill_events.clone();
         let registry = pending_registry.clone();
+        let (sub_cancel_tx, mut sub_cancel_rx) = oneshot::channel::<()>();
+        sub_cancel_txs.push(sub_cancel_tx);
         join_set.spawn(async move {
-            let _permit = sem.acquire_owned().await.map_err(|_| {
-                CliTurnError::new(
-                    "bot_concurrency_closed",
-                    "하위 에이전트 실행 대기열이 닫혔습니다.",
-                )
-            })?;
+            let _permit = tokio::select! {
+                biased;
+                _ = &mut sub_cancel_rx => {
+                    return Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."));
+                }
+                permit = sem.acquire_owned() => permit.map_err(|_| {
+                    CliTurnError::new(
+                        "bot_concurrency_closed",
+                        "하위 에이전트 실행 대기열이 닫혔습니다.",
+                    )
+                })?,
+            };
             let outcome = run_single_subagent_task(
                 &rt,
                 &turn_owned,
@@ -2917,35 +2942,53 @@ async fn run_subagent_fanout_and_synthesis(
                     skill_events,
                     pending_registry: registry,
                 },
+                &mut sub_cancel_rx,
             )
             .await?;
             Ok::<_, CliTurnError>((idx, outcome))
         });
     }
 
-    let results = match run_pass(runtime, turn, cancel.as_deref_mut(), async {
-        let mut collected: Vec<Option<SubagentTaskOutcome>> =
-            (0..total_tasks).map(|_| None).collect();
-        while let Some(joined) = join_set.join_next().await {
-            let (idx, outcome) = joined.map_err(|err| {
-                CliTurnError::new(
-                    "subagent_join_failed",
-                    format!("하위 에이전트 작업이 비정상 종료되었습니다: {err}"),
-                )
-            })??;
-            if let Some(slot_entry) = collected.get_mut(idx) {
-                *slot_entry = Some(outcome);
+    let fanout_res: Result<Vec<SubagentTaskOutcome>, CliTurnError> = tokio::select! {
+        biased;
+        _ = async {
+            if let Some(receiver) = cancel.as_deref_mut() {
+                let _ = receiver.await;
+            } else {
+                pending::<()>().await;
             }
-        }
-        Ok(collected.into_iter().flatten().collect::<Vec<_>>())
-    })
-    .await
-    {
+        } => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
+        error = wait_for_bots_stop(runtime, turn.estop_epoch, targets) => Err(error),
+        collected = async {
+            let mut collected: Vec<Option<SubagentTaskOutcome>> =
+                (0..total_tasks).map(|_| None).collect();
+            while let Some(joined) = join_set.join_next().await {
+                let (idx, outcome) = joined.map_err(|err| {
+                    CliTurnError::new(
+                        "subagent_join_failed",
+                        format!("하위 에이전트 작업이 비정상 종료되었습니다: {err}"),
+                    )
+                })??;
+                if let Some(slot_entry) = collected.get_mut(idx) {
+                    *slot_entry = Some(outcome);
+                }
+            }
+            Ok(collected.into_iter().flatten().collect::<Vec<_>>())
+        } => collected,
+    };
+    let results = match fanout_res {
         Ok(ok) => {
             pending_registry.flush_all(&runtime.db).await;
             ok
         }
         Err(err) => {
+            for tx in sub_cancel_txs {
+                let _ = tx.send(());
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(800), async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
             join_set.shutdown().await;
             pending_registry.flush_all(&runtime.db).await;
             return Err(err);
@@ -4940,5 +4983,177 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }
         assert!(!is_bot_cli_provider("opencode"));
         assert!(!is_supported_isolated_provider("opencode"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bot_chat_and_subagent_cancel_deliver_acp_session_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-acp-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let direct_ready = dir.join("direct_ready");
+        let sub_ready = dir.join("sub_ready");
+        let rpc_log = dir.join("rpc.log");
+        let cli = dir.join("agy-or-codex");
+        fs::write(
+            &cli,
+            format!(
+                r#"#!/bin/sh
+DIRECT_READY='{}'
+SUB_READY='{}'
+LOG='{}'
+if [ "$1" = "exec" ]; then
+  printf '%s\n' '{{"thread_id":"host-1","last_agent_message":"<subagent_plan>{{\"tasks\":[{{\"slot\":1,\"task\":\"inspect\"}}]}}</subagent_plan>"}}'
+  exit 0
+fi
+mode="sub"
+sid="sub-cancel-1"
+ready="$SUB_READY"
+if [ -f "$DIRECT_READY.armed" ]; then
+  mode="direct"
+  sid="direct-cancel-1"
+  ready="$DIRECT_READY"
+fi
+while IFS= read -r line; do
+  printf '%s:%s\n' "$mode" "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s","modes":{{"availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}\n' "$id" "$sid" ;;
+    *'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"modeId":"plan"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt_id="$id"
+      : > "$ready" ;;
+    *'"method":"session/cancel"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$prompt_id"
+      exit 0 ;;
+  esac
+done
+"#,
+                direct_ready.display(),
+                sub_ready.display(),
+                rpc_log.display(),
+            ),
+        )
+        .expect("write mock");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let semaphore = Arc::new(Semaphore::new(2));
+
+        fs::write(dir.join("direct_ready.armed"), "1").expect("arm direct");
+        db.create_bot(&json!({
+            "botId": "bot-agy-direct-cancel",
+            "slug": "bot-agy-direct-cancel",
+            "displayName": "AGY Direct Cancel",
+            "agentHarness": "agy",
+        }))
+        .expect("create direct bot");
+        let (_, direct_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-direct-cancel",
+            &json!({"content": "cancel me"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare direct");
+        let direct_turn = direct_turn.expect("direct turn");
+        let (direct_cancel_tx, mut direct_cancel_rx) = oneshot::channel::<()>();
+        let ready_poll = direct_ready.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !ready_poll.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = direct_cancel_tx.send(());
+        });
+        let direct_err = execute_bot_turn_with_semaphore(
+            &runtime,
+            &direct_turn,
+            Some(&mut direct_cancel_rx),
+            Arc::clone(&semaphore),
+        )
+        .await
+        .expect_err("direct cancel must error");
+        assert_eq!(direct_err.code, "turn_cancelled");
+
+        fs::remove_file(dir.join("direct_ready.armed")).expect("disarm direct");
+        db.create_bot(&json!({
+            "botId": "bot-agy-sub-cancel",
+            "slug": "bot-agy-sub-cancel",
+            "displayName": "AGY Sub Cancel",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "manual",
+                "maxConcurrency": 1,
+                "failoverOnLimit": false,
+                "subAgents": [
+                    { "harness": "agy", "role": "explorer" }
+                ]
+            },
+        }))
+        .expect("create sub host bot");
+        let (_, sub_turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-agy-sub-cancel",
+            &json!({"content": "run manual agy subagent"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare sub");
+        let sub_turn = sub_turn.expect("sub turn");
+        let (sub_cancel_tx, mut sub_cancel_rx) = oneshot::channel::<()>();
+        let sub_ready_poll = sub_ready.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !sub_ready_poll.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = sub_cancel_tx.send(());
+        });
+        let sub_err = execute_bot_turn_with_semaphore(
+            &runtime,
+            &sub_turn,
+            Some(&mut sub_cancel_rx),
+            semaphore,
+        )
+        .await
+        .expect_err("subagent cancel must error");
+        assert_eq!(sub_err.code, "turn_cancelled");
+
+        let logged = fs::read_to_string(&rpc_log).expect("rpc log");
+        let saw_direct_cancel = logged.lines().any(|line| {
+            line.strip_prefix("direct:")
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|v| {
+                    v["method"] == "session/cancel" && v["params"]["sessionId"] == "direct-cancel-1"
+                })
+        });
+        let saw_sub_cancel = logged.lines().any(|line| {
+            line.strip_prefix("sub:")
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|v| {
+                    v["method"] == "session/cancel" && v["params"]["sessionId"] == "sub-cancel-1"
+                })
+        });
+        assert!(saw_direct_cancel, "missing direct session/cancel in log:\n{logged}");
+        assert!(saw_sub_cancel, "missing subagent session/cancel in log:\n{logged}");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

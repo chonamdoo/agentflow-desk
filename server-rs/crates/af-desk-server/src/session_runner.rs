@@ -3510,6 +3510,7 @@ impl ProviderCli {
         cmd
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_with_progress_and_usage_sink<F>(
         &self,
         provider: &str,
@@ -4200,80 +4201,94 @@ pub(crate) struct UsagePersistenceTarget {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AcpCostState {
-    prev: f64,
+    prev: Option<f64>,
     last_turn_id: String,
     last: f64,
 }
 
-fn resolve_agy_acp_cost_and_next_state(
-    d: &DeskDb,
+struct AcpCostResolution {
+    reported_cost_usd: Option<f64>,
+    next_flag: Option<(String, AcpCostState)>,
+}
+
+fn resolve_agy_acp_cost_and_next_state_on_conn(
+    conn: &af_desk_db::rusqlite::Connection,
     acp_session_id: Option<&str>,
     is_resumed: bool,
     turn_id: &str,
     raw_cost: f64,
-) -> (Option<f64>, Option<(String, AcpCostState)>) {
+) -> af_desk_db::rusqlite::Result<AcpCostResolution> {
+    let unchanged = |reported_cost_usd, next_flag| AcpCostResolution {
+        reported_cost_usd,
+        next_flag,
+    };
     if !raw_cost.is_finite() || raw_cost < 0.0 {
-        return (None, None);
+        return Ok(unchanged(None, None));
     }
     let Some(sid) = acp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ((!is_resumed).then_some(raw_cost), None);
+        return Ok(unchanged((!is_resumed).then_some(raw_cost), None));
     };
     let flag_key = format!("agy_acp_cost:{sid}");
-    let stored = d
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
-            let mut rows = stmt.query([flag_key.as_str()])?;
-            let raw = match rows.next()? {
-                Some(row) => Some(row.get::<_, String>(0)?),
-                None => None,
-            };
-            Ok(raw.and_then(|json_str| serde_json::from_str::<AcpCostState>(&json_str).ok()))
-        })
-        .ok()
-        .flatten();
+    let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
+    let mut rows = stmt.query([flag_key.as_str()])?;
+    let stored = match rows.next()? {
+        Some(row) => serde_json::from_str::<AcpCostState>(&row.get::<_, String>(0)?).ok(),
+        None => None,
+    };
     if !is_resumed {
         let baseline = stored
             .as_ref()
             .filter(|state| state.last_turn_id == turn_id)
-            .map_or(0.0, |state| state.prev);
-        let delta = (raw_cost - baseline).max(0.0);
+            .map_or(Some(0.0), |state| state.prev);
+        let delta = baseline.map(|base| (raw_cost - base).max(0.0));
         let next = AcpCostState {
             prev: baseline,
             last_turn_id: turn_id.to_string(),
             last: raw_cost,
         };
-        return (Some(delta), Some((flag_key, next)));
+        return Ok(unchanged(delta, Some((flag_key, next))));
     }
     match stored {
         Some(state) => {
             let baseline = if state.last_turn_id == turn_id {
                 state.prev
             } else {
-                state.last
+                Some(state.last)
             };
-            if raw_cost >= baseline {
-                let next = AcpCostState {
-                    prev: baseline,
-                    last_turn_id: turn_id.to_string(),
-                    last: raw_cost,
-                };
-                (Some(raw_cost - baseline), Some((flag_key, next)))
-            } else {
-                let next = AcpCostState {
-                    prev: raw_cost,
-                    last_turn_id: turn_id.to_string(),
-                    last: raw_cost,
-                };
-                (None, Some((flag_key, next)))
+            match baseline {
+                Some(base) if raw_cost >= base => {
+                    let next = AcpCostState {
+                        prev: Some(base),
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost,
+                    };
+                    Ok(unchanged(Some(raw_cost - base), Some((flag_key, next))))
+                }
+                Some(_) => {
+                    let next = AcpCostState {
+                        prev: Some(raw_cost),
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost,
+                    };
+                    Ok(unchanged(None, Some((flag_key, next))))
+                }
+                None => {
+                    let next = AcpCostState {
+                        prev: None,
+                        last_turn_id: turn_id.to_string(),
+                        last: raw_cost.max(state.last),
+                    };
+                    Ok(unchanged(None, Some((flag_key, next))))
+                }
             }
         }
         None => {
             let next = AcpCostState {
-                prev: raw_cost,
+                prev: None,
                 last_turn_id: turn_id.to_string(),
                 last: raw_cost,
             };
-            (None, Some((flag_key, next)))
+            Ok(unchanged(None, Some((flag_key, next))))
         }
     }
 }
@@ -4337,76 +4352,83 @@ pub(crate) async fn persist_usage_snapshot(
     let codex_is_resumed = target.codex_is_resumed;
 
     if let Err(err) = run_db(db, move |d| {
-        let (reported_cost_usd, acp_cost_update) = if provider == "agy" {
-            match snapshot.reported_cost_usd {
-                Some(raw_cost) => resolve_agy_acp_cost_and_next_state(
-                    d,
-                    snapshot.acp_session_id.as_deref(),
-                    snapshot.acp_is_resumed,
-                    &turn_id,
-                    raw_cost,
-                ),
-                None => (None, None),
-            }
-        } else {
-            (snapshot.reported_cost_usd, None)
-        };
-        let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
-        let usage_input = has_usage.then(|| RecordTurnUsageInput {
-            session_id: session_id.clone(),
-            turn_id,
-            thread_id,
-            project_id,
-            provider: provider.clone(),
-            account_id: Some(account_id.clone()),
-            model,
-            role,
-            source,
-            automation_id,
-            input_tokens: snapshot.input_tokens,
-            output_tokens: snapshot.output_tokens,
-            cache_read_tokens: snapshot.cache_read_tokens,
-            cache_write_tokens: snapshot.cache_write_tokens,
-            reasoning_tokens: snapshot.reasoning_tokens,
-            reported_cost_usd,
-            ts: None,
-        });
-        let codex_ctx = (provider == "codex" && !codex_thread_id.trim().is_empty()).then_some(
-            CodexCumulativeContext {
-                codex_thread_id,
-                is_resumed: codex_is_resumed,
-                is_cumulative: snapshot.is_cumulative,
-            },
-        );
-        let limits: Vec<RecordRateLimitWindowInput> = snapshot
-            .rate_limits
-            .into_iter()
-            .map(|window| RecordRateLimitWindowInput {
-                account_id: account_id.clone(),
+        d.with_write_tx(|tx| {
+            let (reported_cost_usd, acp_cost_update) = if provider == "agy" {
+                match snapshot.reported_cost_usd {
+                    Some(raw_cost) => {
+                        let resolved = resolve_agy_acp_cost_and_next_state_on_conn(
+                            tx,
+                            snapshot.acp_session_id.as_deref(),
+                            snapshot.acp_is_resumed,
+                            &turn_id,
+                            raw_cost,
+                        )?;
+                        (resolved.reported_cost_usd, resolved.next_flag)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (snapshot.reported_cost_usd, None)
+            };
+            let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
+            let usage_input = has_usage.then(|| RecordTurnUsageInput {
+                session_id: session_id.clone(),
+                turn_id,
+                thread_id,
+                project_id,
                 provider: provider.clone(),
-                window_id: window.window_id,
-                status: window.status,
-                used_percent: window.used_percent,
-                resets_at: window.resets_at,
-                observed_at: None,
-                session_id: Some(session_id.clone()),
-            })
-            .collect();
-        d.record_turn_usage_and_limits(usage_input, codex_ctx, limits)?;
-        if let Some((flag_key, next_state)) = acp_cost_update
-            && let Ok(payload) = serde_json::to_string(&next_state)
-        {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            d.with_conn(|conn| {
-                conn.execute(
+                account_id: Some(account_id.clone()),
+                model,
+                role,
+                source,
+                automation_id,
+                input_tokens: snapshot.input_tokens,
+                output_tokens: snapshot.output_tokens,
+                cache_read_tokens: snapshot.cache_read_tokens,
+                cache_write_tokens: snapshot.cache_write_tokens,
+                reasoning_tokens: snapshot.reasoning_tokens,
+                reported_cost_usd,
+                ts: None,
+            });
+            let codex_ctx = (provider == "codex" && !codex_thread_id.trim().is_empty()).then_some(
+                CodexCumulativeContext {
+                    codex_thread_id,
+                    is_resumed: codex_is_resumed,
+                    is_cumulative: snapshot.is_cumulative,
+                },
+            );
+            let limits: Vec<RecordRateLimitWindowInput> = snapshot
+                .rate_limits
+                .into_iter()
+                .map(|window| RecordRateLimitWindowInput {
+                    account_id: account_id.clone(),
+                    provider: provider.clone(),
+                    window_id: window.window_id,
+                    status: window.status,
+                    used_percent: window.used_percent,
+                    resets_at: window.resets_at,
+                    observed_at: None,
+                    session_id: Some(session_id.clone()),
+                })
+                .collect();
+            af_desk_db::write_usage::record_turn_usage_and_limits_on_conn(
+                tx,
+                usage_input,
+                codex_ctx,
+                &limits,
+            )?;
+            if let Some((flag_key, next_state)) = acp_cost_update
+                && let Ok(payload) = serde_json::to_string(&next_state)
+            {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                tx.execute(
                     "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     af_desk_db::rusqlite::params![flag_key, payload, now_ms],
                 )?;
-                Ok(())
-            })?;
-        }
-        Ok(())
+            }
+            Ok(())
+        })
     })
     .await
     {
@@ -4687,46 +4709,51 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
-        let mut cli_fut = std::pin::pin!(cli.run_with_progress_and_usage_sink_with_cancel(
-            &session.provider,
-            &invocation,
-            heartbeat_interval,
-            Some(Arc::clone(&usage_sink)),
-            Some(acp_cancel_rx),
-            |signal| {
-                emit_turn_progress(
-                    &realtime,
-                    &session.id,
-                    &turn_id,
-                    NORMAL_TURN_PROGRESS_LABEL,
-                    Some("running"),
-                    signal,
-                    Some(&trace),
-                );
-            },
-        ));
-        let outcome = tokio::select! {
-            biased;
-            _ = &mut cancel_rx => {
-                if let Some(tx) = acp_cancel_tx.take() {
-                    let _ = tx.send(());
+        let maybe_outcome = {
+            let mut cli_fut = std::pin::pin!(cli.run_with_progress_and_usage_sink_with_cancel(
+                &session.provider,
+                &invocation,
+                heartbeat_interval,
+                Some(Arc::clone(&usage_sink)),
+                Some(acp_cancel_rx),
+                |signal| {
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        NORMAL_TURN_PROGRESS_LABEL,
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                },
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    if let Some(tx) = acp_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if invocation.acp_turn.is_some() {
+                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                    }
+                    None
                 }
-                if invocation.acp_turn.is_some() {
-                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                }
-                let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-                persist_session_turn_usage(
-                    &db,
-                    &session,
-                    &thread_id,
-                    &turn_id,
-                    None,
-                    last_usage.as_ref(),
-                )
-                .await;
-                return;
+                result = &mut cli_fut => Some(result),
             }
-            result = &mut cli_fut => result,
+        };
+        let Some(outcome) = maybe_outcome else {
+            let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+            persist_session_turn_usage(
+                &db,
+                &session,
+                &thread_id,
+                &turn_id,
+                None,
+                last_usage.as_ref(),
+            )
+            .await;
+            return;
         };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
@@ -5682,8 +5709,13 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"session not found"}}\n' "$id" ;;
     *'"method":"session/new"'*)
       printf '__NEW__\n' "$id" ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/set_mode"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"modeId":"plan"}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*)
+      case "$line" in
+        *'"configId":"mode"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","currentValue":"plan"}]}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+      esac ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"acp-new-1","toolCall":{"toolCallId":"interaction_ask","kind":"other"},"options":[{"optionId":"yes","kind":"allow_once"}]}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-new-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Search code","kind":"search","rawInput":{"query":"needle"}}}}\n'
@@ -6130,6 +6162,20 @@ done
 
         super::persist_usage_snapshot(
             &db,
+            target_for("turn-2"),
+            Some(&super::CliUsageSnapshot {
+                input_tokens: 20,
+                output_tokens: 10,
+                reported_cost_usd: Some(0.30),
+                acp_session_id: Some("acp-s1".to_string()),
+                acp_is_resumed: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        super::persist_usage_snapshot(
+            &db,
             target_for("turn-3"),
             Some(&super::CliUsageSnapshot {
                 reported_cost_usd: Some(0.90),
@@ -6140,24 +6186,57 @@ done
         )
         .await;
 
-        let rows: Vec<(String, Option<f64>)> = db
+        super::persist_usage_snapshot(
+            &db,
+            target_for("turn-3"),
+            Some(&super::CliUsageSnapshot {
+                input_tokens: 15,
+                output_tokens: 5,
+                reported_cost_usd: Some(0.95),
+                acp_session_id: Some("acp-unknown-baseline".to_string()),
+                acp_is_resumed: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        super::persist_usage_snapshot(
+            &db,
+            target_for("turn-4"),
+            Some(&super::CliUsageSnapshot {
+                input_tokens: 25,
+                output_tokens: 8,
+                reported_cost_usd: Some(1.05),
+                acp_session_id: Some("acp-unknown-baseline".to_string()),
+                acp_is_resumed: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let rows: Vec<(String, i64, Option<f64>)> = db
             .with_conn(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT turn_id, reported_cost_usd FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid ASC",
+                    "SELECT turn_id, input_tokens, reported_cost_usd FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid ASC",
                 )?;
                 let mut out = Vec::new();
                 let mut iter = stmt.query([sid.as_str()])?;
                 while let Some(row) = iter.next()? {
-                    out.push((row.get(0)?, row.get(1)?));
+                    out.push((row.get(0)?, row.get(1)?, row.get(2)?));
                 }
                 Ok(out)
             })
             .expect("query ledger");
-        assert_eq!(rows.len(), 2, "turn-3 with no tokens and unknown resume baseline must not insert cumulative cost: {rows:?}");
+        assert_eq!(rows.len(), 4, "expected turn-1, turn-2 (deduped), turn-3 (no cost), turn-4 (delta from turn-3): {rows:?}");
         assert_eq!(rows[0].0, "turn-1");
-        assert!((rows[0].1.unwrap_or_default() - 0.10).abs() < 1e-9);
+        assert!((rows[0].2.unwrap_or_default() - 0.10).abs() < 1e-9);
         assert_eq!(rows[1].0, "turn-2");
-        assert!((rows[1].1.unwrap_or_default() - 0.15).abs() < 1e-9);
+        assert!((rows[1].2.unwrap_or_default() - 0.20).abs() < 1e-9);
+        assert_eq!(rows[2].0, "turn-3");
+        assert_eq!(rows[2].1, 15);
+        assert_eq!(rows[2].2, None);
+        assert_eq!(rows[3].0, "turn-4");
+        assert!((rows[3].2.unwrap_or_default() - 0.10).abs() < 1e-9);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

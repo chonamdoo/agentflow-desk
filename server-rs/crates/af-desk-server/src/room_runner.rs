@@ -664,66 +664,82 @@ async fn run_room_cli_pass(
         CliProgressSignal::PHASE_START,
     );
 
+    enum RoomPassOutcome {
+        Cancelled,
+        Stopped(StopTrigger),
+        Finished(Box<Result<crate::session_runner::ProviderCliOutput, CliTurnError>>),
+    }
+
     let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
     let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
-    let mut cli_fut = std::pin::pin!(params.cli.run_with_progress_and_usage_sink_with_cancel(
-        params.provider,
-        &invocation,
-        heartbeat_interval,
-        Some(Arc::clone(&usage_sink)),
-        Some(acp_cancel_rx),
-        |signal| {
-            emit_room_progress(
+    let pass_outcome = {
+        let mut cli_fut = std::pin::pin!(params.cli.run_with_progress_and_usage_sink_with_cancel(
+            params.provider,
+            &invocation,
+            heartbeat_interval,
+            Some(Arc::clone(&usage_sink)),
+            Some(acp_cancel_rx),
+            |signal| {
+                emit_room_progress(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    params.snapshot.active_chain_id.as_deref(),
+                    params.bot_id,
+                    params.display_name,
+                    params.provider,
+                    params.model,
+                    params.hop_number,
+                    params.effective_max_hops,
+                    params.phase,
+                    params.label,
+                    signal,
+                );
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => {
+                if let Some(tx) = acp_cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                if invocation.acp_turn.is_some() {
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                }
+                RoomPassOutcome::Cancelled
+            }
+            trigger = wait_for_room_stop(
                 params.runtime,
                 &params.snapshot.room_id,
                 params.snapshot.active_chain_id.as_deref(),
                 params.bot_id,
-                params.display_name,
-                params.provider,
-                params.model,
-                params.hop_number,
-                params.effective_max_hops,
-                params.phase,
-                params.label,
-                signal,
-            );
-        },
-    ));
+                params.estop_epoch,
+            ) => {
+                if let Some(tx) = acp_cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                if invocation.acp_turn.is_some() {
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                }
+                RoomPassOutcome::Stopped(trigger)
+            }
+            output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
+        }
+    };
 
-    tokio::select! {
-        biased;
-        _ = &mut *cancel_rx => {
-            if let Some(tx) = acp_cancel_tx.take() {
-                let _ = tx.send(());
-            }
-            if invocation.acp_turn.is_some() {
-                let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-            }
+    match pass_outcome {
+        RoomPassOutcome::Cancelled => {
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
             persist_room_pass_usage(params, last_usage.as_ref()).await;
             TurnExecutionResult::Cancelled
         }
-        trigger = wait_for_room_stop(
-            params.runtime,
-            &params.snapshot.room_id,
-            params.snapshot.active_chain_id.as_deref(),
-            params.bot_id,
-            params.estop_epoch,
-        ) => {
-            if let Some(tx) = acp_cancel_tx.take() {
-                let _ = tx.send(());
-            }
-            if invocation.acp_turn.is_some() {
-                let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-            }
+        RoomPassOutcome::Stopped(trigger) => {
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
             persist_room_pass_usage(params, last_usage.as_ref()).await;
             TurnExecutionResult::Stopped(trigger)
         }
-        output = &mut cli_fut => {
-            match output {
+        RoomPassOutcome::Finished(output) => match *output {
                 Ok(out) => {
                     persist_room_pass_usage(params, out.usage.as_ref()).await;
                     if out.machine_fallback || out.parsed.text.trim().is_empty() {
@@ -758,7 +774,6 @@ async fn run_room_cli_pass(
                     })
                 }
             }
-        }
     }
 }
 

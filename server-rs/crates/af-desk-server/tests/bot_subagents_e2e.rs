@@ -452,9 +452,16 @@ while IFS= read -r line; do
 ' "$id" ;;
     *'"method":"session/new"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-sub-1","modes":{{"availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"medium"}},{{"value":"high"}}]}}]}}}}\n' "$id" ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/set_mode"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+    *'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"modeId":"plan"}}}}
 ' "$id" ;;
+    *'"method":"session/set_config_option"'*)
+      case "$line" in
+        *'"configId":"mode"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"mode","currentValue":"plan"}}]}}}}
+' "$id" ;;
+        *) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id" ;;
+      esac ;;
     *'"method":"session/prompt"'*)
       printf '%s' "$line" > "{sub_prompts}/agy-$$.txt"
       printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sub-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY 교차 검증 완료"}}}}}}}}

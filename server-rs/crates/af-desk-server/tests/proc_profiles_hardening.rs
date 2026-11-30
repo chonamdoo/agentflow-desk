@@ -697,8 +697,14 @@ if [ "${{1:-}}" = "acp" ]; then
       *'"method":"session/new"'*)
         printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"prof-conv\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}"
         ;;
-      *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
-        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      *'"method":"session/set_mode"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"modeId\":\"plan\"}}}}"
+        ;;
+      *'"method":"session/set_config_option"'*)
+        case "$line" in
+          *'"configId":"mode"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"mode\",\"currentValue\":\"plan\"}}]}}}}" ;;
+          *) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
+        esac
         ;;
       *'"method":"session/prompt"'*)
         printf '%s\n' '{{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{{"sessionId":"prof-conv","toolCall":{{"toolCallId":"edit-1","kind":"edit"}},"options":[{{"optionId":"allow-edit","kind":"allow_once"}},{{"optionId":"reject-edit","kind":"reject_once"}}]}}}}'

@@ -457,6 +457,8 @@ struct TurnState<F> {
     tool_profile: ToolProfile,
     session_id: Option<String>,
     resumed_session: bool,
+    active_mode: Option<String>,
+    cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
     text_bytes: Vec<u8>,
@@ -483,6 +485,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_profile,
             session_id: None,
             resumed_session: false,
+            active_mode: None,
+            cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
             text_bytes: Vec::new(),
@@ -495,6 +499,20 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             last_output_progress: None,
             output_throttle: (effective / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL),
             on_progress,
+        }
+    }
+
+    fn sync_mode_from_setup(&mut self, value: &Value) {
+        let mode = value
+            .pointer("/modes/currentModeId")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("currentModeId").and_then(Value::as_str))
+            .or_else(|| value.get("modeId").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| config_option_current_value(value, MODE_CONFIG_ID));
+        if let Some(mode) = mode {
+            self.active_mode = Some(mode);
         }
     }
 
@@ -521,11 +539,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
 
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
         let reply = match method {
-            "session/request_permission" => json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": { "outcome": permission_outcome(self.tool_profile, params) },
-            }),
+            "session/request_permission" => {
+                let outcome = if self.cancelling {
+                    json!({ "outcome": "cancelled" })
+                } else {
+                    permission_outcome(self.tool_profile, params)
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": { "outcome": outcome },
+                })
+            }
             other => json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -536,7 +561,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn handle_notification(&mut self, method: &str, params: &Value) {
-        if method != "session/update" || !self.capture_updates {
+        if method != "session/update" {
             return;
         }
         if params.get("sessionId").and_then(Value::as_str) != self.session_id.as_deref() {
@@ -546,9 +571,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         };
         match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("agent_message_chunk") => self.absorb_message_chunk(update),
-            Some("tool_call" | "tool_call_update") => self.absorb_tool_call(update),
-            Some("usage_update") => self.absorb_usage_update(update),
+            Some("current_mode_update" | "config_option_update") => {
+                self.sync_mode_from_setup(update);
+            }
+            Some("agent_message_chunk") if self.capture_updates => self.absorb_message_chunk(update),
+            Some("tool_call" | "tool_call_update") if self.capture_updates => {
+                self.absorb_tool_call(update);
+            }
+            Some("usage_update") if self.capture_updates => self.absorb_usage_update(update),
             _ => {}
         }
     }
@@ -821,40 +851,40 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         grace: Duration,
     ) {
+        state.cancelling = true;
         let Some(session_id) = state.session_id.clone() else {
             return;
         };
-        if self
-            .notify("session/cancel", json!({ "sessionId": session_id }))
-            .await
-            .is_err()
-        {
-            return;
-        }
         let prompt_id = self.next_id.saturating_sub(1);
-        let deadline = tokio::time::Instant::now() + grace;
-        while let Ok(Ok(Some(raw))) =
-            tokio::time::timeout_at(deadline, read_bounded_line(&mut self.reader, &mut self.partial))
+        let _ = tokio::time::timeout(grace, async {
+            if self
+                .notify("session/cancel", json!({ "sessionId": session_id }))
                 .await
-        {
-            let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
-                continue;
-            };
-            if let Some(method) = message.get("method").and_then(Value::as_str) {
-                if let Some(request_id) = message.get("id").filter(|id| !id.is_null()) {
-                    let reply = state.answer_request(
-                        request_id,
-                        method,
-                        message.get("params").unwrap_or(&Value::Null),
-                    );
-                    let _ = self.write_line(&reply).await;
+                .is_err()
+            {
+                return;
+            }
+            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial).await {
+                let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                if let Some(method) = message.get("method").and_then(Value::as_str) {
+                    if let Some(request_id) = message.get("id").filter(|id| !id.is_null()) {
+                        let reply = state.answer_request(
+                            request_id,
+                            method,
+                            message.get("params").unwrap_or(&Value::Null),
+                        );
+                        let _ = self.write_line(&reply).await;
+                    }
+                    continue;
                 }
-                continue;
+                if message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                    break;
+                }
             }
-            if message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
-                break;
-            }
-        }
+        })
+        .await;
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
@@ -986,14 +1016,31 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    tolerate_rpc(
+    let resp = tolerate_rpc(
         conn.request(
             "session/set_config_option",
             json!({ "sessionId": session_id, "configId": config_id, "value": value }),
             state,
         )
         .await,
-    )
+    )?;
+    if let Some(ref value) = resp {
+        state.sync_mode_from_setup(value);
+    }
+    Ok(resp)
+}
+
+fn ensure_read_only_mode_confirmed<F>(state: &TurnState<F>) -> Result<(), AcpFailure> {
+    if state.tool_profile == ToolProfile::WriteWorker {
+        return Ok(());
+    }
+    if state.active_mode.as_deref() == Some(PLAN_MODE_ID) {
+        return Ok(());
+    }
+    Err(AcpFailure::Protocol(format!(
+        "AGY 읽기 전용 격리를 위한 plan 모드 전환이 확인되지 않았습니다 (현재 모드: {})",
+        state.active_mode.as_deref().unwrap_or("미확인")
+    )))
 }
 
 async fn apply_read_only_mode<W, R, F>(
@@ -1012,29 +1059,33 @@ where
     let offers_plan_option = config_option_values(&opened.setup, MODE_CONFIG_ID)
         .is_some_and(|values| values.iter().any(|value| value == PLAN_MODE_ID));
     if offers_plan_option {
-        conn.request(
-            "session/set_config_option",
-            json!({
-                "sessionId": opened.session_id,
-                "configId": MODE_CONFIG_ID,
-                "value": PLAN_MODE_ID,
-            }),
-            state,
-        )
-        .await?;
-        return Ok(());
+        let resp = conn
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": opened.session_id,
+                    "configId": MODE_CONFIG_ID,
+                    "value": PLAN_MODE_ID,
+                }),
+                state,
+            )
+            .await?;
+        state.sync_mode_from_setup(&resp);
+        return ensure_read_only_mode_confirmed(state);
     }
     if available_mode_ids(&opened.setup)
         .iter()
         .any(|mode| mode == PLAN_MODE_ID)
     {
-        conn.request(
-            "session/set_mode",
-            json!({ "sessionId": opened.session_id, "modeId": PLAN_MODE_ID }),
-            state,
-        )
-        .await?;
-        return Ok(());
+        let resp = conn
+            .request(
+                "session/set_mode",
+                json!({ "sessionId": opened.session_id, "modeId": PLAN_MODE_ID }),
+                state,
+            )
+            .await?;
+        state.sync_mode_from_setup(&resp);
+        return ensure_read_only_mode_confirmed(state);
     }
     Err(AcpFailure::Protocol(
         "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다".to_string(),
@@ -1082,13 +1133,15 @@ where
             return Ok(());
         }
     }
-    conn.request(
-        "session/set_model",
-        json!({ "sessionId": session_id, "modelId": model }),
-        state,
-    )
-    .await
-    .map(|_| ())
+    let resp = conn
+        .request(
+            "session/set_model",
+            json!({ "sessionId": session_id, "modelId": model }),
+            state,
+        )
+        .await?;
+    state.sync_mode_from_setup(&resp);
+    Ok(())
 }
 
 fn effective_model(plan: &AcpTurnPlan, setup: &Value) -> Option<String> {
@@ -1139,8 +1192,10 @@ where
     let opened = open_session(conn, state, plan, cwd, caps).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.resumed;
+    state.sync_mode_from_setup(&opened.setup);
     apply_read_only_mode(conn, state, &opened).await?;
     apply_model_selection(conn, state, &opened, plan).await?;
+    ensure_read_only_mode_confirmed(state)?;
     state.usage.model = effective_model(plan, &opened.setup);
     state.capture_updates = true;
     let result = conn
@@ -1574,7 +1629,19 @@ mod tests {
                     {"id":"thought_level","options":[{"value":"low"},{"value":"high"}]}
                 ]
             }}))),
-            "session/set_mode" | "session/set_config_option" | "session/close" => {
+            "session/set_mode" => {
+                let mode_id = message["params"]["modeId"].clone();
+                out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{"modeId":mode_id}})));
+            }
+            "session/set_config_option" => {
+                if message["params"]["configId"] == "mode" {
+                    let value = message["params"]["value"].clone();
+                    out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[{"id":"mode","currentValue":value}]}})));
+                } else {
+                    out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{}})));
+                }
+            }
+            "session/close" => {
                 out.push_str(&send(json!({"jsonrpc":"2.0","id":id,"result":{}})));
             }
             "session/prompt" => {
@@ -1818,6 +1885,174 @@ mod tests {
                 assert!(matches!(err, AcpFailure::Protocol(_)));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn readonly_profile_fails_closed_when_plan_not_confirmed_or_reset() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            ConfigOptionStaysDefault,
+            SetModeEmptyResult,
+            ModeResetBeforePrompt,
+        }
+        for case in [
+            Case::ConfigOptionStaysDefault,
+            Case::SetModeEmptyResult,
+            Case::ModeResetBeforePrompt,
+        ] {
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                let mut methods = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let id = msg["id"].clone();
+                    methods.push(method.clone());
+                    let mut extra = None;
+                    let reply = match method.as_str() {
+                        "initialize" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                        }
+                        "session/new" => match case {
+                            Case::ConfigOptionStaysDefault => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "sessionId":"ro-cfg",
+                                    "configOptions":[
+                                        {"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"plan"}]}
+                                    ]
+                                }
+                            }),
+                            Case::SetModeEmptyResult => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "sessionId":"ro-empty",
+                                    "modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}
+                                }
+                            }),
+                            Case::ModeResetBeforePrompt => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "sessionId":"ro-reset",
+                                    "modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},
+                                    "configOptions":[
+                                        {"id":"model","options":[{"value":"gemini-4-neon"}]}
+                                    ]
+                                }
+                            }),
+                        },
+                        "session/set_mode" => match case {
+                            Case::SetModeEmptyResult => {
+                                json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            }
+                            _ => json!({"jsonrpc":"2.0","id":id,"result":{"modeId":"plan"}}),
+                        },
+                        "session/set_config_option" => match case {
+                            Case::ConfigOptionStaysDefault => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "configOptions":[{"id":"mode","currentValue":"default"}]
+                                }
+                            }),
+                            Case::ModeResetBeforePrompt => {
+                                extra = Some(json!({
+                                    "jsonrpc":"2.0",
+                                    "method":"session/update",
+                                    "params":{
+                                        "sessionId":"ro-reset",
+                                        "update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}
+                                    }
+                                }));
+                                json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            }
+                            Case::SetModeEmptyResult => {
+                                json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            }
+                        },
+                        _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                    };
+                    if let Some(notif) = extra
+                        && agent_write
+                            .write_all(format!("{notif}\n").as_bytes())
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    if agent_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                methods
+            });
+            let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+            let mut state = TurnState::new(
+                ToolProfile::ReadOnlyExplorer,
+                sink,
+                Duration::from_secs(10),
+                |_| {},
+            );
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+            let mut req_plan = plan(ToolProfile::ReadOnlyExplorer);
+            if matches!(case, Case::ModeResetBeforePrompt) {
+                req_plan.model = Some("gemini-4-neon".to_string());
+            }
+            let err = drive_turn(&mut conn, &mut state, &req_plan, "/tmp")
+                .await
+                .expect_err("unconfirmed or downgraded plan mode must fail closed");
+            drop(conn);
+            let methods = agent_task.await.expect("agent");
+            assert!(!methods.iter().any(|method| method == "session/prompt"));
+            assert!(matches!(err, AcpFailure::Protocol(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_session_respects_single_deadline_when_stdin_stalls() {
+        let (client, _agent) = tokio::io::duplex(16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.session_id = Some("stall-1".to_string());
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
+        let start = tokio::time::Instant::now();
+        conn.cancel_session(&mut state, Duration::from_millis(80)).await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(state.cancelling);
+    }
+
+    #[test]
+    fn permission_request_during_cancelling_returns_cancelled() {
+        let sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.cancelling = true;
+        let raw = state.answer_request(
+            &json!(42),
+            "session/request_permission",
+            &json!({
+                "toolCall": { "toolCallId": "edit-1", "kind": "edit" },
+                "options": [
+                    { "optionId": "allow-1", "kind": "allow_once" },
+                    { "optionId": "reject-1", "kind": "reject_once" }
+                ]
+            }),
+        );
+        let reply: Value = serde_json::from_str(&raw).expect("valid reply");
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["result"]["outcome"], json!({ "outcome": "cancelled" }));
     }
 
     #[tokio::test]
