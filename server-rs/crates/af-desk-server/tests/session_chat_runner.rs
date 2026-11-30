@@ -1197,13 +1197,13 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
             port,
             Method::POST,
             &msg_path,
-            Some(json!({ "text": "첫번째" })),
+            Some(json!({ "text": "첫번째", "whenBusy": "steer" })),
         ),
         http_req(
             port,
             Method::POST,
             &msg_path,
-            Some(json!({ "text": "두번째" })),
+            Some(json!({ "text": "두번째", "whenBusy": "steer" })),
         ),
     );
     assert_eq!(r1.expect("r1").0, StatusCode::OK);
@@ -1960,6 +1960,221 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert!(call3.contains("Home Orchestrator"));
     assert!(call3.contains(&format!("TradingBot ({})", repo_dir.display())));
     assert!(call3.contains("[User Message]\n전체 프로젝트 현황 보여줘"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn concurrent_omitted_when_busy_queues_without_interrupting_and_preserves_handoff_order() {
+    let root = unique_temp_dir("concurrent-omitted-queue");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let args_log = root.join("args.log");
+    let first_flag = root.join("first.started");
+    let fake_cli = root.join("fake-claude");
+    write_executable(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n---\\n' \"$*\" >> \"{}\"\n\
+             if [ ! -f \"{}\" ]; then\n\
+               touch \"{}\"\n\
+               /bin/sleep 0.2\n\
+               printf '%s\\n' '{{\"result\":\"첫번째 응답\"}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"result\":\"두번째 응답\"}}'\n\
+             fi\n",
+            args_log.display(),
+            first_flag.display(),
+            first_flag.display()
+        ),
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "omitted-queue-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "provider": "claude", "cwd": repo_dir.display().to_string() })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let msg_path = format!("/api/sessions/{sid}/messages");
+    let (r1, r2) = tokio::join!(
+        http_req(
+            port,
+            Method::POST,
+            &msg_path,
+            Some(json!({ "input": { "text": "첫번째" } })),
+        ),
+        http_req(
+            port,
+            Method::POST,
+            &msg_path,
+            Some(json!({ "input": { "text": "두번째" } })),
+        ),
+    );
+    let (st1, body1) = r1.expect("r1");
+    let (st2, body2) = r2.expect("r2");
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(st2, StatusCode::OK);
+    let statuses = [
+        body1["status"].as_str().unwrap_or(""),
+        body2["status"].as_str().unwrap_or(""),
+    ];
+    assert!(statuses.contains(&"running"), "{statuses:?}");
+    assert!(statuses.contains(&"queued"), "{statuses:?}");
+
+    let snap = wait_for_session_idle(port, &sid, 2).await;
+    assert_eq!(snap["session"]["status"], "idle");
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["status"], "completed");
+    assert_eq!(turns[1]["status"], "completed");
+
+    let items = snap["items"].as_array().expect("items");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["item"]["kind"], "user_message");
+    assert_eq!(items[1]["item"]["kind"], "assistant_message");
+    assert_eq!(items[2]["item"]["kind"], "user_message");
+    assert_eq!(items[3]["item"]["kind"], "assistant_message");
+
+    let first_reply = items[1]["item"]["text"].as_str().unwrap_or("");
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    assert!(
+        logged.contains(&format!("Assistant: {first_reply}")),
+        "second turn handoff must include first assistant reply: {logged}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
+    let root = unique_temp_dir("restart-queued-recovery");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let db_path = data_dir.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seeded db");
+    let (sess, _) = db
+        .create_session(&json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string()
+        }))
+        .expect("create seeded session");
+    let t1 = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "첫번째 턴" }))
+        .expect("t1");
+    let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+    let tid = t1["threadId"].as_str().expect("tid").to_string();
+    let t2 = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "재시작 후 대기 턴 1" }))
+        .expect("t2 queued");
+    assert_eq!(t2["status"], "queued");
+    let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+    let t3 = db
+        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "재시작 후 대기 턴 2" }))
+        .expect("t3 queued");
+    assert_eq!(t3["status"], "queued");
+    let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
+    db.complete_session_turn(&sess.id, &tid, &t1_id, "첫번째 완료", None)
+        .expect("complete t1");
+    db.close().expect("close seeded db");
+    drop(db);
+
+    let prompts_log = root.join("prompts.log");
+    let fake_cli = root.join("fake-claude");
+    write_executable(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n===\\n' \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"복구 실행 완료\"}}'\n",
+            prompts_log.display()
+        ),
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "restart-q-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, rec) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", sess.id),
+        Some(json!({})),
+    )
+    .await
+    .expect("resume recovery");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rec["alreadyQueued"], true);
+
+    let snap = wait_for_session_idle(port, &sess.id, 3).await;
+    assert_eq!(snap["session"]["status"], "idle");
+    let turns = snap["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 3);
+    let t2_rec = turns.iter().find(|t| t["id"] == t2_id).expect("t2");
+    let t3_rec = turns.iter().find(|t| t["id"] == t3_id).expect("t3");
+    assert_eq!(t2_rec["status"], "completed");
+    assert_eq!(t3_rec["status"], "completed");
+
+    let logged = fs::read_to_string(&prompts_log).expect("prompts log");
+    assert!(logged.contains("재시작 후 대기 턴 1"), "{logged}");
+    assert!(logged.contains("재시작 후 대기 턴 2"), "{logged}");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

@@ -656,12 +656,13 @@ impl SubagentPendingRegistry {
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
         for entry in entries {
-            if entry.persisted.swap(true, Ordering::AcqRel) {
+            if entry.persisted.load(Ordering::Acquire) {
                 continue;
             }
             let snap = entry.sink.lock().ok().and_then(|g| g.clone());
             if snap.is_some() {
                 persist_usage_snapshot(db, entry.target, snap.as_ref()).await;
+                entry.persisted.store(true, Ordering::Release);
             }
         }
     }
@@ -671,6 +672,7 @@ struct PendingTurnUsageState {
     target: UsagePersistenceTarget,
     sink: UsageSnapshotSink,
     persisted: Arc<AtomicBool>,
+    managed_by_registry: bool,
 }
 
 struct BotCliTurn {
@@ -681,6 +683,7 @@ struct BotCliTurn {
     model: Option<String>,
     effort: Option<String>,
     extra_env: BTreeMap<String, String>,
+    extra_env_remove: Vec<String>,
     agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
@@ -702,6 +705,9 @@ impl Drop for BotCliTurn {
         let Some(state) = pending else {
             return;
         };
+        if state.managed_by_registry {
+            return;
+        }
         if state.persisted.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -805,6 +811,17 @@ fn resolve_account_extra_env(
                 cfg.join("opencode").display().to_string(),
             );
         }
+        "gemini" => {
+            env.insert("GEMINI_CLI_HOME".to_string(), val);
+            env.insert(
+                "XDG_CONFIG_HOME".to_string(),
+                resolved.join("config").display().to_string(),
+            );
+            env.insert(
+                "XDG_DATA_HOME".to_string(),
+                resolved.join("data").display().to_string(),
+            );
+        }
         "cursor" => {
             env.insert("CURSOR_CONFIG_DIR".to_string(), val);
             env.insert(
@@ -815,6 +832,12 @@ fn resolve_account_extra_env(
         _ => {}
     }
     env
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AccountRuntimeEnv {
+    env: BTreeMap<String, String>,
+    env_remove: Vec<String>,
 }
 
 fn resolve_vault_secret_str(secret_keys: &BTreeMap<String, Value>, vault_ref: Option<&str>) -> Option<String> {
@@ -832,6 +855,7 @@ fn resolve_vault_secret_str(secret_keys: &BTreeMap<String, Value>, vault_ref: Op
 
 fn bind_api_key_env(
     env: &mut BTreeMap<String, String>,
+    env_remove: &mut Vec<String>,
     norm_provider: &str,
     api_key: &str,
     endpoint_url: Option<&str>,
@@ -844,27 +868,51 @@ fn bind_api_key_env(
             env.insert("ANTHROPIC_API_KEY".to_string(), api_key.to_string());
             if let Some(ep) = clean_endpoint {
                 env.insert("ANTHROPIC_BASE_URL".to_string(), ep.to_string());
+            } else {
+                env_remove.push("ANTHROPIC_BASE_URL".to_string());
             }
             Ok(())
         }
         "codex" => {
             env.insert("OPENAI_API_KEY".to_string(), api_key.to_string());
+            env_remove.push("OPENAI_API_BASE".to_string());
             if let Some(ep) = clean_endpoint {
                 env.insert("OPENAI_BASE_URL".to_string(), ep.to_string());
+            } else {
+                env_remove.push("OPENAI_BASE_URL".to_string());
             }
             Ok(())
         }
         "agy" | "gemini" => {
             env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
+            if clean_endpoint.is_none() {
+                env_remove.push("GOOGLE_GEMINI_BASE_URL".to_string());
+                env_remove.push("GEMINI_API_BASE".to_string());
+            }
             Ok(())
         }
         "opencode" => {
-            let var_name = if api_key.starts_with("sk-ant-") {
+            let is_anthropic = api_key.starts_with("sk-ant-");
+            let var_name = if is_anthropic {
                 "ANTHROPIC_API_KEY"
             } else {
                 "OPENAI_API_KEY"
             };
             env.insert(var_name.to_string(), api_key.to_string());
+            if let Some(ep) = clean_endpoint {
+                if is_anthropic {
+                    env.insert("ANTHROPIC_BASE_URL".to_string(), ep.to_string());
+                    env_remove.push("OPENAI_BASE_URL".to_string());
+                } else {
+                    env.insert("OPENAI_BASE_URL".to_string(), ep.to_string());
+                    env_remove.push("ANTHROPIC_BASE_URL".to_string());
+                }
+                env_remove.push("OPENAI_API_BASE".to_string());
+            } else {
+                env_remove.push("ANTHROPIC_BASE_URL".to_string());
+                env_remove.push("OPENAI_BASE_URL".to_string());
+                env_remove.push("OPENAI_API_BASE".to_string());
+            }
             Ok(())
         }
         "cursor" => {
@@ -878,17 +926,25 @@ fn bind_api_key_env(
     }
 }
 
+fn is_supported_isolated_provider(norm_provider: &str) -> bool {
+    matches!(
+        norm_provider,
+        "claude" | "codex" | "agy" | "gemini" | "opencode" | "cursor"
+    )
+}
+
 async fn resolve_account_runtime_env(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
     account_id: Option<&str>,
     profile_dir: Option<&str>,
-) -> Result<BTreeMap<String, String>, CliTurnError> {
+) -> Result<AccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
+    let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(env);
+        return Ok(AccountRuntimeEnv { env, env_remove });
     };
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
@@ -921,9 +977,24 @@ async fn resolve_account_runtime_env(
             format!("선택한 계정({aid})의 공급자가 '{norm_provider}'와 일치하지 않습니다."),
         ));
     }
-    if profile_dir.is_none()
-        && let Some(pdir) = account_profile_dir_if_isolated(acc)
-    {
+    if acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
+        if !is_supported_isolated_provider(&norm_provider) {
+            return Err(CliTurnError::new(
+                "account_binding_unsupported",
+                format!("공급자 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."),
+            ));
+        }
+        let isolated_dir = profile_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| account_profile_dir_if_isolated(acc));
+        let Some(pdir) = isolated_dir else {
+            return Err(CliTurnError::new(
+                "account_binding_unsupported",
+                format!("선택한 계정({aid})의 격리 프로필 경로가 비어 있습니다."),
+            ));
+        };
         for (k, v) in resolve_account_extra_env(data_dir, &norm_provider, Some(&pdir)) {
             env.entry(k).or_insert(v);
         }
@@ -938,9 +1009,9 @@ async fn resolve_account_runtime_env(
             ));
         };
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
-        bind_api_key_env(&mut env, &norm_provider, &api_key, endpoint)?;
+        bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
     }
-    Ok(env)
+    Ok(AccountRuntimeEnv { env, env_remove })
 }
 
 struct BotCliSpec<'a> {
@@ -963,7 +1034,7 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let extra_env = resolve_account_runtime_env(
+        let runtime_env = resolve_account_runtime_env(
             &runtime.db,
             &runtime.data_dir,
             &spec.provider,
@@ -993,7 +1064,8 @@ impl BotCliTurn {
             account_id: spec.account_id,
             model: spec.model,
             effort: spec.effort,
-            extra_env,
+            extra_env: runtime_env.env,
+            extra_env_remove: runtime_env.env_remove,
             agy_env,
             context: spec.context,
             instructions: spec.instructions,
@@ -1121,12 +1193,13 @@ impl BotCliTurn {
             .ok()
             .and_then(|mut g| g.take());
         if let Some(state) = pending {
-            if state.persisted.swap(true, Ordering::AcqRel) {
+            if state.persisted.load(Ordering::Acquire) {
                 return;
             }
             let last_usage = state.sink.lock().ok().and_then(|g| g.clone());
             if last_usage.is_some() {
                 persist_usage_snapshot(&self.db, state.target, last_usage.as_ref()).await;
+                state.persisted.store(true, Ordering::Release);
             }
         }
     }
@@ -1156,17 +1229,21 @@ impl BotCliTurn {
         for (k, v) in &self.extra_env {
             invocation.env.insert(k.clone(), v.clone());
         }
+        invocation
+            .env_remove
+            .extend(self.extra_env_remove.iter().cloned());
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let target = self.build_usage_target(thread_id, turn_id);
-        let persisted = match &self.subagent_pending {
-            Some(reg) => reg.register(target.clone(), Arc::clone(&usage_sink)),
-            None => Arc::new(AtomicBool::new(false)),
+        let (persisted, managed_by_registry) = match &self.subagent_pending {
+            Some(reg) => (reg.register(target.clone(), Arc::clone(&usage_sink)), true),
+            None => (Arc::new(AtomicBool::new(false)), false),
         };
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = Some(PendingTurnUsageState {
                 target,
                 sink: Arc::clone(&usage_sink),
                 persisted: Arc::clone(&persisted),
+                managed_by_registry,
             });
         }
         let outcome = self
@@ -1184,9 +1261,10 @@ impl BotCliTurn {
         }
         match outcome {
             Ok(output) => {
-                if !persisted.swap(true, Ordering::AcqRel) {
+                if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
                     self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
                         .await;
+                    persisted.store(true, Ordering::Release);
                 }
                 if output.machine_fallback || output.parsed.text.trim().is_empty() {
                     return Err(CliTurnError::new(
@@ -1197,14 +1275,15 @@ impl BotCliTurn {
                 Ok((output.parsed.text, output.parsed.tool_events))
             }
             Err(err) => {
-                if !persisted.swap(true, Ordering::AcqRel) {
-                    let fallback = err
-                        .usage
-                        .as_deref()
-                        .cloned()
-                        .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                let fallback = err
+                    .usage
+                    .as_deref()
+                    .cloned()
+                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                if !persisted.load(Ordering::Acquire) && fallback.is_some() {
                     self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
                         .await;
+                    persisted.store(true, Ordering::Release);
                 }
                 Err(err)
             }
@@ -2902,7 +2981,10 @@ async fn run_subagent_fanout_and_synthesis(
     })
     .await
     {
-        Ok(ok) => ok,
+        Ok(ok) => {
+            pending_registry.flush_all(&runtime.db).await;
+            ok
+        }
         Err(err) => {
             join_set.shutdown().await;
             pending_registry.flush_all(&runtime.db).await;
@@ -4546,17 +4628,109 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let claude_env = resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None)
             .await
             .expect("claude env");
-        assert_eq!(claude_env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-test-1"));
+        assert_eq!(claude_env.env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-test-1"));
+        assert!(claude_env.env_remove.contains(&"ANTHROPIC_BASE_URL".to_string()));
 
         let codex_env = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None)
             .await
             .expect("codex env");
-        assert_eq!(codex_env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-test-1"));
+        assert_eq!(codex_env.env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-test-1"));
+        assert!(codex_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
+        assert!(codex_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-ep",
+            "providerKind": "codex",
+            "label": "Codex Endpoint",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_secret_1",
+            "endpointUrl": "https://proxy.example.test/v1"
+        }))
+        .expect("codex ep");
+        let codex_ep_env =
+            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-ep"), None)
+                .await
+                .expect("codex ep env");
+        assert_eq!(
+            codex_ep_env.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://proxy.example.test/v1")
+        );
+        assert!(!codex_ep_env.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
+        assert!(codex_ep_env.env_remove.contains(&"OPENAI_API_BASE".to_string()));
 
         let gemini_env = resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None)
             .await
             .expect("gemini env");
-        assert_eq!(gemini_env.get("GEMINI_API_KEY").map(String::as_str), Some("gem-test-1"));
+        assert_eq!(gemini_env.env.get("GEMINI_API_KEY").map(String::as_str), Some("gem-test-1"));
+        assert!(gemini_env.env_remove.contains(&"GOOGLE_GEMINI_BASE_URL".to_string()));
+        assert!(gemini_env.env_remove.contains(&"GEMINI_API_BASE".to_string()));
+
+        db.create_provider_account(&json!({
+            "id": "acc-gemini-iso",
+            "providerKind": "gemini",
+            "label": "Gemini Isolated",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/gemini-iso-1"
+        }))
+        .expect("gemini iso");
+        let gemini_iso_env =
+            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-iso"), None)
+                .await
+                .expect("gemini iso env");
+        let expected_gemini_home = dir.join("profiles/gemini-iso-1");
+        assert_eq!(
+            gemini_iso_env.env.get("GEMINI_CLI_HOME").map(String::as_str),
+            Some(expected_gemini_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            gemini_iso_env.env.get("XDG_CONFIG_HOME").map(String::as_str),
+            Some(expected_gemini_home.join("config").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            gemini_iso_env.env.get("XDG_DATA_HOME").map(String::as_str),
+            Some(expected_gemini_home.join("data").to_string_lossy().as_ref())
+        );
+
+        db.create_provider_account(&json!({
+            "id": "acc-unknown-iso",
+            "providerKind": "unknown_harness",
+            "label": "Unknown Isolated",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/unknown-iso"
+        }))
+        .expect("unknown iso");
+        let unknown_iso_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "unknown_harness",
+            Some("acc-unknown-iso"),
+            None,
+        )
+        .await
+        .expect_err("unknown isolated provider must fail closed");
+        assert_eq!(unknown_iso_err.code, "account_binding_unsupported");
+
+        db.create_provider_account(&json!({
+            "id": "acc-gemini-empty-dir",
+            "providerKind": "gemini",
+            "label": "Gemini Empty Dir",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "   "
+        }))
+        .expect("gemini empty dir");
+        let empty_dir_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "gemini",
+            Some("acc-gemini-empty-dir"),
+            None,
+        )
+        .await
+        .expect_err("empty profileDir on isolated_dir must fail closed");
+        assert_eq!(empty_dir_err.code, "account_binding_unsupported");
 
         let missing_err = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None)
             .await

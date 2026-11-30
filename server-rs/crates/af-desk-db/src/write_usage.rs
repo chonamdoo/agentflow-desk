@@ -328,10 +328,7 @@ fn apply_codex_cumulative_delta(
         let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
         let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
         if ctx.is_resumed
-            && (cur_raw_in < base_raw_in
-                || cur.output_tokens < baseline.output_tokens
-                || cur.cache_write_tokens < baseline.cache_write_tokens
-                || cur.reasoning_tokens < baseline.reasoning_tokens)
+            && (cur_raw_in < base_raw_in || cur.output_tokens < baseline.output_tokens)
         {
             baseline = CumulativeTokenCounts::default();
         }
@@ -342,7 +339,14 @@ fn apply_codex_cumulative_delta(
         let delta_outp = cur.output_tokens.saturating_sub(baseline.output_tokens);
         let delta_cw = cur.cache_write_tokens.saturating_sub(baseline.cache_write_tokens);
         let delta_reas = cur.reasoning_tokens.saturating_sub(baseline.reasoning_tokens);
-        (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, cur)
+        let next_last = CumulativeTokenCounts {
+            input_tokens: cur.input_tokens,
+            output_tokens: cur.output_tokens,
+            cache_read_tokens: cur.cache_read_tokens,
+            cache_write_tokens: baseline.cache_write_tokens.max(cur.cache_write_tokens),
+            reasoning_tokens: baseline.reasoning_tokens.max(cur.reasoning_tokens),
+        };
+        (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last)
     } else {
         let next_last = CumulativeTokenCounts {
             input_tokens: baseline.input_tokens + cur.input_tokens,
@@ -1048,5 +1052,81 @@ mod tests {
             .find(|l| l.contains("leg-3"))
             .expect("leg-3 row");
         assert!(leg3_row.contains(",30,20,0,0,0,"), "expected delta 30+20=50 in {leg3_row}");
+    }
+
+    #[test]
+    fn codex_cumulative_omitted_reasoning_tokens_does_not_reset_baseline() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-reas".to_string(),
+                turn_id: "r-1".to_string(),
+                thread_id: "th-reas".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 15,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T02:00:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-reas-1".to_string(),
+                is_resumed: false,
+                is_cumulative: true,
+            }),
+            Vec::new(),
+        )
+        .expect("turn 1");
+
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-reas".to_string(),
+                turn_id: "r-2".to_string(),
+                thread_id: "th-reas".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 160,
+                output_tokens: 45,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T02:01:00Z".to_string()),
+            }),
+            Some(CodexCumulativeContext {
+                codex_thread_id: "codex-reas-1".to_string(),
+                is_resumed: true,
+                is_cumulative: true,
+            }),
+            Vec::new(),
+        )
+        .expect("turn 2");
+
+        let csv = db
+            .usage_csv("2026-11-30", "2026-11-30", None)
+            .expect("csv");
+        let r2_row = csv.lines().find(|l| l.contains("r-2")).expect("r-2 row");
+        assert!(
+            r2_row.contains(",60,25,0,0,0,"),
+            "expected delta in=60, out=25, reasoning=0 in {r2_row}"
+        );
+        let summary = db.usage_session("s-reas").expect("summary");
+        assert_eq!(summary.totals.input_tokens, 160);
+        assert_eq!(summary.totals.output_tokens, 45);
+        assert_eq!(summary.totals.reasoning_tokens, 15);
     }
 }

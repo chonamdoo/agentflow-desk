@@ -42,6 +42,10 @@ fn write_executable(path: &Path, content: &str) {
 
 impl ChildServerFixture {
     async fn start(tag: &str) -> Self {
+        Self::start_with_env(tag, &[]).await
+    }
+
+    async fn start_with_env(tag: &str, extra_env: &[(&str, &str)]) -> Self {
         let root =
             std::env::temp_dir().join(format!("bot-subagents-{tag}-{}", uuid::Uuid::new_v4()));
         let bin_dir = root.join("bin");
@@ -58,11 +62,15 @@ impl ChildServerFixture {
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
         let stderr_file = fs::File::create(root.join("server.stderr")).expect("stderr log");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        cmd.env("AFDESK_MIGRATIONS_DIR", migrations_dir())
             .env("HOME", &home_dir)
             .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-            .env_remove("AFDESK_TEST_PROVIDER_BIN")
+            .env_remove("AFDESK_TEST_PROVIDER_BIN");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .args([
                 "--host",
                 "127.0.0.1",
@@ -1003,6 +1011,237 @@ async fn gemini_opencode_subagents_preserve_readonly_handback_apikey_env_and_est
         sub_rows.len(),
         2,
         "E-Stop must flush already-observed parallel subagent usage to parent session {sid}: {csv_after}"
+    );
+
+    fx.finish();
+}
+
+#[tokio::test]
+async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_race() {
+    let fx = ChildServerFixture::start("sync-estop-usage").await;
+    let gem_emitted = fx.root.join("gem.emitted");
+    let oc_emitted = fx.root.join("oc.emitted");
+
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"plan-sync\"}'\n\
+         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"ps\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"제미니 측정\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"오픈코드 측정\\\"}]}</subagent_plan>\"}}'\n\
+         printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}'\n",
+    );
+
+    write_executable(
+        &fx.bin_dir.join("gemini"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' '{{\"response\":\"partial\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n\
+             touch \"{}\"\n\
+             while true; do /bin/sleep 0.05; done\n",
+            gem_emitted.display()
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("opencode"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"partial oc\",\"usage\":{{\"input_tokens\":120,\"output_tokens\":30}}}}'\n\
+             touch \"{}\"\n\
+             while true; do /bin/sleep 0.05; done\n",
+            oc_emitted.display()
+        ),
+    );
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "sync-estop-bot",
+                "slug": "sync-estop-bot",
+                "displayName": "Sync Estop Bot",
+                "agentHarness": "codex",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "gemini", "model": "gemini-4-neon", "role": "제미니" },
+                        { "harness": "opencode", "model": "openai/gpt-5.4", "role": "오픈코드" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, sess) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "provider": "codex", "cwd": fx.root })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "@sync-estop-bot 동기 사용량 기록 확인" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    tokio::time::timeout(TIMEOUT, async {
+        while !gem_emitted.exists() || !oc_emitted.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("both subagents streamed usage before estop");
+
+    let (st, estop_resp) = fx
+        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_resp}");
+    let _ = fx.wait_session_idle(&sid, 1).await;
+
+    let (st, usage) = fx
+        .api(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{usage}");
+    assert_eq!(usage["turns"], 3, "expected planner + 2 subagents immediately: {usage}");
+    assert_eq!(usage["totals"]["inputTokens"], 460, "{usage}");
+    assert_eq!(usage["totals"]["outputTokens"], 90, "{usage}");
+    assert_eq!(usage["totals"]["reasoningTokens"], 10, "{usage}");
+
+    fx.finish();
+}
+
+#[tokio::test]
+async fn api_key_without_endpoint_strips_inherited_base_url_env() {
+    let fx = ChildServerFixture::start_with_env(
+        "strip-base-url",
+        &[
+            ("ANTHROPIC_BASE_URL", "https://leaked-anthropic.invalid"),
+            ("OPENAI_BASE_URL", "https://leaked-openai.invalid"),
+            ("OPENAI_API_BASE", "https://leaked-openai-legacy.invalid"),
+        ],
+    )
+    .await;
+    let data_dir = fx.root.join("data");
+    fs::write(
+        data_dir.join("secrets.json"),
+        r#"{"claude_key_1":"sk-ant-strip-test","codex_key_1":"sk-openai-strip-test"}"#,
+    )
+    .expect("write secrets");
+
+    for acc in [
+        json!({
+            "id": "acc-claude-no-ep",
+            "providerKind": "claude",
+            "label": "Claude Key No EP",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:claude_key_1"
+        }),
+        json!({
+            "id": "acc-codex-no-ep",
+            "providerKind": "codex",
+            "label": "Codex Key No EP",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_key_1"
+        }),
+    ] {
+        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let env_log = fx.root.join("env.log");
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'claude:KEY=%s|ANTHROPIC_BASE_URL=%s\\n' \"${{ANTHROPIC_API_KEY:-}}\" \"${{ANTHROPIC_BASE_URL:-UNSET}}\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"result\":\"claude strip ok\"}}'\n",
+            env_log.display()
+        ),
+    );
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             for arg do last=$arg; done\n\
+             case \"$last\" in\n\
+               *\"[하위 에이전트 분석 결과]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"strip-s\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"ms\",\"type\":\"agent_message\",\"text\":\"strip synthesis ok\"}}}}'\n\
+                 ;;\n\
+               *\"코덱스 환경 확인\"*)\n\
+                 printf 'codex:KEY=%s|OPENAI_BASE_URL=%s|OPENAI_API_BASE=%s\\n' \"${{OPENAI_API_KEY:-}}\" \"${{OPENAI_BASE_URL:-UNSET}}\" \"${{OPENAI_API_BASE:-UNSET}}\" >> \"{}\"\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"strip-1\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex strip ok\"}}}}'\n\
+                 ;;\n\
+               *)\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"strip-p\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"mp\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{{\\\"tasks\\\":[{{\\\"slot\\\":0,\\\"task\\\":\\\"클로드 환경 확인\\\"}},{{\\\"slot\\\":1,\\\"task\\\":\\\"코덱스 환경 확인\\\"}}]}}</subagent_plan>\"}}}}'\n\
+                 ;;\n\
+             esac\n",
+            env_log.display()
+        ),
+    );
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "strip-bot",
+                "slug": "strip-bot",
+                "displayName": "Strip Bot",
+                "agentHarness": "codex",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "claude", "accountId": "acc-claude-no-ep", "role": "클로드" },
+                        { "harness": "codex", "accountId": "acc-codex-no-ep", "role": "코덱스" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            "/api/bots/strip-bot/messages",
+            Some(json!({ "content": "check api key env strip" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let _ = fx
+        .wait_bot_messages_terminal("strip-bot", Some("strip synthesis ok"))
+        .await;
+
+    let captured = fs::read_to_string(&env_log).expect("env log");
+    assert!(
+        captured.contains("claude:KEY=sk-ant-strip-test|ANTHROPIC_BASE_URL=UNSET"),
+        "{captured}"
+    );
+    assert!(
+        captured.contains(
+            "codex:KEY=sk-openai-strip-test|OPENAI_BASE_URL=UNSET|OPENAI_API_BASE=UNSET"
+        ),
+        "{captured}"
     );
 
     fx.finish();

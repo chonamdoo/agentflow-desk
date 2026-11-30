@@ -297,9 +297,18 @@ pub async fn handle(
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
+                let has_live_runner = ctx
+                    .state
+                    .active_turns
+                    .lock()
+                    .ok()
+                    .is_some_and(|guard| guard.contains_key(&sid));
                 let sid_c = sid.clone();
                 let res = run_db(ctx.db, move |db| {
                     let val = db.resume_session_recovery(&sid_c)?;
+                    if has_live_runner {
+                        return Ok((val, None));
+                    }
                     if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
                         let session = db.get_session(&sid_c)?;
                         let prompt = find_last_user_prompt(db, &sid_c);
@@ -314,6 +323,11 @@ pub async fn handle(
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
+                        Ok((val, Some((session, thread_id, turn_id, prompt))))
+                    } else if let Some((thread_id, turn_id, prompt)) =
+                        db.next_queued_session_turn(&sid_c)?
+                    {
+                        let session = db.get_session(&sid_c)?;
                         Ok((val, Some((session, thread_id, turn_id, prompt))))
                     } else {
                         Ok((val, None))

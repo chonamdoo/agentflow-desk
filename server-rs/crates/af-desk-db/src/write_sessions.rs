@@ -782,21 +782,40 @@ impl DeskDb {
                     });
                 }
 
-                let queue_when_busy = act == "messages"
-                    && payload
+                let should_queue = if act == "messages" {
+                    let when_busy = payload
                         .get("whenBusy")
                         .and_then(Value::as_str)
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("queue"));
-                let has_active_turn: bool = if queue_when_busy {
-                    tx.query_row(
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase);
+                    let has_active_turn: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
                         [&sid],
                         |r| r.get(0),
-                    )?
+                    )?;
+                    match when_busy.as_deref().unwrap_or("queue") {
+                        "queue" => has_active_turn,
+                        "reject" => {
+                            if has_active_turn {
+                                return Err(DbError::Conflict {
+                                    code: "turn_running",
+                                    message: "A turn is already active".to_string(),
+                                });
+                            }
+                            false
+                        }
+                        "steer" | "interrupt" => false,
+                        other => {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_when_busy",
+                                message: format!("Invalid whenBusy value: {other}"),
+                            });
+                        }
+                    }
                 } else {
                     false
                 };
-                let should_queue = queue_when_busy && has_active_turn;
 
                 if !should_queue {
                     tx.execute(
@@ -925,6 +944,97 @@ impl DeskDb {
         })
     }
 
+    /// Returns the oldest `'queued'` turn `(thread_id, turn_id, prompt_text)` for `session_id`, if any.
+    pub fn next_queued_session_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, String, String)>, DbError> {
+        fn prompt_from_item_json(raw: &str) -> Option<String> {
+            let item: Value = serde_json::from_str(raw).ok()?;
+            if let Some(text) = item
+                .get("input")
+                .and_then(|v| v.get("text"))
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(text.to_string());
+            }
+            let attachments = item
+                .get("input")
+                .and_then(|v| v.get("attachments"))
+                .or_else(|| item.get("attachments"))
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())?;
+            let labels: Vec<String> = attachments
+                .iter()
+                .filter_map(|att| {
+                    att.get("name")
+                        .or_else(|| att.get("filename"))
+                        .or_else(|| att.get("path"))
+                        .or_else(|| att.get("url"))
+                        .or_else(|| att.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .collect();
+            if labels.is_empty() {
+                Some(format!("User sent {} attachment(s).", attachments.len()))
+            } else {
+                Some(format!(
+                    "User sent {} attachment(s): {}",
+                    attachments.len(),
+                    labels.join(", ")
+                ))
+            }
+        }
+
+        self.with_conn(|conn| {
+            let queued: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT t.thread_id, t.id, \
+                     (SELECT i.data FROM items i \
+                      WHERE i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
+                      ORDER BY i.position ASC, i.rowid ASC LIMIT 1) \
+                     FROM turns t \
+                     WHERE t.session_id = ?1 AND t.status = 'queued' \
+                     ORDER BY t.started_at ASC, t.rowid ASC \
+                     LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((thread_id, turn_id, turn_item_raw)) = queued else {
+                return Ok(None);
+            };
+            let prompt = turn_item_raw
+                .as_deref()
+                .and_then(prompt_from_item_json)
+                .or_else(|| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT data FROM items \
+                             WHERE session_id = ?1 AND kind = 'user_message' \
+                             ORDER BY position DESC, rowid DESC",
+                        )
+                        .ok()?;
+                    let mut rows = stmt.query([session_id]).ok()?;
+                    while let Ok(Some(row)) = rows.next() {
+                        if let Ok(raw) = row.get::<_, String>(0)
+                            && let Some(found) = prompt_from_item_json(&raw)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| "Continue the previous task.".to_string());
+            Ok(Some((thread_id, turn_id, prompt)))
+        })
+    }
+
     /// Transitions a `'queued'` turn to `'running'` when background execution begins.
     pub fn start_queued_session_turn(
         &self,
@@ -945,6 +1055,29 @@ impl DeskDb {
                 )?;
                 if changed == 0 {
                     return Ok(false);
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM items \
+                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
+                     ORDER BY position ASC, rowid ASC",
+                )?;
+                let item_ids: Vec<String> = stmt
+                    .query_map(params![sid, trid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                if !item_ids.is_empty() {
+                    let base_pos: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    for (offset, item_id) in item_ids.iter().enumerate() {
+                        tx.execute(
+                            "UPDATE items SET position = ?3, updated_at = ?4 \
+                             WHERE session_id = ?1 AND id = ?2",
+                            params![sid, item_id, base_pos + offset as i64, now],
+                        )?;
+                    }
                 }
                 tx.execute(
                     "UPDATE sessions SET status = 'running', updated_at = ?2 \
@@ -2388,17 +2521,71 @@ mod tests {
         let snap_final = db.session_snapshot(&sess.id, None).expect("final snapshot");
         assert_eq!(snap_final.turns[0].status, "completed");
         assert_eq!(snap_final.turns[1].status, "completed");
+        let item_order: Vec<(&str, &str)> = snap_final
+            .items
+            .iter()
+            .map(|rec| {
+                (
+                    rec.turn_id.as_str(),
+                    rec.item["kind"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            item_order,
+            vec![
+                (t1_id.as_str(), "user_message"),
+                (t1_id.as_str(), "assistant_message"),
+                (t2_id.as_str(), "user_message"),
+                (t2_id.as_str(), "assistant_message"),
+            ]
+        );
 
         let t3 = db
             .append_session_turn_message(&sess.id, "messages", &json!({ "text": "active" }))
             .expect("t3");
         assert_eq!(t3["status"], "running");
+
+        let t_omitted = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "omitted-queues" }))
+            .expect("t_omitted");
+        assert_eq!(t_omitted["status"], "queued");
+        let t_omitted_id = t_omitted["turnId"].as_str().expect("t_omitted id").to_string();
+
+        let next_q = db
+            .next_queued_session_turn(&sess.id)
+            .expect("next_queued_session_turn")
+            .expect("queued turn present");
+        assert_eq!(next_q.0, tid);
+        assert_eq!(next_q.1, t_omitted_id);
+        assert_eq!(next_q.2, "omitted-queues");
+
+        let reject_err = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "reject-me", "whenBusy": "reject" }),
+            )
+            .expect_err("reject when busy must return Conflict");
+        assert!(matches!(
+            reject_err,
+            crate::DbError::Conflict {
+                code: "turn_running",
+                ..
+            }
+        ));
+
         let t4 = db
-            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "interrupt" }))
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "interrupt", "whenBusy": "steer" }),
+            )
             .expect("t4");
         assert_eq!(t4["status"], "running");
         let snap_int = db.session_snapshot(&sess.id, None).expect("int snapshot");
         assert_eq!(snap_int.turns[2].status, "interrupted");
-        assert_eq!(snap_int.turns[3].status, "running");
+        assert_eq!(snap_int.turns[3].status, "interrupted");
+        assert_eq!(snap_int.turns[4].status, "running");
     }
 }

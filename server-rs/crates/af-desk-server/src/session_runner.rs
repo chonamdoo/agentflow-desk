@@ -94,6 +94,7 @@ impl InvocationTrace {
 pub struct CliInvocation {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
 }
 
 impl CliInvocation {
@@ -773,7 +774,7 @@ fn append_opencode_tool_profile_args(
             args.push("plan".to_string());
             env.insert(
                 "OPENCODE_CONFIG_CONTENT".to_string(),
-                r#"{"permission":{"edit":"deny","write":"deny","bash":"deny","webfetch":"deny","external_directory":"deny"}}"#.to_string(),
+                r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"}}"#.to_string(),
             );
         }
         ToolProfile::WriteWorker => {}
@@ -964,7 +965,11 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
         }
     }
 
-    CliInvocation { args, env }
+    CliInvocation {
+        args,
+        env,
+        env_remove: Vec::new(),
+    }
 }
 
 /// Resolved provider, model, and effort for a workflow default or per-step override.
@@ -2367,9 +2372,23 @@ impl StreamingUsageTracker {
         }
     }
 
+    fn looks_like_multiline_json_start(trimmed: &[u8]) -> bool {
+        trimmed.starts_with(b"{")
+            || trimmed == b"["
+            || trimmed.starts_with(b"[{")
+            || trimmed.starts_with(b"[\"")
+            || trimmed.starts_with(b"[[")
+    }
+
     fn process_line(&mut self, raw_line: &[u8]) {
         let trimmed = raw_line.trim_ascii();
         if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
+            && self.ingest_parsed_json(&val)
+        {
+            self.reset_multi_line();
             return;
         }
         if !self.multi_line_buf.is_empty() {
@@ -2391,13 +2410,7 @@ impl StreamingUsageTracker {
                 self.reset_multi_line();
             }
         }
-        if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
-            && self.ingest_parsed_json(&val)
-        {
-            self.reset_multi_line();
-            return;
-        }
-        if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+        if Self::looks_like_multiline_json_start(trimmed)
             && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
         {
             self.reset_multi_line();
@@ -3029,7 +3042,29 @@ async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
-    let Some(mut next) = pop_next_queued_turn(state, session_id) else {
+    let mut next = pop_next_queued_turn(state, session_id);
+    if next.is_none() {
+        let sid_q = session_id.to_string();
+        if let Ok(Some((thread_id, turn_id, prompt))) =
+            run_db(db, move |d| d.next_queued_session_turn(&sid_q)).await
+        {
+            let sid_s = session_id.to_string();
+            if let Ok(session) = run_db(db, move |d| d.get_session(&sid_s)).await {
+                next = Some(SpawnTurnParams {
+                    db: Arc::clone(db),
+                    state: Arc::clone(state),
+                    realtime: Arc::clone(realtime),
+                    data_dir: data_dir.to_path_buf(),
+                    session,
+                    thread_id,
+                    turn_id,
+                    prompt,
+                    is_queued_recovery: true,
+                });
+            }
+        }
+    }
+    let Some(mut next) = next else {
         return;
     };
     let sid = session_id.to_string();
@@ -3501,9 +3536,11 @@ impl ProviderCli {
         F: FnMut(CliProgressSignal),
     {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(&invocation.args)
-            .env("PATH", &self.path)
-            .envs(&invocation.env)
+        cmd.args(&invocation.args).env("PATH", &self.path);
+        for key in &invocation.env_remove {
+            cmd.env_remove(key);
+        }
+        cmd.envs(&invocation.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5848,5 +5885,101 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
         assert!(codex_snap.is_cumulative);
         assert_eq!(codex_snap.input_tokens, 140);
         assert_eq!(codex_snap.output_tokens, 40);
+    }
+
+    #[test]
+    fn opencode_readonly_explorer_denies_wildcard_and_allows_only_readonly_builtins() {
+        let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "opencode",
+            prompt: "audit mcp",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: None,
+            handoff_context: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+        });
+        assert!(inv.args.windows(2).any(|w| w == ["--agent", "plan"]));
+        let raw_cfg = inv
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("OPENCODE_CONFIG_CONTENT must be set");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_cfg).expect("valid OPENCODE_CONFIG_CONTENT JSON");
+        let perms = parsed["permission"]
+            .as_object()
+            .expect("permission object");
+        assert_eq!(perms.get("*").and_then(serde_json::Value::as_str), Some("deny"));
+        assert_eq!(perms.get("read").and_then(serde_json::Value::as_str), Some("allow"));
+        assert_eq!(perms.get("glob").and_then(serde_json::Value::as_str), Some("allow"));
+        assert_eq!(perms.get("grep").and_then(serde_json::Value::as_str), Some("allow"));
+        assert_eq!(perms.get("list").and_then(serde_json::Value::as_str), Some("allow"));
+        assert_eq!(perms.len(), 5, "unexpected extra permissions allowed: {perms:?}");
+        assert!(!perms.contains_key("write"));
+        assert!(!perms.contains_key("edit"));
+        assert!(!perms.contains_key("bash"));
+    }
+
+    #[test]
+    fn streaming_usage_tracker_ignores_unclosed_bracket_log_lines_and_captures_jsonl() {
+        let stream = concat!(
+            "[INFO] starting\n",
+            "[2026-11-30 [WARN] unclosed array [1, 2\n",
+            "{corrupt unclosed json line\n",
+            r#"{"type":"thread.started","thread_id":"th-log-1"}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":240,"cached_input_tokens":40,"output_tokens":55,"reasoning_output_tokens":12}}"#,
+            "\n",
+        );
+        let snap = super::extract_cli_usage_snapshot("codex", stream).expect("usage captured");
+        assert_eq!(snap.input_tokens, 200);
+        assert_eq!(snap.cache_read_tokens, 40);
+        assert_eq!(snap.output_tokens, 55);
+        assert_eq!(snap.reasoning_tokens, 12);
+    }
+
+    #[test]
+    fn queued_turn_start_moves_user_message_after_prior_assistant_reply_for_handoff() {
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("session");
+        let t1 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "first prompt" }))
+            .expect("t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        let tid = t1["threadId"].as_str().expect("tid").to_string();
+
+        let t2 = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "second prompt" }))
+            .expect("t2 queued");
+        assert_eq!(t2["status"], "queued");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+
+        db.complete_session_turn(&sess.id, &tid, &t1_id, "first assistant reply", None)
+            .expect("complete t1");
+        assert!(
+            db.start_queued_session_turn(&sess.id, &tid, &t2_id)
+                .expect("start t2")
+        );
+
+        let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
+        let items: Vec<serde_json::Value> = snap
+            .items
+            .into_iter()
+            .filter_map(|rec| serde_json::to_value(rec).ok())
+            .collect();
+        let handoff = build_conversation_handoff_context(&items, &t2_id).expect("handoff");
+        assert!(
+            handoff.contains("User: first prompt"),
+            "missing first user prompt: {handoff}"
+        );
+        assert!(
+            handoff.contains("Assistant: first assistant reply"),
+            "missing first assistant reply: {handoff}"
+        );
     }
 }
