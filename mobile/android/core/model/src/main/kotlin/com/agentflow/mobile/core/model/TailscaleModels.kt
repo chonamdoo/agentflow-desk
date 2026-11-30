@@ -5,6 +5,7 @@ import androidx.compose.runtime.Stable
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -47,7 +48,10 @@ data class PairingPayload(
     val agUiTemplate: String,
     val transportKind: TailscaleTransportKind,
     val isExchangeCode: Boolean,
-)
+    val expiresAtEpochMs: Long? = null,
+) {
+    fun isExpiredAt(nowMs: Long): Boolean = expiresAtEpochMs != null && nowMs >= expiresAtEpochMs
+}
 
 @Immutable
 @Serializable
@@ -302,6 +306,7 @@ object PairingUriParser {
             version = params["version"],
             agUiTemplate = params["agUiTemplate"] ?: "/api/ag-ui/bots/{botId}/stream",
             explicitCode = params.containsKey("code"),
+            expiresAtEpochMs = parseExpiresAt(params["expiresAt"]),
         )
     }
 
@@ -320,7 +325,16 @@ object PairingUriParser {
             version = field("version"),
             agUiTemplate = field("agUiTemplate") ?: "/api/ag-ui/bots/{botId}/stream",
             explicitCode = field("code") != null,
+            expiresAtEpochMs = parseExpiresAt(field("expiresAt")),
         )
+    }
+
+    internal fun parseExpiresAt(raw: String?): Long? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (trimmed.all { it.isDigit() }) {
+            return trimmed.toLongOrNull()?.takeIf { it > 0L }
+        }
+        return runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
     }
 
     private fun buildPayload(
@@ -333,6 +347,7 @@ object PairingUriParser {
         version: String?,
         agUiTemplate: String,
         explicitCode: Boolean,
+        expiresAtEpochMs: Long?,
     ): PairingParseResult {
         val secret = tokenOrCode?.trim().orEmpty()
         if (secret.isEmpty()) {
@@ -387,6 +402,7 @@ object PairingUriParser {
                 agUiTemplate = normalizedTemplate,
                 transportKind = validated.transportKind,
                 isExchangeCode = explicitCode || secret.startsWith("afp_"),
+                expiresAtEpochMs = expiresAtEpochMs,
             ),
         )
     }

@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
@@ -62,8 +63,6 @@ import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
-import com.agentflow.mobile.domain.repository.PairingFailedException
-import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
@@ -927,8 +926,14 @@ class ConnectionViewModel @Inject constructor(
 
     fun confirmQrSummary() = dispatch(ConnectionUiIntent.ConfirmQrSummary)
 
-    fun connectManual() {
+    fun connectManual(deviceLabel: String = Build.MODEL ?: "Android") {
         val current = mutableState.value
+        if (ConnectRemoteHostUseCase.isPairingCode(current.manualTokenInput)) {
+            connectRemoteHost.manualPairingPayload(current.manualHostInput, current.manualTokenInput)
+                .onSuccess { payload -> applyPairingReduction(ConnectionUiIntent.StartPairing(payload), deviceLabel) }
+                .onFailure { error -> dispatch(ConnectionUiIntent.OperationFailed(error.message ?: "연결 정보를 확인해 주세요")) }
+            return
+        }
         dispatch(ConnectionUiIntent.BeginWork)
         viewModelScope.launch {
             connectRemoteHost.connectManual(
@@ -965,29 +970,34 @@ class ConnectionViewModel @Inject constructor(
     fun restartPairing() = dispatch(ConnectionUiIntent.RestartPairing)
 
     fun confirmPendingPairing(deviceLabel: String = Build.MODEL ?: "Android") {
-        val reduction = ConnectionReducer.reduce(mutableState.value, ConnectionUiIntent.ConfirmPendingPairing)
+        applyPairingReduction(ConnectionUiIntent.ConfirmPendingPairing, deviceLabel)
+    }
+
+    fun retryPairing(deviceLabel: String = Build.MODEL ?: "Android") {
+        applyPairingReduction(ConnectionUiIntent.RetryPairing(System.currentTimeMillis()), deviceLabel)
+    }
+
+    private fun applyPairingReduction(intent: ConnectionUiIntent, deviceLabel: String) {
+        val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
         reduction.effects.forEach { effect ->
             when (effect) {
-                is ConnectionUiEffect.ExecutePairing -> {
-                    viewModelScope.launch {
-                        connectRemoteHost.connectParsedPairingPayload(effect.payload, deviceLabel)
-                            .onSuccess { profile ->
-                                dispatch(ConnectionUiIntent.PairingSucceeded)
-                                probeProfile(profile, markBusy = false)
-                            }
-                            .onFailure { error ->
-                                val failure = if (error is PairingFailedException) {
-                                    PairingFailure(error.reason, error.message.orEmpty())
-                                } else {
-                                    PairingFailure(PairingFailureReason.OTHER, error.message ?: "페어링에 실패했습니다")
-                                }
-                                dispatch(ConnectionUiIntent.PairingFailed(failure))
-                            }
-                    }
-                }
+                is ConnectionUiEffect.ExecutePairing -> executePairing(effect.payload, deviceLabel)
                 is ConnectionUiEffect.Notify -> effectChannel.trySend(effect)
             }
+        }
+    }
+
+    private fun executePairing(payload: PairingPayload, deviceLabel: String) {
+        viewModelScope.launch {
+            connectRemoteHost.connectParsedPairingPayload(payload, deviceLabel)
+                .onSuccess { profile ->
+                    dispatch(ConnectionUiIntent.PairingSucceeded)
+                    probeProfile(profile, markBusy = false)
+                }
+                .onFailure { error ->
+                    dispatch(ConnectionUiIntent.PairingFailed(PairingFailure.from(error, payload)))
+                }
         }
     }
 

@@ -311,7 +311,8 @@ fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Mod
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "설정") }
         item { ScreenTitle("권한 범위") }
-        item { ScopeCards(host?.scope ?: "mobile:readonly") }
+        item { PermissionSummaryCard(host?.scope) }
+        item { ScopeBlockedList() }
     }
 }
 

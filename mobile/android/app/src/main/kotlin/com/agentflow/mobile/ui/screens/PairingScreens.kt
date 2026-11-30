@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -52,7 +53,6 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
-import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -70,6 +70,9 @@ import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
+import com.agentflow.mobile.domain.mvi.PairingExpiryLabel
+import com.agentflow.mobile.domain.mvi.PairingFailure
+import com.agentflow.mobile.domain.mvi.PairingFailureCopy
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.ui.BiometricAuthGate
@@ -90,6 +93,7 @@ data class PairingActions(
     val onConnect: () -> Unit,
     val onFinishPermissions: () -> Unit,
     val onRestart: () -> Unit,
+    val onRetry: () -> Unit,
     val onUpdateManualName: (String) -> Unit,
     val onUpdateManualHost: (String) -> Unit,
     val onUpdateManualToken: (String) -> Unit,
@@ -128,6 +132,7 @@ fun PairingScreen(
     modifier: Modifier = Modifier,
 ) {
     val pending = state.pendingPairingConfirmation
+    val clockMs by rememberPairingClock(state.pairingStep, nowMs)
     androidx.compose.runtime.LaunchedEffect(state.pairingStep) {
         if (state.pairingStep == PairingStep.DONE || state.pairingStep == PairingStep.PERMISSIONS) actions.onLoadDevices()
     }
@@ -152,29 +157,35 @@ fun PairingScreen(
 
             PairingStep.QR_SUMMARY -> {
                 item { StepHeader(state.pairingStep, "QR 읽기") }
-                pending?.let { item { QrSummary(it.payload, state, actions) } }
+                pending?.let { item { QrSummary(it.payload, state, actions, clockMs) } }
             }
 
             PairingStep.HOST_CONFIRM -> {
                 item { StepHeader(state.pairingStep, "호스트 확인") }
-                item { HostConfirm(pending?.payload, state, actions) }
+                item { HostConfirm(pending?.payload, state, actions, clockMs) }
             }
 
             PairingStep.SCOPE -> {
                 item { StepHeader(state.pairingStep, "이 기기의 권한", "나중에 데스크톱에서만 바꿀 수 있습니다") }
-                item { ScopeCards(pending?.payload?.scope ?: "mobile:readonly") }
+                item { PermissionSummaryCard(pending?.payload?.scope) }
                 item { PrimaryActionButton("이 권한으로 연결", actions.onConnect, Modifier.fillMaxWidth()) }
                 item { SecondaryActionButton("취소", actions.onRestart, Modifier.fillMaxWidth()) }
             }
 
             PairingStep.REGISTERING -> {
                 item { StepHeader(state.pairingStep, "연결하는 중") }
-                item { NoticeBox("호스트에 기기를 등록합니다", "QR 티켓은 30초 뒤 만료됩니다.", icon = DsIcons.Hourglass) }
+                item {
+                    NoticeBox(
+                        "호스트에 기기를 등록합니다",
+                        PairingExpiryLabel.of(state.inFlightPayload?.expiresAtEpochMs, clockMs),
+                        icon = DsIcons.Hourglass,
+                    )
+                }
             }
 
             PairingStep.PERMISSIONS -> {
                 item { StepHeader(state.pairingStep, "권한 등록") }
-                item { PermissionsStep(actions, devices) }
+                item { PermissionsStep(actions, devices, state.activeProfile?.scope) }
             }
 
             PairingStep.DONE -> {
@@ -185,20 +196,39 @@ fun PairingScreen(
 
             PairingStep.FAILED -> {
                 item { ScreenTitle("연결하지 못했습니다") }
-                val failure = state.pairingFailure
-                item { FailureReasons(failure?.reason ?: PairingFailureReason.OTHER, failure?.detail.orEmpty()) }
-                item { PrimaryActionButton("다시 시도", actions.onRestart, Modifier.fillMaxWidth()) }
-                item {
-                    Text(
-                        "데스크톱에서 코드를 다시 띄운 뒤 새 QR을 읽어 주세요.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = AgentFlowTokens.colors.fg3,
-                    )
+                val failure = state.pairingFailure ?: PairingFailure(PairingFailureReason.OTHER, "")
+                item { PairingFailureCard(failure) }
+                val canRetrySameQr = failure.retryPayload?.isExpiredAt(clockMs) == false
+                if (canRetrySameQr) {
+                    item { PrimaryActionButton("다시 연결", actions.onRetry, Modifier.fillMaxWidth()) }
+                    item { SecondaryActionButton("새 QR 읽기", actions.onRestart, Modifier.fillMaxWidth()) }
+                } else {
+                    item { PrimaryActionButton("새 QR 읽기", actions.onRestart, Modifier.fillMaxWidth()) }
                 }
             }
         }
     }
 }
+
+private const val PAIRING_CLOCK_TICK_MS = 1_000L
+
+private val pairingStepsWithCountdown = setOf(
+    PairingStep.HOST_CONFIRM,
+    PairingStep.QR_SUMMARY,
+    PairingStep.SCOPE,
+    PairingStep.REGISTERING,
+    PairingStep.FAILED,
+)
+
+@Composable
+private fun rememberPairingClock(step: PairingStep, fallbackNowMs: Long) =
+    produceState(maxOf(fallbackNowMs, System.currentTimeMillis()), step) {
+        value = System.currentTimeMillis()
+        while (step in pairingStepsWithCountdown) {
+            delay(PAIRING_CLOCK_TICK_MS)
+            value = System.currentTimeMillis()
+        }
+    }
 
 internal class QrScanDebouncer(
     private val samePayloadCooldownMs: Long = 2_500L,
@@ -303,7 +333,7 @@ private fun LinkEntry(state: ConnectionUiState, actions: PairingActions) {
             value = state.pairingInput,
             onValueChange = actions.onUpdateInput,
             label = { Text("연결 링크") },
-            placeholder = { Text("afdesk-pair://v1?…") },
+            placeholder = { Text("agentflow://pair?…") },
             modifier = Modifier.fillMaxWidth(),
         )
         PrimaryActionButton(
@@ -327,11 +357,11 @@ private fun networkLabel(payload: PairingPayload): String {
 
 /** The scanned payload, read back to the user before anything is sent. */
 @Composable
-private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions: PairingActions) {
+private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions: PairingActions, nowMs: Long) {
     val tokens = AgentFlowTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            "afdesk-pair://v1?url=${payload.primaryBaseUrl}",
+            payload.primaryBaseUrl,
             style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
             color = tokens.fg2,
             modifier = Modifier
@@ -342,8 +372,8 @@ private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions
         DsCard {
             KeyValueRow("호스트", hostOf(payload))
             (state.hostPreview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
-            KeyValueRow("범위", PrimaryUiLabels.mobileScopeLabelKo(payload.scope))
-            if (payload.isExchangeCode) KeyValueRow("티켓", "1회용 · 30초 뒤 만료")
+            KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(payload.scope))
+            if (payload.isExchangeCode) KeyValueRow("QR", PairingExpiryLabel.of(payload.expiresAtEpochMs, nowMs))
         }
         NoticeBox(
             "내 Tailnet이 맞는지 확인하세요",
@@ -361,7 +391,7 @@ private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions
 }
 
 @Composable
-private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, actions: PairingActions) {
+private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, actions: PairingActions, nowMs: Long) {
     val tokens = AgentFlowTokens.colors
     if (payload == null) return
     val preview = state.hostPreview
@@ -375,6 +405,8 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
                 KeyValueRow("엔진", preview.afVersion?.let { "v${it.removePrefix("v")}" } ?: "호스트가 알려 주지 않음")
             }
             (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("서버", "v${it.removePrefix("v")}") }
+            KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(payload.scope))
+            if (payload.isExchangeCode) KeyValueRow("QR", PairingExpiryLabel.of(payload.expiresAtEpochMs, nowMs))
         }
         NoticeBox(
             "내 Tailnet이 맞는지 확인하세요",
@@ -415,14 +447,20 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
 private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
     var open by rememberSaveable { mutableStateOf(false) }
     if (!open) {
-        SecondaryActionButton("주소와 토큰으로 직접 연결", { open = true }, Modifier.fillMaxWidth())
+        SecondaryActionButton("주소와 연결 코드로 직접 연결", { open = true }, Modifier.fillMaxWidth())
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel("직접 연결")
         OutlinedTextField(state.manualNameInput, actions.onUpdateManualName, label = { Text("이름") }, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(state.manualHostInput, actions.onUpdateManualHost, label = { Text("호스트 주소") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(state.manualTokenInput, actions.onUpdateManualToken, label = { Text("토큰") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            state.manualTokenInput,
+            actions.onUpdateManualToken,
+            label = { Text("연결 코드 또는 토큰") },
+            placeholder = { Text("afp_… 또는 cds_…") },
+            modifier = Modifier.fillMaxWidth(),
+        )
         PrimaryActionButton(
             "직접 연결",
             actions.onSubmitManual,
@@ -433,37 +471,25 @@ private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
 }
 
 @Composable
-fun ScopeCards(scope: String) {
+fun PermissionSummaryCard(scope: String?) {
     val tokens = AgentFlowTokens.colors
-    val currentLabel = PrimaryUiLabels.mobileScopeLabelKo(scope)
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        listOf(
-            Triple("승인·검토", "mobile:standard", "확인 대기를 보고 승인·거절·QA 승인 및 호스트 재개를 할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
-            Triple("보기만", "mobile:readonly", "상태와 Diff·QA 결과를 볼 수 있고 아무것도 바꾸지 못합니다."),
-        ).forEach { (title, wireScope, body) ->
-            val current = title == currentLabel
-            DsCard(selected = current) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (current) {
-                        Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(16.dp))
-                    }
-                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
-                    MonoTag(wireScope)
-                    if (current) StatusPill("현재", StatusTone.DONE)
-                }
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-            }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        DsCard {
+            KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(scope))
         }
         Text(
             "권한은 데스크톱 QR이 정합니다. 바꾸려면 데스크톱에서 새 QR을 만드세요.",
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg3,
         )
-        SectionLabel("어느 쪽이든 막히는 것")
+    }
+}
+
+@Composable
+fun ScopeBlockedList() {
+    val tokens = AgentFlowTokens.colors
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("어느 권한이든 막히는 것")
         DsCard {
             ScopeBlocked.forEachIndexed { idx, (item, status) ->
                 if (idx > 0) HorizontalDivider(color = tokens.line)
@@ -485,6 +511,7 @@ fun ScopeCards(scope: String) {
 private fun PermissionsStep(
     actions: PairingActions,
     devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
+    grantedScope: String?,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -573,11 +600,11 @@ private fun PermissionsStep(
             }
             HorizontalDivider(color = tokens.line)
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
-                Icon(DsIcons.Hourglass, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Icon(DsIcons.CheckCircle, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 Column {
-                    Text("티켓", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text("권한", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text(
-                        "1회용 · 30초 뒤 만료",
+                        PrimaryUiLabels.pairingPermissionKo(grantedScope),
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.fg3,
                     )
@@ -640,20 +667,7 @@ private fun PairedHeader(
 private fun hostLabel(host: HostProfile): String = UiFormat.hostLabel(host.baseUrl, host.displayName)
 
 @Composable
-private fun FailureReasons(active: PairingFailureReason, detail: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (detail.isNotBlank()) NoticeBox("서버 응답", detail, tone = NoticeTone.DANGER)
-        listOf(
-            Triple(PairingFailureReason.TICKET_EXPIRED, "티켓이 만료됐습니다", "QR 티켓은 30초 뒤 만료됩니다. 데스크톱에서 코드를 다시 띄워 주세요."),
-            Triple(PairingFailureReason.NOT_ON_TAILNET, "Tailnet에 연결돼 있지 않습니다", "휴대폰이 데스크톱과 같은 Tailnet에 있어야 합니다. VPN을 켠 뒤 다시 시도해 주세요."),
-            Triple(PairingFailureReason.CODE_MISMATCH, "코드가 다릅니다", "연결을 중단했습니다. 다른 기기가 같은 QR을 읽었을 수 있으니 데스크톱에서 새로 시작하세요."),
-        ).forEach { (reason, title, body) ->
-            NoticeBox(
-                title = title,
-                body = body,
-                tone = if (reason == active) NoticeTone.DANGER else NoticeTone.INFO,
-                emphasized = reason == active,
-            )
-        }
-    }
+private fun PairingFailureCard(failure: PairingFailure) {
+    val copy = PairingFailureCopy.of(failure)
+    NoticeBox(title = copy.title, body = copy.body, tone = NoticeTone.DANGER, emphasized = true)
 }

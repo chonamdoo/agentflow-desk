@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PairingSas
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
@@ -19,7 +20,6 @@ import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
-import com.agentflow.mobile.domain.mvi.PairingCodeFormat
 import com.agentflow.mobile.domain.mvi.PairingFailure
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
@@ -49,10 +49,11 @@ class ScreenReducersTest {
     private val pending = PendingPairingConfirmation(rawPayload = "afdesk-pair://v1", payload = payload)
 
     @Test
-    fun comparisonCodeGroupsFirstSixCharacters() {
-        assertEquals("7K2 — 9QD", PairingCodeFormat.comparison("7k2-9qd-xxxx"))
-        assertNull(PairingCodeFormat.comparison("ab12"))
-        assertEquals("7K2 — 9QD", pending.comparisonCode)
+    fun comparisonCodeIsTheSasOfTheQrFactsNotACodePrefix() {
+        val expected = PairingSas.verificationCode("7k2-9qd-xxxx", "https://m5-studio.tail8f2.ts.net", "env-1", "mobile:readonly")
+        assertEquals(expected, pending.comparisonCode)
+        assertFalse(pending.comparisonCode.orEmpty().startsWith("7K2"))
+        assertNull(pending.copy(payload = payload.copy(isExchangeCode = false)).comparisonCode)
     }
 
     @Test

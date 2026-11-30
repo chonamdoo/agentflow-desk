@@ -30,10 +30,12 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.PairingParseResult
+import com.agentflow.mobile.core.model.PairingSas
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 
 data class Reduction<S, E>(
@@ -489,17 +491,18 @@ data class PendingPairingConfirmation(
     val willSwitchActiveHost: Boolean
         get() = activeProfile != null && activeProfile.baseUrl != payload.primaryBaseUrl
 
-    /** First six characters of the exchange code the desktop shows next to its QR, grouped as `7K2 — 9QD`. */
+    /** `af-pair-sas-v1` comparison code (`9ED — CA4`) derived from the QR facts the desktop also used. */
     val comparisonCode: String?
-        get() = if (payload.isExchangeCode) PairingCodeFormat.comparison(payload.pairingCodeOrToken) else null
-}
-
-object PairingCodeFormat {
-    fun comparison(code: String): String? {
-        val compact = code.filter { it.isLetterOrDigit() }.uppercase()
-        if (compact.length < 6) return null
-        return "${compact.substring(0, 3)} — ${compact.substring(3, 6)}"
-    }
+        get() = if (payload.isExchangeCode) {
+            PairingSas.verificationCode(
+                code = payload.pairingCodeOrToken,
+                host = payload.primaryBaseUrl,
+                environmentId = payload.environmentId,
+                scope = payload.scope,
+            )
+        } else {
+            null
+        }
 }
 
 enum class PairingStep(val indexLabel: String?) {
@@ -514,7 +517,88 @@ enum class PairingStep(val indexLabel: String?) {
     FAILED(null),
 }
 
-data class PairingFailure(val reason: PairingFailureReason, val detail: String)
+/** [retryPayload] is set only when the same QR can be sent again safely: the exchange never reached the host and the QR is still valid. */
+data class PairingFailure(
+    val reason: PairingFailureReason,
+    val detail: String,
+    val retryPayload: PairingPayload? = null,
+) {
+    companion object {
+        private val reasonsThatNeedNewQr = setOf(
+            PairingFailureReason.TICKET_EXPIRED,
+            PairingFailureReason.CODE_REJECTED,
+            PairingFailureReason.CODE_MISMATCH,
+        )
+
+        fun from(error: Throwable, payload: PairingPayload): PairingFailure {
+            if (error !is PairingFailedException) {
+                return PairingFailure(PairingFailureReason.OTHER, error.message ?: "페어링에 실패했습니다")
+            }
+            val canResendSameQr = !error.exchangeRequestSent && error.reason !in reasonsThatNeedNewQr
+            return PairingFailure(
+                reason = error.reason,
+                detail = error.message.orEmpty(),
+                retryPayload = payload.takeIf { canResendSameQr },
+            )
+        }
+    }
+}
+
+data class PairingFailureCopy(val title: String, val body: String) {
+    companion object {
+        fun of(failure: PairingFailure): PairingFailureCopy = when (failure.reason) {
+            PairingFailureReason.HOST_NOT_FOUND -> PairingFailureCopy(
+                "Mac의 Tailscale 주소를 찾을 수 없어요",
+                "휴대폰에서 Tailscale VPN을 켜고 Tailscale 앱에서 MagicDNS(Tailscale DNS 사용)가 켜져 있는지 확인한 뒤 다시 연결해 주세요.",
+            )
+            PairingFailureReason.NOT_ON_TAILNET -> PairingFailureCopy(
+                "Mac에 연결할 수 없어요",
+                "휴대폰이 Mac과 같은 Tailnet에 있어야 해요. Tailscale VPN을 켠 뒤 다시 연결해 주세요.",
+            )
+            PairingFailureReason.TLS_FAILED -> PairingFailureCopy(
+                "보안 연결을 만들지 못했어요",
+                "Mac의 HTTPS 인증서를 확인하지 못했어요. 데스크톱에서 Tailscale Serve가 켜져 있는지 확인해 주세요.",
+            )
+            PairingFailureReason.TIMED_OUT -> PairingFailureCopy(
+                "Mac이 응답하지 않아요",
+                "Mac이 켜져 있고 잠자기 상태가 아닌지, 휴대폰의 Tailscale VPN이 켜져 있는지 확인해 주세요.",
+            )
+            PairingFailureReason.CODE_REJECTED -> PairingFailureCopy(
+                "연결 코드가 만료됐거나 이미 사용됐어요",
+                "데스크톱에서 새 QR을 띄운 뒤 다시 읽어 주세요.",
+            )
+            PairingFailureReason.TICKET_EXPIRED -> PairingFailureCopy(
+                "QR 유효 시간이 지났어요",
+                "데스크톱에서 새 QR을 띄운 뒤 다시 읽어 주세요.",
+            )
+            PairingFailureReason.CODE_MISMATCH -> PairingFailureCopy(
+                "코드가 달라 연결을 중단했어요",
+                "다른 기기가 같은 QR을 읽었을 수 있어요. 데스크톱에서 새 QR을 띄워 처음부터 다시 시작해 주세요.",
+            )
+            PairingFailureReason.RESPONSE_LOST -> PairingFailureCopy(
+                "Mac의 응답을 받지 못했어요",
+                "연결 요청은 보냈지만 응답이 끊겼어요. 이미 사용된 코드일 수 있으니 데스크톱에서 새 QR을 띄워 다시 읽어 주세요.",
+            )
+            PairingFailureReason.SERVER_REJECTED -> PairingFailureCopy(
+                "Mac이 연결을 거절했어요",
+                failure.detail.ifBlank { "데스크톱에서 모바일 연결 설정을 확인해 주세요." },
+            )
+            PairingFailureReason.OTHER -> PairingFailureCopy(
+                "연결하지 못했어요",
+                failure.detail.ifBlank { "잠시 뒤 다시 시도해 주세요." },
+            )
+        }
+    }
+}
+
+object PairingExpiryLabel {
+    fun of(expiresAtEpochMs: Long?, nowMs: Long): String {
+        if (expiresAtEpochMs == null) return "1회용 QR"
+        val remainingSeconds = ((expiresAtEpochMs - nowMs) + 999L) / 1000L
+        if (remainingSeconds <= 0L) return "QR 유효 시간이 지났어요"
+        return "QR 유효 시간 ${remainingSeconds}초 남음"
+    }
+}
 
 data class ConnectionUiState(
     val profiles: List<HostProfile> = emptyList(),
@@ -528,6 +612,7 @@ data class ConnectionUiState(
     val hostPreview: HostPreview? = null,
     val pairingStep: PairingStep = PairingStep.ENTRY,
     val pairingFailure: PairingFailure? = null,
+    val inFlightPayload: PairingPayload? = null,
     val lastProbe: HostProbeResult? = null,
     val lastProbeHostUrl: String? = null,
     val isBusy: Boolean = false,
@@ -561,6 +646,8 @@ sealed interface ConnectionUiIntent {
     data object CodesMatch : ConnectionUiIntent
     data object CodesDiffer : ConnectionUiIntent
     data object ConfirmPendingPairing : ConnectionUiIntent
+    data class StartPairing(val payload: PairingPayload) : ConnectionUiIntent
+    data class RetryPairing(val nowMs: Long) : ConnectionUiIntent
     data object DismissPendingPairing : ConnectionUiIntent
     data class PairingFailed(val failure: PairingFailure) : ConnectionUiIntent
     data object PairingSucceeded : ConnectionUiIntent
@@ -656,18 +743,11 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 if (pending == null) {
                     Reduction(state)
                 } else {
-                    Reduction(
-                        state.copy(
-                            pendingPairingConfirmation = null,
-                            pairingStep = PairingStep.REGISTERING,
-                            isBusy = true,
-                            errorMessage = null,
-                            statusMessage = null,
-                        ),
-                        listOf(ConnectionUiEffect.ExecutePairing(pending.payload)),
-                    )
+                    startRegistering(state, pending.payload)
                 }
             }
+            is ConnectionUiIntent.StartPairing -> startRegistering(state, intent.payload)
+            is ConnectionUiIntent.RetryPairing -> retry(state, intent.nowMs)
             ConnectionUiIntent.DismissPendingPairing -> Reduction(
                 state.copy(pendingPairingConfirmation = null, pairingStep = PairingStep.ENTRY),
             )
@@ -675,12 +755,19 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 state.copy(
                     isBusy = false,
                     pendingPairingConfirmation = null,
+                    inFlightPayload = null,
                     pairingStep = PairingStep.FAILED,
                     pairingFailure = intent.failure,
                 ),
             )
             ConnectionUiIntent.PairingSucceeded -> Reduction(
-                state.copy(isBusy = false, pairingStep = PairingStep.PERMISSIONS, pairingFailure = null, pairingInput = ""),
+                state.copy(
+                    isBusy = false,
+                    pairingStep = PairingStep.PERMISSIONS,
+                    pairingFailure = null,
+                    inFlightPayload = null,
+                    pairingInput = "",
+                ),
             )
             ConnectionUiIntent.FinishPairing -> Reduction(state.copy(pairingStep = PairingStep.DONE))
             ConnectionUiIntent.RestartPairing -> Reduction(
@@ -689,6 +776,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     pairingStep = PairingStep.ENTRY,
                     hostPreview = null,
                     pairingFailure = null,
+                    inFlightPayload = null,
                     pairingInput = "",
                     errorMessage = null,
                 ),
@@ -722,6 +810,36 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 listOf(ConnectionUiEffect.Notify(intent.message, isError = true)),
             )
         }
+
+    private fun startRegistering(
+        state: ConnectionUiState,
+        payload: PairingPayload,
+    ): Reduction<ConnectionUiState, ConnectionUiEffect> = Reduction(
+        state.copy(
+            pendingPairingConfirmation = null,
+            pairingStep = PairingStep.REGISTERING,
+            pairingFailure = null,
+            inFlightPayload = payload,
+            isBusy = true,
+            errorMessage = null,
+            statusMessage = null,
+        ),
+        listOf(ConnectionUiEffect.ExecutePairing(payload)),
+    )
+
+    private fun retry(state: ConnectionUiState, nowMs: Long): Reduction<ConnectionUiState, ConnectionUiEffect> {
+        val failure = state.pairingFailure
+        val payload = failure?.retryPayload
+        if (state.pairingStep != PairingStep.FAILED || payload == null) return Reduction(state)
+        if (payload.isExpiredAt(nowMs)) {
+            return Reduction(
+                state.copy(
+                    pairingFailure = PairingFailure(PairingFailureReason.TICKET_EXPIRED, "QR 유효 시간이 지났습니다"),
+                ),
+            )
+        }
+        return startRegistering(state, payload)
+    }
 }
 
 data class GlobalHaltUiState(

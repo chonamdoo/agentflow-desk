@@ -16,8 +16,10 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostValidationResult
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PairingSas
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
 import com.agentflow.mobile.domain.repository.BiometricSigner
@@ -112,8 +114,13 @@ class ConnectRemoteHostUseCase @Inject constructor(
         displayName: String,
         rawEndpoint: String,
         bearerToken: String?,
+        deviceLabel: String = "Android",
     ): Result<HostProfile> {
         val trimmedToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedToken != null && isPairingCode(trimmedToken)) {
+            val payload = manualPairingPayload(rawEndpoint, trimmedToken).getOrElse { return Result.failure(it) }
+            return hostRepository.pairFromPayload(payload, deviceLabel)
+        }
         val validated = when (
             val result = TailscaleHostValidator.validateEndpoint(
                 rawInput = rawEndpoint,
@@ -152,6 +159,40 @@ class ConnectRemoteHostUseCase @Inject constructor(
         payload: PairingPayload,
         deviceLabel: String,
     ): Result<HostProfile> = hostRepository.pairFromPayload(payload, deviceLabel)
+
+    fun manualPairingPayload(rawEndpoint: String, pairingCode: String): Result<PairingPayload> {
+        val code = pairingCode.trim()
+        if (!isPairingCode(code)) {
+            return Result.failure(IllegalArgumentException("연결 코드(afp_…)를 입력해 주세요"))
+        }
+        val validated = when (
+            val result = TailscaleHostValidator.validateEndpoint(rawInput = rawEndpoint, requiresBearerAuth = true)
+        ) {
+            is HostValidationResult.Valid -> result
+            is HostValidationResult.Invalid -> return Result.failure(IllegalArgumentException(result.reason))
+        }
+        val isLan = validated.transportKind == TailscaleTransportKind.LAN_FALLBACK
+        return Result.success(
+            PairingPayload(
+                primaryBaseUrl = validated.normalizedBaseUrl,
+                tailscaleHost = validated.normalizedBaseUrl.takeUnless { isLan },
+                lanHost = validated.normalizedBaseUrl.takeIf { isLan },
+                pairingCodeOrToken = code,
+                environmentId = null,
+                scope = PairingSas.STANDARD_SCOPE,
+                serverVersion = null,
+                agUiTemplate = TailscaleHostValidator.DEFAULT_AG_UI_TEMPLATE,
+                transportKind = validated.transportKind,
+                isExchangeCode = true,
+            ),
+        )
+    }
+
+    companion object {
+        private const val PAIRING_CODE_PREFIX = "afp_"
+
+        fun isPairingCode(credential: String): Boolean = credential.trim().startsWith(PAIRING_CODE_PREFIX)
+    }
 }
 
 class ObserveBotLiveRunUseCase @Inject constructor(

@@ -901,6 +901,7 @@ fun AgentFlowAppShell(
                             onConnect = connectionViewModel::confirmPendingPairing,
                             onFinishPermissions = connectionViewModel::finishPairing,
                             onRestart = connectionViewModel::restartPairing,
+                            onRetry = connectionViewModel::retryPairing,
                             onUpdateManualName = { connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualName(it)) },
                             onUpdateManualHost = { connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualHost(it)) },
                             onUpdateManualToken = { connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualToken(it)) },

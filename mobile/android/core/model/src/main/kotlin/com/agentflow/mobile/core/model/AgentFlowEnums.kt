@@ -142,6 +142,9 @@ object PrimaryUiLabels {
         "desktop:attach" -> "데스크톱 연결"
         else -> "보기만"
     }
+
+    fun pairingPermissionKo(scope: String?): String =
+        if (PairingSas.normalizeScope(scope?.trim()) == PairingSas.READONLY_SCOPE) "읽기 전용" else "표준 접근 · 조회·승인"
 }
 
 @Serializable

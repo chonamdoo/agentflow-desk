@@ -63,9 +63,25 @@ interface HostConnectionRepository {
     suspend fun previewHost(baseUrl: String): HostPreview
 }
 
-enum class PairingFailureReason { TICKET_EXPIRED, NOT_ON_TAILNET, CODE_MISMATCH, OTHER }
+enum class PairingFailureReason {
+    HOST_NOT_FOUND,
+    NOT_ON_TAILNET,
+    TLS_FAILED,
+    TIMED_OUT,
+    CODE_REJECTED,
+    TICKET_EXPIRED,
+    CODE_MISMATCH,
+    RESPONSE_LOST,
+    SERVER_REJECTED,
+    OTHER,
+}
 
-class PairingFailedException(val reason: PairingFailureReason, message: String) : IllegalStateException(message)
+/** [exchangeRequestSent] is true once `POST /api/auth/pair/exchange` may have reached the host, so the code must not be re-sent. */
+class PairingFailedException(
+    val reason: PairingFailureReason,
+    message: String,
+    val exchangeRequestSent: Boolean = false,
+) : IllegalStateException(message)
 
 class HostNotConnectedException : IllegalStateException("연결된 Desk 호스트가 없습니다")
 

@@ -18,8 +18,10 @@ import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -134,58 +136,14 @@ class HostConnectionRepositoryImpl internal constructor(
         if (!TailscaleHostValidator.isValidAgUiTemplate(payload.agUiTemplate)) {
             return Result.failure(IllegalArgumentException("유효하지 않은 AG-UI 스트림 경로 템플릿입니다"))
         }
+        if (payload.isExpiredAt(clockMs())) {
+            return Result.failure(PairingFailedException(PairingFailureReason.TICKET_EXPIRED, "QR 유효 시간이 지났습니다"))
+        }
 
-        var resolvedToken = payload.pairingCodeOrToken
-        var resolvedScope = payload.scope
-        var resolvedEnv = payload.environmentId
-
-        if (payload.isExchangeCode) {
-            val envId = resolvedEnv ?: runCatching {
-                unauthenticatedApiService.getEnvironmentInfo("$baseUrl/.well-known/afdesk/environment").body()?.environmentId
-            }.getOrNull().orEmpty()
-
-            if (envId.isBlank()) {
-                return Result.failure(IllegalStateException("서버 환경 ID(env)를 확인할 수 없어 페어링 교환에 실패했습니다"))
-            }
-
-            val exchangeResponse = runCatching {
-                unauthenticatedApiService.exchangePairingCode(
-                    fullUrl = "$baseUrl/api/auth/pair/exchange",
-                    request = PairExchangeRequestDto(
-                        code = payload.pairingCodeOrToken,
-                        deviceLabel = deviceLabel.ifBlank { "Android" },
-                        env = envId,
-                        biometricPublicKey = biometricKeys.publicKeyBase64(),
-                    ),
-                )
-            }.getOrElse { error ->
-                // Only a transport failure means the phone cannot reach the host; a bad reply is a different problem.
-                return Result.failure(
-                    if (error is java.io.IOException) {
-                        PairingFailedException(PairingFailureReason.NOT_ON_TAILNET, error.message ?: "호스트에 연결할 수 없습니다")
-                    } else {
-                        PairingFailedException(PairingFailureReason.OTHER, "호스트의 응답을 해석하지 못했습니다")
-                    },
-                )
-            }
-
-            val body = exchangeResponse.body()
-            if (!exchangeResponse.isSuccessful || body == null) {
-                val errorCode = exchangeResponse.errorBody()?.string()?.let { raw ->
-                    Regex(""""code"\s*:\s*"([a-z_]+)"""").find(raw)?.groupValues?.get(1)
-                }
-                val reason = when (errorCode) {
-                    "invalid_pairing_code", "pairing_code_burned", "rate_limited" -> PairingFailureReason.TICKET_EXPIRED
-                    "tailscale_ingress_required" -> PairingFailureReason.NOT_ON_TAILNET
-                    else -> PairingFailureReason.OTHER
-                }
-                return Result.failure(
-                    PairingFailedException(reason, "페어링 교환 실패 (HTTP ${exchangeResponse.code()}${errorCode?.let { " · $it" }.orEmpty()})"),
-                )
-            }
-            resolvedToken = body.sessionToken
-            resolvedScope = body.scope
-            resolvedEnv = body.hostId.ifBlank { envId }
+        val session = if (payload.isExchangeCode) {
+            exchangePairingCode(baseUrl, payload, deviceLabel).getOrElse { return Result.failure(it) }
+        } else {
+            PairedSession(payload.pairingCodeOrToken, payload.scope, payload.environmentId)
         }
 
         val hostName = baseUrl.substringAfter("://").substringBefore("/")
@@ -196,13 +154,74 @@ class HostConnectionRepositoryImpl internal constructor(
             tailscaleHost = payload.tailscaleHost,
             lanHost = payload.lanHost,
             transportKind = payload.transportKind,
-            environmentId = resolvedEnv,
-            scope = resolvedScope,
+            environmentId = session.environmentId,
+            scope = session.scope,
             agUiTemplate = payload.agUiTemplate,
             isActive = true,
         )
-        saveAndActivateProfile(profile, resolvedToken)
+        saveAndActivateProfile(profile, session.bearerToken)
         return Result.success(mutableActiveProfile.value ?: profile)
+    }
+
+    private data class PairedSession(val bearerToken: String, val scope: String, val environmentId: String?)
+
+    private suspend fun exchangePairingCode(
+        baseUrl: String,
+        payload: PairingPayload,
+        deviceLabel: String,
+    ): Result<PairedSession> {
+        val envId = resolveEnvironmentId(baseUrl, payload.environmentId).getOrElse { return Result.failure(it) }
+        val exchangeResponse = try {
+            unauthenticatedApiService.exchangePairingCode(
+                fullUrl = "$baseUrl/api/auth/pair/exchange",
+                request = PairExchangeRequestDto(
+                    code = payload.pairingCodeOrToken.trim(),
+                    deviceLabel = deviceLabel.ifBlank { "Android" },
+                    env = envId,
+                    biometricPublicKey = biometricKeys.publicKeyBase64(),
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IOException) {
+            return Result.failure(PairingTransportFailures.classify(error, exchangeRequestStarted = true))
+        } catch (error: Exception) {
+            return Result.failure(
+                PairingFailedException(PairingFailureReason.RESPONSE_LOST, error.message ?: "응답을 해석하지 못했습니다", exchangeRequestSent = true),
+            )
+        }
+
+        val body = exchangeResponse.body()
+        if (!exchangeResponse.isSuccessful || body == null) {
+            val rawError = runCatching { exchangeResponse.errorBody()?.string() }.getOrNull()
+            return Result.failure(PairingTransportFailures.fromHttpError(exchangeResponse.code(), rawError))
+        }
+        return Result.success(
+            PairedSession(
+                bearerToken = body.sessionToken,
+                scope = body.scope,
+                environmentId = body.hostId.ifBlank { envId },
+            ),
+        )
+    }
+
+    private suspend fun resolveEnvironmentId(baseUrl: String, qrEnvironmentId: String?): Result<String> {
+        val probedEnvironmentId = try {
+            val response = unauthenticatedApiService.getEnvironmentInfo("$baseUrl/.well-known/afdesk/environment")
+            response.body()?.environmentId?.trim()?.takeIf { response.isSuccessful && it.isNotEmpty() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IOException) {
+            return Result.failure(PairingTransportFailures.classify(error, exchangeRequestStarted = false))
+        } catch (error: Exception) {
+            null
+        }
+        val envId = probedEnvironmentId
+            ?: qrEnvironmentId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return Result.failure(
+                PairingFailedException(PairingFailureReason.OTHER, "Mac의 환경 ID를 확인하지 못했습니다"),
+            )
+        return Result.success(envId)
     }
 
     override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult {
