@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +14,11 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::bot_chat_runner::{
+    BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::routes_wave0::json_response_opts;
 
@@ -1103,20 +1107,58 @@ impl RoutineSchedulerState {
     }
 }
 
-/// Evaluates all enabled bot routines for a single scheduler tick, enforcing global estop, pause, and overlap guards.
-pub fn run_scheduler_tick_sync(
+/// Due routine execution slot produced by evaluating scheduler tick windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueRoutineSlot {
+    pub bot_id: String,
+    pub routine_id: String,
+    pub prompt: String,
+}
+
+/// Resolves the prompt for a routine run, falling back to title/description when `promptMd` is empty.
+pub(crate) fn resolve_routine_prompt(routine_id: &str, meta: &Value) -> String {
+    if let Some(prompt) = meta
+        .get("promptMd")
+        .or_else(|| meta.get("prompt_md"))
+        .or_else(|| meta.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return prompt.to_string();
+    }
+    let title = meta
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let description = meta
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (title, description) {
+        (Some(t), Some(d)) => format!("{t}\n\n{d}"),
+        (Some(t), None) => t.to_string(),
+        (None, Some(d)) => d.to_string(),
+        (None, None) => format!("Run scheduled routine {routine_id}"),
+    }
+}
+
+/// Collects due routine slots for a single scheduler tick while advancing cursors and enforcing estop, pause, and overlap guards.
+pub fn collect_due_routine_slots(
     db: &DeskDb,
     state: &mut RoutineSchedulerState,
     now_ms: i64,
-) -> Result<usize, DbError> {
+) -> Result<Vec<DueRoutineSlot>, DbError> {
     let (estop, _) = db.get_estop()?;
     if estop {
         state.last_tick_ms = now_ms;
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let routines = db.list_all_bot_routines()?;
-    let mut started = 0usize;
+    let mut due = Vec::new();
 
     for routine in routines {
         let paused = routine
@@ -1187,22 +1229,13 @@ pub fn run_scheduler_tick_sync(
                 .insert(cursor_key, latest_window_slot);
             continue;
         }
-        let prompt_md = meta
-            .get("promptMd")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let prompt = resolve_routine_prompt(routine_id, &meta);
         for slot_ms in due_slots {
-            if db.has_active_bot_routine_run(bot_id, routine_id)? {
-                break;
-            }
-            let run_input = json!({
-                "domain": "custom",
-                "routineId": routine_id,
-                "prompt": prompt_md,
+            due.push(DueRoutineSlot {
+                bot_id: bot_id.to_string(),
+                routine_id: routine_id.to_string(),
+                prompt: prompt.clone(),
             });
-            if db.create_bot_run(bot_id, &run_input).is_ok() {
-                started += 1;
-            }
             state
                 .last_dispatched_slot_ms
                 .insert(cursor_key.clone(), slot_ms);
@@ -1219,13 +1252,195 @@ pub fn run_scheduler_tick_sync(
     }
 
     state.last_tick_ms = now_ms;
+    Ok(due)
+}
+
+/// Evaluates all enabled bot routines for a single scheduler tick, creating DB run rows synchronously for unit tests.
+pub fn run_scheduler_tick_sync(
+    db: &DeskDb,
+    state: &mut RoutineSchedulerState,
+    now_ms: i64,
+) -> Result<usize, DbError> {
+    let due_slots = collect_due_routine_slots(db, state, now_ms)?;
+    let mut started = 0usize;
+    for slot in due_slots {
+        if db.has_active_bot_routine_run(&slot.bot_id, &slot.routine_id)? {
+            continue;
+        }
+        let run_input = json!({
+            "domain": "custom",
+            "routineId": slot.routine_id,
+            "prompt": slot.prompt,
+        });
+        if db.create_bot_run(&slot.bot_id, &run_input).is_ok() {
+            started += 1;
+        }
+    }
     Ok(started)
+}
+
+/// Dispatches a bot routine run with estop/overlap guards, creates the `bot_run` record, notifies realtime listeners, and runs the bot turn asynchronously.
+pub(crate) async fn dispatch_bot_routine_run(
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    prompt_override: Option<String>,
+) -> Result<Value, DbError> {
+    let db_ref = Arc::clone(&runtime.db);
+    let bid_req = bot_id.clone();
+    let rid_req = routine_id.clone();
+    let (run, bid, resolved_rid, prompt) = run_db(&db_ref, move |db| {
+        let (estop, _) = db.get_estop()?;
+        if estop {
+            return Err(DbError::Forbidden {
+                code: "estop_active",
+                message: "Desk emergency stop is active".to_string(),
+            });
+        }
+        let bot = db.get_bot(&bid_req)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid_req)
+            .to_string();
+        let routines = db.list_bot_routines(&bid)?;
+        let scoped_alt = if rid_req.starts_with(&format!("{bid}:")) {
+            rid_req.clone()
+        } else {
+            format!("{bid}:{rid_req}")
+        };
+        let routine = routines
+            .into_iter()
+            .find(|r| {
+                let r_id = r.get("routineId").and_then(Value::as_str);
+                r_id == Some(rid_req.as_str()) || r_id == Some(scoped_alt.as_str())
+            })
+            .ok_or_else(|| DbError::NotFound {
+                code: "routine_not_found",
+                message: format!("Routine {rid_req} not found"),
+            })?;
+        let resolved_rid = routine
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or(&rid_req)
+            .to_string();
+        if db.has_active_bot_routine_run(&bid, &resolved_rid)? {
+            return Err(DbError::Conflict {
+                code: "routine_run_active",
+                message: format!("Routine {resolved_rid} already has an active run"),
+            });
+        }
+        let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let prompt = prompt_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| resolve_routine_prompt(&resolved_rid, &meta));
+        let run = db.create_bot_run(
+            &bid,
+            &json!({
+                "domain": "custom",
+                "routineId": resolved_rid,
+                "prompt": prompt,
+            }),
+        )?;
+        Ok((run, bid, resolved_rid, prompt))
+    })
+    .await?;
+
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+
+    let run_id = run
+        .get("runId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !run_id.is_empty() {
+        tokio::spawn(execute_dispatched_routine_run(
+            runtime,
+            bid,
+            resolved_rid,
+            run_id,
+            prompt,
+        ));
+    }
+
+    Ok(run)
+}
+
+async fn execute_dispatched_routine_run(
+    runtime: BotChatRuntime,
+    bot_id: String,
+    routine_id: String,
+    run_id: String,
+    prompt: String,
+) {
+    let prep_bot_id = bot_id.clone();
+    let prep_body = json!({
+        "content": prompt,
+        "clientMessageId": format!("routine:{routine_id}:{run_id}"),
+    });
+    let prepared = run_db(&runtime.db, move |db| {
+        prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Direct)
+    })
+    .await;
+
+    let turn = match prepared {
+        Ok((_, Some(turn))) => {
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            turn
+        }
+        Ok((_, None)) => {
+            let finish_id = run_id.clone();
+            let _ = run_db(&runtime.db, move |db| db.finish_bot_run(&finish_id, "DONE", None)).await;
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return;
+        }
+        Err(err) => {
+            let terminal_state = if matches!(err, DbError::Forbidden { code: "estop_active", .. })
+            {
+                "ESTOPPED"
+            } else {
+                "FAILED"
+            };
+            let summary = err.to_string();
+            let finish_id = run_id.clone();
+            let _ = run_db(&runtime.db, move |db| {
+                db.finish_bot_run(&finish_id, terminal_state, Some(&summary))
+            })
+            .await;
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return;
+        }
+    };
+
+    let outcome = execute_bot_turn(&runtime, &turn, None).await;
+    let (terminal_state, error_summary) = match outcome {
+        Ok(_) => ("DONE", None),
+        Err(err) => {
+            let state = match err.code {
+                "estop_active" => "ESTOPPED",
+                "turn_cancelled" => "CANCELLED",
+                _ => "FAILED",
+            };
+            (state, Some(format!("{}: {}", err.code, err.message)))
+        }
+    };
+    let finish_id = run_id.clone();
+    let _ = run_db(&runtime.db, move |db| {
+        db.finish_bot_run(&finish_id, terminal_state, error_summary.as_deref())
+    })
+    .await;
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 }
 
 /// Spawns the 30-second background routine scheduler task that exits cleanly on `shutdown_rx`.
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
+    state: Arc<Batch3State>,
     realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -1244,15 +1459,30 @@ pub fn spawn_routine_scheduler(
                     let tick_db = Arc::clone(&db);
                     let res = tokio::task::spawn_blocking(move || {
                         let mut st = prev_state;
-                        let count = run_scheduler_tick_sync(&tick_db, &mut st, tick_now);
-                        (st, count)
+                        let due = collect_due_routine_slots(&tick_db, &mut st, tick_now);
+                        (st, due)
                     })
                     .await;
                     match res {
-                        Ok((next_state, Ok(started))) => {
+                        Ok((next_state, Ok(due_slots))) => {
                             scheduler_state = next_state;
-                            if started > 0 {
-                                sync_db_events_and_notify(&db, &realtime).await;
+                            for slot in due_slots {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                                let runtime = BotChatRuntime {
+                                    db: Arc::clone(&db),
+                                    state: Arc::clone(&state),
+                                    realtime: Arc::clone(&realtime),
+                                    data_dir: data_dir.clone(),
+                                };
+                                let _ = dispatch_bot_routine_run(
+                                    runtime,
+                                    slot.bot_id,
+                                    slot.routine_id,
+                                    Some(slot.prompt),
+                                )
+                                .await;
                             }
                         }
                         Ok((next_state, Err(_))) => {
@@ -1456,5 +1686,188 @@ mod tests {
             select_due_slots(&slots, now_stale, "catch_up", 2),
             vec![1_120_000, 1_180_000]
         );
+    }
+
+    #[test]
+    fn resolve_routine_prompt_prefers_prompt_md_and_falls_back_to_title_and_description() {
+        assert_eq!(
+            super::resolve_routine_prompt(
+                "rt-1",
+                &json!({
+                    "promptMd": "  Run audit  ",
+                    "title": "Audit",
+                    "description": "Details"
+                })
+            ),
+            "Run audit"
+        );
+        assert_eq!(
+            super::resolve_routine_prompt(
+                "rt-1",
+                &json!({
+                    "promptMd": "   ",
+                    "title": "Daily Digest",
+                    "description": "Summarize metrics"
+                })
+            ),
+            "Daily Digest\n\nSummarize metrics"
+        );
+        assert_eq!(
+            super::resolve_routine_prompt(
+                "rt-1",
+                &json!({
+                    "title": "Only Title"
+                })
+            ),
+            "Only Title"
+        );
+        assert_eq!(
+            super::resolve_routine_prompt("rt-1", &json!({})),
+            "Run scheduled routine rt-1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduler_due_slots_dispatch_executes_deep_drill_bot_and_respects_estop() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use af_desk_db::DeskDb;
+
+        use super::{
+            BotChatRuntime, RoutineSchedulerState, collect_due_routine_slots,
+            dispatch_bot_routine_run,
+        };
+        use crate::routes_batch3::Batch3State;
+        use crate::routes_batch4::Batch4State;
+
+        let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let count_file = dir.join("cli-count.txt");
+        let cli = dir.join("deep-drill-cli.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf 'call\\n' >> \"{}\"\n\
+                 printf '%s\\n' '{{\"thread_id\":\"dd-sched\",\"last_agent_message\":\"<rewritten_prompt>Check ledger</rewritten_prompt>\"}}'\n",
+                count_file.display()
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Deep Drill Sched",
+                "role": "analyst",
+                "agentHarness": "codex",
+                "executionMode": "rewrite_and_execute"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        let rt = db
+            .create_bot_routine(
+                &bot_id,
+                &json!({
+                    "routineId": "every-15m",
+                    "title": "15m Deep Check",
+                    "scheduleMode": "interval",
+                    "intervalMinutes": 15,
+                    "timezone": "UTC",
+                    "paused": false,
+                    "promptMd": "Inspect scheduled metrics"
+                }),
+            )
+            .expect("create routine");
+        let routine_id = rt["routineId"].as_str().expect("routineId").to_string();
+
+        let t0 = 1_764_000_000_000i64;
+        let mut sched_state = RoutineSchedulerState::new(t0 - 10_000);
+        let due = collect_due_routine_slots(&db, &mut sched_state, t0 + 905_000)
+            .expect("collect due");
+        assert_eq!(due.len(), 1);
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let run = dispatch_bot_routine_run(
+            runtime,
+            due[0].bot_id.clone(),
+            due[0].routine_id.clone(),
+            Some(due[0].prompt.clone()),
+        )
+        .await
+        .expect("dispatch run");
+        let run_id = run["runId"].as_str().expect("runId").to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = db.list_bot_runs(&bot_id).expect("list runs");
+            if runs
+                .iter()
+                .any(|r| r["runId"] == run_id && r["state"] == "DONE")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for dispatched deep drill routine run"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        assert!(
+            !db.has_active_bot_routine_run(&bot_id, &routine_id)
+                .expect("overlap cleared")
+        );
+        let cli_calls = fs::read_to_string(&count_file)
+            .expect("count file")
+            .lines()
+            .count();
+        assert_eq!(cli_calls, 2, "expected 2 passes for deep drill bot");
+        let msgs = db
+            .list_bot_chat_messages(&bot_id, None)
+            .expect("list messages");
+        assert!(
+            msgs.iter()
+                .any(|m| m["role"] == "assistant"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("2단계 · 자동 실행 결과"))),
+            "expected deep drill combined result in bot messages"
+        );
+
+        let estop_run = db
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "routineId": routine_id }),
+            )
+            .expect("create run for estop check");
+        let estop_run_id = estop_run["runId"].as_str().expect("estop runId");
+        db.set_estop(true).expect("enable estop");
+        let finish_after_estop = db
+            .finish_bot_run(estop_run_id, "FAILED", Some("late error"))
+            .expect("idempotent finish after estop");
+        assert_eq!(finish_after_estop["state"], "ESTOPPED");
+        assert_eq!(finish_after_estop["alreadyTerminal"], true);
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

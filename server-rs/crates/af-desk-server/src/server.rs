@@ -199,7 +199,9 @@ impl ServerState {
             {
                 crate::schedule::spawn_routine_scheduler(
                     Arc::clone(sched_db),
+                    Arc::clone(&batch3_state),
                     Arc::clone(&batch4_state),
+                    dir.clone(),
                     shutdown_tx.subscribe(),
                 );
             }
