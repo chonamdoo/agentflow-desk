@@ -904,6 +904,71 @@ pub fn tailscale_state_tone(state: TailscaleServeState) -> StatusTone {
     }
 }
 
+fn format_tailscale_error_ko(code: &str, message: &str) -> String {
+    match code.trim() {
+        "tailscale_not_installed" => {
+            "이 Mac에 Tailscale 앱이 설치되어 있지 않습니다. 아래 1단계에서 Tailscale을 설치한 뒤 다시 확인해 주세요."
+                .to_string()
+        }
+        "tailscale_needs_login" => {
+            "Tailscale 앱에 로그인되어 있지 않습니다. Mac 메뉴 막대의 Tailscale 아이콘에서 먼저 로그인해 주세요."
+                .to_string()
+        }
+        "tailscale_not_running" => {
+            "Tailscale이 아직 켜지지 않았습니다. Mac 메뉴 막대에서 Tailscale을 연결한 뒤 다시 눌러 주세요."
+                .to_string()
+        }
+        "tailscale_https_disabled" => {
+            "Tailscale 관리 콘솔에서 HTTPS Certificates가 꺼져 있습니다. 아래 2단계의 DNS 설정에서 켠 뒤 다시 눌러 주세요."
+                .to_string()
+        }
+        "tailscale_magicdns_missing" => {
+            "Tailscale의 MagicDNS가 꺼져 있습니다. 아래 2단계의 DNS 설정에서 MagicDNS를 켠 뒤 다시 눌러 주세요."
+                .to_string()
+        }
+        "tailscale_route_in_use" => {
+            "다른 프로그램이 Tailscale 443 포트를 이미 사용 중입니다. 기존 Serve 설정을 끄고 다시 시도해 주세요."
+                .to_string()
+        }
+        "tailscale_serve_failed" => {
+            "Tailscale 보안 연결을 켜지 못했습니다. Tailscale 앱의 연결 상태를 확인한 뒤 다시 시도해 주세요."
+                .to_string()
+        }
+        "tailscale_timeout" => {
+            "Tailscale 상태 확인 시간이 초과되었습니다. Tailscale 앱이 응답하는지 확인한 뒤 다시 시도해 주세요."
+                .to_string()
+        }
+        "tailscale_status_failed" => {
+            "Tailscale 상태를 확인하지 못했습니다. Tailscale 앱이 실행 중인지 확인한 뒤 다시 눌러 주세요."
+                .to_string()
+        }
+        _ => {
+            let trimmed = message.trim();
+            if trimmed.is_empty() {
+                "Tailscale 연결 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.".to_string()
+            } else {
+                format!("Tailscale 연결 중 오류가 발생했습니다: {trimmed}")
+            }
+        }
+    }
+}
+
+fn format_tailscale_raw_error_ko(raw: &str) -> String {
+    if let Some(json_start) = raw.find('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw[json_start..])
+    {
+        let err_obj = val.get("error").unwrap_or(&val);
+        if let Some(code) = err_obj.get("code").and_then(|v| v.as_str()) {
+            let msg = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return format_tailscale_error_ko(code, msg);
+        }
+    }
+    format_tailscale_error_ko("", raw)
+}
+
 /// Structured payload returned after revoking one or all paired devices.
 #[derive(Debug, Clone)]
 pub struct RevokeDeviceUpdate {
@@ -1016,13 +1081,16 @@ impl MobilePairingView {
         vpn_probe: Option<TailscaleVpnProbe>,
         cx: &mut Context<Self>,
     ) {
+        let was_loading = self.loading;
         self.network = network;
         self.tailscale = tailscale;
         self.tailscale_error = tailscale_error;
         self.vpn_probe = vpn_probe;
         self.loading = false;
         self.devices_busy = false;
-        self.error_message = None;
+        if was_loading {
+            self.error_message = None;
+        }
         cx.notify();
     }
 
@@ -1043,7 +1111,7 @@ impl MobilePairingView {
                     self.mobile_qr = None;
                     self.error_message = None;
                     self.status_banner = Some(
-                        "현재 로컬 전용(127.0.0.1) 주소입니다. 휴대폰 연결을 위해 Tailscale Serve를 켜주세요."
+                        "현재 로컬 전용(127.0.0.1) 주소입니다. 위 '휴대폰 연결 켜고 QR 만들기'를 눌러 휴대폰 연결을 켜 주세요."
                             .to_string(),
                     );
                 } else {
@@ -1084,21 +1152,33 @@ impl MobilePairingView {
                     self.tailscale_pair = None;
                     self.tailscale_qr = None;
                 }
-                let banner = if status.enabled {
-                    "Tailscale 모바일 페어링이 켜졌습니다.".to_string()
-                } else if !status.is_available() {
-                    "Tailscale 앱이 아직 확인되지 않았습니다. 아래 1단계 안내에 따라 설치 후 다시 확인해 주세요."
-                        .to_string()
+                let error_message = if !status.enabled {
+                    status
+                        .last_error
+                        .as_ref()
+                        .map(|err| format_tailscale_error_ko(&err.code, &err.message))
                 } else {
-                    "Tailscale 모바일 페어링이 꺼졌습니다.".to_string()
+                    None
+                };
+                let banner = if error_message.is_some() {
+                    None
+                } else if status.enabled {
+                    Some("Tailscale 모바일 페어링이 켜졌습니다.".to_string())
+                } else if !status.is_available() {
+                    Some(
+                        "Tailscale 앱이 아직 확인되지 않았습니다. 아래 1단계 안내에 따라 설치 후 다시 확인해 주세요."
+                            .to_string(),
+                    )
+                } else {
+                    Some("Tailscale 모바일 페어링이 꺼졌습니다.".to_string())
                 };
                 self.tailscale = Some(status);
                 self.tailscale_error = None;
-                self.error_message = None;
-                self.status_banner = Some(banner);
+                self.error_message = error_message;
+                self.status_banner = banner;
             }
             Err(err) => {
-                self.error_message = Some(err);
+                self.error_message = Some(format_tailscale_raw_error_ko(&err));
             }
         }
         cx.notify();
@@ -1432,9 +1512,29 @@ impl MobilePairingView {
         now_secs: i64,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let (action_bg, action_fg) = primary_action_style(palette, !self.pair_busy);
+        let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let is_busy = if ts_enabled {
+            self.pair_busy
+        } else {
+            self.tailscale_busy || self.pair_busy
+        };
+        let (action_bg, action_fg) = primary_action_style(palette, !is_busy);
         let selected_scope = self.selected_scope;
         let on_issue = self.callbacks.on_issue_mobile_pair.clone();
+        let on_toggle_ts = self.callbacks.on_toggle_tailscale.clone();
+        let button_label = if !ts_enabled {
+            if is_busy {
+                "연결 중…"
+            } else {
+                "휴대폰 연결 켜고 QR 만들기"
+            }
+        } else if self.pair_busy {
+            "발급 중…"
+        } else if self.mobile_pair.is_some() {
+            "QR 다시 발급"
+        } else {
+            "페어링 QR 발급"
+        };
 
         let mut section = div()
             .w_full()
@@ -1492,22 +1592,23 @@ impl MobilePairingView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
-                            .when(!self.pair_busy, |d| {
+                            .when(!is_busy, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pair_busy = true;
-                                    this.error_message = None;
-                                    cx.notify();
-                                    on_issue(selected_scope);
+                                    if ts_enabled {
+                                        this.pair_busy = true;
+                                        this.error_message = None;
+                                        cx.notify();
+                                        on_issue(selected_scope);
+                                    } else {
+                                        this.tailscale_busy = true;
+                                        this.error_message = None;
+                                        cx.notify();
+                                        on_toggle_ts(true);
+                                    }
                                 }))
                             })
-                            .when(self.pair_busy, |d| d.opacity(0.55))
-                            .child(if self.pair_busy {
-                                "발급 중…"
-                            } else if self.mobile_pair.is_some() {
-                                "QR 다시 발급"
-                            } else {
-                                "페어링 QR 발급"
-                            }),
+                            .when(is_busy, |d| d.opacity(0.55))
+                            .child(button_label),
                     ),
             )
             .child(
@@ -1566,9 +1667,9 @@ impl MobilePairingView {
                         .as_ref()
                         .is_some_and(|p| p.connected && !p.https_serve_enabled);
                 let warning_text = if has_dns && https_disabled {
-                    "Tailscale에 연결돼 있지만 HTTPS 인증서가 꺼져 있습니다. Tailscale Admin → DNS에서 HTTPS Certificates를 켠 뒤 'Tailscale Serve 켜기'를 눌러주세요."
+                    "Tailscale에 연결돼 있지만 HTTPS 인증서가 꺼져 있습니다. 아래 2단계에서 HTTPS Certificates를 켠 뒤 위 '휴대폰 연결 켜고 QR 만들기'를 눌러 주세요."
                 } else {
-                    "현재 로컬 전용(127.0.0.1)이라 휴대폰에서 연결할 수 없습니다. 위 'Tailscale Serve 켜기'를 눌러 https://*.ts.net QR을 생성해 주세요."
+                    "아직 휴대폰 보안 연결이 꺼져 있습니다. 위 '휴대폰 연결 켜고 QR 만들기' 버튼을 누르면 바로 스캔할 수 있는 QR 코드가 만들어집니다."
                 };
                 let sim_uri = pair.pair_uri.clone();
                 section = section.child(
@@ -1649,6 +1750,11 @@ impl MobilePairingView {
                 );
             }
         } else {
+            let empty_hint = if ts_enabled {
+                "상단 '페어링 QR 발급'을 누르면 5분간 유효한 일회용 QR 코드와 URI가 생성됩니다."
+            } else {
+                "위 '휴대폰 연결 켜고 QR 만들기' 버튼을 누르면 보안 연결을 켠 뒤 바로 스캔할 수 있는 QR 코드가 만들어집니다."
+            };
             section = section.child(
                 div()
                     .w_full()
@@ -1661,7 +1767,7 @@ impl MobilePairingView {
                     .border_color(rgba(palette.line))
                     .text_size(px(11.5))
                     .text_color(rgb(palette.fg3))
-                    .child("상단 '페어링 QR 발급'을 누르면 5분간 유효한 일회용 QR 코드와 URI가 생성됩니다."),
+                    .child(empty_hint),
             );
         }
 
@@ -1920,7 +2026,7 @@ impl MobilePairingView {
                     .border_color(danger_border)
                     .text_size(px(11.5))
                     .text_color(danger_fg)
-                    .child(format!("{} ({})", err.message, err.code)),
+                    .child(format_tailscale_error_ko(&err.code, &err.message)),
             );
         }
 
@@ -3058,5 +3164,66 @@ mod tests {
         assert!(is_loopback_base_url("http://localhost:4317"));
         assert!(is_loopback_base_url("http://[::1]:4317"));
         assert!(!is_loopback_base_url("https://desk-mac.tailnet.ts.net"));
+    }
+
+    #[test]
+    fn format_tailscale_error_ko_maps_known_codes_and_fallback() {
+        let known_codes = [
+            "tailscale_not_installed",
+            "tailscale_needs_login",
+            "tailscale_not_running",
+            "tailscale_https_disabled",
+            "tailscale_magicdns_missing",
+            "tailscale_route_in_use",
+            "tailscale_serve_failed",
+            "tailscale_timeout",
+            "tailscale_status_failed",
+        ];
+        for code in known_codes {
+            let msg = format_tailscale_error_ko(code, "raw english message");
+            assert!(
+                !msg.contains(code),
+                "known code {code} should not leak raw code in Korean copy: {msg}"
+            );
+            assert!(
+                !msg.contains("raw english message"),
+                "known code {code} should use plain Korean instead of raw English: {msg}"
+            );
+            assert!(
+                msg.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "known code {code} output must contain Korean: {msg}"
+            );
+        }
+
+        assert!(format_tailscale_error_ko("tailscale_not_installed", "").contains("설치"));
+        assert!(format_tailscale_error_ko("tailscale_needs_login", "").contains("로그인"));
+        assert!(format_tailscale_error_ko("tailscale_not_running", "").contains("켜지지"));
+        assert!(
+            format_tailscale_error_ko("tailscale_https_disabled", "").contains("HTTPS Certificates")
+        );
+        assert!(format_tailscale_error_ko("tailscale_magicdns_missing", "").contains("MagicDNS"));
+        assert!(format_tailscale_error_ko("tailscale_route_in_use", "").contains("443"));
+        assert!(format_tailscale_error_ko("tailscale_serve_failed", "").contains("보안 연결"));
+        assert!(format_tailscale_error_ko("tailscale_timeout", "").contains("시간이 초과"));
+        assert!(format_tailscale_error_ko("tailscale_status_failed", "").contains("상태"));
+
+        let fallback = format_tailscale_error_ko("unknown_code", "custom detail");
+        assert!(fallback.contains("Tailscale 연결 중 오류가 발생했습니다"));
+        assert!(fallback.contains("custom detail"));
+        assert!(!fallback.contains("unknown_code"));
+
+        let empty_fallback = format_tailscale_error_ko("unknown_code", "   ");
+        assert_eq!(
+            empty_fallback,
+            "Tailscale 연결 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+        );
+
+        let raw_json_err = format_tailscale_raw_error_ko(
+            "http error 409: {\"error\":{\"code\":\"tailscale_needs_login\",\"message\":\"Tailscale requires sign-in.\"}}",
+        );
+        assert_eq!(
+            raw_json_err,
+            format_tailscale_error_ko("tailscale_needs_login", "Tailscale requires sign-in.")
+        );
     }
 }

@@ -4383,7 +4383,23 @@ impl BackendController {
                 client.disable_tailscale().await
             }
             .map_err(|e| e.to_string());
+            let should_issue_pair = enabled && res.as_ref().is_ok_and(|status| status.enabled);
             let _ = tx.send(BackendMsg::TailscaleToggled(res)).await;
+            if should_issue_pair {
+                let pair_res = client
+                    .issue_mobile_pair(Some(MobileScope::MobileStandard))
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BackendMsg::MobilePairIssued(pair_res)).await;
+                let ts_pair_res = client
+                    .pair_tailscale(&TailscalePairRequest {
+                        label: None,
+                        scope: MobileScope::MobileStandard,
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BackendMsg::TailscalePairIssued(ts_pair_res)).await;
+            }
             if let Ok(bundle) = fetch_network_bundle(&client).await {
                 let _ = tx.send(BackendMsg::NetworkStatusLoaded(Ok(bundle))).await;
             }
