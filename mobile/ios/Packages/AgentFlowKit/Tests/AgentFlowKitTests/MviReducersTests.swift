@@ -339,8 +339,10 @@ final class MviReducersTests: XCTestCase {
             intent: .open(sessionId: "sess-1", projectName: "agentflow-desk", cachedSession: cached)
         )
         XCTAssertTrue(opened.state.isLoading)
+        XCTAssertTrue(opened.state.isFetching)
+        XCTAssertEqual(opened.state.loadGeneration, 1)
         XCTAssertEqual(opened.state.session?.title, "하잉")
-        XCTAssertEqual(opened.effects, [.fetchSession(sessionId: "sess-1")])
+        XCTAssertEqual(opened.effects, [.fetchSession(sessionId: "sess-1", generation: 1)])
 
         let detail = ProjectSessionDetail(
             session: cached,
@@ -349,22 +351,28 @@ final class MviReducersTests: XCTestCase {
                 ProjectSessionMessage(id: "m2", role: .assistant, content: "안녕하세요")
             ]
         )
-        let loaded = reducer.reduce(state: opened.state, intent: .loaded(detail))
+        let loaded = reducer.reduce(state: opened.state, intent: .loaded(detail, generation: 1))
         XCTAssertFalse(loaded.state.isLoading)
+        XCTAssertFalse(loaded.state.isFetching)
         XCTAssertEqual(loaded.state.messages.count, 2)
 
         let edited = reducer.reduce(state: loaded.state, intent: .updateComposer("  다음 작업  "))
         let sending = reducer.reduce(state: edited.state, intent: .sendMessage)
         XCTAssertTrue(sending.state.isSending)
-        XCTAssertEqual(sending.effects, [.postMessage(sessionId: "sess-1", text: "다음 작업")])
+        XCTAssertEqual(sending.state.activeSendToken, 1)
+        XCTAssertEqual(sending.effects, [.postMessage(sessionId: "sess-1", text: "다음 작업", sendToken: 1)])
 
-        let sent = reducer.reduce(state: sending.state, intent: .messageSent(sessionId: "sess-1", sentText: "다음 작업"))
+        let sent = reducer.reduce(state: sending.state, intent: .messageSent(sessionId: "sess-1", sentText: "다음 작업", sendToken: 1))
         XCTAssertFalse(sent.state.isSending)
+        XCTAssertNil(sent.state.activeSendToken)
+        XCTAssertTrue(sent.state.isFetching)
+        XCTAssertEqual(sent.state.loadGeneration, 2)
         XCTAssertEqual(sent.state.composerText, "")
-        XCTAssertEqual(sent.effects, [.fetchSession(sessionId: "sess-1")])
+        XCTAssertEqual(sent.effects, [.fetchSession(sessionId: "sess-1", generation: 2)])
 
-        let failed = reducer.reduce(state: sending.state, intent: .sendFailed(sessionId: "sess-1", message: "전송 오류"))
+        let failed = reducer.reduce(state: sending.state, intent: .sendFailed(sessionId: "sess-1", message: "전송 오류", sendToken: 1))
         XCTAssertFalse(failed.state.isSending)
+        XCTAssertNil(failed.state.activeSendToken)
         XCTAssertEqual(failed.state.errorMessage, "전송 오류")
     }
 
@@ -392,7 +400,7 @@ final class MviReducersTests: XCTestCase {
             ),
             messages: []
         )
-        let loaded = reducer.reduce(state: opened.state, intent: .loaded(detailWithoutAf))
+        let loaded = reducer.reduce(state: opened.state, intent: .loaded(detailWithoutAf, generation: 1))
         XCTAssertEqual(loaded.state.session?.linkedCardState, .working)
 
         let draft = reducer.reduce(state: loaded.state, intent: .updateComposer("첫 메시지"))
@@ -400,7 +408,7 @@ final class MviReducersTests: XCTestCase {
         let editedWhileWaiting = reducer.reduce(state: sending.state, intent: .updateComposer("기다리며 쓴 다음 초안"))
         let sentSameSession = reducer.reduce(
             state: editedWhileWaiting.state,
-            intent: .messageSent(sessionId: "sess-1", sentText: "첫 메시지")
+            intent: .messageSent(sessionId: "sess-1", sentText: "첫 메시지", sendToken: 1)
         )
         XCTAssertFalse(sentSameSession.state.isSending)
         XCTAssertEqual(sentSameSession.state.composerText, "기다리며 쓴 다음 초안")
@@ -412,11 +420,166 @@ final class MviReducersTests: XCTestCase {
         let typedInOtherSession = reducer.reduce(state: switched.state, intent: .updateComposer("세션2 초안"))
         let staleSent = reducer.reduce(
             state: typedInOtherSession.state,
-            intent: .messageSent(sessionId: "sess-1", sentText: "첫 메시지")
+            intent: .messageSent(sessionId: "sess-1", sentText: "첫 메시지", sendToken: 1)
         )
         XCTAssertEqual(staleSent.state.sessionId, "sess-2")
         XCTAssertEqual(staleSent.state.composerText, "세션2 초안")
         XCTAssertTrue(staleSent.effects.isEmpty)
+    }
+
+    func testProjectSessionResolvedCardStateUpdatesWorkingToPrOpenOnPoll() {
+        let reducer = ProjectSessionReducer()
+        let cached = ProjectSessionSummary(
+            id: "sess-1",
+            projectId: "proj-desk",
+            title: "연결 대화",
+            status: "running",
+            afRun: "run_42",
+            linkedCardState: .working
+        )
+        let opened = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-1", projectName: "agentflow-desk", cachedSession: cached)
+        )
+        let initialLoaded = reducer.reduce(
+            state: opened.state,
+            intent: .loaded(ProjectSessionDetail(session: cached, messages: [], hasResolvedCardState: true), generation: 1)
+        )
+        XCTAssertEqual(initialLoaded.state.session?.linkedCardState, .working)
+
+        let refreshed = reducer.reduce(state: initialLoaded.state, intent: .refresh)
+        let prOpenSession = ProjectSessionSummary(
+            id: "sess-1",
+            projectId: "proj-desk",
+            title: "연결 대화",
+            status: "completed",
+            afRun: "run_42",
+            linkedCardState: .prOpen
+        )
+        let polled = reducer.reduce(
+            state: refreshed.state,
+            intent: .loaded(ProjectSessionDetail(session: prOpenSession, messages: [], hasResolvedCardState: true), generation: 2)
+        )
+        XCTAssertEqual(polled.state.session?.linkedCardState, .prOpen)
+    }
+
+    func testProjectSessionConcurrentSendRaceAcrossSessionSwitchABAGuardsSecondSend() {
+        let reducer = ProjectSessionReducer()
+        let openA1 = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-A", projectName: "proj", cachedSession: nil)
+        )
+        let draftA1 = reducer.reduce(state: openA1.state, intent: .updateComposer("hi"))
+        let sendA1 = reducer.reduce(state: draftA1.state, intent: .sendMessage)
+        XCTAssertEqual(sendA1.state.activeSendToken, 1)
+        XCTAssertTrue(sendA1.state.isSending)
+
+        let switchB = reducer.reduce(
+            state: sendA1.state,
+            intent: .open(sessionId: "sess-B", projectName: "proj", cachedSession: nil)
+        )
+        XCTAssertFalse(switchB.state.isSending)
+        XCTAssertNil(switchB.state.activeSendToken)
+
+        let switchA2 = reducer.reduce(
+            state: switchB.state,
+            intent: .open(sessionId: "sess-A", projectName: "proj", cachedSession: nil)
+        )
+        let draftA2 = reducer.reduce(state: switchA2.state, intent: .updateComposer("hi"))
+        let sendA2 = reducer.reduce(state: draftA2.state, intent: .sendMessage)
+        XCTAssertEqual(sendA2.state.activeSendToken, 2)
+        XCTAssertTrue(sendA2.state.isSending)
+
+        let staleFailure = reducer.reduce(
+            state: sendA2.state,
+            intent: .sendFailed(sessionId: "sess-A", message: "old error", sendToken: 1)
+        )
+        XCTAssertTrue(staleFailure.state.isSending)
+        XCTAssertNil(staleFailure.state.errorMessage)
+
+        let staleCompletion = reducer.reduce(
+            state: staleFailure.state,
+            intent: .messageSent(sessionId: "sess-A", sentText: "hi", sendToken: 1)
+        )
+        XCTAssertTrue(staleCompletion.state.isSending)
+        XCTAssertEqual(staleCompletion.state.composerText, "hi")
+        XCTAssertTrue(staleCompletion.effects.isEmpty)
+
+        let currentCompletion = reducer.reduce(
+            state: staleCompletion.state,
+            intent: .messageSent(sessionId: "sess-A", sentText: "hi", sendToken: 2)
+        )
+        XCTAssertFalse(currentCompletion.state.isSending)
+        XCTAssertNil(currentCompletion.state.activeSendToken)
+        XCTAssertEqual(currentCompletion.state.composerText, "")
+    }
+
+    func testProjectSessionRefreshDeduplicatesOverlappingFetchAndIgnoresStaleGeneration() {
+        let reducer = ProjectSessionReducer()
+        let session = ProjectSessionSummary(id: "sess-1", projectId: "proj", title: "대화", status: "idle")
+        let opened = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-1", projectName: "proj", cachedSession: session)
+        )
+        XCTAssertTrue(opened.state.isFetching)
+        XCTAssertEqual(opened.state.loadGeneration, 1)
+
+        let overlappingRefresh = reducer.reduce(state: opened.state, intent: .refresh)
+        XCTAssertTrue(overlappingRefresh.effects.isEmpty)
+        XCTAssertEqual(overlappingRefresh.state.loadGeneration, 1)
+
+        let initialLoaded = reducer.reduce(
+            state: overlappingRefresh.state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: session,
+                    messages: [ProjectSessionMessage(id: "m1", role: .user, content: "first")]
+                ),
+                generation: 1
+            )
+        )
+        XCTAssertFalse(initialLoaded.state.isFetching)
+
+        let refresh2 = reducer.reduce(state: initialLoaded.state, intent: .refresh)
+        XCTAssertTrue(refresh2.state.isFetching)
+        XCTAssertEqual(refresh2.state.loadGeneration, 2)
+        XCTAssertEqual(refresh2.effects, [.fetchSession(sessionId: "sess-1", generation: 2)])
+
+        let draft = reducer.reduce(state: refresh2.state, intent: .updateComposer("new message"))
+        let sending = reducer.reduce(state: draft.state, intent: .sendMessage)
+        let sent = reducer.reduce(
+            state: sending.state,
+            intent: .messageSent(sessionId: "sess-1", sentText: "new message", sendToken: 1)
+        )
+        XCTAssertEqual(sent.state.loadGeneration, 3)
+        XCTAssertTrue(sent.state.isFetching)
+
+        let staleDetail = ProjectSessionDetail(
+            session: session,
+            messages: [ProjectSessionMessage(id: "m-old", role: .assistant, content: "stale")]
+        )
+        let ignoredStale = reducer.reduce(state: sent.state, intent: .loaded(staleDetail, generation: 2))
+        XCTAssertTrue(ignoredStale.state.isFetching)
+        XCTAssertEqual(ignoredStale.state.messages.map(\.id), ["m1"])
+
+        let ignoredStaleFailure = reducer.reduce(
+            state: ignoredStale.state,
+            intent: .loadFailed("stale failure", generation: 2)
+        )
+        XCTAssertTrue(ignoredStaleFailure.state.isFetching)
+        XCTAssertNil(ignoredStaleFailure.state.errorMessage)
+
+        let freshDetail = ProjectSessionDetail(
+            session: session,
+            messages: [
+                ProjectSessionMessage(id: "m1", role: .user, content: "first"),
+                ProjectSessionMessage(id: "m2", role: .user, content: "new message")
+            ]
+        )
+        let appliedFresh = reducer.reduce(state: ignoredStaleFailure.state, intent: .loaded(freshDetail, generation: 3))
+        XCTAssertFalse(appliedFresh.state.isFetching)
+        XCTAssertFalse(appliedFresh.state.isLoading)
+        XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
     }
 
     @MainActor
@@ -450,14 +613,14 @@ final class MviReducersTests: XCTestCase {
         let activeSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "running")
         let idleSession = ProjectSessionSummary(id: "sess-1", projectId: "proj-1", title: "동기화", status: "idle")
         let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
-            if case .fetchSession = effect {
+            if case .fetchSession(_, let generation) = effect {
                 probe.fetchCount += 1
                 let count = probe.fetchCount
                 let session = count <= 2 ? activeSession : idleSession
                 let messages = count >= 4
                     ? [ProjectSessionMessage(id: "m-pc", role: .assistant, content: "PC 응답")]
                     : []
-                dispatch(.loaded(ProjectSessionDetail(session: session, messages: messages)))
+                dispatch(.loaded(ProjectSessionDetail(session: session, messages: messages), generation: generation))
             }
         }
         store.send(.open(sessionId: "sess-1", projectName: "proj-1", cachedSession: activeSession))

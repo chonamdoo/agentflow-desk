@@ -20,6 +20,8 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -221,5 +223,116 @@ class ProjectSessionViewModelTest {
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(314, loadCount)
+    }
+
+    @Test
+    fun pollingUpdatesLinkedCardStateFromWorkingToPrOpenWhenResolved() = runTest(testDispatcher) {
+        var resolvedCardState: CardState? = CardState.WORKING
+        var pollIndex = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                pollIndex += 1
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "proj-desk",
+                            title = "상태 전환",
+                            status = "running",
+                            afRun = "run_42",
+                            linkedCardState = resolvedCardState,
+                        ),
+                        messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                        hasResolvedCardState = true,
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = Result.success("running")
+        }
+
+        val cached = ProjectSessionSummary(
+            sessionId = "sess-card",
+            projectId = "proj-desk",
+            title = "상태 전환",
+            status = "running",
+            afRun = "run_42",
+            linkedCardState = CardState.WORKING,
+        )
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-card", cachedSession = cached)
+        runCurrent()
+        assertEquals(CardState.WORKING, vm.state.value.session?.linkedCardState)
+
+        resolvedCardState = CardState.PR_OPEN
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(CardState.PR_OPEN, vm.state.value.session?.linkedCardState)
+
+        resolvedCardState = null
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertNull(vm.state.value.session?.linkedCardState)
+
+        vm.closeSession("sess-card")
+        runCurrent()
+    }
+
+    @Test
+    fun concurrentSendAcrossSessionSwitchABAGuardsSecondSendAndDraft() = runTest(testDispatcher) {
+        val firstGate = CompletableDeferred<Result<String>>()
+        val secondGate = CompletableDeferred<Result<String>>()
+        var sendCount = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "proj-desk",
+                        title = sessionId,
+                        status = "idle",
+                    ),
+                    messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String): Result<String> {
+                sendCount += 1
+                return if (sendCount == 1) firstGate.await() else secondGate.await()
+            }
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-A")
+        runCurrent()
+        vm.editInput("hi")
+        vm.sendMessage()
+        runCurrent()
+        assertTrue(vm.state.value.isSending)
+
+        vm.openSession("sess-B")
+        runCurrent()
+        assertFalse(vm.state.value.isSending)
+
+        vm.openSession("sess-A")
+        runCurrent()
+        vm.editInput("hi")
+        vm.sendMessage()
+        runCurrent()
+        assertTrue(vm.state.value.isSending)
+        assertEquals("hi", vm.state.value.inputText)
+
+        firstGate.complete(Result.success("running"))
+        runCurrent()
+        assertTrue(vm.state.value.isSending)
+        assertEquals("hi", vm.state.value.inputText)
+
+        secondGate.complete(Result.success("running"))
+        runCurrent()
+        assertFalse(vm.state.value.isSending)
+        assertEquals("", vm.state.value.inputText)
+
+        vm.closeSession()
+        runCurrent()
     }
 }

@@ -329,6 +329,64 @@ class ProjectSessionsSyncTest {
         assertEquals("첨부 파일: patch.diff", mapped.messages[3].content)
     }
 
+    @Test
+    fun loadSessionResolvesLinkedCardStateFromSnapshotAndFallsBackWhenSnapshotFails() = runTest {
+        val rawDetail = """
+            {
+              "session": {
+                "id": "sess-af",
+                "projectId": "p1",
+                "title": "런 연동",
+                "status": "running",
+                "afRun": "run_42"
+              },
+              "items": []
+            }
+        """.trimIndent()
+        val detailDto = json.decodeFromString(SessionDetailResponseDto.serializer(), rawDetail)
+        var snapshotCardState = "WORKING"
+        var failSnapshot = false
+        val api = object : StubApiService() {
+            override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> =
+                Response.success(detailDto)
+
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> {
+                if (failSnapshot) {
+                    throw IllegalStateException("snapshot unavailable")
+                }
+                return Response.success(
+                    SnapshotResponseDto(
+                        af = AfStateDto(
+                            projects = listOf(
+                                AfProjectStateDto(
+                                    id = "p1",
+                                    runs = listOf(
+                                        AfRunDto(run = "run_42", project = "p1", cardState = snapshotCardState),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val repo = ProjectSessionRepositoryImpl(FakeHostRepo("mobile:standard"), api)
+        val initial = repo.loadSession("sess-af").getOrThrow()
+        assertTrue(initial.hasResolvedCardState)
+        assertEquals(CardState.WORKING, initial.session.linkedCardState)
+
+        snapshotCardState = "PR_OPEN"
+        val updated = repo.loadSession("sess-af").getOrThrow()
+        assertTrue(updated.hasResolvedCardState)
+        assertEquals(CardState.PR_OPEN, updated.session.linkedCardState)
+
+        failSnapshot = true
+        val fallback = repo.loadSession("sess-af").getOrThrow()
+        assertFalse(fallback.hasResolvedCardState)
+        assertNull(fallback.session.linkedCardState)
+    }
+
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
         private val profile = HostProfile(
             id = "pair-1",

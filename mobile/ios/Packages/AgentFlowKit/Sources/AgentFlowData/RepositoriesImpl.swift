@@ -855,7 +855,35 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             path: "/api/sessions/\(encodedSession)",
             bearerToken: token
         )
-        return DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+        guard let afRun = detail.session.afRun, !afRun.isEmpty else {
+            return ProjectSessionDetail(
+                session: detail.session,
+                messages: detail.messages,
+                hasResolvedCardState: detail.session.linkedCardState != nil
+            )
+        }
+        do {
+            let snapshot: SnapshotResponseDTO = try await apiClient.get(
+                baseURL: profile.baseURL,
+                path: "/api/snapshot",
+                bearerToken: token
+            )
+            let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
+            return ProjectSessionDetail(
+                session: detail.session.withLinkedCardState(resolvedCardState),
+                messages: detail.messages,
+                hasResolvedCardState: true
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return ProjectSessionDetail(
+                session: detail.session,
+                messages: detail.messages,
+                hasResolvedCardState: detail.session.linkedCardState != nil
+            )
+        }
     }
 
     public func sendSessionMessage(sessionId: String, text: String) async throws -> String {

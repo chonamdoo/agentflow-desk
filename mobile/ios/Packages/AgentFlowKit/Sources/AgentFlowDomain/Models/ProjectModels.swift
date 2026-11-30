@@ -114,10 +114,16 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
+    public let hasResolvedCardState: Bool
 
-    public init(session: ProjectSessionSummary, messages: [ProjectSessionMessage] = []) {
+    public init(
+        session: ProjectSessionSummary,
+        messages: [ProjectSessionMessage] = [],
+        hasResolvedCardState: Bool = false
+    ) {
         self.session = session
         self.messages = messages
+        self.hasResolvedCardState = hasResolvedCardState
     }
 }
 

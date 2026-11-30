@@ -757,4 +757,5 @@ data class ProjectSessionMessage(
 data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
+    val hasResolvedCardState: Boolean = false,
 )

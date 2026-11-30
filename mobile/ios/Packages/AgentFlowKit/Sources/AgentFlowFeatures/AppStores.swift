@@ -512,20 +512,20 @@ public final class AppStores {
         self.projectSession = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, dispatch in
             Task {
                 switch effect {
-                case .fetchSession(let sessionId):
+                case .fetchSession(let sessionId, let generation):
                     do {
-                        dispatch(.loaded(try await projectRepo.fetchSessionDetail(sessionId: sessionId)))
+                        dispatch(.loaded(try await projectRepo.fetchSessionDetail(sessionId: sessionId), generation: generation))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(Self.errorMessage(error)))
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
-                case .postMessage(let sessionId, let text):
+                case .postMessage(let sessionId, let text, let sendToken):
                     do {
                         _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text)
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text))
+                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
                     }
                 }
             }

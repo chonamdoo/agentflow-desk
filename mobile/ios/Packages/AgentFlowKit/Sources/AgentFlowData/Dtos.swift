@@ -1405,25 +1405,34 @@ extension DtoMapper {
         )
     }
 
-    static func mapRegisteredProjects(_ snapshot: SnapshotResponseDTO) -> [ProjectSummary] {
-        var afRunCardStates: [String: CardState] = [:]
-        var afProjectCardStates: [String: [CardState]] = [:]
-        for afProject in snapshot.af?.projects ?? [] {
+    static func mapAfRunStates(_ af: AfStateDTO?) -> (byRun: [String: CardState], byProject: [String: [String: CardState]]) {
+        var byRun: [String: CardState] = [:]
+        var byProject: [String: [String: CardState]] = [:]
+        for afProject in af?.projects ?? [] {
             for run in afProject.runs ?? [] {
-                if let cardState = CardState(rawValue: run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) {
-                    afRunCardStates[run.run] = cardState
-                    afProjectCardStates[afProject.id, default: []].append(cardState)
+                let normalized = run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if let cardState = CardState(rawValue: normalized) {
+                    byRun[run.run] = cardState
+                    byProject[afProject.id, default: [:]][run.run] = cardState
                 }
             }
         }
-        for run in snapshot.af?.runs ?? [] {
-            if let cardState = CardState(rawValue: run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) {
-                afRunCardStates[run.run] = cardState
-                if let projectId = run.project, !projectId.isEmpty {
-                    afProjectCardStates[projectId, default: []].append(cardState)
+        for run in af?.runs ?? [] {
+            let normalized = run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if let cardState = CardState(rawValue: normalized) {
+                byRun[run.run] = cardState
+                if let projectId = run.project?.trimmingCharacters(in: .whitespacesAndNewlines), !projectId.isEmpty {
+                    byProject[projectId, default: [:]][run.run] = cardState
                 }
             }
         }
+        return (byRun, byProject)
+    }
+
+    static func mapRegisteredProjects(_ snapshot: SnapshotResponseDTO) -> [ProjectSummary] {
+        let afRunStates = mapAfRunStates(snapshot.af)
+        let afRunCardStates = afRunStates.byRun
+        let afProjectCardStates = afRunStates.byProject
         let activeProjects = (snapshot.projects ?? []).filter {
             ($0.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -1448,7 +1457,7 @@ extension DtoMapper {
                     if lDate != rDate { return lDate > rDate }
                     return lhs.id < rhs.id
                 }
-            let runStates = afProjectCardStates[project.id] ?? mappedSessions.compactMap(\.linkedCardState)
+            let runStates = afProjectCardStates[project.id].map { Array($0.values) } ?? mappedSessions.compactMap(\.linkedCardState)
             let needsYouCount = runStates.filter { $0 == .needsYou }.count
             let projectState: CardState
             if needsYouCount > 0 {

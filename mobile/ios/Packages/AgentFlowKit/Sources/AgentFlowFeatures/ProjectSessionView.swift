@@ -169,7 +169,7 @@ public struct ProjectSessionView: View {
             }
             if Task.isCancelled { break }
             guard store.state.sessionId == sessionId else { break }
-            if !store.state.isLoading {
+            if !store.state.isLoading && !store.state.isFetching {
                 store.send(.refresh)
             }
         }

@@ -999,4 +999,73 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(detail.messages[3].role, .assistant)
         XCTAssertEqual(detail.messages[3].content, "첨부 파일: patch.diff")
     }
+
+    func testFetchSessionDetailResolvesLiveCardStateAndDeduplicatesNeedsYouCount() async throws {
+        let (repo, _) = try await makeRepository()
+
+        var snapshotCardState = "WORKING"
+        var failSnapshot = false
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/snapshot", request.httpMethod == "GET" {
+                if failSnapshot {
+                    throw URLError(.cannotConnectToHost)
+                }
+                let json = """
+                {
+                  "projects": [
+                    { "id": "proj-1", "name": "agentflow-desk", "path": "/repo" }
+                  ],
+                  "sessions": [
+                    { "id": "sess-af", "projectId": "proj-1", "title": "런 대화", "status": "running", "afRun": "run_42" }
+                  ],
+                  "af": {
+                    "projects": [
+                      {
+                        "id": "proj-1",
+                        "runs": [
+                          { "run": "run_42", "project": "proj-1", "card_state": "\(snapshotCardState)" },
+                          { "run": "run_dup", "project": "proj-1", "card_state": "NEEDS_YOU" }
+                        ]
+                      }
+                    ],
+                    "runs": [
+                      { "run": "run_dup", "project": "proj-1", "card_state": "NEEDS_YOU" }
+                    ]
+                  }
+                }
+                """
+                return (try self.response(url), Data(json.utf8))
+            }
+            if url.path == "/api/sessions/sess-af", request.httpMethod == "GET" {
+                let json = """
+                {
+                  "session": { "id": "sess-af", "projectId": "proj-1", "title": "런 대화", "status": "running", "afRun": "run_42" },
+                  "items": []
+                }
+                """
+                return (try self.response(url), Data(json.utf8))
+            }
+            XCTFail("Unexpected endpoint \(request.httpMethod ?? "") \(url.path)")
+            throw URLError(.badURL)
+        }
+
+        let projects = try await repo.fetchProjects()
+        XCTAssertEqual(projects.count, 1)
+        XCTAssertEqual(projects[0].needsYouCount, 1)
+
+        let workingDetail = try await repo.fetchSessionDetail(sessionId: "sess-af")
+        XCTAssertTrue(workingDetail.hasResolvedCardState)
+        XCTAssertEqual(workingDetail.session.linkedCardState, .working)
+
+        snapshotCardState = "PR_OPEN"
+        let prOpenDetail = try await repo.fetchSessionDetail(sessionId: "sess-af")
+        XCTAssertTrue(prOpenDetail.hasResolvedCardState)
+        XCTAssertEqual(prOpenDetail.session.linkedCardState, .prOpen)
+
+        failSnapshot = true
+        let fallbackDetail = try await repo.fetchSessionDetail(sessionId: "sess-af")
+        XCTAssertFalse(fallbackDetail.hasResolvedCardState)
+        XCTAssertNil(fallbackDetail.session.linkedCardState)
+    }
 }

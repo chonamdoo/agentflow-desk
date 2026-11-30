@@ -59,6 +59,8 @@ class ProjectSessionViewModel internal constructor(
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var visibleSessionId: String? = null
+    private var nextSendId: Long = 0L
+    private var activeSendId: Long? = null
 
     fun openSession(
         sessionId: String,
@@ -75,6 +77,7 @@ class ProjectSessionViewModel internal constructor(
                 errorMessage = null,
             )
         } else {
+            activeSendId = null
             pollJob?.cancel()
             pollJob = null
             ProjectSessionUiState(
@@ -127,12 +130,15 @@ class ProjectSessionViewModel internal constructor(
         val sentText = current.inputText.trim()
         if (sentSessionId.isBlank() || sentText.isEmpty() || current.isSending) return
 
+        val sendId = ++nextSendId
+        activeSendId = sendId
         mutableState.value = current.copy(isSending = true, errorMessage = null)
         viewModelScope.launch {
             repository.sendMessage(sentSessionId, sentText)
                 .onSuccess {
                     val latest = mutableState.value
-                    if (latest.sessionId == sentSessionId) {
+                    if (latest.sessionId == sentSessionId && activeSendId == sendId) {
+                        activeSendId = null
                         val shouldClearInput = latest.inputText.trim() == sentText
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
@@ -146,7 +152,8 @@ class ProjectSessionViewModel internal constructor(
                 }
                 .onFailure { error ->
                     val latest = mutableState.value
-                    if (latest.sessionId == sentSessionId) {
+                    if (latest.sessionId == sentSessionId && activeSendId == sendId) {
+                        activeSendId = null
                         val msg = error.message ?: "메시지를 보내지 못했습니다"
                         mutableState.value = latest.copy(
                             isSending = false,
@@ -186,11 +193,17 @@ class ProjectSessionViewModel internal constructor(
         val resolvedTitle = detail.session.title.ifBlank {
             current.session?.title ?: "프로젝트 대화"
         }
-        val preservedCardState = detail.session.linkedCardState
-            ?: current.session?.takeIf { !it.afRun.isNullOrBlank() && it.afRun == detail.session.afRun }?.linkedCardState
+        val sameAfRun = !current.session?.afRun.isNullOrBlank() && current.session?.afRun == detail.session.afRun
+        val resolvedCardState = if (detail.hasResolvedCardState || detail.session.linkedCardState != null) {
+            detail.session.linkedCardState
+        } else if (sameAfRun) {
+            current.session?.linkedCardState
+        } else {
+            null
+        }
         val mergedSession = detail.session.copy(
             title = resolvedTitle,
-            linkedCardState = preservedCardState,
+            linkedCardState = resolvedCardState,
         )
         mutableState.value = current.copy(
             session = mergedSession,

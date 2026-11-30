@@ -41,6 +41,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -263,7 +264,31 @@ class ProjectSessionRepositoryImpl @Inject constructor(
                     ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
             )
         }
-        DeskMappers.mapSessionDetail(body, sessionId)
+        val detail = DeskMappers.mapSessionDetail(body, sessionId)
+        val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
+        if (afRun == null) {
+            return@runCatching detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
+        }
+        val snapResponse = try {
+            api.getSnapshot()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        val snapBody = snapResponse?.takeIf { it.isSuccessful }?.body()
+        if (snapBody == null) {
+            return@runCatching detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
+        }
+        val resolvedCardState = snapBody.af?.projects.orEmpty()
+            .asSequence()
+            .flatMap { it.runs.asSequence() }
+            .firstOrNull { it.run == afRun }
+            ?.let { DeskMappers.mapCardState(it.cardState) }
+        detail.copy(
+            session = detail.session.copy(linkedCardState = resolvedCardState),
+            hasResolvedCardState = true,
+        )
     }
 
     override suspend fun sendMessage(sessionId: String, text: String): Result<String> = runCatching {

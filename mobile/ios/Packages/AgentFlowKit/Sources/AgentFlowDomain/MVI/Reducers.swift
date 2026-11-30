@@ -993,7 +993,11 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var messages: [ProjectSessionMessage]
     public var composerText: String
     public var isLoading: Bool
+    public var isFetching: Bool
+    public var loadGeneration: Int
     public var isSending: Bool
+    public var activeSendToken: Int?
+    public var nextSendToken: Int
     public var errorMessage: String?
 
     public init(
@@ -1003,7 +1007,11 @@ public struct ProjectSessionState: Sendable, Equatable {
         messages: [ProjectSessionMessage] = [],
         composerText: String = "",
         isLoading: Bool = false,
+        isFetching: Bool = false,
+        loadGeneration: Int = 0,
         isSending: Bool = false,
+        activeSendToken: Int? = nil,
+        nextSendToken: Int = 0,
         errorMessage: String? = nil
     ) {
         self.sessionId = sessionId
@@ -1012,7 +1020,11 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.messages = messages
         self.composerText = composerText
         self.isLoading = isLoading
+        self.isFetching = isFetching
+        self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.activeSendToken = activeSendToken
+        self.nextSendToken = nextSendToken
         self.errorMessage = errorMessage
     }
 }
@@ -1020,17 +1032,17 @@ public struct ProjectSessionState: Sendable, Equatable {
 public enum ProjectSessionIntent: Sendable, Equatable {
     case open(sessionId: String, projectName: String, cachedSession: ProjectSessionSummary?)
     case refresh
-    case loaded(ProjectSessionDetail)
-    case loadFailed(String)
+    case loaded(ProjectSessionDetail, generation: Int)
+    case loadFailed(String, generation: Int)
     case updateComposer(String)
     case sendMessage
-    case messageSent(sessionId: String, sentText: String)
-    case sendFailed(sessionId: String, message: String)
+    case messageSent(sessionId: String, sentText: String, sendToken: Int)
+    case sendFailed(sessionId: String, message: String, sendToken: Int)
 }
 
 public enum ProjectSessionEffect: Sendable, Equatable {
-    case fetchSession(sessionId: String)
-    case postMessage(sessionId: String, text: String)
+    case fetchSession(sessionId: String, generation: Int)
+    case postMessage(sessionId: String, text: String, sendToken: Int)
 }
 
 public struct ProjectSessionPollPolicy: Sendable, Equatable {
@@ -1074,38 +1086,53 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.composerText = ""
+                next.activeSendToken = nil
                 next.isSending = false
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
                 if let cachedSession { next.session = cachedSession }
             }
+            next.loadGeneration += 1
+            next.isFetching = true
             next.isLoading = next.messages.isEmpty
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sessionId)])
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sessionId, generation: next.loadGeneration)])
 
         case .refresh:
-            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+            guard !next.sessionId.isEmpty, !next.isFetching else { return ReduceResult(state: next) }
+            next.loadGeneration += 1
+            next.isFetching = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId)])
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
-        case .loaded(let detail):
-            guard next.sessionId.isEmpty || detail.session.id == next.sessionId else {
+        case .loaded(let detail, let generation):
+            guard generation == next.loadGeneration,
+                  next.sessionId.isEmpty || detail.session.id == next.sessionId else {
                 return ReduceResult(state: next)
             }
+            next.isFetching = false
             next.isLoading = false
             next.errorMessage = nil
-            let preservedCardState = detail.session.linkedCardState ?? (
-                next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
-                    ? next.session?.linkedCardState
-                    : nil
-            )
-            next.session = preservedCardState == detail.session.linkedCardState
+            let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
+            let resolvedCardState: CardState?
+            if detail.hasResolvedCardState || detail.session.linkedCardState != nil {
+                resolvedCardState = detail.session.linkedCardState
+            } else if sameAfRun {
+                resolvedCardState = next.session?.linkedCardState
+            } else {
+                resolvedCardState = nil
+            }
+            next.session = resolvedCardState == detail.session.linkedCardState
                 ? detail.session
-                : detail.session.withLinkedCardState(preservedCardState)
+                : detail.session.withLinkedCardState(resolvedCardState)
             next.messages = detail.messages
             return ReduceResult(state: next)
 
-        case .loadFailed(let message):
+        case .loadFailed(let message, let generation):
+            guard generation == next.loadGeneration else {
+                return ReduceResult(state: next)
+            }
+            next.isFetching = false
             next.isLoading = false
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -1119,25 +1146,32 @@ public struct ProjectSessionReducer: MviReducer {
             guard !next.sessionId.isEmpty, !trimmed.isEmpty, !next.isSending else {
                 return ReduceResult(state: next)
             }
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
             next.isSending = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed)])
+            return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token)])
 
-        case .messageSent(let sentSessionId, let sentText):
-            guard next.sessionId == sentSessionId else {
+        case .messageSent(let sentSessionId, let sentText, let sendToken):
+            guard next.sessionId == sentSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
+            next.activeSendToken = nil
             next.isSending = false
             next.errorMessage = nil
             if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
                 next.composerText = ""
             }
-            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId)])
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])
 
-        case .sendFailed(let failedSessionId, let message):
-            guard next.sessionId == failedSessionId else {
+        case .sendFailed(let failedSessionId, let message, let sendToken):
+            guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
+            next.activeSendToken = nil
             next.isSending = false
             next.errorMessage = message
             return ReduceResult(state: next)
