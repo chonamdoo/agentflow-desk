@@ -804,3 +804,206 @@ exit 0
 
     fx.finish();
 }
+
+#[tokio::test]
+async fn gemini_opencode_subagents_preserve_readonly_handback_apikey_env_and_estop_flushes_usage() {
+    let fx = ChildServerFixture::start("gemini-oc-estop").await;
+    let argv_log = fx.root.join("argv.log");
+    let env_log = fx.root.join("env.log");
+    let estop_marker = fx.root.join("estop.hang");
+
+    let data_dir = fx.root.join("data");
+    fs::write(
+        data_dir.join("secrets.json"),
+        r#"{"gem_vault_1":"gem-api-key-test","oc_vault_1":"sk-openai-oc-test"}"#,
+    )
+    .expect("write vault secrets");
+
+    for acc in [
+        json!({
+            "id": "acc-gem-key",
+            "providerKind": "gemini",
+            "label": "Gemini Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:gem_vault_1"
+        }),
+        json!({
+            "id": "acc-oc-key",
+            "providerKind": "opencode",
+            "label": "OpenCode Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:oc_vault_1"
+        }),
+    ] {
+        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        "#!/bin/sh\n\
+         set -eu\n\
+         for arg do last=$arg; done\n\
+         case \"$last\" in\n\
+           *\"[하위 에이전트 분석 결과]\"*)\n\
+             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"synth-go\"}'\n\
+             printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"sg\",\"type\":\"agent_message\",\"text\":\"Gemini+OpenCode 종합 완료\"}}'\n\
+             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}'\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"plan-go\"}'\n\
+             printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"pg\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"제미니 조사\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"오픈코드 점검\\\"}]}</subagent_plan>\"}}'\n\
+             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}'\n\
+             ;;\n\
+         esac\n",
+    );
+
+    write_executable(
+        &fx.bin_dir.join("gemini"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'gemini:%s\\n' \"$*\" >> \"{}\"\n\
+             printf 'GEMINI_API_KEY=%s\\n' \"${{GEMINI_API_KEY:-}}\" >> \"{}\"\n\
+             if [ -f \"{}\" ]; then\n\
+               printf '%s\\n' '{{\"response\":\"partial\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n\
+               while true; do /bin/sleep 0.05; done\n\
+             fi\n\
+             printf '%s\\n' '{{\"response\":\"<subagent_handback>{{\\\"reason\\\":\\\"쓰기 승인 필요\\\",\\\"proposedAction\\\":\\\"edit config\\\"}}</subagent_handback>\",\"usageMetadata\":{{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":10}}}}'\n",
+            argv_log.display(),
+            env_log.display(),
+            estop_marker.display()
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("opencode"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'opencode:%s\\n' \"$*\" >> \"{}\"\n\
+             printf 'OPENAI_API_KEY=%s|OPENCODE_CONFIG_CONTENT=%s\\n' \"${{OPENAI_API_KEY:-}}\" \"${{OPENCODE_CONFIG_CONTENT:-}}\" >> \"{}\"\n\
+             if [ -f \"{}\" ]; then\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"result\":\"partial oc\",\"usage\":{{\"input_tokens\":120,\"output_tokens\":30}}}}'\n\
+               while true; do /bin/sleep 0.05; done\n\
+             fi\n\
+             printf '%s\\n' '{{\"type\":\"text\",\"sessionID\":\"oc-s1\",\"part\":{{\"text\":\"OpenCode 읽기 점검 완료\"}}}}'\n",
+            argv_log.display(),
+            env_log.display(),
+            estop_marker.display()
+        ),
+    );
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "go-bot",
+                "slug": "go-bot",
+                "displayName": "GO Bot",
+                "agentHarness": "codex",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "gemini", "accountId": "acc-gem-key", "model": "gemini-4-neon", "role": "제미니" },
+                        { "harness": "opencode", "accountId": "acc-oc-key", "model": "openai/gpt-5.4", "role": "오픈코드" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            "/api/bots/go-bot/messages",
+            Some(json!({ "content": "제미니와 오픈코드로 분석해 줘" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let chat = fx
+        .wait_bot_messages_terminal("go-bot", Some("Gemini+OpenCode 종합 완료"))
+        .await;
+    let tool_events = chat["messages"][1]["toolEvents"]
+        .as_array()
+        .expect("toolEvents");
+    assert_eq!(tool_events.len(), 2, "{tool_events:?}");
+    assert_eq!(tool_events[0]["provider"], "gemini");
+    assert_eq!(tool_events[0]["status"], "handed_back");
+    assert_eq!(tool_events[1]["provider"], "opencode");
+    assert_eq!(tool_events[1]["status"], "done");
+
+    let argv_text = fs::read_to_string(&argv_log).expect("argv log");
+    assert!(
+        argv_text.contains("gemini:") && argv_text.contains("--approval-mode plan") && argv_text.contains("--sandbox") && argv_text.contains("<subagent_handback>"),
+        "{argv_text}"
+    );
+    assert!(
+        argv_text.contains("opencode:run") && argv_text.contains("--agent plan") && argv_text.contains("<subagent_handback>"),
+        "{argv_text}"
+    );
+    let env_text = fs::read_to_string(&env_log).expect("env log");
+    assert!(env_text.contains("GEMINI_API_KEY=gem-api-key-test"), "{env_text}");
+    assert!(env_text.contains("OPENAI_API_KEY=sk-openai-oc-test"), "{env_text}");
+    assert!(env_text.contains("OPENCODE_CONFIG_CONTENT="), "{env_text}");
+
+    let (st, sess) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "provider": "codex", "cwd": fx.root })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+
+    fs::write(&estop_marker, "1").expect("enable estop hang");
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "@go-bot 중단 전 사용량 보존 확인" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let log_now = fs::read_to_string(&argv_log).unwrap_or_default();
+            if log_now.matches("gemini:").count() >= 2 && log_now.matches("opencode:").count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("subagents started before estop");
+
+    let (st, estop_resp) = fx
+        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_resp}");
+    let _ = fx.wait_session_idle(&sid, 1).await;
+
+    let (st, csv_after) = fx
+        .request_text(Method::GET, "/api/usage/export.csv", None)
+        .await
+        .expect("csv");
+    assert_eq!(st, StatusCode::OK);
+    let sub_rows: Vec<&str> = csv_after
+        .lines()
+        .filter(|l| l.contains(&sid) && l.contains("bot:go-bot:subagent"))
+        .collect();
+    assert_eq!(
+        sub_rows.len(),
+        2,
+        "E-Stop must flush already-observed parallel subagent usage to parent session {sid}: {csv_after}"
+    );
+
+    fx.finish();
+}

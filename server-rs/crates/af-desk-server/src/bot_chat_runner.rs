@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -623,6 +624,55 @@ impl BotUsageAttribution {
     }
 }
 
+#[derive(Clone)]
+struct PendingSubagentPassEntry {
+    target: UsagePersistenceTarget,
+    sink: UsageSnapshotSink,
+    persisted: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+struct SubagentPendingRegistry {
+    entries: Arc<std::sync::Mutex<Vec<PendingSubagentPassEntry>>>,
+}
+
+impl SubagentPendingRegistry {
+    fn register(&self, target: UsagePersistenceTarget, sink: UsageSnapshotSink) -> Arc<AtomicBool> {
+        let persisted = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.push(PendingSubagentPassEntry {
+                target,
+                sink,
+                persisted: Arc::clone(&persisted),
+            });
+        }
+        persisted
+    }
+
+    async fn flush_all(&self, db: &Arc<DeskDb>) {
+        let entries = self
+            .entries
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for entry in entries {
+            if entry.persisted.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let snap = entry.sink.lock().ok().and_then(|g| g.clone());
+            if snap.is_some() {
+                persist_usage_snapshot(db, entry.target, snap.as_ref()).await;
+            }
+        }
+    }
+}
+
+struct PendingTurnUsageState {
+    target: UsagePersistenceTarget,
+    sink: UsageSnapshotSink,
+    persisted: Arc<AtomicBool>,
+}
+
 struct BotCliTurn {
     db: Arc<DeskDb>,
     cli: ProviderCli,
@@ -638,7 +688,34 @@ struct BotCliTurn {
     tool_profile: ToolProfile,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
-    pending_usage: std::sync::Mutex<Option<(String, String, UsageSnapshotSink)>>,
+    subagent_pending: Option<SubagentPendingRegistry>,
+    pending_usage: std::sync::Mutex<Option<PendingTurnUsageState>>,
+}
+
+impl Drop for BotCliTurn {
+    fn drop(&mut self) {
+        let pending = self
+            .pending_usage
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(state) = pending else {
+            return;
+        };
+        if state.persisted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let snap = state.sink.lock().ok().and_then(|g| g.clone());
+        let Some(snap) = snap else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let db = Arc::clone(&self.db);
+            handle.spawn(async move {
+                persist_usage_snapshot(&db, state.target, Some(&snap)).await;
+            });
+        }
+    }
 }
 
 fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
@@ -716,9 +793,154 @@ fn resolve_account_extra_env(
         "claude" => {
             env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
         }
+        "opencode" => {
+            env.insert(
+                "XDG_DATA_HOME".to_string(),
+                resolved.join("data").display().to_string(),
+            );
+            let cfg = resolved.join("config");
+            env.insert("XDG_CONFIG_HOME".to_string(), cfg.display().to_string());
+            env.insert(
+                "OPENCODE_CONFIG_DIR".to_string(),
+                cfg.join("opencode").display().to_string(),
+            );
+        }
+        "cursor" => {
+            env.insert("CURSOR_CONFIG_DIR".to_string(), val);
+            env.insert(
+                "XDG_CONFIG_HOME".to_string(),
+                resolved.join("config").display().to_string(),
+            );
+        }
         _ => {}
     }
     env
+}
+
+fn resolve_vault_secret_str(secret_keys: &BTreeMap<String, Value>, vault_ref: Option<&str>) -> Option<String> {
+    let key_name = vault_ref?.trim().strip_prefix("vault:").unwrap_or(vault_ref?.trim());
+    if key_name.is_empty() {
+        return None;
+    }
+    secret_keys
+        .get(key_name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn bind_api_key_env(
+    env: &mut BTreeMap<String, String>,
+    norm_provider: &str,
+    api_key: &str,
+    endpoint_url: Option<&str>,
+) -> Result<(), CliTurnError> {
+    let clean_endpoint = endpoint_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match norm_provider {
+        "claude" => {
+            env.insert("ANTHROPIC_API_KEY".to_string(), api_key.to_string());
+            if let Some(ep) = clean_endpoint {
+                env.insert("ANTHROPIC_BASE_URL".to_string(), ep.to_string());
+            }
+            Ok(())
+        }
+        "codex" => {
+            env.insert("OPENAI_API_KEY".to_string(), api_key.to_string());
+            if let Some(ep) = clean_endpoint {
+                env.insert("OPENAI_BASE_URL".to_string(), ep.to_string());
+            }
+            Ok(())
+        }
+        "agy" | "gemini" => {
+            env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
+            Ok(())
+        }
+        "opencode" => {
+            let var_name = if api_key.starts_with("sk-ant-") {
+                "ANTHROPIC_API_KEY"
+            } else {
+                "OPENAI_API_KEY"
+            };
+            env.insert(var_name.to_string(), api_key.to_string());
+            Ok(())
+        }
+        "cursor" => {
+            env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
+            Ok(())
+        }
+        _ => Err(CliTurnError::new(
+            "account_binding_unsupported",
+            format!("공급자 '{norm_provider}'에 대한 API 키 실행 환경 바인딩을 지원하지 않습니다."),
+        )),
+    }
+}
+
+async fn resolve_account_runtime_env(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    profile_dir: Option<&str>,
+) -> Result<BTreeMap<String, String>, CliTurnError> {
+    let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
+    let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(env);
+    };
+    let accounts = run_db(db, |d| d.list_provider_accounts())
+        .await
+        .map_err(bot_db_error)?;
+    let Some(acc) = accounts
+        .iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some(aid))
+    else {
+        return Err(CliTurnError::new(
+            "account_unavailable",
+            format!("선택한 계정({aid})을 찾을 수 없습니다."),
+        ));
+    };
+    if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+        || acc.get("archivedAt").is_some_and(|v| !v.is_null())
+    {
+        return Err(CliTurnError::new(
+            "account_unavailable",
+            format!("선택한 계정({aid})이 비활성화되었거나 보관되었습니다."),
+        ));
+    }
+    let acc_kind = acc
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+        .unwrap_or_default();
+    if acc_kind != norm_provider {
+        return Err(CliTurnError::new(
+            "account_unavailable",
+            format!("선택한 계정({aid})의 공급자가 '{norm_provider}'와 일치하지 않습니다."),
+        ));
+    }
+    if profile_dir.is_none()
+        && let Some(pdir) = account_profile_dir_if_isolated(acc)
+    {
+        for (k, v) in resolve_account_extra_env(data_dir, &norm_provider, Some(&pdir)) {
+            env.entry(k).or_insert(v);
+        }
+    }
+    if acc.get("authMode").and_then(Value::as_str) == Some("api_key") {
+        let secret_keys = read_vault_secret_keys(data_dir);
+        let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
+        let Some(api_key) = resolve_vault_secret_str(&secret_keys, vault_ref) else {
+            return Err(CliTurnError::new(
+                "auth_required",
+                format!("선택한 계정({aid})의 API 키를 볼트에서 찾을 수 없습니다."),
+            ));
+        };
+        let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
+        bind_api_key_env(&mut env, &norm_provider, &api_key, endpoint)?;
+    }
+    Ok(env)
 }
 
 struct BotCliSpec<'a> {
@@ -741,6 +963,14 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
+        let extra_env = resolve_account_runtime_env(
+            &runtime.db,
+            &runtime.data_dir,
+            &spec.provider,
+            spec.account_id.as_deref(),
+            spec.profile_dir.as_deref(),
+        )
+        .await?;
         let cli = ProviderCli::resolve(&runtime.state, &spec.provider, &runtime.data_dir, spec.cwd)?;
         let agy_env = if spec.provider == "agy" {
             let home = resolve_user_home_dir(&runtime.data_dir);
@@ -756,11 +986,6 @@ impl BotCliTurn {
         } else {
             None
         };
-        let extra_env = resolve_account_extra_env(
-            &runtime.data_dir,
-            &spec.provider,
-            spec.profile_dir.as_deref(),
-        );
         Ok(Self {
             db: Arc::clone(&runtime.db),
             cli,
@@ -776,6 +1001,7 @@ impl BotCliTurn {
             tool_profile: tool_profile_for_bot(spec.bot),
             trace: spec.trace,
             usage_attribution: spec.usage_attribution,
+            subagent_pending: None,
             pending_usage: std::sync::Mutex::new(None),
         })
     }
@@ -851,6 +1077,26 @@ impl BotCliTurn {
         .await
     }
 
+    fn build_usage_target(&self, pass_thread_id: &str, pass_turn_id: &str) -> UsagePersistenceTarget {
+        let (thread_id, turn_id) = self
+            .usage_attribution
+            .resolve_target_ids(pass_thread_id, pass_turn_id);
+        UsagePersistenceTarget {
+            session_id: self.usage_attribution.session_id.clone(),
+            turn_id,
+            thread_id,
+            project_id: self.usage_attribution.project_id.clone(),
+            provider: self.provider.clone(),
+            account_id: self.account_id.clone(),
+            model: self.model.clone(),
+            role: self.usage_attribution.role.clone(),
+            source: self.usage_attribution.source.clone(),
+            automation_id: None,
+            codex_thread_id: None,
+            codex_is_resumed: false,
+        }
+    }
+
     async fn persist_pass_usage(
         &self,
         pass_thread_id: &str,
@@ -860,25 +1106,9 @@ impl BotCliTurn {
         if snapshot.is_none() {
             return;
         }
-        let (thread_id, turn_id) = self
-            .usage_attribution
-            .resolve_target_ids(pass_thread_id, pass_turn_id);
         persist_usage_snapshot(
             &self.db,
-            UsagePersistenceTarget {
-                session_id: self.usage_attribution.session_id.clone(),
-                turn_id,
-                thread_id,
-                project_id: self.usage_attribution.project_id.clone(),
-                provider: self.provider.clone(),
-                account_id: self.account_id.clone(),
-                model: self.model.clone(),
-                role: self.usage_attribution.role.clone(),
-                source: self.usage_attribution.source.clone(),
-                automation_id: None,
-                codex_thread_id: None,
-                codex_is_resumed: false,
-            },
+            self.build_usage_target(pass_thread_id, pass_turn_id),
             snapshot,
         )
         .await;
@@ -890,10 +1120,14 @@ impl BotCliTurn {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        if let Some((thread_id, turn_id, sink)) = pending {
-            let last_usage = sink.lock().ok().and_then(|g| g.clone());
-            self.persist_pass_usage(&thread_id, &turn_id, last_usage.as_ref())
-                .await;
+        if let Some(state) = pending {
+            if state.persisted.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let last_usage = state.sink.lock().ok().and_then(|g| g.clone());
+            if last_usage.is_some() {
+                persist_usage_snapshot(&self.db, state.target, last_usage.as_ref()).await;
+            }
         }
     }
 
@@ -923,12 +1157,17 @@ impl BotCliTurn {
             invocation.env.insert(k.clone(), v.clone());
         }
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let target = self.build_usage_target(thread_id, turn_id);
+        let persisted = match &self.subagent_pending {
+            Some(reg) => reg.register(target.clone(), Arc::clone(&usage_sink)),
+            None => Arc::new(AtomicBool::new(false)),
+        };
         if let Ok(mut guard) = self.pending_usage.lock() {
-            *guard = Some((
-                thread_id.to_string(),
-                turn_id.to_string(),
-                Arc::clone(&usage_sink),
-            ));
+            *guard = Some(PendingTurnUsageState {
+                target,
+                sink: Arc::clone(&usage_sink),
+                persisted: Arc::clone(&persisted),
+            });
         }
         let outcome = self
             .cli
@@ -945,8 +1184,10 @@ impl BotCliTurn {
         }
         match outcome {
             Ok(output) => {
-                self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
-                    .await;
+                if !persisted.swap(true, Ordering::AcqRel) {
+                    self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
+                        .await;
+                }
                 if output.machine_fallback || output.parsed.text.trim().is_empty() {
                     return Err(CliTurnError::new(
                         "empty_cli_response",
@@ -956,13 +1197,15 @@ impl BotCliTurn {
                 Ok((output.parsed.text, output.parsed.tool_events))
             }
             Err(err) => {
-                let fallback = err
-                    .usage
-                    .as_deref()
-                    .cloned()
-                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-                self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
-                    .await;
+                if !persisted.swap(true, Ordering::AcqRel) {
+                    let fallback = err
+                        .usage
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                    self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
+                        .await;
+                }
                 Err(err)
             }
         }
@@ -1462,11 +1705,8 @@ fn account_is_auth_ready(acc: &Value, secret_keys: &BTreeMap<String, Value>) -> 
         return false;
     }
     if acc.get("authMode").and_then(Value::as_str) == Some("api_key") {
-        let key = acc
-            .get("vaultSecretRef")
-            .and_then(Value::as_str)
-            .map(|s| s.strip_prefix("vault:").unwrap_or(s));
-        return key.is_some_and(|k| secret_keys.contains_key(k));
+        let vault_ref = acc.get("vaultSecretRef").and_then(Value::as_str);
+        return resolve_vault_secret_str(secret_keys, vault_ref).is_some();
     }
     true
 }
@@ -1576,21 +1816,15 @@ fn resolve_explicit_subagent_slots(
         let mut profile_dir = None;
 
         if let Some(ref req_aid) = account_id {
-            let exists_in_accounts = accounts
-                .iter()
-                .any(|a| a.get("id").and_then(Value::as_str) == Some(req_aid.as_str()));
-            if let Some(eligible) = eligible_accounts
+            let Some(eligible) = eligible_accounts
                 .iter()
                 .find(|a| a.id == *req_aid && a.harness == harness)
-            {
-                model = model.or_else(|| eligible.default_model.clone());
-                effort = effort.or_else(|| eligible.default_effort.clone());
-                profile_dir = eligible.profile_dir.clone();
-            } else if exists_in_accounts
-                || is_account_rate_limited(windows, &harness, Some(req_aid), now_ms)
-            {
+            else {
                 continue;
-            }
+            };
+            model = model.or_else(|| eligible.default_model.clone());
+            effort = effort.or_else(|| eligible.default_effort.clone());
+            profile_dir = eligible.profile_dir.clone();
         } else {
             let any_account_for_harness = accounts.iter().any(|a| {
                 a.get("providerKind")
@@ -2355,15 +2589,27 @@ struct SubagentTaskOutcome {
     tool_event: Value,
 }
 
-async fn run_single_subagent_task(
-    runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
-    pool: &SubagentPoolResolution,
+struct SingleSubagentTaskRequest {
     task_call: SubagentTaskCall,
     task_seq: usize,
     base_instructions: Option<String>,
     skill_events: Vec<Value>,
+    pending_registry: SubagentPendingRegistry,
+}
+
+async fn run_single_subagent_task(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    pool: &SubagentPoolResolution,
+    req: SingleSubagentTaskRequest,
 ) -> Result<SubagentTaskOutcome, CliTurnError> {
+    let SingleSubagentTaskRequest {
+        task_call,
+        task_seq,
+        base_instructions,
+        skill_events,
+        pending_registry,
+    } = req;
     check_bot_active(runtime, turn).await?;
     let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
     let sub_attr = BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin);
@@ -2398,7 +2644,8 @@ async fn run_single_subagent_task(
 
     let (attempt_res, mut used_provider, mut used_model, mut used_account, mut failover_from) =
         match sub_cli {
-            Ok(cli) => {
+            Ok(mut cli) => {
+                cli.subagent_pending = Some(pending_registry.clone());
                 let res = cli
                     .run_pass(
                         &sub_thread_id,
@@ -2423,9 +2670,9 @@ async fn run_single_subagent_task(
                 }
                 (
                     res,
-                    cli.provider,
-                    cli.model,
-                    cli.account_id,
+                    cli.provider.clone(),
+                    cli.model.clone(),
+                    cli.account_id.clone(),
                     None,
                 )
             }
@@ -2457,7 +2704,7 @@ async fn run_single_subagent_task(
                     ) {
                         continue;
                     }
-                    let Ok(backup_cli) = resolve_cli_for_slot(
+                    let Ok(mut backup_cli) = resolve_cli_for_slot(
                         runtime,
                         turn,
                         candidate,
@@ -2473,6 +2720,7 @@ async fn run_single_subagent_task(
                     else {
                         continue;
                     };
+                    backup_cli.subagent_pending = Some(pending_registry.clone());
                     let failover_turn_id = format!("{sub_turn_id}:failover");
                     let backup_res = backup_cli
                         .run_pass(
@@ -2501,9 +2749,9 @@ async fn run_single_subagent_task(
                         used_model.clone(),
                         used_account.clone(),
                     ));
-                    used_provider = backup_cli.provider;
-                    used_model = backup_cli.model;
-                    used_account = backup_cli.account_id;
+                    used_provider = backup_cli.provider.clone();
+                    used_model = backup_cli.model.clone();
+                    used_account = backup_cli.account_id.clone();
                     retried = backup_res;
                     break;
                 }
@@ -2602,6 +2850,7 @@ async fn run_subagent_fanout_and_synthesis(
     let max_conc = usize::from(pool.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8));
     let sem = Arc::new(Semaphore::new(max_conc));
     let total_tasks = req.tasks.len();
+    let pending_registry = SubagentPendingRegistry::default();
     let mut join_set = JoinSet::new();
     for (idx, task_call) in req.tasks.into_iter().enumerate() {
         let sem = Arc::clone(&sem);
@@ -2610,6 +2859,7 @@ async fn run_subagent_fanout_and_synthesis(
         let pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
         let skill_events = primary_cli.skill_events.clone();
+        let registry = pending_registry.clone();
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|_| {
                 CliTurnError::new(
@@ -2621,17 +2871,20 @@ async fn run_subagent_fanout_and_synthesis(
                 &rt,
                 &turn_owned,
                 &pool_owned,
-                task_call,
-                idx,
-                base_instructions,
-                skill_events,
+                SingleSubagentTaskRequest {
+                    task_call,
+                    task_seq: idx,
+                    base_instructions,
+                    skill_events,
+                    pending_registry: registry,
+                },
             )
             .await?;
             Ok::<_, CliTurnError>((idx, outcome))
         });
     }
 
-    let results = run_pass(runtime, turn, cancel.as_deref_mut(), async move {
+    let results = match run_pass(runtime, turn, cancel.as_deref_mut(), async {
         let mut collected: Vec<Option<SubagentTaskOutcome>> =
             (0..total_tasks).map(|_| None).collect();
         while let Some(joined) = join_set.join_next().await {
@@ -2647,7 +2900,15 @@ async fn run_subagent_fanout_and_synthesis(
         }
         Ok(collected.into_iter().flatten().collect::<Vec<_>>())
     })
-    .await?;
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            join_set.shutdown().await;
+            pending_registry.flush_all(&runtime.db).await;
+            return Err(err);
+        }
+    };
 
     let mut finding_sections = Vec::with_capacity(results.len());
     for outcome in results {
@@ -4139,5 +4400,224 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             tool_profile: ToolProfile::NoTools,
         });
         assert!(agy.args.windows(2).any(|w| w == ["--effort", "medium"]));
+    }
+
+    #[test]
+    fn manual_subagent_slots_reject_archived_deleted_and_missing_key_accounts() {
+        let dir = std::env::temp_dir().join(format!("bot-acc-reject-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        db.create_provider_account(&json!({
+            "id": "acc-active",
+            "providerKind": "claude",
+            "label": "Active Claude",
+            "authMode": "subscription_cli"
+        }))
+        .expect("active");
+        db.create_provider_account(&json!({
+            "id": "acc-archived",
+            "providerKind": "claude",
+            "label": "Archived Claude",
+            "authMode": "subscription_cli"
+        }))
+        .expect("archived");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = 'acc-archived'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive");
+
+        db.create_provider_account(&json!({
+            "id": "acc-apikey-empty",
+            "providerKind": "codex",
+            "label": "Empty Key Codex",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:empty_key_secret"
+        }))
+        .expect("empty key acc");
+        fs::write(dir.join("secrets.json"), r#"{"empty_key_secret":"   "}"#).expect("secrets");
+
+        db.create_bot(&json!({
+            "botId": "manual-acc-bot",
+            "slug": "manual-acc-bot",
+            "displayName": "Manual Acc Bot",
+            "agentHarness": "codex",
+            "subagentConfig": {
+                "mode": "manual",
+                "maxConcurrency": 3,
+                "failoverOnLimit": false,
+                "subAgents": [
+                    { "harness": "claude", "accountId": "acc-active", "role": "valid" },
+                    { "harness": "claude", "accountId": "acc-archived", "role": "archived" },
+                    { "harness": "claude", "accountId": "acc-deleted-gone", "role": "deleted" }
+                ]
+            }
+        }))
+        .expect("bot");
+
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "manual-acc-bot", "codex", None, 0)
+            .expect("resolve pool");
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.slots[0].account_id.as_deref(), Some("acc-active"));
+
+        db.create_bot(&json!({
+            "botId": "manual-acc-bot-empty-key",
+            "slug": "manual-acc-bot-empty-key",
+            "displayName": "Manual Acc Empty Key Bot",
+            "agentHarness": "claude",
+            "subagentConfig": {
+                "mode": "manual",
+                "maxConcurrency": 3,
+                "failoverOnLimit": false,
+                "subAgents": [
+                    { "harness": "codex", "accountId": "acc-apikey-empty", "role": "blank-key" }
+                ]
+            }
+        }))
+        .expect("empty key bot");
+        let empty_key_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "manual-acc-bot-empty-key",
+            "claude",
+            None,
+            0,
+        )
+        .expect("resolve empty key pool");
+        assert!(empty_key_pool.slots.is_empty());
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn resolve_account_runtime_env_injects_vault_api_keys_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("bot-env-bind-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-key",
+            "providerKind": "claude",
+            "label": "Claude Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:claude_secret_1"
+        }))
+        .expect("claude key");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-key",
+            "providerKind": "codex",
+            "label": "Codex Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:codex_secret_1"
+        }))
+        .expect("codex key");
+        db.create_provider_account(&json!({
+            "id": "acc-gemini-key",
+            "providerKind": "gemini",
+            "label": "Gemini Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:gemini_secret_1"
+        }))
+        .expect("gemini key");
+        db.create_provider_account(&json!({
+            "id": "acc-missing-key",
+            "providerKind": "codex",
+            "label": "Missing Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:not_in_vault"
+        }))
+        .expect("missing key");
+
+        fs::write(
+            dir.join("secrets.json"),
+            r#"{"claude_secret_1":"sk-ant-test-1","codex_secret_1":"sk-openai-test-1","gemini_secret_1":"gem-test-1"}"#,
+        )
+        .expect("write secrets");
+
+        let claude_env = resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None)
+            .await
+            .expect("claude env");
+        assert_eq!(claude_env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-test-1"));
+
+        let codex_env = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None)
+            .await
+            .expect("codex env");
+        assert_eq!(codex_env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-test-1"));
+
+        let gemini_env = resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None)
+            .await
+            .expect("gemini env");
+        assert_eq!(gemini_env.get("GEMINI_API_KEY").map(String::as_str), Some("gem-test-1"));
+
+        let missing_err = resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None)
+            .await
+            .expect_err("missing vault key must fail closed");
+        assert_eq!(missing_err.code, "auth_required");
+        assert!(!missing_err.message.contains("sk-"));
+
+        let deleted_err = resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None)
+            .await
+            .expect_err("deleted account must fail closed");
+        assert_eq!(deleted_err.code, "account_unavailable");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_gemini_agy_opencode() {
+        for harness in ["gemini", "agy", "opencode", "cursor", "codex", "claude"] {
+            let inv = build_bot_pass_invocation(
+                harness,
+                "check logs",
+                None,
+                None,
+                &format!("Identity\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
+                None,
+                ToolProfile::NoTools,
+            );
+            let joined = inv.args.join(" ");
+            assert!(
+                joined.contains("<subagent_handback>"),
+                "{harness} missing handback instructions: {joined}"
+            );
+            assert!(
+                joined.contains("read-only"),
+                "{harness} missing read-only boundary: {joined}"
+            );
+            match harness {
+                "gemini" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+                    assert!(inv.args.iter().any(|a| a == "--sandbox"));
+                }
+                "agy" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
+                    assert!(inv.args.iter().any(|a| a == "--sandbox"));
+                }
+                "opencode" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--agent", "plan"]));
+                    assert!(inv.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+                }
+                "cursor" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--mode", "plan"]));
+                }
+                "codex" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+                }
+                "claude" => {
+                    assert!(inv.args.windows(2).any(|w| w == ["--tools", ""]));
+                }
+                _ => {}
+            }
+        }
     }
 }

@@ -173,6 +173,9 @@ case "$*" in
         printf '%s\n' '{{"type":"result","subtype":"error","is_error":true,"result":"API rate limit reached"}}'
         exit 1
         ;;
+      *"agy-thinking-turn"*)
+        printf '%s\n' '{{"model":"gemini-4-neon","response":{{"usageMetadata":{{"promptTokenCount":900,"candidatesTokenCount":150,"cachedContentTokenCount":300,"thoughtsTokenCount":40}}}},"result":"agy thinking ok"}}'
+        ;;
       *)
         printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"rateLimitType":"five_hour","status":"allowed_warning","resetsAt":"{future_reset}","utilization":0.42}}}}'
         printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"claude-usage-s1","result":"claude usage ok","total_cost_usd":0.1234,"usage":{{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}},"modelUsage":{{"claude-sonnet-5-5":{{"inputTokens":1000,"outputTokens":200,"cacheReadInputTokens":500,"cacheCreationInputTokens":100}}}}}}'
@@ -201,6 +204,35 @@ case "$*" in
         printf '%s\n' '{{"type":"thread.started","thread_id":"codex-sess-t1"}}'
         printf '%s\n' '{{"type":"item.completed","item":{{"id":"sess-m2","type":"agent_message","text":"codex resume ok"}}}}'
         printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":2800,"cached_input_tokens":1200,"output_tokens":650,"reasoning_output_tokens":150}}}}'
+        ;;
+      *"codex-interrupt-t1"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"ci1","type":"agent_message","text":"part 1"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":20}}}}'
+        ;;
+      *"codex-interrupt-t2"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
+        printf '%s\n' '{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":30,"cached_input_tokens":0,"output_tokens":10}}}}}}'
+        /bin/sleep 5
+        ;;
+      *"codex-interrupt-t3"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"ci3","type":"agent_message","text":"resumed after cancel"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":120,"cached_input_tokens":0,"output_tokens":40}}}}'
+        ;;
+      *"queue-first-slow"*)
+        /bin/sleep 0.15
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-q-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"q1","type":"agent_message","text":"first queued reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10}}}}'
+        ;;
+      *"queue-second-followup"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-q-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"q2","type":"agent_message","text":"second queued reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":90,"cached_input_tokens":0,"output_tokens":20}}}}'
+        ;;
+      *"agy-thinking-turn"*)
+        printf '%s\n' '{{"model":"gemini-4-neon","response":{{"usageMetadata":{{"promptTokenCount":900,"candidatesTokenCount":150,"cachedContentTokenCount":300,"thoughtsTokenCount":40}}}},"result":"agy thinking ok"}}'
         ;;
       *"room-fail-pass"*)
         printf '%s\n' '{{"type":"thread.started","thread_id":"codex-room-fail"}}'
@@ -235,6 +267,9 @@ case "$*" in
         printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":2000,"cached_input_tokens":1000,"output_tokens":500,"reasoning_output_tokens":100}}}}'
         ;;
     esac
+    ;;
+  *--approval-mode\ plan*|*--output-format\ json*agy*|*agy-thinking-turn*)
+    printf '%s\n' '{{"model":"gemini-4-neon","response":{{"usageMetadata":{{"promptTokenCount":900,"candidatesTokenCount":150,"cachedContentTokenCount":300,"thoughtsTokenCount":40}}}},"result":"agy thinking ok"}}'
     ;;
 esac
 "#
@@ -715,6 +750,136 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .request(Method::PUT, "/api/usage/settings", Some(json!({ "budgets": [] })))
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{settings_err}");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn when_busy_queue_codex_cancel_resume_and_agy_thinking_tokens_work_end_to_end() {
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let (st, q_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "input": { "text": "queue-first-slow" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{q_sess}");
+    let q_sid = q_sess["sessionId"].as_str().expect("q sid").to_string();
+
+    let (st, q_follow) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{q_sid}/messages"),
+            Some(json!({
+                "input": { "text": "queue-second-followup" },
+                "whenBusy": "queue"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{q_follow}");
+    assert_eq!(q_follow["status"], "queued", "{q_follow}");
+
+    let q_snap = fx.wait_session_idle(&q_sid, 2).await;
+    assert_eq!(q_snap["turns"][0]["status"], "completed", "{q_snap}");
+    assert_eq!(q_snap["turns"][1]["status"], "completed", "{q_snap}");
+    let texts: Vec<&str> = q_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .filter_map(|rec| rec["item"]["text"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["first queued reply", "second queued reply"]);
+
+    let (st, int_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "input": { "text": "codex-interrupt-t1" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{int_sess}");
+    let int_sid = int_sess["sessionId"].as_str().expect("int sid").to_string();
+    let _ = fx.wait_session_idle(&int_sid, 1).await;
+
+    let (st, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{int_sid}/messages"),
+            Some(json!({ "text": "codex-interrupt-t2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (st, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{int_sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = fx.wait_session_idle(&int_sid, 2).await;
+
+    let (st, _) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{int_sid}/messages"),
+            Some(json!({ "text": "codex-interrupt-t3" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = fx.wait_session_idle(&int_sid, 3).await;
+
+    let (st, int_usage) = fx
+        .request(Method::GET, &format!("/api/usage/sessions/{int_sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{int_usage}");
+    assert_eq!(int_usage["totals"]["totalTokens"], 160, "{int_usage}");
+
+    let (st, agy_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "agy",
+                "model": "gemini-4-neon",
+                "role": "explorer",
+                "input": { "text": "agy-thinking-turn" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{agy_sess}");
+    let agy_sid = agy_sess["sessionId"].as_str().expect("agy sid").to_string();
+    let agy_snap = fx.wait_session_idle(&agy_sid, 1).await;
+    assert_eq!(agy_snap["turns"][0]["status"], "completed", "{agy_snap}");
+
+    let (st, agy_usage) = fx
+        .request(Method::GET, &format!("/api/usage/sessions/{agy_sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{agy_usage}");
+    assert_eq!(agy_usage["totals"]["totalTokens"], 1090, "{agy_usage}");
+    assert_eq!(agy_usage["totals"]["reasoningTokens"], 40, "{agy_usage}");
+    let agy_cost = agy_usage["totals"]["costUsd"].as_f64().expect("agy cost");
+    assert!(
+        (agy_cost - 0.0026875).abs() < 1e-9,
+        "expected agy cost including 40 thinking tokens 0.0026875, got {agy_cost}"
+    );
 
     fx.finish().await;
 }
