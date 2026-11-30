@@ -395,6 +395,14 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.botAutomationsFailed(Self.errorMessage(error)))
                     }
+                case .fetchBotMessages(let botId):
+                    do {
+                        dispatch(.botMessagesLoaded(botId: botId, thread: try await botRepo.fetchBotMessages(botId: botId, conversationId: nil)))
+                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+                        dispatch(.botMessagesLoaded(botId: botId, thread: BotChatThread()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                    }
                 case .deleteBot(let botId):
                     do {
                         try await deleteBotUseCase.execute(botId: botId)

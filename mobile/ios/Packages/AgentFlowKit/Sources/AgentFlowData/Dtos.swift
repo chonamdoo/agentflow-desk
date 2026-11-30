@@ -1189,4 +1189,265 @@ extension DtoMapper {
             botId: targetBotId
         )
     }
+
+    static func decodeLossyToolEvents<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [BotToolEventDTO] {
+        guard container.contains(key),
+              var unkeyed = try? container.nestedUnkeyedContainer(forKey: key) else {
+            return []
+        }
+        var result: [BotToolEventDTO] = []
+        while !unkeyed.isAtEnd {
+            if let item = try? unkeyed.decode(BotToolEventDTO.self) {
+                result.append(item)
+            } else {
+                _ = try? unkeyed.decode(JsonValue.self)
+            }
+        }
+        return result
+    }
+
+    static func mapToolActivities(
+        toolEvents: [BotToolEventDTO]?,
+        toolCalls: [BotToolEventDTO]? = nil
+    ) -> [BotToolActivity] {
+        let combined = (toolEvents ?? []) + (toolCalls ?? [])
+        var seenKeys = Set<String>()
+        var activities: [BotToolActivity] = []
+        activities.reserveCapacity(combined.count)
+        for dto in combined {
+            guard let activity = normalizeToolEvent(dto) else { continue }
+            let dedupKey = "\(activity.kind.rawValue)|\(activity.name.lowercased())|\((activity.detail ?? "").lowercased())"
+            if seenKeys.insert(dedupKey).inserted {
+                activities.append(activity)
+            }
+        }
+        return activities
+    }
+
+    private static func normalizeToolEvent(_ dto: BotToolEventDTO) -> BotToolActivity? {
+        let rawTool = (dto.tool ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawNameField = (dto.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = rawNameField.isEmpty ? rawTool : rawNameField
+        guard !rawName.isEmpty else { return nil }
+        if isInternalBotCallName(rawTool) || isInternalBotCallName(rawName) {
+            return nil
+        }
+        let rawDetail = [dto.detail, dto.summary, dto.actionClass]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        if let rawDetail, isInternalBotCallEnvelope(rawDetail) {
+            return nil
+        }
+        let kind = resolveToolActivityKind(rawKind: dto.kind ?? dto.type)
+        let normalizedName = kind == .bot && rawName.hasPrefix("@")
+            ? String(rawName.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            : rawName
+        guard !normalizedName.isEmpty else { return nil }
+        return BotToolActivity(
+            kind: kind,
+            name: normalizedName,
+            detail: rawDetail
+        )
+    }
+
+    private static func isInternalBotCallName(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        return lower.hasPrefix("bot_call") || lower.hasPrefix("bot_handoff")
+    }
+
+    private static func isInternalBotCallEnvelope(_ raw: String) -> Bool {
+        guard raw.hasPrefix("{"),
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let kind = (obj["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return kind == "outgoing" || kind == "incoming" || kind == "reply"
+    }
+
+    private static func resolveToolActivityKind(rawKind: String?) -> BotToolActivityKind {
+        let normalized = (rawKind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "skill":
+            return .skill
+        case "bot", "collaboration", "collab", "handoff", "delegation":
+            return .bot
+        default:
+            return .tool
+        }
+    }
+
+    static func mapBotChatMessage(_ dto: BotChatMessageDTO, fallbackBotId: String = "") -> BotChatMessage {
+        BotChatMessage(
+            messageId: dto.messageId,
+            conversationId: dto.conversationId ?? "",
+            botId: (dto.botId?.isEmpty == false ? dto.botId : nil) ?? fallbackBotId,
+            seq: dto.seq ?? 0,
+            role: BotChatRole(rawOptional: dto.role),
+            content: dto.content,
+            linkedRunId: dto.linkedRunId,
+            linkedApprovalId: dto.linkedApprovalId,
+            statusCode: dto.statusCode,
+            reasonCode: dto.reasonCode,
+            toolEvents: mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
+            createdAt: dto.createdAt?.date
+        )
+    }
+
+    static func mapBotChatThread(_ dto: BotChatMessagesResponseDTO, fallbackBotId: String = "") -> BotChatThread {
+        let resolvedBotId = (dto.botId?.isEmpty == false ? dto.botId : nil) ?? fallbackBotId
+        let messages = dto.messages
+            .map { mapBotChatMessage($0, fallbackBotId: resolvedBotId) }
+            .sorted { lhs, rhs in
+                if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+                let lDate = lhs.createdAt ?? .distantPast
+                let rDate = rhs.createdAt ?? .distantPast
+                if lDate != rDate { return lDate < rDate }
+                return lhs.messageId < rhs.messageId
+            }
+        let resolvedConv = (dto.conversationId?.isEmpty == false ? dto.conversationId : nil)
+            ?? messages.last(where: { !$0.conversationId.isEmpty })?.conversationId
+        return BotChatThread(conversationId: resolvedConv, messages: messages)
+    }
+}
+
+public struct BotToolEventDTO: Decodable, Sendable {
+    public let kind: String?
+    public let type: String?
+    public let name: String?
+    public let detail: String?
+    public let tool: String?
+    public let actionClass: String?
+    public let summary: String?
+    public let status: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, type, name, detail, tool, actionClass, summary, status
+    }
+
+    public init(
+        kind: String? = nil,
+        type: String? = nil,
+        name: String? = nil,
+        detail: String? = nil,
+        tool: String? = nil,
+        actionClass: String? = nil,
+        summary: String? = nil,
+        status: String? = nil
+    ) {
+        self.kind = kind
+        self.type = type
+        self.name = name
+        self.detail = detail
+        self.tool = tool
+        self.actionClass = actionClass
+        self.summary = summary
+        self.status = status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = Self.decodeLossyString(container, forKey: .kind)
+        self.type = Self.decodeLossyString(container, forKey: .type)
+        self.name = Self.decodeLossyString(container, forKey: .name)
+        self.detail = Self.decodeLossyString(container, forKey: .detail)
+        self.tool = Self.decodeLossyString(container, forKey: .tool)
+        self.actionClass = Self.decodeLossyString(container, forKey: .actionClass)
+        self.summary = Self.decodeLossyString(container, forKey: .summary)
+        self.status = Self.decodeLossyString(container, forKey: .status)
+    }
+
+    private static func decodeLossyString(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> String? {
+        try? container.decodeIfPresent(String.self, forKey: key)
+    }
+}
+
+public struct BotChatMessageDTO: Decodable, Sendable {
+    public let messageId: String
+    public let conversationId: String?
+    public let botId: String?
+    public let seq: Int?
+    public let role: String?
+    public let content: String
+    public let linkedRunId: String?
+    public let linkedApprovalId: String?
+    public let statusCode: String?
+    public let reasonCode: String?
+    public let toolEvents: [BotToolEventDTO]
+    public let toolCalls: [BotToolEventDTO]
+    public let createdAt: FlexibleTimestamp?
+
+    private enum CodingKeys: String, CodingKey {
+        case messageId, msgId, id
+        case conversationId
+        case botId
+        case seq, seqOrder
+        case role
+        case content, bodyText, text
+        case linkedRunId
+        case linkedApprovalId
+        case statusCode, status
+        case reasonCode
+        case toolEvents, toolCalls
+        case createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .msgId))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .id))
+            ?? UUID().uuidString
+        self.conversationId = try? container.decodeIfPresent(String.self, forKey: .conversationId)
+        self.botId = try? container.decodeIfPresent(String.self, forKey: .botId)
+        self.seq = (try? container.decodeIfPresent(Int.self, forKey: .seq))
+            ?? (try? container.decodeIfPresent(Int.self, forKey: .seqOrder))
+        self.role = try? container.decodeIfPresent(String.self, forKey: .role)
+        self.content = (try? container.decodeIfPresent(String.self, forKey: .content))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .bodyText))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .text))
+            ?? ""
+        self.linkedRunId = try? container.decodeIfPresent(String.self, forKey: .linkedRunId)
+        self.linkedApprovalId = try? container.decodeIfPresent(String.self, forKey: .linkedApprovalId)
+        self.statusCode = (try? container.decodeIfPresent(String.self, forKey: .statusCode))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .status))
+        self.reasonCode = try? container.decodeIfPresent(String.self, forKey: .reasonCode)
+        self.toolEvents = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolEvents)
+        self.toolCalls = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolCalls)
+        self.createdAt = try? container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
+    }
+}
+
+public struct BotChatMessagesResponseDTO: Decodable, Sendable {
+    public let ok: Bool?
+    public let botId: String?
+    public let conversationId: String?
+    public let messages: [BotChatMessageDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, botId, conversationId, messages, items
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let directArray = try? decoder.singleValueContainer().decode([BotChatMessageDTO].self) {
+            self.ok = true
+            self.botId = nil
+            self.conversationId = nil
+            self.messages = directArray
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok)
+        self.botId = try container.decodeIfPresent(String.self, forKey: .botId)
+        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
+        let primary = try container.decodeIfPresent([BotChatMessageDTO].self, forKey: .messages)
+        let fallback = try container.decodeIfPresent([BotChatMessageDTO].self, forKey: .items)
+        self.messages = primary ?? fallback ?? []
+    }
 }

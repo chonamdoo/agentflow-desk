@@ -593,9 +593,9 @@ final class MobileParityV024Tests: XCTestCase {
         let listDto = try JSONDecoder().decode(BotsListResponseDTO.self, from: Data(listJson.utf8))
         let bots = listDto.bots.map { DtoMapper.mapBot($0) }
         XCTAssertEqual(bots[0].executionMode, .rewriteAndExecute)
-        XCTAssertEqual(bots[0].executionMode.badgeLabelKo, "2단계 심화 자동 실행")
+        XCTAssertTrue(bots[0].executionMode.isDeepDrill)
         XCTAssertEqual(bots[1].executionMode, .singlePass)
-        XCTAssertNil(bots[1].executionMode.badgeLabelKo)
+        XCTAssertFalse(bots[1].executionMode.isDeepDrill)
         XCTAssertEqual(bots[2].executionMode, .singlePass)
 
         let detailJson = """
@@ -625,7 +625,7 @@ final class MobileParityV024Tests: XCTestCase {
         let templatesDto = try JSONDecoder().decode(BotTemplatesResponseDTO.self, from: Data(templatesJson.utf8))
         let catalog = DtoMapper.mapTemplatesCatalog(templatesDto)
         XCTAssertEqual(catalog.templates.first?.executionMode, .rewriteAndExecute)
-        XCTAssertEqual(catalog.templates.first?.executionMode.badgeLabelKo, "2단계 심화 자동 실행")
+        XCTAssertFalse(UserFacingCopy.primaryLabelInventory.contains("2단계 심화 자동 실행"))
     }
 
     @MainActor
@@ -796,5 +796,191 @@ final class MobileParityV024Tests: XCTestCase {
         sseClient.finish()
         try await Task.sleep(nanoseconds: 40_000_000)
         XCTAssertGreaterThanOrEqual(wsProgressClient.terminationCount(), 1)
+    }
+
+    func testPersistedToolEventsAndLegacyToolCallsDecodeNormalizeDedupAndFilterOnBotChatAndRoomMessages() async throws {
+        let repo = try await makeRepo()
+        ParityV024MockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/bots/bot-1/messages" {
+                let json = """
+                {
+                  "ok": true,
+                  "botId": "bot-1",
+                  "conversationId": "conv-1",
+                  "messages": [
+                    {
+                      "messageId": "m-user",
+                      "conversationId": "conv-1",
+                      "botId": "bot-1",
+                      "seq": 1,
+                      "role": "user",
+                      "content": "배포 리스크 점검해 줘",
+                      "toolEvents": null,
+                      "createdAt": 1764200000000
+                    },
+                    {
+                      "messageId": "m-bot",
+                      "conversationId": "conv-1",
+                      "botId": "bot-1",
+                      "seq": 2,
+                      "role": "assistant",
+                      "content": "점검 완료했습니다.",
+                      "toolEvents": [
+                        null,
+                        "ignored-primitive",
+                        { "kind": "skill", "name": "release-check", "detail": "활성 스킬" },
+                        { "kind": "collaboration", "name": "@딥 드릴", "detail": "협업 분석" },
+                        { "kind": "tool", "name": "web_search", "detail": "swift 6 release" },
+                        { "kind": "tool", "name": "web_search", "detail": "swift 6 release" },
+                        { "tool": "bot_call_outgoing", "summary": "{\\"kind\\":\\"outgoing\\",\\"peerBotName\\":\\"alpha\\"}", "status": "allowed" },
+                        { "tool": "bot_handoff_received", "name": "bot_handoff", "detail": "handoff" },
+                        { "kind": "unknown_future_kind", "name": null, "detail": null }
+                      ],
+                      "toolCalls": [
+                        { "tool": "web_search", "actionClass": "read_only", "summary": "swift 6 release", "status": "done" },
+                        { "tool": "bash", "actionClass": "exec", "summary": "swift test", "status": "done" }
+                      ],
+                      "createdAt": 1764200005000
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let thread = try await repo.fetchBotMessages(botId: "bot-1", conversationId: nil)
+        XCTAssertEqual(thread.conversationId, "conv-1")
+        XCTAssertEqual(thread.messages.count, 2)
+        XCTAssertEqual(thread.messages[0].role, .user)
+        XCTAssertTrue(thread.messages[0].toolEvents.isEmpty)
+
+        let botActivities = thread.messages[1].toolEvents
+        XCTAssertEqual(botActivities.count, 4)
+        XCTAssertEqual(botActivities[0].kind, .skill)
+        XCTAssertEqual(botActivities[0].displayLabelKo, "스킬 · release-check")
+        XCTAssertEqual(botActivities[0].detail, "활성 스킬")
+        XCTAssertEqual(botActivities[1].kind, .bot)
+        XCTAssertEqual(botActivities[1].name, "딥 드릴")
+        XCTAssertEqual(botActivities[1].displayLabelKo, "협업 · @딥 드릴")
+        XCTAssertEqual(botActivities[2].kind, .tool)
+        XCTAssertEqual(botActivities[2].displayLabelKo, "도구 · web_search")
+        XCTAssertEqual(botActivities[3].kind, .tool)
+        XCTAssertEqual(botActivities[3].displayLabelKo, "도구 · bash")
+        XCTAssertEqual(botActivities[3].detail, "swift test")
+
+        let roomJson = """
+        {
+          "roomId": "room-tools",
+          "name": "도구 점검방",
+          "mode": "coordinator",
+          "state": "COMPLETED",
+          "maxHops": 4,
+          "members": ["bot-1", "bot-2"],
+          "messages": [
+            {
+              "messageId": "rm-tools-1",
+              "roomId": "room-tools",
+              "senderRole": "assistant",
+              "senderBotId": "bot-1",
+              "content": "도구와 협업 결과를 모았습니다.",
+              "hop": 1,
+              "turnSeq": 1,
+              "status": "done",
+              "toolEvents": [
+                { "type": "bot", "name": "verifier", "detail": "검증 요청" },
+                { "kind": "skill", "name": "qa-audit", "detail": null },
+                { "tool": "bot_call_reply", "summary": "{\\"kind\\":\\"reply\\",\\"peerBotName\\":\\"verifier\\"}" }
+              ],
+              "toolCalls": [
+                { "tool": "rg", "actionClass": "read_only", "summary": "toolEvents", "status": "done" },
+                { "tool": "rg", "actionClass": "read_only", "summary": "toolEvents", "status": "done" }
+              ]
+            }
+          ]
+        }
+        """
+        let envelope = try JSONDecoder().decode(RoomEnvelopeDTO.self, from: Data(roomJson.utf8))
+        let room = SurfaceMapper.room(envelope.room)
+        let roomActivities = try XCTUnwrap(room.messages.first?.toolEvents)
+        XCTAssertEqual(roomActivities.count, 3)
+        XCTAssertEqual(roomActivities[0].displayLabelKo, "협업 · @verifier")
+        XCTAssertEqual(roomActivities[1].displayLabelKo, "스킬 · qa-audit")
+        XCTAssertEqual(roomActivities[2].displayLabelKo, "도구 · rg")
+
+        let reducer = BotsReducer()
+        let loaded = reducer.reduce(state: BotsState(), intent: .botMessagesLoaded(botId: "bot-1", thread: thread))
+        XCTAssertEqual(loaded.state.chatMessagesByBotId["bot-1"]?.count, 2)
+        XCTAssertEqual(loaded.state.chatConversationIdByBotId["bot-1"], "conv-1")
+        let deleted = reducer.reduce(state: loaded.state, intent: .botDeleted(botId: "bot-1"))
+        XCTAssertNil(deleted.state.chatMessagesByBotId["bot-1"])
+        XCTAssertNil(deleted.state.chatConversationIdByBotId["bot-1"])
+    }
+
+    @MainActor
+    func testToolActivityStripAndViewsConstructCleanlyWithPersistedActivities() {
+        let activities = [
+            BotToolActivity(kind: .skill, name: "release-check", detail: "활성 스킬"),
+            BotToolActivity(kind: .bot, name: "딥 드릴", detail: "협업 분석"),
+            BotToolActivity(kind: .tool, name: "web_search", detail: String(repeating: "long-query-", count: 10))
+        ]
+        let strip = BotToolActivityStrip(activities: activities)
+        let prose = BotProseCard(agentName: "리서처", text: "요약", toolEvents: activities)
+        let chatMsg = BotChatMessage(
+            messageId: "m-ui-1",
+            conversationId: "conv-1",
+            botId: "bot-1",
+            seq: 1,
+            role: .assistant,
+            content: "요약",
+            toolEvents: activities
+        )
+        let liveView = BotLiveRunView(
+            botId: "bot-1",
+            botName: "리서처",
+            runId: nil,
+            chatMessages: [chatMsg],
+            hasPendingApproval: false,
+            onSendPrompt: { _ in },
+            onSubmitForm: { _, _ in },
+            onOpenApproval: { _ in },
+            onOpenApprovals: {}
+        )
+        let room = RoomSummary(
+            id: "r-1",
+            name: "방",
+            mode: "coordinator",
+            state: "COMPLETED",
+            memberCount: 2,
+            maxHops: 4,
+            members: ["bot-1", "bot-2"],
+            messages: [
+                RoomMessage(
+                    messageId: "rm-ui-1",
+                    roomId: "r-1",
+                    senderRole: .assistant,
+                    senderBotId: "bot-1",
+                    content: "검토 완료",
+                    toolEvents: activities
+                )
+            ]
+        )
+        let roomStore = RoomDetailStore(
+            initialState: RoomDetailState(room: room),
+            reducer: RoomDetailReducer()
+        ) { _, _ in }
+        let roomView = RoomDetailView(
+            roomId: "r-1",
+            initialRoomName: "방",
+            store: roomStore,
+            allBots: [],
+            realtimeClient: StubRoomRealtimeClient()
+        )
+        _ = strip
+        _ = prose
+        _ = liveView
+        _ = roomView
     }
 }

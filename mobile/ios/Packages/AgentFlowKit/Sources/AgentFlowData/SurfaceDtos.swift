@@ -194,6 +194,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
     public let provider: String?
     public let model: String?
     public let status: String?
+    public let toolEvents: [BotToolEventDTO]
+    public let toolCalls: [BotToolEventDTO]
     public let createdAt: FlexibleTimestamp?
 
     private enum CodingKeys: String, CodingKey {
@@ -216,6 +218,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
         case provider
         case model
         case status
+        case toolEvents
+        case toolCalls
         case createdAt
     }
 
@@ -267,6 +271,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
         self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
         self.model = try container.decodeIfPresent(String.self, forKey: .model)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.toolEvents = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolEvents)
+        self.toolCalls = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolCalls)
         self.createdAt = try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
     }
 }
@@ -714,6 +720,7 @@ enum SurfaceMapper {
             provider: dto.provider,
             model: dto.model,
             status: dto.status ?? "done",
+            toolEvents: DtoMapper.mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
             createdAt: dto.createdAt?.date
         )
     }

@@ -603,6 +603,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public let provider: String?
     public let model: String?
     public let status: String
+    public let toolEvents: [BotToolActivity]
     public let createdAt: Date?
 
     public var id: String { messageId }
@@ -622,6 +623,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         provider: String? = nil,
         model: String? = nil,
         status: String = "done",
+        toolEvents: [BotToolActivity] = [],
         createdAt: Date? = nil
     ) {
         self.messageId = messageId
@@ -638,6 +640,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.provider = provider
         self.model = model
         self.status = status
+        self.toolEvents = toolEvents
         self.createdAt = createdAt
     }
 

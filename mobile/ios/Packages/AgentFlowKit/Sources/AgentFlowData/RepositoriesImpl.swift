@@ -550,6 +550,22 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return response.automations.map(DtoMapper.mapAutomation)
     }
 
+    public func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        var queryItems: [URLQueryItem] = []
+        if let conversationId, !conversationId.isEmpty {
+            queryItems.append(URLQueryItem(name: "conversationId", value: conversationId))
+        }
+        let response: BotChatMessagesResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/messages",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return DtoMapper.mapBotChatThread(response, fallbackBotId: botId)
+    }
+
     public func fetchRunDiff(runId: String) async throws -> [DiffFile] {
         let (profile, token) = try await activeContext()
         let encodedRun = try encodedSegment(runId, field: "runId")

@@ -429,3 +429,65 @@ public struct AgentFlowTabBar: View {
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
     }
 }
+
+public struct BotToolActivityStrip: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let activities: [BotToolActivity]
+
+    public init(activities: [BotToolActivity]) {
+        self.activities = activities
+    }
+
+    public var body: some View {
+        if !activities.isEmpty {
+            let palette = AgentFlowPalette.resolved(for: colorScheme)
+            let isDark = colorScheme == .dark
+            AgentFlowWrapLayout(spacing: 6) {
+                ForEach(activities) { activity in
+                    let tone = Self.tone(for: activity.kind)
+                    let tint = palette.color(for: tone)
+                    let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
+                    HStack(spacing: 4) {
+                        Image(systemName: Self.symbolName(for: activity.kind))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(tint)
+                        Text(Self.pillText(for: activity))
+                            .font(AgentFlowFont.monoXxs)
+                            .foregroundStyle(textColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private static func tone(for kind: BotToolActivityKind) -> StatusTone {
+        switch kind {
+        case .skill: return .sealed
+        case .bot: return .human
+        case .tool: return .idle
+        }
+    }
+
+    private static func symbolName(for kind: BotToolActivityKind) -> String {
+        switch kind {
+        case .skill: return "sparkles"
+        case .bot: return "person.2"
+        case .tool: return "wrench.and.screwdriver"
+        }
+    }
+
+    private static func pillText(for activity: BotToolActivity) -> String {
+        guard let detail = activity.detail,
+              !detail.isEmpty,
+              detail.caseInsensitiveCompare(activity.name) != .orderedSame else {
+            return activity.displayLabelKo
+        }
+        return "\(activity.displayLabelKo) · \(detail)"
+    }
+}

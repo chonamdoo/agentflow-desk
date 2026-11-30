@@ -100,11 +100,18 @@ public struct BotProseCard: View {
     private let agentName: String
     private let text: String
     private let fallbackNotice: String?
+    private let toolEvents: [BotToolActivity]
 
-    public init(agentName: String, text: String, fallbackNotice: String? = nil) {
+    public init(
+        agentName: String,
+        text: String,
+        fallbackNotice: String? = nil,
+        toolEvents: [BotToolActivity] = []
+    ) {
         self.agentName = agentName
         self.text = text
         self.fallbackNotice = fallbackNotice
+        self.toolEvents = toolEvents
     }
 
     public var body: some View {
@@ -130,6 +137,11 @@ public struct BotProseCard: View {
                 .lineSpacing(4)
                 .foregroundStyle(palette.fg3)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !toolEvents.isEmpty {
+                BotToolActivityStrip(activities: toolEvents)
+                    .padding(.top, 2)
+            }
         }
         .padding(AgentFlowSpace.u3)
         .background(shape.fill(palette.fg.opacity(0.04)))

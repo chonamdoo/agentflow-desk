@@ -89,14 +89,9 @@ public struct CreateRoomSheetView: View {
                                             groundColor: palette.s1
                                         )
                                         VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(bot.displayName)
-                                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                                    .foregroundStyle(palette.fg)
-                                                if let badge = bot.executionMode.badgeLabelKo {
-                                                    KindTag(badge)
-                                                }
-                                            }
+                                            Text(bot.displayName)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
                                             Text(UserFacingCopy.botRoleLabelKo(bot.role))
                                                 .font(AgentFlowFont.xxs)
                                                 .foregroundStyle(palette.fg3)
@@ -629,6 +624,11 @@ public struct RoomDetailView: View {
                     .lineSpacing(5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
+
+                if !message.toolEvents.isEmpty {
+                    BotToolActivityStrip(activities: message.toolEvents)
+                        .accessibilityIdentifier("room-message-tool-events-\(message.messageId)")
+                }
 
                 if let handoffTo = message.handoffTo, !handoffTo.isEmpty {
                     let nextName = botById[handoffTo]?.displayName ?? handoffTo

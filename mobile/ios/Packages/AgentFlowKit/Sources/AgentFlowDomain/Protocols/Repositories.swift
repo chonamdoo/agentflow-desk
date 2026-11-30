@@ -77,6 +77,7 @@ public protocol BotRepository: Sendable {
     func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer]
     func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem]
     func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary]
+    func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread
     func deleteBot(botId: String) async throws
     func fetchRoomDetail(roomId: String) async throws -> RoomSummary
     func createRoom(
@@ -174,6 +175,10 @@ public extension BotRepository {
 
     func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary] {
         []
+    }
+
+    func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread {
+        BotChatThread()
     }
 
     func deleteBot(botId: String) async throws {
