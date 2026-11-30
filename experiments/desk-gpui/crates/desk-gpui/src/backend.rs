@@ -28,11 +28,15 @@ use desk_protocol::{
     ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
     RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
-    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest, UpdateRoomRequest,
-    SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
+    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateRoomRequest,
+    UpdateSessionRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
     classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
     parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
@@ -448,6 +452,29 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
+    TranscriptSearchLoaded {
+        request_gen: u64,
+        append: bool,
+        result: Result<ServerTranscriptSearchResponse, String>,
+    },
+    UsageReportLoaded {
+        request_gen: u64,
+        result: Result<UsageReportResponse, String>,
+    },
+    UsageBreakdownLoaded {
+        request_gen: u64,
+        result: Result<UsageBreakdownResponse, String>,
+    },
+    UsageServerLimitsLoaded(Result<UsageLimitsResponse, String>),
+    UsageBudgetsLoaded(Result<UsageBudgetsResponse, String>),
+    UsageSettingsLoaded {
+        saved: bool,
+        result: Result<UsageSettingsResponse, String>,
+    },
+    UsageSessionLoaded(Result<UsageSessionSummary, String>),
+    UsageProjectLoaded(Result<UsageProjectSummary, String>),
+    UsageCsvExported(Result<String, String>),
+    CloseGlobalSearchModal,
 }
 
 #[derive(Debug, Default)]
@@ -2711,6 +2738,239 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+        });
+    }
+
+    pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
+        self.client_slot.lock().expect("client").clone()
+    }
+
+    /// Queries `GET /api/search/transcripts` and posts [`BackendMsg::TranscriptSearchLoaded`].
+    pub fn search_transcripts(
+        &self,
+        request_gen: u64,
+        query: ServerTranscriptSearchQuery,
+        append: bool,
+    ) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::TranscriptSearchLoaded {
+                request_gen,
+                append,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .search_transcripts_server(&query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::TranscriptSearchLoaded {
+                    request_gen,
+                    append,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    /// Queries `GET /api/usage/report` and posts [`BackendMsg::UsageReportLoaded`].
+    pub fn load_usage_report(&self, request_gen: u64, query: UsageReportQuery) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageReportLoaded {
+                request_gen,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_report(&query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::UsageReportLoaded {
+                    request_gen,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    /// Queries `POST /api/usage/breakdown` and posts [`BackendMsg::UsageBreakdownLoaded`].
+    pub fn load_usage_breakdown(&self, request_gen: u64, req: UsageBreakdownRequest) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageBreakdownLoaded {
+                request_gen,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .post_usage_breakdown(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::UsageBreakdownLoaded {
+                    request_gen,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    /// Queries `GET /api/usage/limits` and posts [`BackendMsg::UsageServerLimitsLoaded`].
+    pub fn load_usage_server_limits(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_rate_limits()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::UsageServerLimitsLoaded(res)).await;
+        });
+    }
+
+    /// Queries `GET /api/usage/budgets` and posts [`BackendMsg::UsageBudgetsLoaded`].
+    pub fn load_usage_budgets(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_budgets()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::UsageBudgetsLoaded(res)).await;
+        });
+    }
+
+    /// Queries `GET /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
+    pub fn load_usage_settings(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_settings()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::UsageSettingsLoaded {
+                    saved: false,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
+    pub fn save_usage_settings(&self, settings: UsageSettings) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
+                saved: true,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .put_usage_settings(&settings)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::UsageSettingsLoaded {
+                    saved: true,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
+    pub fn load_usage_session(&self, session_id: String) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_session(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::UsageSessionLoaded(res)).await;
+        });
+    }
+
+    /// Queries `GET /api/usage/projects/{id}` and posts [`BackendMsg::UsageProjectLoaded`].
+    pub fn load_usage_project(&self, project_id: String) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_project(&project_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::UsageProjectLoaded(res)).await;
+        });
+    }
+
+    /// Exports `GET /api/usage/export.csv` to the user's Downloads folder (or temp fallback).
+    pub fn export_usage_csv(&self, query: UsageReportQuery) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageCsvExported(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.export_usage_csv(&query).await {
+                Ok(csv) => {
+                    let from_part = query.from.as_deref().unwrap_or("start");
+                    let to_part = query.to.as_deref().unwrap_or("today");
+                    let sanitize = |s: &str| -> String {
+                        s.chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect()
+                    };
+                    let filename = format!(
+                        "agentflow-usage-{}-to-{}.csv",
+                        sanitize(from_part),
+                        sanitize(to_part)
+                    );
+                    let dir = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .map(|h| h.join("Downloads"))
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(std::env::temp_dir);
+                    let dest = dir.join(filename);
+                    std::fs::write(&dest, csv.as_bytes())
+                        .map(|()| dest.to_string_lossy().to_string())
+                        .map_err(|err| err.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::UsageCsvExported(res)).await;
         });
     }
 
