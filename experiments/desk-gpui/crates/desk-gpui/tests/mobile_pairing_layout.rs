@@ -32,7 +32,8 @@ use gpui::{
 };
 
 use crate::mobile_pairing_view::{
-    MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
+    IssuanceSource, MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
+    PairingIssuance,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -198,11 +199,12 @@ fn build_view_for_scenario(
                             kind: "local".to_string(),
                             base_url: "http://127.0.0.1:4317".to_string(),
                         }],
+                        ..MobilePairResponse::default()
                     }),
                     cx,
                 );
                 assert!(
-                    view.mobile_qr.is_none(),
+                    matches!(view.active_issuance, Some(PairingIssuance::LoopbackOnly(_))),
                     "loopback mobile_pair must not produce a scannable phone QR"
                 );
             }
@@ -263,10 +265,11 @@ fn build_view_for_scenario(
                             kind: "local".to_string(),
                             base_url: "http://127.0.0.1:4317".to_string(),
                         }],
+                        ..MobilePairResponse::default()
                     }),
                     cx,
                 );
-                assert!(view.mobile_qr.is_none());
+                assert!(matches!(view.active_issuance, Some(PairingIssuance::LoopbackOnly(_))));
             }
             Scenario::FullTailscaleAndQr | Scenario::FullTailscaleGuideExpanded => {
                 if matches!(scenario, Scenario::FullTailscaleGuideExpanded) {
@@ -368,11 +371,15 @@ fn build_view_for_scenario(
                                 base_url: "http://127.0.0.1:4317".to_string(),
                             },
                         ],
+                        ..MobilePairResponse::default()
                     }),
                     cx,
                 );
                 assert!(
-                    view.mobile_qr.is_some(),
+                    matches!(
+                        &view.active_issuance,
+                        Some(PairingIssuance::Scannable(active)) if active.source == IssuanceSource::Local
+                    ),
                     "active https://*.ts.net mobile_pair must produce scannable QR"
                 );
                 view.apply_tailscale_pair(
@@ -387,10 +394,19 @@ fn build_view_for_scenario(
                         expires_at: "2026-11-30T23:59:59.000Z".to_string(),
                         ok: Some(true),
                         enabled: Some(true),
+                        ..TailscalePairResponse::default()
                     }),
                     cx,
                 );
-                assert!(view.tailscale_qr.is_some());
+                assert!(
+                    matches!(
+                        &view.active_issuance,
+                        Some(PairingIssuance::Scannable(active))
+                            if active.source == IssuanceSource::Tailscale
+                                && active.pair_uri.contains("afp_ts_qr_code")
+                    ),
+                    "Tailscale QR must replace the earlier local issuance instead of showing a second QR"
+                );
             }
         }
         view
