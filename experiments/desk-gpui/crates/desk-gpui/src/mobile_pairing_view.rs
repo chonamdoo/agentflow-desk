@@ -1,0 +1,2634 @@
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    MobilePairResponse, MobileScope, NetworkAddress, NetworkAddressKind, NetworkListeningMode,
+    NetworkStatus, RemoteDevice, TailscalePairResponse, TailscaleServeState, TailscaleStatus,
+    TailscaleVpnProbe, build_mobile_pair_deeplink,
+};
+use gpui::{
+    Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled,
+    Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    primary_action_style, radius, status_pill,
+};
+use crate::ui_components::render_block_scroll_viewport;
+
+const QR_QUIET_MODULES: usize = 4;
+const DEFAULT_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Error returned when encoding a payload into a QR matrix fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrEncodeError {
+    EmptyPayload,
+    PayloadTooLarge(usize),
+}
+
+impl std::fmt::Display for QrEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyPayload => write!(f, "QR payload must not be empty"),
+            Self::PayloadTooLarge(len) => {
+                write!(f, "QR payload of {len} bytes exceeds version 20 capacity")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QrEncodeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QrEccLevel {
+    M,
+    L,
+}
+
+impl QrEccLevel {
+    fn format_bits(self) -> u16 {
+        match self {
+            Self::L => 0b01,
+            Self::M => 0b00,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VersionSpec {
+    version: usize,
+    level: QrEccLevel,
+    total_codewords: usize,
+    ec_per_block: usize,
+    g1_blocks: usize,
+    g1_data: usize,
+    g2_blocks: usize,
+    g2_data: usize,
+}
+
+impl VersionSpec {
+    const fn total_data_codewords(self) -> usize {
+        self.g1_blocks * self.g1_data + self.g2_blocks * self.g2_data
+    }
+
+    const fn char_count_bits(self) -> usize {
+        if self.version <= 9 { 8 } else { 16 }
+    }
+}
+
+const VERSION_SPECS_M: [VersionSpec; 20] = [
+    VersionSpec { version: 1, level: QrEccLevel::M, total_codewords: 26, ec_per_block: 10, g1_blocks: 1, g1_data: 16, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 2, level: QrEccLevel::M, total_codewords: 44, ec_per_block: 16, g1_blocks: 1, g1_data: 28, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 3, level: QrEccLevel::M, total_codewords: 70, ec_per_block: 26, g1_blocks: 1, g1_data: 44, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 4, level: QrEccLevel::M, total_codewords: 100, ec_per_block: 18, g1_blocks: 2, g1_data: 32, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 5, level: QrEccLevel::M, total_codewords: 134, ec_per_block: 24, g1_blocks: 2, g1_data: 43, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 6, level: QrEccLevel::M, total_codewords: 172, ec_per_block: 16, g1_blocks: 4, g1_data: 27, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 7, level: QrEccLevel::M, total_codewords: 196, ec_per_block: 18, g1_blocks: 4, g1_data: 31, g2_blocks: 0, g2_data: 0 },
+    VersionSpec { version: 8, level: QrEccLevel::M, total_codewords: 242, ec_per_block: 22, g1_blocks: 2, g1_data: 38, g2_blocks: 2, g2_data: 39 },
+    VersionSpec { version: 9, level: QrEccLevel::M, total_codewords: 292, ec_per_block: 22, g1_blocks: 3, g1_data: 36, g2_blocks: 2, g2_data: 37 },
+    VersionSpec { version: 10, level: QrEccLevel::M, total_codewords: 346, ec_per_block: 26, g1_blocks: 4, g1_data: 43, g2_blocks: 1, g2_data: 44 },
+    VersionSpec { version: 11, level: QrEccLevel::M, total_codewords: 404, ec_per_block: 30, g1_blocks: 1, g1_data: 50, g2_blocks: 4, g2_data: 51 },
+    VersionSpec { version: 12, level: QrEccLevel::M, total_codewords: 466, ec_per_block: 22, g1_blocks: 6, g1_data: 36, g2_blocks: 2, g2_data: 37 },
+    VersionSpec { version: 13, level: QrEccLevel::M, total_codewords: 532, ec_per_block: 22, g1_blocks: 8, g1_data: 37, g2_blocks: 1, g2_data: 38 },
+    VersionSpec { version: 14, level: QrEccLevel::M, total_codewords: 581, ec_per_block: 24, g1_blocks: 4, g1_data: 40, g2_blocks: 5, g2_data: 41 },
+    VersionSpec { version: 15, level: QrEccLevel::M, total_codewords: 655, ec_per_block: 24, g1_blocks: 5, g1_data: 41, g2_blocks: 5, g2_data: 42 },
+    VersionSpec { version: 16, level: QrEccLevel::M, total_codewords: 733, ec_per_block: 28, g1_blocks: 7, g1_data: 45, g2_blocks: 3, g2_data: 46 },
+    VersionSpec { version: 17, level: QrEccLevel::M, total_codewords: 815, ec_per_block: 28, g1_blocks: 10, g1_data: 46, g2_blocks: 1, g2_data: 47 },
+    VersionSpec { version: 18, level: QrEccLevel::M, total_codewords: 901, ec_per_block: 26, g1_blocks: 9, g1_data: 43, g2_blocks: 4, g2_data: 44 },
+    VersionSpec { version: 19, level: QrEccLevel::M, total_codewords: 991, ec_per_block: 26, g1_blocks: 3, g1_data: 44, g2_blocks: 11, g2_data: 45 },
+    VersionSpec { version: 20, level: QrEccLevel::M, total_codewords: 1085, ec_per_block: 26, g1_blocks: 3, g1_data: 41, g2_blocks: 13, g2_data: 42 },
+];
+
+const VERSION_SPECS_L_HIGH: [VersionSpec; 5] = [
+    VersionSpec { version: 16, level: QrEccLevel::L, total_codewords: 733, ec_per_block: 24, g1_blocks: 5, g1_data: 98, g2_blocks: 1, g2_data: 99 },
+    VersionSpec { version: 17, level: QrEccLevel::L, total_codewords: 815, ec_per_block: 28, g1_blocks: 1, g1_data: 107, g2_blocks: 5, g2_data: 108 },
+    VersionSpec { version: 18, level: QrEccLevel::L, total_codewords: 901, ec_per_block: 30, g1_blocks: 5, g1_data: 120, g2_blocks: 1, g2_data: 121 },
+    VersionSpec { version: 19, level: QrEccLevel::L, total_codewords: 991, ec_per_block: 28, g1_blocks: 3, g1_data: 113, g2_blocks: 4, g2_data: 114 },
+    VersionSpec { version: 20, level: QrEccLevel::L, total_codewords: 1085, ec_per_block: 28, g1_blocks: 3, g1_data: 107, g2_blocks: 5, g2_data: 108 },
+];
+
+fn alignment_centers(version: usize) -> &'static [usize] {
+    match version {
+        1 => &[],
+        2 => &[6, 18],
+        3 => &[6, 22],
+        4 => &[6, 26],
+        5 => &[6, 30],
+        6 => &[6, 34],
+        7 => &[6, 22, 38],
+        8 => &[6, 24, 42],
+        9 => &[6, 26, 46],
+        10 => &[6, 28, 50],
+        11 => &[6, 30, 54],
+        12 => &[6, 32, 58],
+        13 => &[6, 34, 62],
+        14 => &[6, 26, 46, 66],
+        15 => &[6, 26, 48, 70],
+        16 => &[6, 26, 50, 74],
+        17 => &[6, 30, 54, 78],
+        18 => &[6, 30, 56, 82],
+        19 => &[6, 30, 58, 86],
+        20 => &[6, 34, 62, 90],
+        _ => &[],
+    }
+}
+
+fn select_version_spec(payload_len: usize) -> Result<VersionSpec, QrEncodeError> {
+    if payload_len == 0 {
+        return Err(QrEncodeError::EmptyPayload);
+    }
+    for spec in VERSION_SPECS_M {
+        let header_bits = 4 + spec.char_count_bits();
+        let required_bits = header_bits + payload_len * 8;
+        if required_bits <= spec.total_data_codewords() * 8 {
+            return Ok(spec);
+        }
+    }
+    for spec in VERSION_SPECS_L_HIGH {
+        let header_bits = 4 + spec.char_count_bits();
+        let required_bits = header_bits + payload_len * 8;
+        if required_bits <= spec.total_data_codewords() * 8 {
+            return Ok(spec);
+        }
+    }
+    Err(QrEncodeError::PayloadTooLarge(payload_len))
+}
+
+struct GfTables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+const fn build_gf_tables() -> GfTables {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    let mut i = 0;
+    while i < 255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11d;
+        }
+        i += 1;
+    }
+    exp[510] = exp[0];
+    exp[511] = exp[1];
+    GfTables { exp, log }
+}
+
+const GF: GfTables = build_gf_tables();
+
+fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let idx = usize::from(GF.log[usize::from(a)]) + usize::from(GF.log[usize::from(b)]);
+    GF.exp[idx]
+}
+
+fn rs_generator_poly(degree: usize) -> Vec<u8> {
+    let mut poly = vec![1u8];
+    for i in 0..degree {
+        let root = GF.exp[i];
+        let mut next = vec![0u8; poly.len() + 1];
+        for (j, &coef) in poly.iter().enumerate() {
+            next[j] ^= coef;
+            next[j + 1] ^= gf_mul(coef, root);
+        }
+        poly = next;
+    }
+    poly
+}
+
+fn rs_compute_ecc(data: &[u8], ec_len: usize) -> Vec<u8> {
+    let poly = rs_generator_poly(ec_len);
+    let mut rem = vec![0u8; ec_len];
+    for &byte in data {
+        let factor = byte ^ rem[0];
+        rem.copy_within(1.., 0);
+        rem[ec_len - 1] = 0;
+        for (i, &g_coef) in poly[1..].iter().enumerate() {
+            rem[i] ^= gf_mul(g_coef, factor);
+        }
+    }
+    rem
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_len: 0,
+        }
+    }
+
+    fn push_bits(&mut self, value: usize, count: usize) {
+        for shift in (0..count).rev() {
+            let bit = (value >> shift) & 1;
+            let byte_idx = self.bit_len / 8;
+            if byte_idx == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if bit != 0 {
+                let bit_in_byte = 7 - (self.bit_len % 8);
+                self.bytes[byte_idx] |= 1 << bit_in_byte;
+            }
+            self.bit_len += 1;
+        }
+    }
+}
+
+fn encode_data_codewords(payload: &[u8], spec: VersionSpec) -> Vec<u8> {
+    let total_data = spec.total_data_codewords();
+    let total_bits = total_data * 8;
+    let mut writer = BitWriter::new();
+    writer.push_bits(0b0100, 4);
+    writer.push_bits(payload.len(), spec.char_count_bits());
+    for &b in payload {
+        writer.push_bits(usize::from(b), 8);
+    }
+    let terminator_bits = (total_bits - writer.bit_len).min(4);
+    if terminator_bits > 0 {
+        writer.push_bits(0, terminator_bits);
+    }
+    let rem_bits = writer.bit_len % 8;
+    if rem_bits != 0 {
+        writer.push_bits(0, 8 - rem_bits);
+    }
+    let mut pad_idx = 0usize;
+    while writer.bytes.len() < total_data {
+        let pad = if pad_idx.is_multiple_of(2) { 0xEC } else { 0x11 };
+        writer.bytes.push(pad);
+        pad_idx += 1;
+    }
+    writer.bytes
+}
+
+fn interleave_codewords(data: &[u8], spec: VersionSpec) -> Vec<u8> {
+    let total_blocks = spec.g1_blocks + spec.g2_blocks;
+    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(total_blocks);
+    let mut ec_blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
+    let mut offset = 0usize;
+    for _ in 0..spec.g1_blocks {
+        let slice = &data[offset..offset + spec.g1_data];
+        ec_blocks.push(rs_compute_ecc(slice, spec.ec_per_block));
+        data_blocks.push(slice);
+        offset += spec.g1_data;
+    }
+    for _ in 0..spec.g2_blocks {
+        let slice = &data[offset..offset + spec.g2_data];
+        ec_blocks.push(rs_compute_ecc(slice, spec.ec_per_block));
+        data_blocks.push(slice);
+        offset += spec.g2_data;
+    }
+
+    let max_data_len = spec.g1_data.max(spec.g2_data);
+    let mut out = Vec::with_capacity(spec.total_codewords);
+    for col in 0..max_data_len {
+        for block in &data_blocks {
+            if col < block.len() {
+                out.push(block[col]);
+            }
+        }
+    }
+    for col in 0..spec.ec_per_block {
+        for ec in &ec_blocks {
+            out.push(ec[col]);
+        }
+    }
+    out
+}
+
+/// Square QR matrix where `modules[r * size + c]` is `true` for dark modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub size: usize,
+    pub version: usize,
+    pub modules: Vec<bool>,
+}
+
+impl QrMatrix {
+    /// Returns whether the module at `(row, col)` is dark.
+    pub fn get(&self, row: usize, col: usize) -> bool {
+        if row >= self.size || col >= self.size {
+            return false;
+        }
+        self.modules[row * self.size + col]
+    }
+}
+
+struct QrCanvas {
+    size: usize,
+    modules: Vec<bool>,
+    is_function: Vec<bool>,
+}
+
+impl QrCanvas {
+    fn new(version: usize) -> Self {
+        let size = version * 4 + 17;
+        Self {
+            size,
+            modules: vec![false; size * size],
+            is_function: vec![false; size * size],
+        }
+    }
+
+    fn set_func(&mut self, r: usize, c: usize, dark: bool) {
+        let idx = r * self.size + c;
+        self.modules[idx] = dark;
+        self.is_function[idx] = true;
+    }
+
+    fn draw_finder(&mut self, top: usize, left: usize) {
+        for dr in -1_isize..=7 {
+            for dc in -1_isize..=7 {
+                let rr = top as isize + dr;
+                let cc = left as isize + dc;
+                if rr < 0 || cc < 0 || rr >= self.size as isize || cc >= self.size as isize {
+                    continue;
+                }
+                let dark = (0..=6).contains(&dr)
+                    && (0..=6).contains(&dc)
+                    && (dr == 0 || dr == 6 || dc == 0 || dc == 6 || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                self.set_func(rr as usize, cc as usize, dark);
+            }
+        }
+    }
+
+    fn draw_alignment(&mut self, center_r: usize, center_c: usize) {
+        for dr in -2_isize..=2 {
+            for dc in -2_isize..=2 {
+                let r = (center_r as isize + dr) as usize;
+                let c = (center_c as isize + dc) as usize;
+                let dark = dr.abs().max(dc.abs()) != 1;
+                self.set_func(r, c, dark);
+            }
+        }
+    }
+
+    fn place_function_patterns(&mut self, version: usize) {
+        let n = self.size;
+        self.draw_finder(0, 0);
+        self.draw_finder(0, n - 7);
+        self.draw_finder(n - 7, 0);
+
+        for i in 8..n - 8 {
+            let dark = i % 2 == 0;
+            self.set_func(6, i, dark);
+            self.set_func(i, 6, dark);
+        }
+
+        let centers = alignment_centers(version);
+        for &r in centers {
+            for &c in centers {
+                let near_top_left = r <= 8 && c <= 8;
+                let near_top_right = r <= 8 && c >= n - 9;
+                let near_bottom_left = r >= n - 9 && c <= 8;
+                if !(near_top_left || near_top_right || near_bottom_left) {
+                    self.draw_alignment(r, c);
+                }
+            }
+        }
+
+        self.set_func(4 * version + 9, 8, true);
+
+        for i in 0..=8 {
+            if i != 6 {
+                self.set_func(8, i, false);
+                self.set_func(i, 8, false);
+            }
+        }
+        for i in 0..7 {
+            self.set_func(n - 1 - i, 8, false);
+        }
+        for i in 0..8 {
+            self.set_func(8, n - 8 + i, false);
+        }
+
+        if version >= 7 {
+            let bits = version_info_bits(version);
+            for i in 0..18 {
+                let dark = ((bits >> i) & 1) != 0;
+                let a = i / 3;
+                let b = i % 3;
+                self.set_func(a, n - 11 + b, dark);
+                self.set_func(n - 11 + b, a, dark);
+            }
+        }
+    }
+
+    fn place_data_bits(&mut self, codewords: &[u8]) {
+        let n = self.size;
+        let total_bits = codewords.len() * 8;
+        let mut bit_idx = 0usize;
+        let mut right = (n as isize) - 1;
+        let mut upward = true;
+
+        while right >= 1 {
+            if right == 6 {
+                right -= 1;
+            }
+            for step in 0..n {
+                let row = if upward { n - 1 - step } else { step };
+                for dx in 0..2 {
+                    let col = (right - dx) as usize;
+                    let idx = row * n + col;
+                    if !self.is_function[idx] {
+                        let bit = if bit_idx < total_bits {
+                            let byte = codewords[bit_idx / 8];
+                            let shift = 7 - (bit_idx % 8);
+                            ((byte >> shift) & 1) != 0
+                        } else {
+                            false
+                        };
+                        self.modules[idx] = bit;
+                        bit_idx += 1;
+                    }
+                }
+            }
+            upward = !upward;
+            right -= 2;
+        }
+    }
+}
+
+fn mask_condition(mask_id: u8, r: usize, c: usize) -> bool {
+    match mask_id {
+        0 => (r + c).is_multiple_of(2),
+        1 => r.is_multiple_of(2),
+        2 => c.is_multiple_of(3),
+        3 => (r + c).is_multiple_of(3),
+        4 => ((r / 2) + (c / 3)).is_multiple_of(2),
+        5 => (r * c).is_multiple_of(2) && (r * c).is_multiple_of(3),
+        6 => ((r * c) % 2 + (r * c) % 3).is_multiple_of(2),
+        7 => ((r + c) % 2 + (r * c) % 3).is_multiple_of(2),
+        _ => false,
+    }
+}
+
+fn format_info_bits(ecc_level: QrEccLevel, mask_id: u8) -> u16 {
+    let data = (ecc_level.format_bits() << 3) | u16::from(mask_id & 0x07);
+    let mut rem = data << 10;
+    for shift in (0..=4).rev() {
+        if (rem >> (shift + 10)) & 1 != 0 {
+            rem ^= 0x537 << shift;
+        }
+    }
+    ((data << 10) | rem) ^ 0x5412
+}
+
+fn version_info_bits(version: usize) -> u32 {
+    let data = version as u32;
+    let mut rem = data << 12;
+    for shift in (0..=5).rev() {
+        if (rem >> (shift + 12)) & 1 != 0 {
+            rem ^= 0x1F25 << shift;
+        }
+    }
+    (data << 12) | rem
+}
+
+fn write_format_bits(modules: &mut [bool], n: usize, ecc_level: QrEccLevel, mask_id: u8) {
+    let bits = format_info_bits(ecc_level, mask_id);
+    for i in 0..=5 {
+        let dark = ((bits >> (14 - i)) & 1) != 0;
+        modules[8 * n + i] = dark;
+    }
+    modules[8 * n + 7] = ((bits >> 8) & 1) != 0;
+    modules[8 * n + 8] = ((bits >> 7) & 1) != 0;
+    modules[7 * n + 8] = ((bits >> 6) & 1) != 0;
+    for i in 0..=5 {
+        let dark = ((bits >> i) & 1) != 0;
+        modules[i * n + 8] = dark;
+    }
+    for i in 0..7 {
+        let dark = ((bits >> (14 - i)) & 1) != 0;
+        modules[(n - 1 - i) * n + 8] = dark;
+    }
+    for i in 0..8 {
+        let dark = ((bits >> (7 - i)) & 1) != 0;
+        modules[8 * n + (n - 8 + i)] = dark;
+    }
+}
+
+fn penalty_score(modules: &[bool], n: usize) -> usize {
+    let mut score = 0usize;
+    let mut dark_count = 0usize;
+
+    for r in 0..n {
+        let mut run_color = modules[r * n];
+        let mut run_len = 0usize;
+        for c in 0..n {
+            let cur = modules[r * n + c];
+            if cur {
+                dark_count += 1;
+            }
+            if cur == run_color {
+                run_len += 1;
+            } else {
+                if run_len >= 5 {
+                    score += run_len - 2;
+                }
+                run_color = cur;
+                run_len = 1;
+            }
+        }
+        if run_len >= 5 {
+            score += run_len - 2;
+        }
+    }
+
+    for c in 0..n {
+        let mut run_color = modules[c];
+        let mut run_len = 0usize;
+        for r in 0..n {
+            let cur = modules[r * n + c];
+            if cur == run_color {
+                run_len += 1;
+            } else {
+                if run_len >= 5 {
+                    score += run_len - 2;
+                }
+                run_color = cur;
+                run_len = 1;
+            }
+        }
+        if run_len >= 5 {
+            score += run_len - 2;
+        }
+    }
+
+    for r in 0..n.saturating_sub(1) {
+        for c in 0..n.saturating_sub(1) {
+            let tl = modules[r * n + c];
+            if tl == modules[r * n + c + 1]
+                && tl == modules[(r + 1) * n + c]
+                && tl == modules[(r + 1) * n + c + 1]
+            {
+                score += 3;
+            }
+        }
+    }
+
+    let check_pattern = |line: &[bool]| -> usize {
+        let mut hits = 0usize;
+        for w in line.windows(11) {
+            let p1 = [
+                true, false, true, true, true, false, true, false, false, false, false,
+            ];
+            let p2 = [
+                false, false, false, false, true, false, true, true, true, false, true,
+            ];
+            if w == p1 || w == p2 {
+                hits += 40;
+            }
+        }
+        hits
+    };
+    for r in 0..n {
+        score += check_pattern(&modules[r * n..(r + 1) * n]);
+    }
+    let mut col_buf = vec![false; n];
+    for c in 0..n {
+        for r in 0..n {
+            col_buf[r] = modules[r * n + c];
+        }
+        score += check_pattern(&col_buf);
+    }
+
+    let total = n * n;
+    let percent_x2 = (dark_count * 200) / total;
+    let diff = percent_x2.abs_diff(100);
+    score += (diff / 10) * 10;
+    score
+}
+
+/// Encodes arbitrary UTF-8 or binary bytes into a standard ISO/IEC 18004 Byte-mode QR matrix.
+pub fn encode_byte_qr(payload: &[u8]) -> Result<QrMatrix, QrEncodeError> {
+    let spec = select_version_spec(payload.len())?;
+    let data = encode_data_codewords(payload, spec);
+    let codewords = interleave_codewords(&data, spec);
+
+    let mut canvas = QrCanvas::new(spec.version);
+    canvas.place_function_patterns(spec.version);
+    canvas.place_data_bits(&codewords);
+
+    let mut best_modules = Vec::new();
+    let mut best_score = usize::MAX;
+    for mask_id in 0..8u8 {
+        let n = canvas.size;
+        let mut masked = canvas.modules.clone();
+        for r in 0..n {
+            for c in 0..n {
+                let idx = r * n + c;
+                if !canvas.is_function[idx] && mask_condition(mask_id, r, c) {
+                    masked[idx] = !masked[idx];
+                }
+            }
+        }
+        write_format_bits(&mut masked, n, spec.level, mask_id);
+        let score = penalty_score(&masked, n);
+        if score < best_score {
+            best_score = score;
+            best_modules = masked;
+        }
+    }
+
+    Ok(QrMatrix {
+        size: canvas.size,
+        version: spec.version,
+        modules: best_modules,
+    })
+}
+
+/// Renders a QR matrix into a square GPUI canvas with a 4-module quiet zone using `ThemePalette` tokens.
+pub fn render_qr_canvas(
+    matrix: &QrMatrix,
+    size_px: f32,
+    palette: &'static ThemePalette,
+) -> impl IntoElement {
+    let qr = matrix.clone();
+    let (light_hex, dark_hex) = match palette.mode {
+        ThemeMode::Dark => (palette.fg, palette.bg),
+        ThemeMode::Light => (palette.s1, palette.fg),
+    };
+    let light_color = rgb(light_hex);
+    let dark_color = rgb(dark_hex);
+    let border_color = rgba(palette.line2);
+
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(radius::LG))
+        .bg(light_color)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<gpui::Pixels>, _, window: &mut Window, _| {
+                    window.paint_quad(fill(bounds, light_color));
+                    let total_modules = (qr.size + QR_QUIET_MODULES * 2) as f32;
+                    let side = bounds.size.width.min(bounds.size.height);
+                    let pitch = side / total_modules;
+                    let origin_x = bounds.left() + (bounds.size.width - side) / 2.0;
+                    let origin_y = bounds.top() + (bounds.size.height - side) / 2.0;
+
+                    for row in 0..qr.size {
+                        let mut col = 0usize;
+                        while col < qr.size {
+                            if !qr.get(row, col) {
+                                col += 1;
+                                continue;
+                            }
+                            let run_start = col;
+                            while col < qr.size && qr.get(row, col) {
+                                col += 1;
+                            }
+                            let x = origin_x + pitch * ((run_start + QR_QUIET_MODULES) as f32);
+                            let y = origin_y + pitch * ((row + QR_QUIET_MODULES) as f32);
+                            let w = pitch * ((col - run_start) as f32);
+                            let quad_bounds = Bounds::new(point(x, y), size(w, pitch));
+                            window.paint_quad(fill(quad_bounds, dark_color));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Returns current UNIX epoch seconds.
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses an RFC 3339 timestamp string (UTC `Z` or `±HH:MM`) into UNIX epoch seconds.
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let rest = s.get(19..)?;
+    let tz_start = rest.find(['Z', 'z', '+', '-'])?;
+    let tz = &rest[tz_start..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let digits = tz.get(1..)?;
+        let (hh_str, mm_str) = if let Some((h, m)) = digits.split_once(':') {
+            (h, m)
+        } else if digits.len() >= 4 {
+            (&digits[..2], &digits[2..4])
+        } else {
+            return None;
+        };
+        let off_h: i64 = hh_str.parse().ok()?;
+        let off_m: i64 = mm_str.parse().ok()?;
+        sign * (off_h * 3600 + off_m * 60)
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
+}
+
+/// Formats remaining pairing TTL in Korean from an RFC 3339 `expiresAt` timestamp.
+pub fn format_expiry_ttl_ko(expires_at: &str, now_secs: i64) -> String {
+    let Some(exp_secs) = parse_rfc3339_unix_secs(expires_at) else {
+        return "유효 시간 확인 불가".to_string();
+    };
+    let remaining = exp_secs - now_secs;
+    if remaining <= 0 {
+        return "만료됨 · 새 QR을 발급하세요".to_string();
+    }
+    let mins = remaining / 60;
+    let secs = remaining % 60;
+    if mins > 0 {
+        format!("남은 유효 시간 {mins}분 {secs:02}초")
+    } else {
+        format!("남은 유효 시간 {secs}초")
+    }
+}
+
+/// Formats a past timestamp relative to `now_secs` in concise Korean.
+pub fn format_relative_time_ko(ts: &str, now_secs: i64) -> String {
+    let Some(secs) = parse_rfc3339_unix_secs(ts) else {
+        return if ts.trim().is_empty() {
+            "기록 없음".to_string()
+        } else {
+            ts.trim().to_string()
+        };
+    };
+    let delta = (now_secs - secs).max(0);
+    if delta < 60 {
+        "방금 전".to_string()
+    } else if delta < 3600 {
+        format!("{}분 전", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}시간 전", delta / 3600)
+    } else {
+        format!("{}일 전", delta / 86_400)
+    }
+}
+
+/// Derives a readable device label from a raw browser user-agent or device label.
+pub fn parse_device_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "모바일 기기".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("mozilla/") && !lower.contains("applewebkit") && trimmed.len() <= 48 {
+        return trimmed.to_string();
+    }
+    let device = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        if lower.contains("mobile") {
+            "Android 스마트폰"
+        } else {
+            "Android 태블릿"
+        }
+    } else if lower.contains("mac os") {
+        "Mac"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "기기"
+    };
+    let browser = if lower.contains("edg/") {
+        Some("Edge")
+    } else if lower.contains("firefox") || lower.contains("fxios") {
+        Some("Firefox")
+    } else if lower.contains("chrome") || lower.contains("crios") {
+        Some("Chrome")
+    } else if lower.contains("safari") {
+        Some("Safari")
+    } else {
+        None
+    };
+    match browser {
+        Some(b) => format!("{device} · {b}"),
+        None => device.to_string(),
+    }
+}
+
+/// Maps a [`TailscaleServeState`] to its design-system [`StatusTone`].
+pub fn tailscale_state_tone(state: TailscaleServeState) -> StatusTone {
+    match state {
+        TailscaleServeState::ServeReady | TailscaleServeState::PairedActive => StatusTone::Done,
+        TailscaleServeState::PairingOpen => StatusTone::Running,
+        TailscaleServeState::Degraded => StatusTone::Failed,
+        TailscaleServeState::Checking | TailscaleServeState::Disabled | TailscaleServeState::Unknown => {
+            StatusTone::Idle
+        }
+    }
+}
+
+/// Structured payload returned after revoking one or all paired devices.
+#[derive(Debug, Clone)]
+pub struct RevokeDeviceUpdate {
+    pub message: String,
+    pub network: NetworkStatus,
+    pub tailscale: Option<TailscaleStatus>,
+    pub tailscale_error: Option<String>,
+    pub vpn_probe: Option<TailscaleVpnProbe>,
+}
+
+/// Measured GPUI/Taffy layout snapshot emitted by [`MobilePairingView`] during prepaint.
+#[derive(Debug, Clone, Default)]
+pub struct MobilePairingMeasuredBounds {
+    pub modal_children: Vec<Bounds<Pixels>>,
+    pub scroll_children: Vec<Bounds<Pixels>>,
+    pub body_sections: Vec<Bounds<Pixels>>,
+}
+
+/// Observer callback invoked after prepaint when layout measurement probes are attached.
+pub type MobilePairingBoundsObserver = Rc<dyn Fn(MobilePairingMeasuredBounds)>;
+
+/// Action callbacks supplied by the host application to [`MobilePairingView`].
+#[derive(Clone)]
+pub struct MobilePairingCallbacks {
+    pub on_refresh: Arc<dyn Fn() + Send + Sync>,
+    pub on_issue_mobile_pair: Arc<dyn Fn(MobileScope) + Send + Sync>,
+    pub on_toggle_tailscale: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_issue_tailscale_pair: Arc<dyn Fn(MobileScope) + Send + Sync>,
+    pub on_revoke_device: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_revoke_all_devices: Arc<dyn Fn() + Send + Sync>,
+    pub on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Standalone GPUI modal view for mobile QR pairing, Tailscale ingress, and paired-device management.
+pub struct MobilePairingView {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub network: NetworkStatus,
+    pub tailscale: Option<TailscaleStatus>,
+    pub tailscale_error: Option<String>,
+    pub vpn_probe: Option<TailscaleVpnProbe>,
+    pub selected_scope: MobileScope,
+    pub mobile_pair: Option<MobilePairResponse>,
+    pub mobile_qr: Option<QrMatrix>,
+    pub tailscale_pair: Option<TailscalePairResponse>,
+    pub tailscale_qr: Option<QrMatrix>,
+    pub server_version: String,
+    pub loading: bool,
+    pub pair_busy: bool,
+    pub tailscale_busy: bool,
+    pub devices_busy: bool,
+    pub error_message: Option<String>,
+    pub status_banner: Option<String>,
+    scroll: ScrollHandle,
+    callbacks: MobilePairingCallbacks,
+    pub layout_observer: Option<MobilePairingBoundsObserver>,
+}
+
+impl Focusable for MobilePairingView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl MobilePairingView {
+    /// Creates a new [`MobilePairingView`] entity state.
+    pub fn new(cx: &mut Context<Self>, callbacks: MobilePairingCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            network: NetworkStatus::default(),
+            tailscale: None,
+            tailscale_error: None,
+            vpn_probe: None,
+            selected_scope: MobileScope::MobileStandard,
+            mobile_pair: None,
+            mobile_qr: None,
+            tailscale_pair: None,
+            tailscale_qr: None,
+            server_version: DEFAULT_SERVER_VERSION.to_string(),
+            loading: false,
+            pair_busy: false,
+            tailscale_busy: false,
+            devices_busy: false,
+            error_message: None,
+            status_banner: None,
+            scroll: ScrollHandle::new(),
+            callbacks,
+            layout_observer: None,
+        }
+    }
+
+    /// Updates network, Tailscale, and VPN probe snapshots from the backend.
+    pub fn apply_network_state(
+        &mut self,
+        network: NetworkStatus,
+        tailscale: Option<TailscaleStatus>,
+        tailscale_error: Option<String>,
+        vpn_probe: Option<TailscaleVpnProbe>,
+        cx: &mut Context<Self>,
+    ) {
+        self.network = network;
+        self.tailscale = tailscale;
+        self.tailscale_error = tailscale_error;
+        self.vpn_probe = vpn_probe;
+        self.loading = false;
+        self.devices_busy = false;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    /// Applies the result of issuing a local mobile pairing QR payload.
+    pub fn apply_mobile_pair(
+        &mut self,
+        res: Result<MobilePairResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pair_busy = false;
+        match res {
+            Ok(pair) => {
+                match encode_byte_qr(pair.pair_uri.as_bytes()) {
+                    Ok(qr) => {
+                        self.mobile_qr = Some(qr);
+                        self.error_message = None;
+                        self.status_banner = Some(
+                            "모바일 페어링 QR 코드를 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하세요."
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        self.mobile_qr = None;
+                        self.error_message = Some(format!("QR 코드 생성 실패: {err}"));
+                    }
+                }
+                self.mobile_pair = Some(pair);
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies the result of enabling or disabling Tailscale ingress.
+    pub fn apply_tailscale_status(
+        &mut self,
+        res: Result<TailscaleStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tailscale_busy = false;
+        match res {
+            Ok(status) => {
+                if !status.enabled {
+                    self.tailscale_pair = None;
+                    self.tailscale_qr = None;
+                }
+                let banner = if status.enabled {
+                    "Tailscale 모바일 페어링이 켜졌습니다.".to_string()
+                } else if !status.is_available() {
+                    "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다 (AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 필요)."
+                        .to_string()
+                } else {
+                    "Tailscale 모바일 페어링이 꺼졌습니다.".to_string()
+                };
+                self.tailscale = Some(status);
+                self.tailscale_error = None;
+                self.error_message = None;
+                self.status_banner = Some(banner);
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies the result of issuing a Tailscale mobile pairing QR payload.
+    pub fn apply_tailscale_pair(
+        &mut self,
+        res: Result<TailscalePairResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tailscale_busy = false;
+        match res {
+            Ok(pair) => {
+                if pair.qr_uri.trim().is_empty() {
+                    self.tailscale_pair = None;
+                    self.tailscale_qr = None;
+                    self.status_banner = Some(
+                        "현재 서버에서 Tailscale 원격 페어링이 비활성화되어 있습니다. 위 로컬 QR 페어링을 사용하세요."
+                            .to_string(),
+                    );
+                } else {
+                    match encode_byte_qr(pair.qr_uri.as_bytes()) {
+                        Ok(qr) => {
+                            self.tailscale_qr = Some(qr);
+                            self.error_message = None;
+                            self.status_banner = Some(
+                                "Tailscale 페어링 QR이 생성되었습니다 (2분간 유효).".to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.tailscale_qr = None;
+                            self.error_message = Some(format!("Tailscale QR 생성 실패: {err}"));
+                        }
+                    }
+                    self.tailscale_pair = Some(pair);
+                }
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies the result of revoking one or all paired devices.
+    pub fn apply_device_revoked(&mut self, res: Result<RevokeDeviceUpdate, String>, cx: &mut Context<Self>) {
+        self.devices_busy = false;
+        match res {
+            Ok(update) => {
+                self.network = update.network;
+                self.tailscale = update.tailscale;
+                self.tailscale_error = update.tailscale_error;
+                self.vpn_probe = update.vpn_probe;
+                self.error_message = None;
+                self.status_banner = Some(update.message);
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Sets a loading indicator while network status is being fetched.
+    pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading = loading;
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            (self.callbacks.on_close)();
+        }
+    }
+
+    fn copy_text(&mut self, value: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.status_banner = Some(format!("{label} 클립보드에 복사했습니다."));
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn render_pill_button(
+        id: SharedString,
+        label: &'static str,
+        enabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(5.5))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg2))
+            .whitespace_nowrap()
+            .when(enabled, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    on_click(this, cx);
+                }))
+            })
+            .when(!enabled, |d| d.opacity(0.45))
+            .child(label)
+    }
+
+    fn render_scope_chip(
+        &self,
+        scope: MobileScope,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = self.selected_scope == scope;
+        div()
+            .id(SharedString::from(format!("pair-scope-{}", scope.as_str())))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(radius::PILL))
+            .bg(if selected {
+                palette.tint_bg(palette.ember)
+            } else {
+                rgb(palette.s2)
+            })
+            .border_1()
+            .border_color(if selected {
+                palette.tint_border(palette.ember)
+            } else {
+                rgba(palette.line)
+            })
+            .text_size(px(11.5))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if selected {
+                rgb(palette.ember)
+            } else {
+                rgb(palette.fg2)
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_scope = scope;
+                cx.notify();
+            }))
+            .child(scope.label_ko())
+    }
+
+    fn render_qr_card_details(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        pair: &MobilePairResponse,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ttl_text = format_expiry_ttl_ko(&pair.expires_at, now_secs);
+        let is_expired = parse_rfc3339_unix_secs(&pair.expires_at).is_some_and(|e| e <= now_secs);
+        let uri_for_copy = pair.pair_uri.clone();
+        let code_for_copy = pair.code.clone();
+
+        let mut candidates_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.0));
+        for cand in &pair.candidates {
+            candidates_row = candidates_row.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(10.5))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_color(rgb(palette.fg2))
+                    .child(format!("{} · {}", cand.kind, cand.base_url)),
+            );
+        }
+
+        div()
+            .flex_1()
+            .min_w(px(220.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(status_pill(
+                        palette,
+                        "●",
+                        self.selected_scope.label_ko(),
+                        StatusTone::Running,
+                    ))
+                    .child(status_pill(
+                        palette,
+                        "⏱",
+                        ttl_text,
+                        if is_expired {
+                            StatusTone::Failed
+                        } else {
+                            StatusTone::Done
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!(
+                                "권장 주소: {} · 환경 {}",
+                                pair.recommended_base_url, pair.environment_id
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_color(rgb(palette.fg2))
+                            .child(pair.pair_uri.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_color(rgb(palette.fg))
+                            .truncate()
+                            .child(format!("페어링 코드: {}", pair.code)),
+                    ),
+            )
+            .when(!pair.candidates.is_empty(), |col| col.child(candidates_row))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(Self::render_pill_button(
+                        SharedString::from("mobile-copy-uri"),
+                        "URI 복사",
+                        true,
+                        palette,
+                        move |this, cx| {
+                            this.copy_text(uri_for_copy.clone(), "페어링 URI를", cx);
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        SharedString::from("mobile-copy-code"),
+                        "코드 복사",
+                        true,
+                        palette,
+                        move |this, cx| {
+                            this.copy_text(code_for_copy.clone(), "페어링 코드를", cx);
+                        },
+                        cx,
+                    )),
+            )
+    }
+
+    fn render_local_pairing_section(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (action_bg, action_fg) = primary_action_style(palette, !self.pair_busy);
+        let selected_scope = self.selected_scope;
+        let on_issue = self.callbacks.on_issue_mobile_pair.clone();
+
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("QR 코드 모바일 페어링"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("일회용 페어링 코드를 발급해 AgentFlow Mobile 앱에서 즉시 연결합니다."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mobile-issue-qr")
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .shadow(palette.lift_1())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .whitespace_nowrap()
+                            .when(!self.pair_busy, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pair_busy = true;
+                                    this.error_message = None;
+                                    cx.notify();
+                                    on_issue(selected_scope);
+                                }))
+                            })
+                            .when(self.pair_busy, |d| d.opacity(0.55))
+                            .child(if self.pair_busy {
+                                "발급 중…"
+                            } else if self.mobile_pair.is_some() {
+                                "QR 다시 발급"
+                            } else {
+                                "페어링 QR 발급"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .child("권한 범위"),
+                    )
+                    .child(self.render_scope_chip(MobileScope::MobileStandard, palette, cx))
+                    .child(self.render_scope_chip(MobileScope::MobileReadonly, palette, cx)),
+            );
+
+        if let (Some(pair), Some(qr)) = (self.mobile_pair.as_ref(), self.mobile_qr.as_ref()) {
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.ember))
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(14.0))
+                    .child(render_qr_canvas(qr, 168.0, palette))
+                    .child(self.render_qr_card_details(palette, now_secs, pair, cx)),
+            );
+        } else {
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("상단 '페어링 QR 발급'을 누르면 5분간 유효한 일회용 QR 코드와 URI가 생성됩니다."),
+            );
+        }
+
+        section
+    }
+
+    fn render_tailscale_section(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        if self.network.remote {
+            return section
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("Tailscale 원격 네트워크"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("원격 기기에서는 읽기 전용입니다. 호스트 컴퓨터에서 로컬로 Tailscale 페어링을 관리하세요."),
+                );
+        }
+
+        let ts_status = self.tailscale.as_ref();
+        let ts_enabled = ts_status.is_some_and(|s| s.enabled);
+        let ts_available = ts_status.is_some_and(TailscaleStatus::is_available);
+        let ts_state = ts_status
+            .map(|s| s.state)
+            .unwrap_or(TailscaleServeState::Disabled);
+        let on_toggle = self.callbacks.on_toggle_tailscale.clone();
+        let on_ts_pair = self.callbacks.on_issue_tailscale_pair.clone();
+        let selected_scope = self.selected_scope;
+
+        let help_text = match ts_status {
+            Some(s) if s.enabled => s
+                .base_url
+                .as_deref()
+                .map(|url| format!("{url} 에서 안전하게 제공 중"))
+                .unwrap_or_else(|| "Tailscale Serve HTTPS 인그레스가 켜져 있습니다.".to_string()),
+            Some(s) if !s.is_available() => {
+                "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다 (AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile로 시작하세요)."
+                    .to_string()
+            }
+            Some(_) => "기본값은 꺼짐입니다. 본인 tailnet에서만 Tailscale Serve를 사용합니다.".to_string(),
+            None => self
+                .tailscale_error
+                .clone()
+                .unwrap_or_else(|| "Tailscale 상태를 확인하는 중입니다.".to_string()),
+        };
+
+        let toggle_enabled = !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
+
+        section = section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("Tailscale 원격 네트워크"),
+                                )
+                                .child(status_pill(
+                                    palette,
+                                    "●",
+                                    ts_state.label_ko(),
+                                    tailscale_state_tone(ts_state),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.fg3))
+                                .child(help_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(Self::render_pill_button(
+                            SharedString::from("tailscale-toggle-btn"),
+                            if ts_enabled {
+                                "Tailscale 끄기"
+                            } else {
+                                "Tailscale 켜기"
+                            },
+                            toggle_enabled,
+                            palette,
+                            move |this, cx| {
+                                this.tailscale_busy = true;
+                                cx.notify();
+                                on_toggle(!ts_enabled);
+                            },
+                            cx,
+                        ))
+                        .when(ts_enabled, |row| {
+                            row.child(Self::render_pill_button(
+                                SharedString::from("tailscale-pair-btn"),
+                                "Tailscale QR 생성",
+                                !self.tailscale_busy,
+                                palette,
+                                move |this, cx| {
+                                    this.tailscale_busy = true;
+                                    cx.notify();
+                                    on_ts_pair(selected_scope);
+                                },
+                                cx,
+                            ))
+                        }),
+                ),
+        );
+
+        if let Some(probe) = self.vpn_probe.as_ref() {
+            let probe_label = if probe.connected {
+                let tailnet = probe
+                    .tailnet_name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                format!(
+                    "연결됨{tailnet} · 피어 {}/{}대 온라인",
+                    probe.online_peer_count, probe.peer_count
+                )
+            } else if probe.installed {
+                let st = if probe.backend_state.trim().is_empty() {
+                    "disconnected"
+                } else {
+                    probe.backend_state.as_str()
+                };
+                format!("Tailscale 상태: {st}")
+            } else {
+                "이 호스트에서 Tailscale CLI를 찾을 수 없습니다.".to_string()
+            };
+
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg2))
+                            .child(probe_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when_some(probe.tailscale_ipv4.as_ref(), |row, ip| {
+                                row.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(radius::PILL))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(10.5))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_color(rgb(palette.fg2))
+                                        .child(ip.clone()),
+                                )
+                            })
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                if probe.connected {
+                                    if probe.https_serve_enabled {
+                                        "Serve HTTPS"
+                                    } else {
+                                        "VPN 연결됨"
+                                    }
+                                } else {
+                                    "연결 안 됨"
+                                },
+                                if probe.connected {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            )),
+                    ),
+            );
+        }
+
+        if let Some(err) = ts_status.and_then(|s| s.last_error.as_ref()) {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .text_color(danger_fg)
+                    .child(format!("{} ({})", err.message, err.code)),
+            );
+        }
+
+        if let (Some(pair), Some(qr)) = (self.tailscale_pair.as_ref(), self.tailscale_qr.as_ref()) {
+            let base_url = ts_status.and_then(|s| s.base_url.as_deref());
+            let deeplink = build_mobile_pair_deeplink(pair, base_url, &self.server_version);
+            let uri_copy = pair.qr_uri.clone();
+            let deeplink_copy = deeplink.clone();
+            let ttl_text = format_expiry_ttl_ko(&pair.expires_at, now_secs);
+
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.running))
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(14.0))
+                    .child(render_qr_canvas(qr, 152.0, palette))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .max_w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_pill(
+                                        palette,
+                                        "●",
+                                        pair.scope.label_ko(),
+                                        StatusTone::Running,
+                                    ))
+                                    .child(status_pill(palette, "⏱", ttl_text, StatusTone::Done)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!("호스트: {}", pair.host)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.sunk))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.5))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_color(rgb(palette.fg2))
+                                    .child(pair.qr_uri.clone()),
+                            )
+                            .when_some(deeplink, |col, link| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.sunk))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(10.5))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_color(rgb(palette.fg3))
+                                        .child(link),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(Self::render_pill_button(
+                                        SharedString::from("ts-copy-uri"),
+                                        "URI 복사",
+                                        true,
+                                        palette,
+                                        move |this, cx| {
+                                            this.copy_text(
+                                                uri_copy.clone(),
+                                                "Tailscale URI를",
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .when_some(deeplink_copy, |row, link| {
+                                        row.child(Self::render_pill_button(
+                                            SharedString::from("ts-copy-deeplink"),
+                                            "모바일 링크 복사",
+                                            true,
+                                            palette,
+                                            move |this, cx| {
+                                                this.copy_text(
+                                                    link.clone(),
+                                                    "모바일 딥링크를",
+                                                    cx,
+                                                );
+                                            },
+                                            cx,
+                                        ))
+                                    })
+                                    .child(Self::render_pill_button(
+                                        SharedString::from("ts-hide-qr"),
+                                        "숨기기",
+                                        true,
+                                        palette,
+                                        |this, cx| {
+                                            this.tailscale_pair = None;
+                                            this.tailscale_qr = None;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
+        section
+    }
+
+    fn render_network_addresses_section(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let addresses: &[NetworkAddress] = if self.network.enabled {
+            &self.network.addresses
+        } else if !self.network.candidates.is_empty() {
+            &self.network.candidates
+        } else {
+            &self.network.addresses
+        };
+
+        let listening_label = match self.network.listening {
+            NetworkListeningMode::Network if self.network.enabled => "네트워크 열림",
+            _ => "로컬 전용 (127.0.0.1)",
+        };
+        let password_label = if self.network.password_set {
+            "비밀번호 설정됨"
+        } else {
+            "비밀번호 미설정"
+        };
+
+        let mut cards = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.0));
+
+        for (ix, addr) in addresses.iter().enumerate() {
+            let url_copy = addr.url.clone();
+            let live = self.network.enabled || addr.kind == NetworkAddressKind::Local;
+            cards = cards.child(
+                div()
+                    .id(SharedString::from(format!("net-addr-{ix}")))
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .max_w_full()
+                    .p(px(11.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .when(!live, |d| d.opacity(0.65))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_text(url_copy.clone(), "접속 주소를", cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                addr.kind.label_ko(),
+                                if live {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            ))
+                            .when(!addr.label.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(addr.label.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_color(rgb(palette.fg))
+                            .truncate()
+                            .child(addr.url.clone()),
+                    ),
+            );
+        }
+
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("네트워크 접속 상태"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                listening_label,
+                                if self.network.enabled {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            ))
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                password_label,
+                                if self.network.password_set {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Needs
+                                },
+                            )),
+                    ),
+            );
+
+        if addresses.is_empty() {
+            section = section.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!(
+                        "로컬 리스너 포트 {}에서 대기 중입니다. 상단 QR 발급으로 모바일 앱을 바로 연결할 수 있습니다.",
+                        self.network.port
+                    )),
+            );
+        } else {
+            section = section.child(cards);
+        }
+
+        section
+    }
+
+    fn render_device_row(
+        &self,
+        ix: usize,
+        device: &RemoteDevice,
+        now_secs: i64,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let on_revoke = self.callbacks.on_revoke_device.clone();
+        let dev_id = device.id.clone();
+        let display_name = parse_device_display_name(&device.label);
+        let seen_ko = format_relative_time_ko(&device.last_seen_at, now_secs);
+        let created_ko = format_relative_time_ko(&device.created_at, now_secs);
+        let addr_label = device
+            .address
+            .as_deref()
+            .or(device.bound_host.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("직접 페어링");
+        let meta = format!("{addr_label} · 최근 접속 {seen_ko} · 연결 {created_ko}");
+
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(display_name),
+                            )
+                            .when(device.current, |row| {
+                                row.child(status_pill(
+                                    palette,
+                                    "●",
+                                    "현재 기기",
+                                    StatusTone::Done,
+                                ))
+                            })
+                            .when_some(device.scope.as_deref(), |row, sc| {
+                                row.child(status_pill(
+                                    palette,
+                                    "●",
+                                    if sc == "mobile:readonly" {
+                                        "읽기 전용"
+                                    } else {
+                                        "표준 접근"
+                                    },
+                                    StatusTone::Idle,
+                                ))
+                            })
+                            .when(device.biometric_key_registered, |row| {
+                                row.child(status_pill(
+                                    palette,
+                                    "✓",
+                                    "생체인증",
+                                    StatusTone::Done,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .truncate()
+                            .child(meta),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("mobile-revoke-device-{ix}")))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(danger_fg)
+                    .whitespace_nowrap()
+                    .when(!self.devices_busy, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.devices_busy = true;
+                            cx.notify();
+                            on_revoke(dev_id.clone());
+                        }))
+                    })
+                    .when(self.devices_busy, |d| d.opacity(0.45))
+                    .child("연결 해제"),
+            )
+    }
+
+    fn render_devices_section(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let on_revoke_all = self.callbacks.on_revoke_all_devices.clone();
+        let count = self.network.devices.len();
+
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("연결된 기기 ({count})")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("페어링된 모바일 앱과 원격 세션을 개별 또는 일괄 해제할 수 있습니다."),
+                            ),
+                    )
+                    .when(count > 0, |header| {
+                        header.child(
+                            div()
+                                .id("mobile-revoke-all-devices")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(5.5))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .whitespace_nowrap()
+                                .when(!self.devices_busy, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.devices_busy = true;
+                                        cx.notify();
+                                        on_revoke_all();
+                                    }))
+                                })
+                                .when(self.devices_busy, |d| d.opacity(0.45))
+                                .child("모두 로그아웃"),
+                        )
+                    }),
+            );
+
+        if self.network.devices.is_empty() {
+            section = section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("연결된 모바일 또는 원격 기기가 없습니다."),
+            );
+        } else {
+            for (ix, device) in self.network.devices.iter().enumerate() {
+                section = section.child(self.render_device_row(ix, device, now_secs, palette, cx));
+            }
+        }
+
+        section
+    }
+}
+
+impl Render for MobilePairingView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let max_modal_h = (window.viewport_size().height - px(48.0)).max(px(240.0));
+        let now_secs = now_unix_secs();
+        let on_refresh = self.callbacks.on_refresh.clone();
+        let on_close = self.callbacks.on_close.clone();
+
+        let header = div()
+            .id("mobile-pairing-header")
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(16.0))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .size(px(32.0))
+                            .flex_shrink_0()
+                            .rounded(px(radius::LG))
+                            .bg(palette.tint_bg(palette.ember))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.ember))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_svg(
+                                IconName::Link,
+                                15.0,
+                                Hsla::from(rgb(palette.ember)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child("모바일 기기 연결"),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        "●",
+                                        format!("기기 {}대", self.network.devices.len()),
+                                        if self.network.devices.is_empty() {
+                                            StatusTone::Idle
+                                        } else {
+                                            StatusTone::Done
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("QR 코드 페어링, Tailscale HTTPS, 연결된 모바일 기기를 한곳에서 관리합니다."),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(Self::render_pill_button(
+                        SharedString::from("mobile-pairing-refresh"),
+                        if self.loading { "불러오는 중…" } else { "새로고침" },
+                        !self.loading,
+                        palette,
+                        move |this, cx| {
+                            this.loading = true;
+                            cx.notify();
+                            on_refresh();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("mobile-pairing-close")
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close())
+                            .child(icon_svg(
+                                IconName::Close,
+                                13.0,
+                                Hsla::from(rgb(palette.fg2)),
+                            )),
+                    ),
+            );
+
+        let mut body_col = div()
+            .w_full()
+            .min_w_0()
+            .px(px(20.0))
+            .py(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0));
+
+        if let Some(err) = self.error_message.as_deref() {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            body_col = body_col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::LG))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(12.0))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
+
+        if let Some(banner) = self.status_banner.as_deref() {
+            body_col = body_col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.active_border())
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.fg))
+                    .child(banner.to_string()),
+            );
+        }
+
+        body_col = body_col
+            .child(self.render_local_pairing_section(palette, now_secs, cx))
+            .child(self.render_tailscale_section(palette, now_secs, cx))
+            .child(self.render_network_addresses_section(palette, cx))
+            .child(self.render_devices_section(palette, now_secs, cx));
+
+        let shared_measure = self
+            .layout_observer
+            .as_ref()
+            .map(|_| Rc::new(std::cell::RefCell::new(MobilePairingMeasuredBounds::default())));
+
+        if let Some(ref slot) = shared_measure {
+            let slot_sections = Rc::clone(slot);
+            body_col = body_col.on_children_prepainted(move |children, _, _| {
+                slot_sections.borrow_mut().body_sections = children;
+            });
+        }
+
+        let scroll_content = if let Some(ref slot) = shared_measure {
+            let slot_scroll = Rc::clone(slot);
+            div()
+                .w_full()
+                .min_w_0()
+                .on_children_prepainted(move |children, _, _| {
+                    slot_scroll.borrow_mut().scroll_children = children;
+                })
+                .child(body_col)
+        } else {
+            div().w_full().min_w_0().child(body_col)
+        };
+
+        let scroll =
+            render_block_scroll_viewport("mobile-pairing-scroll", &self.scroll, scroll_content);
+
+        let observer = self.layout_observer.clone();
+        let inner_layout = div()
+            .w_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when_some(observer.zip(shared_measure), |d, (obs, slot)| {
+                d.on_children_prepainted(move |children, _, _| {
+                    let mut snap = slot.borrow().clone();
+                    snap.modal_children = children;
+                    obs(snap);
+                })
+            })
+            .child(header)
+            .child(scroll);
+
+        div()
+            .id("mobile-pairing-modal")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .w_full()
+            .max_w(px(760.0))
+            .max_h(max_modal_h)
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.bg))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(inner_layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_version_specs_and_function_module_capacities_match_iso_18004() {
+        for spec in VERSION_SPECS_M {
+            let canvas = QrCanvas::new(spec.version);
+            let mut c = QrCanvas {
+                size: canvas.size,
+                modules: canvas.modules,
+                is_function: canvas.is_function,
+            };
+            c.place_function_patterns(spec.version);
+            let data_module_count = c.is_function.iter().filter(|&&f| !f).count();
+            assert_eq!(
+                data_module_count / 8,
+                spec.total_codewords,
+                "version {} byte capacity mismatch",
+                spec.version
+            );
+            assert_eq!(
+                spec.g1_blocks * (spec.g1_data + spec.ec_per_block)
+                    + spec.g2_blocks * (spec.g2_data + spec.ec_per_block),
+                spec.total_codewords,
+                "version {} block sum mismatch",
+                spec.version
+            );
+        }
+        for spec in VERSION_SPECS_L_HIGH {
+            assert_eq!(
+                spec.g1_blocks * (spec.g1_data + spec.ec_per_block)
+                    + spec.g2_blocks * (spec.g2_data + spec.ec_per_block),
+                spec.total_codewords
+            );
+        }
+    }
+
+    #[test]
+    fn qr_encoder_encodes_short_and_pairing_uri_with_valid_finders_and_rs_ecc() {
+        let short_qr = encode_byte_qr(b"hello").expect("encode hello");
+        assert_eq!(short_qr.version, 1);
+        assert_eq!(short_qr.size, 21);
+
+        let uri = b"agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=afp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&env=env-1234&version=0.7.10";
+        let qr = encode_byte_qr(uri).expect("encode pairing uri");
+        assert!(qr.version >= 8);
+        assert_eq!(qr.size, qr.version * 4 + 17);
+
+        for (top, left) in [(0, 0), (0, qr.size - 7), (qr.size - 7, 0)] {
+            for r in 0..7 {
+                for c in 0..7 {
+                    let expected =
+                        r == 0 || r == 6 || c == 0 || c == 6 || ((2..=4).contains(&r) && (2..=4).contains(&c));
+                    assert_eq!(qr.get(top + r, left + c), expected);
+                }
+            }
+        }
+        assert!(qr.get(4 * qr.version + 9, 8));
+
+        let spec = select_version_spec(b"hello".len()).expect("spec");
+        let data = encode_data_codewords(b"hello", spec);
+        let ecc = rs_compute_ecc(&data, spec.ec_per_block);
+        let mut combined = data;
+        combined.extend_from_slice(&ecc);
+        let syndrome_rem = rs_compute_ecc(&combined, spec.ec_per_block);
+        assert!(syndrome_rem.iter().all(|&b| b == 0));
+
+        assert_eq!(encode_byte_qr(b""), Err(QrEncodeError::EmptyPayload));
+        assert_eq!(
+            encode_byte_qr(&vec![b'a'; 1000]),
+            Err(QrEncodeError::PayloadTooLarge(1000))
+        );
+    }
+
+    #[test]
+    fn rfc3339_expiry_ttl_and_device_display_names_format_correctly() {
+        let base = parse_rfc3339_unix_secs("2026-11-30T00:00:00.000Z").expect("base ts");
+        let exp = "2026-11-30T00:02:05.000Z";
+        assert_eq!(format_expiry_ttl_ko(exp, base), "남은 유효 시간 2분 05초");
+        assert_eq!(
+            format_expiry_ttl_ko(exp, base + 125),
+            "만료됨 · 새 QR을 발급하세요"
+        );
+        assert_eq!(format_relative_time_ko("2026-11-30T00:00:00.000Z", base + 180), "3분 전");
+        assert_eq!(
+            parse_device_display_name(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) Safari/605.1.15"
+            ),
+            "iPhone · Safari"
+        );
+        assert_eq!(parse_device_display_name("My Pixel 9"), "My Pixel 9");
+    }
+}

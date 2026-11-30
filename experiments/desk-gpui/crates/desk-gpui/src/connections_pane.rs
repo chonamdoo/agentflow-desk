@@ -26,6 +26,7 @@ pub enum ConnectorSectionGroup {
 pub struct ConnectionsPaneCallbacks {
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
     pub on_open_wizard: Arc<dyn Fn(Option<ExternalConnectorKind>) + Send + Sync>,
+    pub on_open_mobile_pairing: Arc<dyn Fn() + Send + Sync>,
     pub on_test_connector: Arc<dyn Fn(String) + Send + Sync>,
     pub on_sync_connector: Arc<dyn Fn(String) + Send + Sync>,
     pub on_delete_connector: Arc<dyn Fn(String) + Send + Sync>,
@@ -488,6 +489,8 @@ impl Render for ConnectionsPane {
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_open_wizard = self.callbacks.on_open_wizard.clone();
+        let on_open_mobile_pairing = self.callbacks.on_open_mobile_pairing.clone();
+        let on_open_mobile_pairing_card = self.callbacks.on_open_mobile_pairing.clone();
 
         let messenger_items: Vec<&ExternalConnectorStatus> = self
             .connectors
@@ -505,11 +508,14 @@ impl Render for ConnectionsPane {
             .max_w(px(860.0))
             .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(220.0))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -530,9 +536,17 @@ impl Render for ConnectionsPane {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
+                    .child(render_action_pill(
+                        SharedString::from("connections-mobile-pairing"),
+                        "모바일 기기 연결",
+                        true,
+                        palette,
+                        move || on_open_mobile_pairing(),
+                    ))
                     .child(render_action_pill(
                         SharedString::from("connections-refresh"),
                         "새로고침",
@@ -551,6 +565,8 @@ impl Render for ConnectionsPane {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
                             .when(!gate_blocked && !self.busy, |d| {
                                 d.cursor_pointer().on_click(move |_, _, _| on_open_wizard(None))
                             })
@@ -698,7 +714,52 @@ impl Render for ConnectionsPane {
                 );
             }
         }
-        body_col = body_col.child(mcp_box);
+        let mobile_pair_card = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex_shrink_0()
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .px(px(16.0))
+            .py(px(14.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("모바일 기기 · 원격 연결"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("QR 코드 스캔, Tailscale HTTPS, 페어링된 모바일 기기 목록 및 연결 해제를 관리합니다."),
+                    ),
+            )
+            .child(render_action_pill(
+                SharedString::from("connections-open-mobile-pairing-card"),
+                "모바일 기기 연결",
+                true,
+                palette,
+                move || on_open_mobile_pairing_card(),
+            ));
+
+        body_col = body_col.child(mobile_pair_card).child(mcp_box);
 
         let scroll = crate::ui_components::render_block_scroll_viewport(
             "connections-pane-scroll",
