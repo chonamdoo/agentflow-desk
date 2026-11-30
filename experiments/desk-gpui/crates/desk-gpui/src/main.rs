@@ -28,6 +28,7 @@ mod limit_switch_modal;
 mod mcp_install_modal;
 mod mcp_marketplace_pane;
 mod media_preview;
+mod mobile_pairing_view;
 mod model_picker;
 mod new_session_modal;
 mod provider_accounts_view;
@@ -113,6 +114,7 @@ use crate::media_preview::{
     ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightPanelSlotState,
     render_image_preview_panel,
 };
+use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
     ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers,
     resolve_selected_model,
@@ -669,6 +671,9 @@ struct DeskApp {
     connect_wizard_modal: Entity<ConnectWizardModal>,
     show_connect_wizard: bool,
     pending_wizard_focus: bool,
+    mobile_pairing_view: Entity<MobilePairingView>,
+    show_mobile_pairing_modal: bool,
+    pending_mobile_pairing_focus: bool,
     latest_connectors: Vec<ExternalConnectorStatus>,
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
@@ -1453,6 +1458,7 @@ impl DeskApp {
         let backend_conn_sync = backend.clone();
         let backend_conn_delete = backend.clone();
         let conn_wizard_tx = backend.ui_tx.clone();
+        let conn_mobile_tx = backend.ui_tx.clone();
         let connections_pane = cx.new(|cx| {
             ConnectionsPane::new(
                 cx,
@@ -1463,6 +1469,9 @@ impl DeskApp {
                     on_open_wizard: Arc::new(move |kind| {
                         let _ = conn_wizard_tx.try_send(BackendMsg::OpenConnectWizard(kind));
                     }),
+                    on_open_mobile_pairing: Arc::new(move || {
+                        let _ = conn_mobile_tx.try_send(BackendMsg::OpenMobilePairing);
+                    }),
                     on_test_connector: Arc::new(move |id| {
                         backend_conn_test.test_connector(id);
                     }),
@@ -1471,6 +1480,42 @@ impl DeskApp {
                     }),
                     on_delete_connector: Arc::new(move |id| {
                         backend_conn_delete.delete_connector(id);
+                    }),
+                },
+            )
+        });
+
+        let mobile_refresh_backend = backend.clone();
+        let mobile_pair_backend = backend.clone();
+        let mobile_ts_toggle_backend = backend.clone();
+        let mobile_ts_pair_backend = backend.clone();
+        let mobile_revoke_backend = backend.clone();
+        let mobile_revoke_all_backend = backend.clone();
+        let mobile_close_tx = backend.ui_tx.clone();
+        let mobile_pairing_view = cx.new(|cx| {
+            MobilePairingView::new(
+                cx,
+                MobilePairingCallbacks {
+                    on_refresh: Arc::new(move || {
+                        mobile_refresh_backend.refresh_network_status();
+                    }),
+                    on_issue_mobile_pair: Arc::new(move |scope| {
+                        mobile_pair_backend.issue_mobile_pair(Some(scope));
+                    }),
+                    on_toggle_tailscale: Arc::new(move |enabled| {
+                        mobile_ts_toggle_backend.set_tailscale_enabled(enabled);
+                    }),
+                    on_issue_tailscale_pair: Arc::new(move |scope| {
+                        mobile_ts_pair_backend.issue_tailscale_pair(scope);
+                    }),
+                    on_revoke_device: Arc::new(move |device_id| {
+                        mobile_revoke_backend.revoke_network_device(device_id);
+                    }),
+                    on_revoke_all_devices: Arc::new(move || {
+                        mobile_revoke_all_backend.revoke_all_network_devices();
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = mobile_close_tx.try_send(BackendMsg::CloseMobilePairing);
                     }),
                 },
             )
@@ -1986,6 +2031,9 @@ impl DeskApp {
             connect_wizard_modal,
             show_connect_wizard: false,
             pending_wizard_focus: false,
+            mobile_pairing_view,
+            show_mobile_pairing_modal: false,
+            pending_mobile_pairing_focus: false,
             latest_connectors: Vec::new(),
             latest_gate: ConnectorGateState::default(),
             surface_state,
@@ -3587,6 +3635,7 @@ impl DeskApp {
                 self.center_mode = CenterMode::Settings;
                 self.backend.refresh_mcp_marketplace();
                 self.backend.refresh_connectors();
+                self.backend.refresh_network_status();
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
@@ -3596,6 +3645,7 @@ impl DeskApp {
             BackendMsg::NavigateConnections => {
                 self.center_mode = CenterMode::Connections;
                 self.backend.refresh_connectors();
+                self.backend.refresh_network_status();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -3821,6 +3871,71 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+            }
+            BackendMsg::OpenMobilePairing => {
+                self.show_mobile_pairing_modal = true;
+                self.pending_mobile_pairing_focus = true;
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.set_loading(true, cx);
+                });
+                self.backend.refresh_network_status();
+                cx.notify();
+            }
+            BackendMsg::CloseMobilePairing => {
+                self.show_mobile_pairing_modal = false;
+                self.schedule_workspace_focus();
+                cx.notify();
+            }
+            BackendMsg::NetworkStatusLoaded(res) => match res {
+                Ok(bundle) => {
+                    self.mobile_pairing_view.update(cx, |view, cx| {
+                        view.apply_network_state(
+                            bundle.network,
+                            bundle.tailscale,
+                            bundle.tailscale_error,
+                            bundle.vpn_probe,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.mobile_pairing_view.update(cx, |view, cx| {
+                        view.loading = false;
+                        view.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::MobilePairIssued(res) => {
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.apply_mobile_pair(res, cx);
+                });
+            }
+            BackendMsg::TailscaleToggled(res) => {
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.apply_tailscale_status(res, cx);
+                });
+            }
+            BackendMsg::TailscalePairIssued(res) => {
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.apply_tailscale_pair(res, cx);
+                });
+            }
+            BackendMsg::NetworkDeviceRevoked(res) => {
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.apply_device_revoked(
+                        res.map(|(message, b)| RevokeDeviceUpdate {
+                            message,
+                            network: b.network,
+                            tailscale: b.tailscale,
+                            tailscale_error: b.tailscale_error,
+                            vpn_probe: b.vpn_probe,
+                        }),
+                        cx,
+                    );
+                });
+                cx.notify();
             }
             BackendMsg::BotBindingsLoaded { bot_id, bindings } => {
                 self.bots_pane.update(cx, |pane, cx| {
@@ -6888,6 +7003,10 @@ impl DeskApp {
             p.theme_mode = mode;
             cx.notify();
         });
+        self.mobile_pairing_view.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -9183,6 +9302,86 @@ impl DeskApp {
                 )
         };
 
+        let mobile_pairing_card = {
+            let mobile_state = self.mobile_pairing_view.read(cx);
+            let device_count = mobile_state.network.devices.len();
+            let ts_enabled = mobile_state.tailscale.as_ref().is_some_and(|t| t.enabled);
+            let status_badge = if device_count > 0 {
+                status_pill(palette, "●", format!("연결됨 {device_count}대"), StatusTone::Done)
+            } else if ts_enabled {
+                status_pill(palette, "●", "Tailscale 활성", StatusTone::Done)
+            } else {
+                status_pill(palette, "●", "QR 페어링 대기", StatusTone::Idle)
+            };
+            let (pair_bg, pair_fg) = primary_action_style(palette, true);
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child("모바일 기기 연결"),
+                                )
+                                .child(status_badge),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("QR 코드 스캔, Tailscale HTTPS 원격 접속, 페어링된 모바일 기기 관리를 엽니다."),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-open-mobile-pairing")
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.5))
+                        .rounded(px(radius::MD))
+                        .bg(pair_bg)
+                        .hover(|s| s.shadow(palette.lift_2()))
+                        .active(|s| s.shadow(palette.lift_1()))
+                        .shadow(palette.lift_1())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pair_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, _cx| {
+                            let _ = this.backend.ui_tx.try_send(BackendMsg::OpenMobilePairing);
+                        }))
+                        .child("모바일 기기 연결"),
+                )
+        };
+
         let mut settings_column = div()
             .flex_1()
             .min_w_0()
@@ -9193,6 +9392,7 @@ impl DeskApp {
             .child(coding_workflow_card)
             .child(provider_accounts_section)
             .child(connections_card)
+            .child(mobile_pairing_card)
             .child(shortcuts_card)
             .child(
                 div()
@@ -10010,6 +10210,10 @@ impl Render for DeskApp {
             self.pending_wizard_focus = false;
             self.connect_wizard_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_mobile_pairing_focus {
+            self.pending_mobile_pairing_focus = false;
+            self.mobile_pairing_view.read(cx).focus_handle.focus(window);
+        }
         if self.pending_add_account_focus {
             self.pending_add_account_focus = false;
             self.add_account_modal.read(cx).focus_handle.focus(window);
@@ -10404,6 +10608,9 @@ impl Render for DeskApp {
         }
         if self.show_connect_wizard {
             root = root.child(render_modal_scrim(palette, self.connect_wizard_modal.clone()));
+        }
+        if self.show_mobile_pairing_modal {
+            root = root.child(render_modal_scrim(palette, self.mobile_pairing_view.clone()));
         }
         if self.show_add_account_modal {
             root = root.child(render_modal_scrim(palette, self.add_account_modal.clone()));

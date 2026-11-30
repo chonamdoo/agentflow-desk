@@ -22,15 +22,17 @@ use desk_protocol::{
     HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, OAuthCompleteRequest,
-    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectRemoveBlocker, ProviderAccountsListResponse,
-    ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
-    RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
-    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest, UpdateRoomRequest,
-    SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
+    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
+    MobileScope, NetworkStatus, OAuthCompleteRequest, OAuthStartRequest, OAuthStartResponse,
+    OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest, ProjectAddFailure,
+    ProjectRemoveBlocker, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
+    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail, RoomMemberRef, RoomMessage,
+    RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SendExecuteRequest,
+    SendRoomMessageRequest, SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest,
+    TailscalePairRequest,
+    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, TurnStatus,
+    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
     UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
     WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
     classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
@@ -79,6 +81,15 @@ pub enum AddProjectSource {
     LocalFolder(String),
     GitClone(String),
     CleanupV1AndAdd(String),
+}
+
+/// Combined network access, Tailscale, and VPN probe status loaded for mobile pairing UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkStateBundle {
+    pub network: NetworkStatus,
+    pub tailscale: Option<TailscaleStatus>,
+    pub tailscale_error: Option<String>,
+    pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
 pub enum BackendMsg {
@@ -448,6 +459,13 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
+    OpenMobilePairing,
+    CloseMobilePairing,
+    NetworkStatusLoaded(Result<NetworkStateBundle, String>),
+    MobilePairIssued(Result<MobilePairResponse, String>),
+    TailscaleToggled(Result<TailscaleStatus, String>),
+    TailscalePairIssued(Result<TailscalePairResponse, String>),
+    NetworkDeviceRevoked(Result<(String, NetworkStateBundle), String>),
 }
 
 #[derive(Debug, Default)]
@@ -3605,6 +3623,121 @@ impl BackendController {
         });
     }
 
+    /// Fetches network status, paired devices, Tailscale status, and VPN probe.
+    pub fn refresh_network_status(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkStatusLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = fetch_network_bundle(&client).await;
+            let _ = tx.send(BackendMsg::NetworkStatusLoaded(res)).await;
+        });
+    }
+
+    /// Issues a single-use mobile pairing QR payload for the requested scope.
+    pub fn issue_mobile_pair(&self, scope: Option<MobileScope>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::MobilePairIssued(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .issue_mobile_pair(scope)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::MobilePairIssued(res)).await;
+        });
+    }
+
+    /// Enables or disables Tailscale mobile ingress on the Desk server.
+    pub fn set_tailscale_enabled(&self, enabled: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::TailscaleToggled(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = if enabled {
+                client.enable_tailscale(None).await
+            } else {
+                client.disable_tailscale().await
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::TailscaleToggled(res)).await;
+            if let Ok(bundle) = fetch_network_bundle(&client).await {
+                let _ = tx.send(BackendMsg::NetworkStatusLoaded(Ok(bundle))).await;
+            }
+        });
+    }
+
+    /// Issues a Tailscale mobile pairing QR code and deep link.
+    pub fn issue_tailscale_pair(&self, scope: MobileScope) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::TailscalePairIssued(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = TailscalePairRequest { label: None, scope };
+            let res = client.pair_tailscale(&req).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::TailscalePairIssued(res)).await;
+            if let Ok(bundle) = fetch_network_bundle(&client).await {
+                let _ = tx.send(BackendMsg::NetworkStatusLoaded(Ok(bundle))).await;
+            }
+        });
+    }
+
+    /// Revokes a single paired mobile or remote device and refreshes device list.
+    pub fn revoke_network_device(&self, device_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.revoke_network_device(&device_id).await {
+                Ok(_) => fetch_network_bundle(&client)
+                    .await
+                    .map(|bundle| ("선택한 기기의 연결을 해제했습니다.".to_string(), bundle)),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::NetworkDeviceRevoked(res)).await;
+        });
+    }
+
+    /// Revokes all paired mobile and remote devices and refreshes device list.
+    pub fn revoke_all_network_devices(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.revoke_all_network_devices().await {
+                Ok(_) => fetch_network_bundle(&client)
+                    .await
+                    .map(|bundle| ("모든 연결 기기를 로그아웃했습니다.".to_string(), bundle)),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::NetworkDeviceRevoked(res)).await;
+        });
+    }
+
     pub fn shutdown(&self) {
         self.realtime_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
@@ -3705,6 +3838,24 @@ async fn fetch_and_emit_bots(
         fetch_and_emit_bot_scope(client, &bot_id, tx).await?;
     }
     Ok(())
+}
+
+async fn fetch_network_bundle(client: &DeskClient) -> std::result::Result<NetworkStateBundle, String> {
+    let network = client
+        .get_network_status()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (tailscale, tailscale_error) = match client.get_tailscale_status().await {
+        Ok(ts) => (Some(ts), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let vpn_probe = client.probe_tailscale_vpn().await.ok();
+    Ok(NetworkStateBundle {
+        network,
+        tailscale,
+        tailscale_error,
+        vpn_probe,
+    })
 }
 
 async fn fetch_and_emit_connectors(

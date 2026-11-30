@@ -30,6 +30,7 @@ pub mod inbox;
 pub mod liveness;
 pub mod mcp;
 pub mod mcp_marketplace;
+pub mod network;
 pub mod provider_accounts;
 pub mod pty;
 pub mod qa;
@@ -160,6 +161,14 @@ pub use mcp_marketplace::{
     McpMarketplaceTestInstallResponse, McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest,
     McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, McpServerTestResult,
     McpTestTool,
+};
+pub use network::{
+    DeviceRevokeResponse, MobilePairCandidate, MobilePairRequest, MobilePairResponse, MobileScope,
+    NetworkAddress, NetworkAddressKind, NetworkListeningMode, NetworkStatus, RemoteDevice,
+    SetNetworkAccessRequest, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    TailscaleActivePairing, TailscaleEnableRequest, TailscaleLastError, TailscalePairRequest,
+    TailscalePairResponse, TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
+    build_mobile_pair_deeplink,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,
