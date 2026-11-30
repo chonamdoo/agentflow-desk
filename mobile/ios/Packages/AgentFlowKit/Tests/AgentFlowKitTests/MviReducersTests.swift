@@ -176,7 +176,7 @@ final class MviReducersTests: XCTestCase {
         let finish = connReducer.reduce(state: permissions.state, intent: .finishPairing)
         XCTAssertTrue(finish.state.isPairing)
         XCTAssertEqual(finish.state.stage, .connecting)
-        XCTAssertEqual(finish.effects, [.pairURI(deepLinkURI)])
+        XCTAssertEqual(finish.effects, [.pairURI(deepLinkURI, attemptId: finish.state.pairingAttemptId)])
 
         let mismatch = connReducer.reduce(state: confirmStep.state, intent: .hostCodeMismatch)
         XCTAssertEqual(mismatch.state.stage, .failed(.codeMismatch))
@@ -233,7 +233,7 @@ final class MviReducersTests: XCTestCase {
             scope: .standard
         )
 
-        let paired = reducer.reduce(state: ConnectionState(), intent: .pairingSucceeded(profile))
+        let paired = reducer.reduce(state: ConnectionState(), intent: .pairingSucceeded(profile, attemptId: 0))
         XCTAssertFalse(paired.state.requiresRepair)
         XCTAssertTrue(paired.state.shouldPollInForeground)
         XCTAssertEqual(paired.effects, [.probeHealth(profile), .fetchDevices, .registerPendingPush])
@@ -244,7 +244,7 @@ final class MviReducersTests: XCTestCase {
         XCTAssertNil(unauthorized.state.health)
         XCTAssertNotNil(unauthorized.state.errorMessage)
 
-        let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile))
+        let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
         XCTAssertFalse(repaired.state.requiresRepair)
         XCTAssertTrue(repaired.state.shouldPollInForeground)
     }

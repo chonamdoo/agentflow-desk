@@ -160,7 +160,7 @@ final class PairingRedesignTests: XCTestCase {
         let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_retry_1&env=env-1&expiresAt=1893456000000"
         let connecting = try connectingState(uri: uri)
 
-        let failed = reducer.reduce(state: connecting, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
+        let failed = reducer.reduce(state: connecting, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false), attemptId: connecting.pairingAttemptId))
         XCTAssertEqual(failed.state.stage, .failed(.hostNotFound))
         XCTAssertEqual(failed.state.pairingRetry?.confirmation.rawURI, uri)
         XCTAssertNil(failed.state.pendingConfirmation)
@@ -169,7 +169,7 @@ final class PairingRedesignTests: XCTestCase {
         let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date(timeIntervalSince1970: 1_893_455_900)))
         XCTAssertEqual(retried.state.stage, .connecting)
         XCTAssertTrue(retried.state.isPairing)
-        XCTAssertEqual(retried.effects, [.pairURI(uri)])
+        XCTAssertEqual(retried.effects, [.pairURI(uri, attemptId: retried.state.pairingAttemptId)])
         XCTAssertNil(retried.state.pairingRetry)
     }
 
@@ -183,7 +183,7 @@ final class PairingRedesignTests: XCTestCase {
             PairingError(reason: .codeRejected, exchangeSent: true),
             PairingError(reason: .serverRejected(code: "storage_write_failed", message: "disk"), exchangeSent: true)
         ] {
-            let failed = reducer.reduce(state: connecting, intent: .pairingFailed(failure))
+            let failed = reducer.reduce(state: connecting, intent: .pairingFailed(failure, attemptId: connecting.pairingAttemptId))
             XCTAssertEqual(failed.state.stage, .failed(failure.reason))
             XCTAssertNil(failed.state.pairingRetry)
             let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
@@ -195,9 +195,10 @@ final class PairingRedesignTests: XCTestCase {
     func testRetryAfterQrExpiryShowsTicketExpiredInsteadOfPosting() throws {
         let reducer = ConnectionReducer()
         let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_late_1&env=env-1&expiresAt=1893456000000"
+        let connecting = try connectingState(uri: uri)
         let failed = reducer.reduce(
-            state: try connectingState(uri: uri),
-            intent: .pairingFailed(PairingError(reason: .timedOut, exchangeSent: false))
+            state: connecting,
+            intent: .pairingFailed(PairingError(reason: .timedOut, exchangeSent: false), attemptId: connecting.pairingAttemptId)
         )
         XCTAssertNotNil(failed.state.pairingRetry)
         let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date(timeIntervalSince1970: 1_893_456_001)))
@@ -267,13 +268,13 @@ final class PairingRedesignTests: XCTestCase {
         let finished = reducer.reduce(state: biometricDone.state, intent: .finishPairing)
         XCTAssertEqual(finished.state.stage, .connecting)
         XCTAssertTrue(finished.state.isPairing)
-        XCTAssertEqual(finished.effects, [.pairURI(manualUri)])
+        XCTAssertEqual(finished.effects, [.pairURI(manualUri, attemptId: finished.state.pairingAttemptId)])
 
-        let failed = reducer.reduce(state: finished.state, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false)))
+        let failed = reducer.reduce(state: finished.state, intent: .pairingFailed(PairingError(reason: .hostNotFound, exchangeSent: false), attemptId: finished.state.pairingAttemptId))
         XCTAssertNotNil(failed.state.pairingRetry)
         let retried = reducer.reduce(state: failed.state, intent: .retryPairing(now: Date()))
         XCTAssertEqual(retried.state.stage, .connecting)
-        XCTAssertEqual(retried.effects, [.pairURI(manualUri)])
+        XCTAssertEqual(retried.effects, [.pairURI(manualUri, attemptId: retried.state.pairingAttemptId)])
 
         let fullUri = "agentflow://pair?host=\(goldenHost)&code=afp_test_0123456789abcdef&env=env-test-1&scope=mobile:standard"
         let scanned = reducer.reduce(state: ConnectionState(), intent: .submitPairingURI(fullUri))
@@ -283,20 +284,46 @@ final class PairingRedesignTests: XCTestCase {
         XCTAssertEqual(PairingVerification.comparison(for: pending.payload), "9ED \u{2014} CA4")
     }
 
-    func testHostEnvironmentLoadedMismatchHaltsImmediatelyAndClearsPendingQr() throws {
+    func testManualCdsTokenConnectsDirectlyWithoutHostCheckOrFaceId() throws {
+        let reducer = ConnectionReducer()
+        let cdsUri = try PairingUriParser.buildManualPairingURI(host: goldenHost, credential: "cds_direct_1")
+        let started = reducer.reduce(state: ConnectionState(), intent: .startManualPairing(host: goldenHost, credential: "cds_direct_1"))
+        XCTAssertEqual(started.state.stage, .connecting)
+        XCTAssertTrue(started.state.isPairing)
+        XCTAssertEqual(started.effects, [.pairURI(cdsUri, attemptId: started.state.pairingAttemptId)])
+    }
+
+    func testHostCheckBlocksAdvanceWhileLoadingAndStalePairingSucceededCannotOverwriteMismatch() throws {
         let reducer = ConnectionReducer()
         let fullUri = "agentflow://pair?host=\(goldenHost)&code=afp_qr_1&env=env-qr"
         let scanned = reducer.reduce(state: ConnectionState(), intent: .submitPairingURI(fullUri)).state
         let hostCheck = reducer.reduce(state: scanned, intent: .confirmPendingPairing).state
+        let initialAttempt = hostCheck.pairingAttemptId
+        XCTAssertEqual(hostCheck.hostEnvironment, .loading)
+
+        let blocked = reducer.reduce(state: hostCheck, intent: .hostCodeMatches)
+        XCTAssertEqual(blocked.state.stage, .hostCheck, "payload with environmentId must wait for probe before advancing")
+        XCTAssertTrue(blocked.effects.isEmpty)
 
         let mismatched = reducer.reduce(
             state: hostCheck,
-            intent: .hostEnvironmentLoaded(HostEnvironment(environmentId: "env-other-mac", serverVersion: "0.7.10", afVersion: nil), attemptId: hostCheck.pairingAttemptId)
+            intent: .hostEnvironmentLoaded(HostEnvironment(environmentId: "env-other-mac", serverVersion: "0.7.10", afVersion: nil), attemptId: initialAttempt)
         )
         XCTAssertEqual(mismatched.state.stage, .failed(.environmentMismatch))
         XCTAssertNil(mismatched.state.pendingConfirmation)
         XCTAssertNil(mismatched.state.pairingRetry)
         XCTAssertTrue(mismatched.effects.isEmpty)
+
+        let staleProfile = RemoteHostProfile(id: goldenHost, label: "Desk", baseURL: try XCTUnwrap(URL(string: goldenHost)))
+        let staleSuccess = reducer.reduce(state: mismatched.state, intent: .pairingSucceeded(staleProfile, attemptId: initialAttempt))
+        XCTAssertEqual(staleSuccess.state.stage, .failed(.environmentMismatch))
+        XCTAssertTrue(staleSuccess.state.profiles.isEmpty)
+
+        let staleFailure = reducer.reduce(
+            state: mismatched.state,
+            intent: .pairingFailed(PairingError(reason: .timedOut, exchangeSent: false), attemptId: initialAttempt)
+        )
+        XCTAssertEqual(staleFailure.state.stage, .failed(.environmentMismatch))
 
         let cannotProceed = reducer.reduce(state: mismatched.state, intent: .hostCodeMatches)
         XCTAssertEqual(cannotProceed.state.stage, .failed(.environmentMismatch))

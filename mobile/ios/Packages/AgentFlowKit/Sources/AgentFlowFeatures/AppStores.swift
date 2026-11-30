@@ -99,11 +99,11 @@ public final class AppStores {
                     let active = await connectionRepo.activeProfile()
                     let vpn = await connectionRepo.currentVpnStatus()
                     dispatch(.loaded(profiles: profiles, activeId: active?.id, vpn: vpn))
-                case .pairURI(let uri):
+                case .pairURI(let uri, let attemptId):
                     do {
-                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel, biometricPublicKey: signer.existingPublicKey())))
+                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel, biometricPublicKey: signer.existingPublicKey()), attemptId: attemptId))
                     } catch {
-                        dispatch(.pairingFailed(PairingError.classify(error, phase: .exchange)))
+                        dispatch(.pairingFailed(PairingError.classify(error, phase: .exchange), attemptId: attemptId))
                     }
                 case .activateProfile(let id):
                     do {

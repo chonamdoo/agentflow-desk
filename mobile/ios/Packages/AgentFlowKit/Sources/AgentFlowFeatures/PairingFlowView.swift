@@ -234,8 +234,11 @@ public struct PairingFlowView: View {
                 .padding(AgentFlowSpace.u4)
                 .agentFlowCard()
             }
+            let waitingForEnvCheck = !(payload.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                && connection.state.hostEnvironment == .loading
             Button(PairingVerification.comparison(for: payload) == nil ? "호스트를 확인했습니다" : "코드가 같습니다") { connection.send(.hostCodeMatches) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(waitingForEnvCheck)
             Button { connection.send(.hostCodeMismatch) } label: {
                 Text("다릅니다 · 중단").frame(maxWidth: .infinity)
             }
