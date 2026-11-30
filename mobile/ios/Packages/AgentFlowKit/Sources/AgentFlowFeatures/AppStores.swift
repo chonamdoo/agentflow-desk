@@ -91,95 +91,13 @@ public final class AppStores {
         let createRoomUseCase = CreateRoomUseCase(repository: botRepo)
         let deleteBotUseCase = DeleteBotUseCase(repository: botRepo)
 
-        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .loadConnectionState:
-                    let profiles = await connectionRepo.loadProfiles()
-                    let active = await connectionRepo.activeProfile()
-                    let vpn = await connectionRepo.currentVpnStatus()
-                    dispatch(.loaded(profiles: profiles, activeId: active?.id, vpn: vpn))
-                case .pairURI(let uri, let attemptId):
-                    do {
-                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel, biometricPublicKey: signer.existingPublicKey()), attemptId: attemptId))
-                    } catch {
-                        dispatch(.pairingFailed(PairingError.classify(error, phase: .exchange), attemptId: attemptId))
-                    }
-                case .activateProfile(let id):
-                    do {
-                        let profile = try await connectionRepo.selectProfile(id: id)
-                        do {
-                            dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
-                        } catch DomainError.unauthorized {
-                            dispatch(.sessionUnauthorized)
-                        } catch {
-                            dispatch(.healthFailed(error.localizedDescription))
-                        }
-                    } catch {
-                        dispatch(.profileActionFailed("호스트를 선택하지 못했습니다: \(error.localizedDescription)"))
-                    }
-                case .removeProfile(let id):
-                    do { try await connectionRepo.deleteProfile(id: id) } catch { dispatch(.profileActionFailed("호스트를 지우지 못했습니다: \(error.localizedDescription)")) }
-                case .probeHealth(let profile):
-                    do {
-                        dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
-                    } catch DomainError.unauthorized {
-                        dispatch(.sessionUnauthorized)
-                    } catch {
-                        dispatch(.healthFailed(error.localizedDescription))
-                    }
-                case .fetchDevices:
-                    do {
-                        var directory = try await deviceRepo.fetchDevices()
-                        let activeScope = await connectionRepo.activeProfile()?.scope
-                        if Self.shouldAutoRegisterBiometricKey(
-                            scope: activeScope,
-                            existingPublicKey: signer.existingPublicKey(),
-                            directory: directory
-                        ), let key = signer.existingPublicKey() {
-                            try await deviceRepo.registerBiometricKey(publicKey: key)
-                            directory = try await deviceRepo.fetchDevices()
-                        }
-                        dispatch(.devicesLoaded(directory))
-                    } catch DomainError.unauthorized {
-                        dispatch(.sessionUnauthorized)
-                    } catch {
-                        dispatch(.devicesFailed(error.localizedDescription))
-                    }
-                case .fetchHostEnvironment(let url, let attemptId):
-                    do {
-                        dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url), attemptId: attemptId))
-                    } catch {
-                        dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe), attemptId: attemptId))
-                    }
-                case .registerPendingPush:
-                    if let token = PushTokenCenter.shared.currentToken {
-                        do {
-                            try await pushRepo.registerApnsToken(token)
-                            dispatch(.pushRegistration(.registered))
-                        } catch DomainError.noActiveProfile {
-                            break
-                        } catch DomainError.unauthorized {
-                            dispatch(.sessionUnauthorized)
-                        } catch {
-                            dispatch(.pushRegistration(.failed(error.localizedDescription)))
-                        }
-                    } else if await NotificationPermission.isAuthorized() {
-                        await MainActor.run {
-                            PushTokenCenter.requestRemoteRegistration()
-                        }
-                    }
-                case .disconnectCurrent(let profileId):
-                    do {
-                        try await deviceRepo.revokeCurrentDevice()
-                        try await connectionRepo.deleteProfile(id: profileId)
-                        dispatch(.disconnected(profileId))
-                    } catch {
-                        dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
-                    }
-                }
-            }
-        }
+        let connection = Self.makeConnectionStore(
+            connectionRepo: connectionRepo,
+            deviceRepo: deviceRepo,
+            pushRepo: pushRepo,
+            signer: signer,
+            pairRemoteHost: pairRemoteHost
+        )
         self.connection = connection
 
         let notifyIfUnauthorized: @MainActor (Error) -> Void = { error in
@@ -859,6 +777,121 @@ public final class AppStores {
             return false
         }
         return directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false
+    }
+
+    public static func makeConnectionStore(
+        connectionRepo: any ConnectionRepository,
+        deviceRepo: any DeviceRepository,
+        pushRepo: any PushRegistrationRepository,
+        signer: any BiometricSigner,
+        pairRemoteHost: PairRemoteHostUseCase
+    ) -> ConnectionStore {
+        @MainActor final class ConnectionRef {
+            weak var store: ConnectionStore?
+        }
+        let connectionRef = ConnectionRef()
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .loadConnectionState:
+                    let profiles = await connectionRepo.loadProfiles()
+                    let active = await connectionRepo.activeProfile()
+                    let vpn = await connectionRepo.currentVpnStatus()
+                    dispatch(.loaded(profiles: profiles, activeId: active?.id, vpn: vpn))
+                case .pairURI(let uri, let attemptId):
+                    do {
+                        let profile = try await pairRemoteHost.execute(
+                            rawURI: uri,
+                            deviceLabel: Self.deviceLabel,
+                            biometricPublicKey: signer.existingPublicKey(),
+                            shouldCommit: { @MainActor in
+                                guard let currentState = connectionRef.store?.state else { return false }
+                                return ConnectionReducer.shouldCommitPairing(state: currentState, attemptId: attemptId)
+                            }
+                        )
+                        dispatch(.pairingSucceeded(profile, attemptId: attemptId))
+                    } catch is CancellationError {
+                        break
+                    } catch {
+                        dispatch(.pairingFailed(PairingError.classify(error, phase: .exchange), attemptId: attemptId))
+                    }
+                case .activateProfile(let id):
+                    do {
+                        let profile = try await connectionRepo.selectProfile(id: id)
+                        do {
+                            dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                        } catch DomainError.unauthorized {
+                            dispatch(.sessionUnauthorized)
+                        } catch {
+                            dispatch(.healthFailed(error.localizedDescription))
+                        }
+                    } catch {
+                        dispatch(.profileActionFailed("호스트를 선택하지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .removeProfile(let id):
+                    do { try await connectionRepo.deleteProfile(id: id) } catch { dispatch(.profileActionFailed("호스트를 지우지 못했습니다: \(error.localizedDescription)")) }
+                case .probeHealth(let profile):
+                    do {
+                        dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                    } catch DomainError.unauthorized {
+                        dispatch(.sessionUnauthorized)
+                    } catch {
+                        dispatch(.healthFailed(error.localizedDescription))
+                    }
+                case .fetchDevices:
+                    do {
+                        var directory = try await deviceRepo.fetchDevices()
+                        let activeScope = await connectionRepo.activeProfile()?.scope
+                        if Self.shouldAutoRegisterBiometricKey(
+                            scope: activeScope,
+                            existingPublicKey: signer.existingPublicKey(),
+                            directory: directory
+                        ), let key = signer.existingPublicKey() {
+                            try await deviceRepo.registerBiometricKey(publicKey: key)
+                            directory = try await deviceRepo.fetchDevices()
+                        }
+                        dispatch(.devicesLoaded(directory))
+                    } catch DomainError.unauthorized {
+                        dispatch(.sessionUnauthorized)
+                    } catch {
+                        dispatch(.devicesFailed(error.localizedDescription))
+                    }
+                case .fetchHostEnvironment(let url, let attemptId):
+                    do {
+                        dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url), attemptId: attemptId))
+                    } catch {
+                        dispatch(.hostEnvironmentFailed(PairingError.classify(error, phase: .environmentProbe), attemptId: attemptId))
+                    }
+                case .registerPendingPush:
+                    if let token = PushTokenCenter.shared.currentToken {
+                        do {
+                            try await pushRepo.registerApnsToken(token)
+                            dispatch(.pushRegistration(.registered))
+                        } catch DomainError.noActiveProfile {
+                            break
+                        } catch DomainError.unauthorized {
+                            dispatch(.sessionUnauthorized)
+                        } catch {
+                            dispatch(.pushRegistration(.failed(error.localizedDescription)))
+                        }
+                    } else if await NotificationPermission.isAuthorized() {
+                        await MainActor.run {
+                            PushTokenCenter.requestRemoteRegistration()
+                        }
+                    }
+                case .disconnectCurrent(let profileId):
+                    do {
+                        try await deviceRepo.revokeCurrentDevice()
+                        try await connectionRepo.deleteProfile(id: profileId)
+                        dispatch(.disconnected(profileId))
+                    } catch {
+                        dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
+                    }
+                }
+            }
+        }
+        connectionRef.store = connection
+        return connection
     }
 
     /// Hands the APNs token to the connected Desk. Without a connection the token stays held and

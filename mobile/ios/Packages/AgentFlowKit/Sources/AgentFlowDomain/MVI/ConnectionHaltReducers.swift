@@ -12,6 +12,11 @@ public enum PairingStage: Sendable, Equatable {
     case failed(PairingFailureReason)
 
     public var isActive: Bool { self != .idle }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
 }
 
 /// Whether this device's APNs token reached the Desk. Only the server's answer sets `.registered`.
@@ -521,6 +526,10 @@ public struct ConnectionReducer: MviReducer {
     }
 
     private static let stagesBeforeExchange: [PairingStage] = [.hostCheck, .qrSummary, .scope, .permissions]
+
+    public static func shouldCommitPairing(state: ConnectionState, attemptId: UInt64) -> Bool {
+        state.pairingAttemptId == attemptId && !state.stage.isFailed
+    }
 
     private func matchingProfile(
         for payload: PairingPayload,

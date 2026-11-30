@@ -1,6 +1,7 @@
 import AgentFlowAGUI
 import AgentFlowData
 import AgentFlowDomain
+import AgentFlowFeatures
 import Foundation
 import CryptoKit
 import XCTest
@@ -1330,5 +1331,182 @@ extension LiveRepositoryContractTests {
                 XCTAssertEqual(actual, kind, "\(code)")
             }
         }
+    }
+
+    func testAbortedShouldCommitLeavesStoreProfilesTokensAndActiveHostUnchanged() async throws {
+        let tokenStore = InMemoryTokenStore()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let repo = RemoteProfileStore(tokenStore: tokenStore, apiClient: AgentFlowAPIClient(session: URLSession(configuration: config)))
+        let existing = RemoteHostProfile(
+            id: "https://existing.tail.ts.net",
+            label: "Existing",
+            baseURL: try XCTUnwrap(URL(string: "https://existing.tail.ts.net")),
+            environmentId: "env-existing"
+        )
+        try await repo.saveProfile(existing, bearerToken: "cds_existing")
+        _ = try await repo.selectProfile(id: existing.id)
+        let initialProfiles = await repo.loadProfiles()
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == Self.environmentPath {
+                return (try self.response(url), Data(#"{"environmentId":"env-qr"}"#.utf8))
+            }
+            return (try self.response(url), Data(Self.exchangeOkJson.utf8))
+        }
+        let useCase = PairRemoteHostUseCase(repository: repo)
+        do {
+            _ = try await useCase.execute(
+                rawURI: "agentflow://pair?host=https://superseded.tail.ts.net&code=afp_late_1&env=env-qr",
+                deviceLabel: "iPhone",
+                shouldCommit: { false }
+            )
+            XCTFail("superseded commit should abort")
+        } catch is CancellationError {}
+
+        let profiles = await repo.loadProfiles()
+        let active = await repo.activeProfile()
+        let replacedToken = tokenStore.loadToken(forKey: "token.https://superseded.tail.ts.net")
+        XCTAssertEqual(profiles, initialProfiles)
+        XCTAssertEqual(active, existing)
+        XCTAssertNil(replacedToken)
+        XCTAssertEqual(tokenStore.loadToken(forKey: "token.\(existing.id)"), "cds_existing")
+    }
+
+    @MainActor
+    func testLateExchangeCompletionAfterEnvironmentMismatchDoesNotSaveProfileOrSwitchActiveHost() async throws {
+        actor RaceConnectionRepository: ConnectionRepository {
+            var profiles: [RemoteHostProfile]
+            var activeId: String?
+            var tokens: [String: String]
+            var exchangeEntered: CheckedContinuation<Void, Never>?
+            var exchangeResume: CheckedContinuation<(profile: RemoteHostProfile, bearerToken: String), Error>?
+
+            init(existing: RemoteHostProfile, token: String) {
+                self.profiles = [existing]
+                self.activeId = existing.id
+                self.tokens = [existing.id: token]
+            }
+
+            func loadProfiles() async -> [RemoteHostProfile] { profiles }
+            func activeProfile() async -> RemoteHostProfile? { profiles.first(where: { $0.id == activeId }) }
+
+            func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
+                if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+                    profiles[idx] = profile
+                } else {
+                    profiles.insert(profile, at: 0)
+                }
+                if let bearerToken {
+                    tokens[profile.id] = bearerToken
+                }
+            }
+
+            func selectProfile(id: String) async throws -> RemoteHostProfile {
+                activeId = id
+                return profiles.first(where: { $0.id == id }) ?? profiles[0]
+            }
+
+            func deleteProfile(id: String) async throws {
+                profiles.removeAll { $0.id == id }
+            }
+
+            func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth {
+                ServerHealth(ok: true, name: "agentflow", version: "0.7.10", uptimeSec: 1)
+            }
+
+            func exchangePairing(
+                payload: PairingPayload,
+                environmentId: String,
+                deviceLabel: String,
+                biometricPublicKey: String?
+            ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
+                exchangeEntered?.resume()
+                exchangeEntered = nil
+                return try await withCheckedThrowingContinuation { cont in
+                    exchangeResume = cont
+                }
+            }
+
+            func currentVpnStatus() async -> VpnInterfaceStatus {
+                VpnInterfaceStatus(isConnected: true, hasUtunInterface: true, tailscaleIPv4: "100.72.1.5", interfaceNames: ["utun4"])
+            }
+
+            func fetchHostEnvironment(baseURL: URL) async throws -> HostEnvironment {
+                HostEnvironment(environmentId: "env-qr", serverVersion: "0.7.10", afVersion: "1.97.0")
+            }
+
+            func waitForExchangeStart() async {
+                if exchangeResume != nil { return }
+                await withCheckedContinuation { cont in
+                    exchangeEntered = cont
+                }
+            }
+
+            func finishExchange(with profile: RemoteHostProfile, token: String) {
+                exchangeResume?.resume(returning: (profile, token))
+                exchangeResume = nil
+            }
+        }
+
+        struct NoopDeviceRepo: DeviceRepository {
+            func fetchDevices() async throws -> DeviceDirectory { DeviceDirectory(devices: [], push: ServerPushStatus(apns: false, fcm: false)) }
+            func revokeCurrentDevice() async throws {}
+            func registerBiometricKey(publicKey: String) async throws {}
+        }
+
+        struct NoopPushRepo: PushRegistrationRepository {
+            func registerApnsToken(_ token: String) async throws {}
+        }
+
+        let existing = RemoteHostProfile(
+            id: "https://existing.tail.ts.net",
+            label: "Existing",
+            baseURL: try XCTUnwrap(URL(string: "https://existing.tail.ts.net")),
+            environmentId: "env-existing"
+        )
+        let repo = RaceConnectionRepository(existing: existing, token: "cds_existing")
+        let store = AppStores.makeConnectionStore(
+            connectionRepo: repo,
+            deviceRepo: NoopDeviceRepo(),
+            pushRepo: NoopPushRepo(),
+            signer: StubSigner(),
+            pairRemoteHost: PairRemoteHostUseCase(repository: repo)
+        )
+
+        let uri = "agentflow://pair?host=https://desk.tail.ts.net&code=afp_race_1&env=env-qr"
+        store.send(.submitPairingURI(uri))
+        store.send(.confirmPendingPairing)
+        let probeAttemptId = store.state.pairingAttemptId
+        let pending = try XCTUnwrap(store.state.pendingConfirmation)
+
+        store.send(.hostEnvironmentLoaded(HostEnvironment(environmentId: "env-qr", serverVersion: "0.7.10", afVersion: "1.97.0"), attemptId: probeAttemptId))
+        store.send(.hostCodeMatches)
+        store.send(.qrSummaryConfirmed)
+        store.send(.scopeAccepted)
+        store.send(.finishPairing)
+
+        await repo.waitForExchangeStart()
+
+        store.send(.hostEnvironmentLoaded(HostEnvironment(environmentId: "env-other-mac", serverVersion: "0.7.10", afVersion: "1.97.0"), attemptId: probeAttemptId))
+        XCTAssertEqual(store.state.stage, .failed(.environmentMismatch))
+
+        let newProfile = RemoteHostProfile(
+            id: pending.id,
+            label: "Attacker",
+            baseURL: pending.payload.primaryURL,
+            environmentId: "env-other-mac"
+        )
+        await repo.finishExchange(with: newProfile, token: "cds_attacker")
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(store.state.stage, .failed(.environmentMismatch))
+        let profiles = await repo.loadProfiles()
+        let active = await repo.activeProfile()
+        let tokens = await repo.tokens
+        XCTAssertEqual(profiles, [existing])
+        XCTAssertEqual(active, existing)
+        XCTAssertEqual(tokens, [existing.id: "cds_existing"])
     }
 }

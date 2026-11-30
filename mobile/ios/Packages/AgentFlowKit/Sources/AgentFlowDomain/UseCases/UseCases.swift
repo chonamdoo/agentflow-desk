@@ -85,7 +85,12 @@ public struct PairRemoteHostUseCase: Sendable {
     }
 
     /// Exchange-code failures are thrown as `PairingError`, which records whether the code may be spent.
-    public func execute(rawURI: String, deviceLabel: String, biometricPublicKey: String? = nil) async throws -> RemoteHostProfile {
+    public func execute(
+        rawURI: String,
+        deviceLabel: String,
+        biometricPublicKey: String? = nil,
+        shouldCommit: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> RemoteHostProfile {
         let payload = try PairingUriParser.parse(rawURI)
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty else {
@@ -104,6 +109,9 @@ public struct PairRemoteHostUseCase: Sendable {
                 agUiStreamTemplate: payload.agUiStreamTemplate,
                 lastVerifiedVersion: payload.version
             )
+            guard await shouldCommit() else {
+                throw CancellationError()
+            }
             try await repository.saveProfile(profile, bearerToken: token)
             return try await repository.selectProfile(id: profile.id)
         }
@@ -122,6 +130,9 @@ public struct PairRemoteHostUseCase: Sendable {
             )
         } catch {
             throw PairingError.classify(error, phase: .exchange)
+        }
+        guard await shouldCommit() else {
+            throw CancellationError()
         }
         do {
             try await repository.saveProfile(exchanged.profile, bearerToken: exchanged.bearerToken)
