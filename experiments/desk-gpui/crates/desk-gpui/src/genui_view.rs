@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use desk_protocol::genui::{
@@ -48,6 +48,7 @@ pub struct GenUiCallbacks {
 /// Rendering context shared across [`GenUiFrame`] and all seven GenUI component renderers.
 pub struct GenUiRenderContext<'a> {
     pub bot_name: &'a str,
+    pub scope_key: Option<&'a str>,
     pub palette: &'a ThemePalette,
     pub accent_hex: u32,
     pub callbacks: &'a GenUiCallbacks,
@@ -68,6 +69,7 @@ impl<'a> GenUiRenderContext<'a> {
     ) -> Self {
         Self {
             bot_name,
+            scope_key: None,
             palette,
             accent_hex: palette.agents[1],
             callbacks,
@@ -207,9 +209,103 @@ pub fn breakdown_series_color(palette: &ThemePalette, index: usize) -> u32 {
     series.get(index).copied().unwrap_or(palette.idle)
 }
 
-fn breakdown_state_store() -> &'static Mutex<HashMap<String, HashMap<String, f64>>> {
-    static STORE: OnceLock<Mutex<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_BREAKDOWN_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct BreakdownCacheStore {
+    entries: HashMap<(String, String), HashMap<String, f64>>,
+    order: VecDeque<(String, String)>,
+    capacity: usize,
+}
+
+impl BreakdownCacheStore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&self, scope_key: &str, block_id: &str) -> Option<HashMap<String, f64>> {
+        self.entries
+            .get(&(scope_key.to_string(), block_id.to_string()))
+            .cloned()
+    }
+
+    fn set_item(&mut self, scope_key: String, block_id: String, item_key: String, value: f64) {
+        let key = (scope_key, block_id);
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        } else {
+            while self.entries.len() >= self.capacity {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.entry(key).or_default().insert(item_key, value);
+    }
+
+    fn remove_block(&mut self, scope_key: &str, block_id: &str) {
+        let key = (scope_key.to_string(), block_id.to_string());
+        self.entries.remove(&key);
+        self.order.retain(|existing| existing != &key);
+    }
+}
+
+fn breakdown_state_store() -> &'static Mutex<BreakdownCacheStore> {
+    static STORE: OnceLock<Mutex<BreakdownCacheStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BreakdownCacheStore::new(MAX_BREAKDOWN_CACHE_ENTRIES)))
+}
+
+fn resolve_breakdown_scope_key<'a>(block: &'a GenUiBlock, ctx: &'a GenUiRenderContext<'a>) -> &'a str {
+    ctx.scope_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let bid = block.bot_id.trim();
+            (!bid.is_empty()).then_some(bid)
+        })
+        .unwrap_or_else(|| ctx.bot_name.trim())
+}
+
+fn dispatch_form_submit(
+    block_id: &str,
+    fields: &[GenUiField],
+    values: &HashMap<String, String>,
+    typed_cb: Option<&GenUiTypedSubmitHandler>,
+    legacy_cb: Option<&GenUiFormSubmitHandler>,
+) {
+    if let Some(cb) = typed_cb {
+        cb(
+            block_id.to_string(),
+            serialize_form_values_json(fields, values),
+        );
+    } else if let Some(cb) = legacy_cb {
+        cb(block_id.to_string(), values.clone());
+    }
+}
+
+fn dispatch_breakdown_submit(
+    scope_key: &str,
+    block_id: &str,
+    numeric_payload: &serde_json::Value,
+    string_payload: &HashMap<String, String>,
+    typed_cb: Option<&GenUiTypedSubmitHandler>,
+    legacy_cb: Option<&GenUiFormSubmitHandler>,
+) {
+    if let Ok(mut guard) = breakdown_state_store().lock() {
+        guard.remove_block(scope_key, block_id);
+    }
+    if let Some(cb) = typed_cb {
+        cb(block_id.to_string(), numeric_payload.clone());
+    } else if let Some(cb) = legacy_cb {
+        cb(block_id.to_string(), string_payload.clone());
+    }
 }
 
 fn format_plain_number(value: f64) -> String {
@@ -476,7 +572,8 @@ impl<'a> GenUiFrame<'a> {
 /// Renders any [`GenUiBlock`] inside [`GenUiFrame`], enforcing the 6-allowed / 5-forbidden gate.
 pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> Div {
     let resolved = resolve_genui_view(block);
-    render_resolved_genui_view(&block.block_id, resolved, ctx)
+    let scope_key = resolve_breakdown_scope_key(block, ctx);
+    render_resolved_genui_view(&block.block_id, scope_key, resolved, ctx)
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
@@ -505,6 +602,7 @@ pub fn should_collapse_outer_frame(resolved: &GenUiResolvedView) -> bool {
 
 fn render_resolved_genui_view(
     block_id: &str,
+    scope_key: &str,
     resolved: GenUiResolvedView,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
@@ -564,6 +662,7 @@ fn render_resolved_genui_view(
             submitted,
         } => render_breakdown_body(
             block_id,
+            scope_key,
             &title,
             subtitle.as_deref(),
             &breakdown,
@@ -654,6 +753,7 @@ pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBl
 }
 
 /// Convenience wrapper rendering a [`GenUiBlock`] with default accent and no local overrides.
+#[cfg(test)]
 pub fn render_genui_block_default(
     block: &GenUiBlock,
     bot_name: &str,
@@ -804,15 +904,13 @@ fn render_form_body(
         submit_btn = submit_btn.cursor_pointer().on_mouse_down(
             MouseButton::Left,
             move |_event, _window, _cx| {
-                if let Some(cb) = &typed_cb {
-                    cb(
-                        block_id_owned.clone(),
-                        serialize_form_values_json(&fields_owned, &values_to_send),
-                    );
-                }
-                if let Some(cb) = &legacy_cb {
-                    cb(block_id_owned.clone(), values_to_send.clone());
-                }
+                dispatch_form_submit(
+                    &block_id_owned,
+                    &fields_owned,
+                    &values_to_send,
+                    typed_cb.as_ref(),
+                    legacy_cb.as_ref(),
+                );
             },
         );
     }
@@ -1298,8 +1396,10 @@ fn render_preview_card_body(
     card
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_breakdown_body(
     block_id: &str,
+    scope_key: &str,
     title: &str,
     subtitle: Option<&str>,
     breakdown: &GenUiBreakdown,
@@ -1308,10 +1408,14 @@ fn render_breakdown_body(
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
-    let stored_map = breakdown_state_store()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(block_id).cloned());
+    let stored_map = if submitted {
+        None
+    } else {
+        breakdown_state_store()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(scope_key, block_id))
+    };
 
     let mut state = GenUiBreakdownState::from_breakdown(breakdown.clone());
     for (idx, item) in breakdown.items.iter().enumerate() {
@@ -1416,6 +1520,7 @@ fn render_breakdown_body(
             );
 
         if !submitted {
+            let scope_dec = scope_key.to_string();
             let block_dec = block_id.to_string();
             let key_dec = item_key.clone();
             let mut dec_state = state.clone();
@@ -1433,13 +1538,18 @@ fn render_breakdown_body(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     if let Ok(mut guard) = breakdown_state_store().lock() {
-                        let entry = guard.entry(block_dec.clone()).or_default();
-                        entry.insert(key_dec.clone(), dec_next);
+                        guard.set_item(
+                            scope_dec.clone(),
+                            block_dec.clone(),
+                            key_dec.clone(),
+                            dec_next,
+                        );
                     }
                     window.refresh();
                 })
                 .child("-");
 
+            let scope_inc = scope_key.to_string();
             let block_inc = block_id.to_string();
             let key_inc = item_key;
             let mut inc_state = state.clone();
@@ -1457,8 +1567,12 @@ fn render_breakdown_body(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     if let Ok(mut guard) = breakdown_state_store().lock() {
-                        let entry = guard.entry(block_inc.clone()).or_default();
-                        entry.insert(key_inc.clone(), inc_next);
+                        guard.set_item(
+                            scope_inc.clone(),
+                            block_inc.clone(),
+                            key_inc.clone(),
+                            inc_next,
+                        );
                     }
                     window.refresh();
                 })
@@ -1554,6 +1668,7 @@ fn render_breakdown_body(
             .child(btn_text);
 
         if can_submit {
+            let scope_owned = scope_key.to_string();
             let block_id_owned = block_id.to_string();
             let numeric_payload = state.to_numeric_payload();
             let string_payload = state.to_submit_strings();
@@ -1562,12 +1677,14 @@ fn render_breakdown_body(
             submit_btn = submit_btn.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 move |_event, _window, _cx| {
-                    if let Some(cb) = &typed_cb {
-                        cb(block_id_owned.clone(), numeric_payload.clone());
-                    }
-                    if let Some(cb) = &legacy_cb {
-                        cb(block_id_owned.clone(), string_payload.clone());
-                    }
+                    dispatch_breakdown_submit(
+                        &scope_owned,
+                        &block_id_owned,
+                        &numeric_payload,
+                        &string_payload,
+                        typed_cb.as_ref(),
+                        legacy_cb.as_ref(),
+                    );
                 },
             );
         }
@@ -2366,5 +2483,102 @@ mod tests {
         vals.insert("count".to_string(), "12".to_string());
         let typed = form_block.serialize_submit_values(&vals);
         assert_eq!(typed, json!({ "count": 12, "ratio": 1.25 }));
+    }
+
+    #[test]
+    fn form_and_breakdown_submit_dispatch_never_invokes_both_callbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let typed_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let typed_cb: GenUiTypedSubmitHandler = {
+            let counter = typed_calls.clone();
+            Arc::new(move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let legacy_cb: GenUiFormSubmitHandler = {
+            let counter = legacy_calls.clone();
+            Arc::new(move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+
+        let fields = vec![GenUiField {
+            id: "count".to_string(),
+            label: "수량".to_string(),
+            value: "5".to_string(),
+            placeholder: String::new(),
+            required: false,
+            field_type: Some("integer".to_string()),
+        }];
+        let mut values = HashMap::new();
+        values.insert("count".to_string(), "5".to_string());
+
+        dispatch_form_submit("b1", &fields, &values, Some(&typed_cb), Some(&legacy_cb));
+        assert_eq!(typed_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 0);
+
+        dispatch_form_submit("b1", &fields, &values, None, Some(&legacy_cb));
+        assert_eq!(typed_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 1);
+
+        let numeric_payload = json!({ "a": 100, "total": 100 });
+        let mut string_payload = HashMap::new();
+        string_payload.insert("a".to_string(), "100".to_string());
+
+        dispatch_breakdown_submit(
+            "bot-1",
+            "b2",
+            &numeric_payload,
+            &string_payload,
+            Some(&typed_cb),
+            Some(&legacy_cb),
+        );
+        assert_eq!(typed_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 1);
+
+        dispatch_breakdown_submit(
+            "bot-1",
+            "b2",
+            &numeric_payload,
+            &string_payload,
+            None,
+            Some(&legacy_cb),
+        );
+        assert_eq!(typed_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn breakdown_cache_scopes_by_bot_evicts_bounded_and_clears_on_submit() {
+        let mut store = BreakdownCacheStore::new(2);
+        store.set_item("bot-a".to_string(), "blk-1".to_string(), "x".to_string(), 10.0);
+        store.set_item("bot-b".to_string(), "blk-1".to_string(), "x".to_string(), 25.0);
+        assert_eq!(
+            store.get("bot-a", "blk-1").and_then(|m| m.get("x").copied()),
+            Some(10.0)
+        );
+        assert_eq!(
+            store.get("bot-b", "blk-1").and_then(|m| m.get("x").copied()),
+            Some(25.0)
+        );
+
+        store.set_item("bot-c".to_string(), "blk-1".to_string(), "x".to_string(), 30.0);
+        assert!(store.get("bot-a", "blk-1").is_none());
+        assert!(store.get("bot-b", "blk-1").is_some());
+        assert!(store.get("bot-c", "blk-1").is_some());
+
+        if let Ok(mut global) = breakdown_state_store().lock() {
+            global.set_item("bot-submit".to_string(), "blk-sub".to_string(), "a".to_string(), 42.0);
+        }
+        let payload = json!({ "a": 42 });
+        let strings = HashMap::new();
+        dispatch_breakdown_submit("bot-submit", "blk-sub", &payload, &strings, None, None);
+        let after_submit = breakdown_state_store()
+            .lock()
+            .ok()
+            .and_then(|g| g.get("bot-submit", "blk-sub"));
+        assert!(after_submit.is_none());
     }
 }

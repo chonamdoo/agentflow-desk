@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
@@ -37,18 +37,15 @@ const MS_PER_SECOND: i64 = 1_000;
 
 /// Returns the system local UTC offset in minutes (clamped to `-840..=840`).
 pub fn local_tz_offset_minutes() -> i32 {
-    static LOCAL_TZ_OFFSET: OnceLock<i32> = OnceLock::new();
-    *LOCAL_TZ_OFFSET.get_or_init(|| {
-        std::process::Command::new("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| parse_utc_offset_hhmm(&s))
-            .unwrap_or(0)
-            .clamp(-840, 840)
-    })
+    std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|s| parse_utc_offset_hhmm(&s))
+        .unwrap_or(0)
+        .clamp(-840, 840)
 }
 
 /// Preset date range windows matching Web reports range picker.
@@ -144,7 +141,7 @@ pub struct ReportsPaneCallbacks {
     pub on_load_budgets: Arc<dyn Fn(i32) + Send + Sync>,
     pub on_load_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_save_settings: Arc<dyn Fn(UsageSettings) + Send + Sync>,
-    pub on_load_session: Arc<dyn Fn(String, UsageReportQuery) + Send + Sync>,
+    pub on_load_session: Arc<dyn Fn(u64, String, UsageReportQuery) + Send + Sync>,
     pub on_load_project: Arc<dyn Fn(String) + Send + Sync>,
     pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
     pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
@@ -380,7 +377,9 @@ pub fn rate_limit_status_spec_at(
     }
     if window.status.eq_ignore_ascii_case("unobserved")
         || window.status.eq_ignore_ascii_case("unknown")
-        || (window.used_percent.is_none() && !window.status.eq_ignore_ascii_case("limited"))
+        || (window.used_percent.is_none()
+            && !window.status.eq_ignore_ascii_case("limited")
+            && !window.status.eq_ignore_ascii_case("warning"))
     {
         return ("미관측", StatusTone::Idle);
     }
@@ -421,16 +420,29 @@ pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
-/// Checks if an async session-detail response matches the active selected session.
+/// Checks if an async session-detail response matches the active selected session, date scope, and generation.
+#[allow(clippy::too_many_arguments)]
 pub fn should_apply_session_response(
     selected_session_id: Option<&str>,
     response_session_id: &str,
     payload_session_id: Option<&str>,
+    active_from: &str,
+    active_to: &str,
+    response_from: Option<&str>,
+    response_to: Option<&str>,
+    active_gen: u64,
+    response_gen: u64,
 ) -> bool {
+    if active_gen == 0 || active_gen != response_gen {
+        return false;
+    }
     let Some(selected) = selected_session_id else {
         return false;
     };
     if selected != response_session_id {
+        return false;
+    }
+    if response_from != Some(active_from) || response_to != Some(active_to) {
         return false;
     }
     payload_session_id
@@ -499,6 +511,7 @@ pub struct ReportsPane {
     budgets_error: Option<String>,
     settings_resp: Option<UsageSettingsResponse>,
     selected_session_id: Option<String>,
+    session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
     session_loading: bool,
     session_error: Option<String>,
@@ -559,6 +572,7 @@ impl ReportsPane {
             budgets_error: None,
             settings_resp: None,
             selected_session_id: None,
+            session_gen: 0,
             session_usage: None,
             session_loading: false,
             session_error: None,
@@ -627,6 +641,7 @@ impl ReportsPane {
     }
 
     fn reload_report_and_breakdown(&mut self, cx: &mut Context<Self>) {
+        self.tz_offset_minutes = local_tz_offset_minutes();
         self.report_gen = self.report_gen.wrapping_add(1);
         self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
         self.report_loading = true;
@@ -646,9 +661,10 @@ impl ReportsPane {
             },
         );
         if let Some(sid) = self.selected_session_id.clone() {
+            self.session_gen = self.session_gen.wrapping_add(1);
             self.session_loading = true;
             self.session_error = None;
-            (self.callbacks.on_load_session)(sid, self.session_query());
+            (self.callbacks.on_load_session)(self.session_gen, sid, self.session_query());
         }
         cx.notify();
     }
@@ -792,10 +808,23 @@ impl ReportsPane {
     pub fn apply_session_usage_result(
         &mut self,
         session_id: &str,
+        request_gen: u64,
+        response_from: Option<&str>,
+        response_to: Option<&str>,
         result: Result<UsageSessionSummary, String>,
         cx: &mut Context<Self>,
     ) {
-        if !should_apply_session_response(self.selected_session_id.as_deref(), session_id, None) {
+        if !should_apply_session_response(
+            self.selected_session_id.as_deref(),
+            session_id,
+            None,
+            &self.from_date,
+            &self.to_date,
+            response_from,
+            response_to,
+            self.session_gen,
+            request_gen,
+        ) {
             return;
         }
         self.session_loading = false;
@@ -805,6 +834,12 @@ impl ReportsPane {
                     self.selected_session_id.as_deref(),
                     session_id,
                     Some(summary.session_id.as_str()),
+                    &self.from_date,
+                    &self.to_date,
+                    response_from,
+                    response_to,
+                    self.session_gen,
+                    request_gen,
                 ) {
                     return;
                 }
@@ -1828,7 +1863,6 @@ pub fn render_reports_inner(
     mut live: Option<ReportsLiveControls<'_>>,
     palette: &'static ThemePalette,
 ) -> Div {
-    let today = local_today_civil();
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let pane_entity = live.as_ref().map(|l| l.pane.clone());
 
@@ -1840,6 +1874,7 @@ pub fn render_reports_inner(
         if let Some(pane) = pane_entity.clone() {
             chip = chip.on_click(move |_, _, app| {
                 pane.update(app, |this, cx| {
+                    let today = local_today_civil();
                     this.preset = preset_val;
                     let (from, to) = preset_date_range(preset_val, today);
                     this.from_date = from;
@@ -2542,11 +2577,12 @@ pub fn render_reports_inner(
                     let sid = sid.clone();
                     pane.update(app, |this, cx| {
                         this.selected_session_id = Some(sid.clone());
+                        this.session_gen = this.session_gen.wrapping_add(1);
                         this.session_usage = None;
                         this.session_error = None;
                         this.session_loading = true;
                         let query = this.session_query();
-                        (this.callbacks.on_load_session)(sid, query);
+                        (this.callbacks.on_load_session)(this.session_gen, sid, query);
                         cx.notify();
                     });
                 });
@@ -3271,11 +3307,31 @@ mod tests {
         let unobserved_win = UsageRateLimitWindowRecord {
             status: "ok".to_string(),
             used_percent: None,
-            ..win
+            ..win.clone()
         };
         assert_eq!(
             rate_limit_status_spec_at(&unobserved_win, 85, now_secs),
             ("미관측", StatusTone::Idle)
+        );
+
+        let warning_no_pct_win = UsageRateLimitWindowRecord {
+            status: "warning".to_string(),
+            used_percent: None,
+            ..win.clone()
+        };
+        assert_eq!(
+            rate_limit_status_spec_at(&warning_no_pct_win, 85, now_secs),
+            ("주의", StatusTone::Needs)
+        );
+
+        let limited_no_pct_win = UsageRateLimitWindowRecord {
+            status: "limited".to_string(),
+            used_percent: None,
+            ..win
+        };
+        assert_eq!(
+            rate_limit_status_spec_at(&limited_no_pct_win, 85, now_secs),
+            ("한도 도달", StatusTone::Failed)
         );
 
         assert_eq!(
@@ -3375,11 +3431,83 @@ mod tests {
 
     #[test]
     fn session_stale_guard_and_single_day_chart_bar_width_cap_hold() {
-        assert!(should_apply_session_response(Some("s-2"), "s-2", Some("s-2")));
-        assert!(should_apply_session_response(Some("s-2"), "s-2", Some("")));
-        assert!(!should_apply_session_response(Some("s-2"), "s-1", Some("s-1")));
-        assert!(!should_apply_session_response(Some("s-2"), "s-2", Some("s-1")));
-        assert!(!should_apply_session_response(None, "s-2", None));
+        assert!(should_apply_session_response(
+            Some("s-2"),
+            "s-2",
+            Some("s-2"),
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(should_apply_session_response(
+            Some("s-2"),
+            "s-2",
+            Some(""),
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(!should_apply_session_response(
+            Some("s-2"),
+            "s-1",
+            Some("s-1"),
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(!should_apply_session_response(
+            Some("s-2"),
+            "s-2",
+            Some("s-1"),
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(!should_apply_session_response(
+            None,
+            "s-2",
+            None,
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(!should_apply_session_response(
+            Some("s-2"),
+            "s-2",
+            Some("s-2"),
+            "2026-11-24",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            3,
+        ));
+        assert!(!should_apply_session_response(
+            Some("s-2"),
+            "s-2",
+            Some("s-2"),
+            "2026-11-01",
+            "2026-11-30",
+            Some("2026-11-01"),
+            Some("2026-11-30"),
+            3,
+            2,
+        ));
 
         assert_eq!(DAILY_BAR_MAX_WIDTH_PX, 48.0);
         let one_day = vec![UsageBucket {
