@@ -1712,6 +1712,7 @@ impl DeskApp {
 
         let backend_for_add_bot = backend.clone();
         let backend_for_create_room = backend.clone();
+        let backend_for_create_room_preset = backend.clone();
         let backend_for_save_instructions = backend.clone();
         let backend_for_load_tpl = backend.clone();
         let backend_for_preview_tpl = backend.clone();
@@ -1741,6 +1742,9 @@ impl DeskApp {
             }));
             modal.set_on_create_room(Arc::new(move |req| {
                 backend_for_create_room.create_room(req);
+            }));
+            modal.set_on_create_room_preset(Arc::new(move |plan| {
+                backend_for_create_room_preset.create_room_with_preset_bots(plan);
             }));
             modal.set_on_open_bot(Arc::new(move |bot_id| {
                 let _ = add_bot_open_tx.try_send(BackendMsg::CloseAddBotModal);

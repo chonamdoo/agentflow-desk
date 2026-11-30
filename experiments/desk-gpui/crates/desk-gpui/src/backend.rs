@@ -48,6 +48,9 @@ use desk_protocol::{
 };
 use tokio::runtime::Runtime;
 
+use crate::add_bot_modal::{
+    PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
+};
 use crate::bot_import_views::BotImportPreviewOutcome;
 
 use crate::cli::Args;
@@ -4143,6 +4146,87 @@ impl BackendController {
         });
     }
 
+    pub fn create_room_with_preset_bots(&self, plan: PresetRoomProvisionPlan) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::RoomCreated(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let mut known_bots = match client.list_bots().await {
+                Ok(bots) => bots,
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::RoomCreated(Err(err.to_string()))).await;
+                    return;
+                }
+            };
+
+            let mut created_any = false;
+            for helper in &plan.helper_bots {
+                match ensure_preset_bot(&client, &mut known_bots, helper).await {
+                    Ok((_, created)) => {
+                        created_any |= created;
+                    }
+                    Err(err) => {
+                        if created_any {
+                            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                        }
+                        let _ = tx.send(BackendMsg::RoomCreated(Err(err))).await;
+                        return;
+                    }
+                }
+            }
+
+            let mut member_bot_ids = Vec::with_capacity(plan.member_bots.len());
+            for member in &plan.member_bots {
+                match ensure_preset_bot(&client, &mut known_bots, member).await {
+                    Ok((bot_id, created)) => {
+                        created_any |= created;
+                        member_bot_ids.push(bot_id);
+                    }
+                    Err(err) => {
+                        if created_any {
+                            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                        }
+                        let _ = tx.send(BackendMsg::RoomCreated(Err(err))).await;
+                        return;
+                    }
+                }
+            }
+
+            let room_req = CreateRoomRequest {
+                room_id: None,
+                name: plan.room_name,
+                mode: plan.mode.as_str().to_string(),
+                coordinator_bot_id: member_bot_ids.first().cloned(),
+                member_bot_ids,
+                max_hops: plan.max_hops,
+                starter_prompt: plan.starter_prompt,
+            };
+
+            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+
+            match client.create_room(&room_req).await {
+                Ok(room) => {
+                    let room_id = room.room_id.clone();
+                    let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
+                    if let Ok(detail) = client.get_room(&room_id).await {
+                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
+                    }
+                    if let Ok(rooms) = client.list_rooms(None).await {
+                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::RoomCreated(Err(err.to_string()))).await;
+                }
+            }
+        });
+    }
+
     pub fn load_room(&self, room_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -4382,6 +4466,58 @@ impl Drop for BackendController {
         self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
+}
+
+fn build_preset_bot_create_request(
+    spec: &PresetBotSpec,
+    existing_bots: &[BotSummary],
+) -> CreateBotRequest {
+    let slug = next_available_slug_from_strs(
+        &spec.slug_base,
+        existing_bots.iter().map(|b| b.slug.as_str()),
+    );
+    CreateBotRequest {
+        slug,
+        display_name: spec.display_name.clone(),
+        kind: "specialist".to_string(),
+        role: spec.role.clone(),
+        autonomy_level: 0,
+        instructions_md: (!spec.instructions_md.trim().is_empty())
+            .then(|| spec.instructions_md.clone()),
+        execution_mode: Some(spec.execution_mode.clone()),
+        origin_template_id: Some(spec.slug_base.clone()),
+        exec_host_id: Some("local".to_string()),
+        agent_harness: Some(spec.agent_harness.clone()),
+        capabilities: None,
+        avatar_seed: Some(spec.avatar_seed.clone()),
+    }
+}
+
+fn match_preset_bot_summary_id(
+    known_bots: &[BotSummary],
+    target_display_name: &str,
+) -> Option<String> {
+    match_existing_bot_id(
+        known_bots
+            .iter()
+            .map(|b| (b.bot_id.as_str(), b.display_name.as_str(), b.state.as_str())),
+        target_display_name,
+    )
+}
+
+async fn ensure_preset_bot(
+    client: &DeskClient,
+    known_bots: &mut Vec<BotSummary>,
+    spec: &PresetBotSpec,
+) -> std::result::Result<(String, bool), String> {
+    if let Some(existing_id) = match_preset_bot_summary_id(known_bots, &spec.display_name) {
+        return Ok((existing_id, false));
+    }
+    let req = build_preset_bot_create_request(spec, known_bots);
+    let created = client.create_bot(&req).await.map_err(|e| e.to_string())?;
+    let bot_id = created.bot_id.clone();
+    known_bots.push(created);
+    Ok((bot_id, true))
 }
 
 async fn fetch_and_emit_bots(
@@ -6974,5 +7110,62 @@ Idle: 2
             map_realtime_notice_to_backend_msg(prog_notice),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
         ));
+    }
+
+    #[test]
+    fn preset_bot_matching_by_display_name_is_idempotent_and_builds_valid_requests() {
+        let existing = vec![
+            BotSummary {
+                bot_id: "bot-dd".to_string(),
+                slug: "deep-drill".to_string(),
+                display_name: "딥 드릴".to_string(),
+                state: "active".to_string(),
+                ..Default::default()
+            },
+            BotSummary {
+                bot_id: "bot-ui-arch".to_string(),
+                slug: "ui-design-bot".to_string(),
+                display_name: "UI 디자인 봇".to_string(),
+                state: "archived".to_string(),
+                ..Default::default()
+            },
+            BotSummary {
+                bot_id: "bot-ui-active".to_string(),
+                slug: "ui-design-bot-2".to_string(),
+                display_name: "UI 디자인 봇".to_string(),
+                state: "active".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            match_preset_bot_summary_id(&existing, "딥 드릴").as_deref(),
+            Some("bot-dd")
+        );
+        assert_eq!(
+            match_preset_bot_summary_id(&existing, "딥드릴").as_deref(),
+            Some("bot-dd")
+        );
+        assert_eq!(
+            match_preset_bot_summary_id(&existing, "UI 디자인 봇").as_deref(),
+            Some("bot-ui-active")
+        );
+        assert_eq!(match_preset_bot_summary_id(&existing, "레드팀 검증 봇"), None);
+
+        let missing_spec = PresetBotSpec {
+            slug_base: "redteam-verifier".to_string(),
+            display_name: "레드팀 검증 봇".to_string(),
+            agent_harness: "codex".to_string(),
+            role: "리스크·반론 검증".to_string(),
+            instructions_md: "칭찬 금지.".to_string(),
+            execution_mode: "single_pass".to_string(),
+            avatar_seed: "preset:2".to_string(),
+        };
+        let req = build_preset_bot_create_request(&missing_spec, &existing);
+        assert_eq!(req.slug, "redteam-verifier");
+        assert_eq!(req.display_name, "레드팀 검증 봇");
+        assert_eq!(req.agent_harness.as_deref(), Some("codex"));
+        assert_eq!(req.role, "리스크·반론 검증");
+        assert_eq!(req.instructions_md.as_deref(), Some("칭찬 금지."));
     }
 }
