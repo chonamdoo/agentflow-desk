@@ -794,6 +794,7 @@ pub fn render_model_picker_popover(
                     .id((id_prefix, 1usize))
                     .block()
                     .w_full()
+                    .min_h_0()
                     .max_h(px(280.0))
                     .overflow_y_scroll()
                     .child(list_inner),

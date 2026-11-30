@@ -819,6 +819,7 @@ pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> D
 
 pub fn kbd_chip(palette: &ThemePalette, key: impl Into<SharedString>) -> Div {
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .min_h(px(19.0))
@@ -843,6 +844,7 @@ pub fn status_pill_element(
 ) -> Div {
     let (fg, bg, border) = palette.badge_colors(tone);
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(5.0))
@@ -882,6 +884,7 @@ pub fn dashed_unfilled_pill(
     label: impl Into<SharedString>,
 ) -> Div {
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(5.0))

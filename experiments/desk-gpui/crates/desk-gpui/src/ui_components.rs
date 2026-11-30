@@ -60,6 +60,8 @@ pub fn render_bot_execution_selector(
 ) -> Div {
     let on_select = Rc::new(on_select);
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .gap_1()
@@ -80,6 +82,7 @@ pub fn render_bot_execution_selector(
                 div()
                     .id(choice.as_str())
                     .flex_1()
+                    .min_w_0()
                     .px_2()
                     .py_1()
                     .rounded(px(radius::SM))
@@ -92,6 +95,7 @@ pub fn render_bot_execution_selector(
                     .text_xs()
                     .text_center()
                     .whitespace_nowrap()
+                    .overflow_hidden()
                     .when(enabled && !selected, |button| {
                         button
                             .cursor_pointer()
@@ -127,17 +131,25 @@ impl BotMentionCandidate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotChatToolEventPayload {
+    #[serde(default)]
     pub tool: String,
     #[serde(default)]
     pub action_class: Option<String>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub approval_id: Option<String>,
+    #[serde(default, alias = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +198,13 @@ pub fn extract_at_mention_query(text: &str, cursor_byte: usize) -> Option<(Range
     None
 }
 
+fn compact_mention_key(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+        .collect()
+}
+
 pub fn filter_mention_candidates<'a>(
     candidates: &'a [BotMentionCandidate],
     query: &str,
@@ -194,15 +213,30 @@ pub fn filter_mention_candidates<'a>(
     if q.is_empty() {
         return candidates.iter().collect();
     }
+    let q_compact = compact_mention_key(query);
     let mut prefix = Vec::new();
     let mut substring = Vec::new();
     for candidate in candidates {
         let name_lower = candidate.display_name.to_lowercase();
         let slug_lower = candidate.slug.to_lowercase();
         let role_lower = candidate.role.to_lowercase();
-        if name_lower.starts_with(&q) || slug_lower.starts_with(&q) {
+        let name_compact = compact_mention_key(&candidate.display_name);
+        let slug_compact = compact_mention_key(&candidate.slug);
+        let role_compact = compact_mention_key(&candidate.role);
+        let is_prefix = name_lower.starts_with(&q)
+            || slug_lower.starts_with(&q)
+            || (!q_compact.is_empty()
+                && (name_compact.starts_with(&q_compact) || slug_compact.starts_with(&q_compact)));
+        let is_sub = name_lower.contains(&q)
+            || slug_lower.contains(&q)
+            || role_lower.contains(&q)
+            || (!q_compact.is_empty()
+                && (name_compact.contains(&q_compact)
+                    || slug_compact.contains(&q_compact)
+                    || role_compact.contains(&q_compact)));
+        if is_prefix {
             prefix.push(candidate);
-        } else if name_lower.contains(&q) || slug_lower.contains(&q) || role_lower.contains(&q) {
+        } else if is_sub {
             substring.push(candidate);
         }
     }
@@ -326,7 +360,7 @@ pub fn render_bot_mention_popup(
     let popup = div()
         .id((id_prefix, 999usize))
         .w(px(320.0))
-        .max_w(px(420.0))
+        .max_w_full()
         .p(px(6.0))
         .rounded(px(radius::XL))
         .bg(rgb(palette.surface_popover))
@@ -543,7 +577,9 @@ pub fn render_bot_call_row(
                         ))
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .max_w(px(160.0))
+                                .truncate()
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
@@ -563,7 +599,7 @@ pub fn render_bot_call_row(
                                 }),
                         ),
                 )
-                .child(icon_svg(
+                .child(div().flex_shrink_0().child(icon_svg(
                     if expanded {
                         IconName::ChevronDown
                     } else {
@@ -571,7 +607,7 @@ pub fn render_bot_call_row(
                     },
                     12.0,
                     Hsla::from(rgb(palette.fg3)),
-                ));
+                )));
 
             let mut card = div()
                 .id(id)
@@ -658,7 +694,9 @@ pub fn render_bot_call_row(
                             ))
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .max_w(px(160.0))
+                                    .truncate()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -674,7 +712,7 @@ pub fn render_bot_call_row(
                                     .child(summary_line),
                             ),
                     )
-                    .child(icon_svg(
+                    .child(div().flex_shrink_0().child(icon_svg(
                         if expanded {
                             IconName::ChevronDown
                         } else {
@@ -682,7 +720,7 @@ pub fn render_bot_call_row(
                         },
                         12.0,
                         Hsla::from(rgb(palette.fg3)),
-                    )),
+                    ))),
             );
             if expanded && !preview.is_empty() {
                 card = card.child(
@@ -938,6 +976,11 @@ pub fn render_modal_scrim(palette: &'static ThemePalette, child: impl IntoElemen
     div()
         .absolute()
         .inset_0()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
         .occlude()
         .p(px(24.0))
         .bg(rgba(palette.scrim))
@@ -972,6 +1015,7 @@ pub fn render_block_scroll_viewport(
         .block()
         .flex_1()
         .min_h_0()
+        .min_w_0()
         .w_full()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
@@ -990,6 +1034,7 @@ pub fn render_centered_block_scroll_viewport(
 ) -> gpui::Stateful<Div> {
     let centered_row = div()
         .w_full()
+        .min_w_0()
         .px(px(pad_x))
         .pt(px(pad_top))
         .pb(px(pad_bottom))
@@ -1133,6 +1178,7 @@ pub fn render_restart_recovery_card(
     div()
         .id(id)
         .w_full()
+        .min_w_0()
         .px(px(12.0))
         .py(px(7.0))
         .rounded(px(radius::MD))
@@ -1141,6 +1187,7 @@ pub fn render_restart_recovery_card(
         .border_color(border)
         .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.0))
@@ -1151,7 +1198,7 @@ pub fn render_restart_recovery_card(
                 .gap(px(8.0))
                 .min_w_0()
                 .flex_1()
-                .child(icon_svg(IconName::Refresh, 13.0, fg))
+                .child(div().flex_shrink_0().child(icon_svg(IconName::Refresh, 13.0, fg)))
                 .child(
                     div()
                         .min_w_0()
@@ -1172,6 +1219,7 @@ pub fn render_restart_recovery_card(
                 .child(
                     div()
                         .id((id, 1usize))
+                        .flex_shrink_0()
                         .px(px(9.0))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
@@ -1182,6 +1230,7 @@ pub fn render_restart_recovery_card(
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
                         .when(!submitting, |d| {
                             d.cursor_pointer().on_click(move |_, _, cx| on_resume(cx))
                         })
@@ -1190,12 +1239,14 @@ pub fn render_restart_recovery_card(
                 .child(
                     div()
                         .id((id, 2usize))
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(3.0))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| on_dismiss(cx))
                         .child("닫기"),
@@ -1244,6 +1295,7 @@ pub fn render_delete_blocker_banner(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1255,7 +1307,7 @@ pub fn render_delete_blocker_banner(
                         .gap(px(7.0))
                         .min_w_0()
                         .flex_1()
-                        .child(icon_svg(IconName::Alert, 13.5, Hsla::from(danger_fg)))
+                        .child(div().flex_shrink_0().child(icon_svg(IconName::Alert, 13.5, Hsla::from(danger_fg))))
                         .child(
                             div()
                                 .min_w_0()
@@ -1270,12 +1322,14 @@ pub fn render_delete_blocker_banner(
                 .child(
                     div()
                         .id("delete-blocker-dismiss")
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .text_size(px(11.0))
                         .text_color(danger_fg)
+                        .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| on_dismiss(cx))
                         .child("닫기"),
@@ -1284,7 +1338,9 @@ pub fn render_delete_blocker_banner(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -1307,6 +1363,7 @@ pub fn render_delete_blocker_banner(
                         .child(
                             div()
                                 .id("delete-blocker-view")
+                                .flex_shrink_0()
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(radius::SM))
@@ -1317,6 +1374,7 @@ pub fn render_delete_blocker_banner(
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .on_click(move |_, _, cx| on_view(cx))
                                 .child("보기"),
@@ -1324,6 +1382,7 @@ pub fn render_delete_blocker_banner(
                         .child(
                             div()
                                 .id("delete-blocker-force-cleanup")
+                                .flex_shrink_0()
                                 .px(px(9.0))
                                 .py(px(3.0))
                                 .rounded(px(radius::SM))
@@ -1334,6 +1393,7 @@ pub fn render_delete_blocker_banner(
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(danger_fg)
+                                .whitespace_nowrap()
                                 .when(!retrying, |d| {
                                     d.cursor_pointer()
                                         .on_click(move |_, _, cx| on_force_cleanup(cx))
@@ -1370,7 +1430,9 @@ pub fn format_bot_model_badge(provider: Option<&str>, model: Option<&str>) -> Op
 pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Div {
     let (fg, bg, border) = palette.chip_colors();
     div()
-        .flex_shrink_0()
+        .min_w_0()
+        .max_w(px(180.0))
+        .truncate()
         .px(px(6.0))
         .py(px(1.5))
         .rounded(px(radius::PILL))
@@ -1381,7 +1443,6 @@ pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Di
         .text_size(px(type_scale::XS3))
         .line_height(px(type_scale::LH_XS3))
         .text_color(fg)
-        .whitespace_nowrap()
         .child(label.to_string())
 }
 
@@ -1477,6 +1538,16 @@ mod tests {
         let (next, next_cursor) = apply_at_mention(text, range, "코딩");
         assert_eq!(next, "안녕 @코딩  확인해줘");
         assert_eq!(&next[..next_cursor], "안녕 @코딩 ");
+
+        let deep_drill = vec![BotMentionCandidate {
+            bot_id: "bot-deep-drill".to_string(),
+            slug: "deep-drill".to_string(),
+            display_name: "딥 드릴".to_string(),
+            role: "심화 분석".to_string(),
+            avatar_key: None,
+        }];
+        assert_eq!(filter_mention_candidates(&deep_drill, "딥드릴").len(), 1);
+        assert_eq!(filter_mention_candidates(&deep_drill, "deepdrill").len(), 1);
     }
 
     #[test]
@@ -1484,48 +1555,57 @@ mod tests {
         let events = vec![
             BotChatToolEventPayload {
                 tool: "bot_handoff".to_string(),
-                action_class: None,
                 status: "awaiting_approval".to_string(),
                 summary: Some(
                     r#"{"kind":"outgoing","mode":"ask","peerBotName":"리서치 봇","promptPreview":"PR 상태 확인"}"#.to_string(),
                 ),
                 approval_id: Some("apr-1".to_string()),
+                ..Default::default()
             },
             BotChatToolEventPayload {
                 tool: "bot_handoff".to_string(),
-                action_class: None,
                 status: "allowed".to_string(),
                 summary: Some(
                     r#"{"kind":"outgoing","mode":"delegate","peerBotName":"코딩","promptPreview":"테스트 고쳐줘"}"#.to_string(),
                 ),
-                approval_id: None,
+                ..Default::default()
             },
             BotChatToolEventPayload {
                 tool: "bot_handoff".to_string(),
-                action_class: None,
                 status: "allowed".to_string(),
                 summary: Some(
                     r#"{"kind":"incoming","mode":"notify","peerBotName":"운영 봇","promptPreview":"배포 완료"}"#.to_string(),
                 ),
-                approval_id: None,
+                ..Default::default()
             },
             BotChatToolEventPayload {
                 tool: "bot_handoff".to_string(),
-                action_class: None,
                 status: "allowed".to_string(),
                 summary: Some(
                     r#"{"kind":"reply","mode":"ask","peerBotName":"리서치 봇","replyPreview":"모두 통과했습니다"}"#.to_string(),
                 ),
-                approval_id: None,
+                ..Default::default()
             },
             BotChatToolEventPayload {
                 tool: "list_registered_projects".to_string(),
-                action_class: None,
                 status: "allowed".to_string(),
                 summary: Some("1 project".to_string()),
-                approval_id: None,
+                ..Default::default()
             },
         ];
+
+        let parsed_activity: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"kind":"tool","name":"WebSearch","detail":"B2B SaaS"}"#,
+        )
+        .expect("activity payload deserializes without tool/status");
+        assert_eq!(parsed_activity.kind.as_deref(), Some("tool"));
+        assert_eq!(parsed_activity.name.as_deref(), Some("WebSearch"));
+        assert_eq!(parsed_activity.detail.as_deref(), Some("B2B SaaS"));
+        let parsed_alias: BotChatToolEventPayload = serde_json::from_str(
+            r#"{"type":"bot","name":"딥 드릴","detail":"협업 분석"}"#,
+        )
+        .expect("type alias deserializes");
+        assert_eq!(parsed_alias.kind.as_deref(), Some("bot"));
 
         let parsed = parse_bot_call_events(&events);
         assert_eq!(

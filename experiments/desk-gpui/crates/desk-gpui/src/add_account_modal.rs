@@ -7,7 +7,8 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection,
     UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
@@ -200,6 +201,7 @@ pub struct AddAccountModal {
     pub theme_mode: ThemeMode,
     pub state: AddAccountModalState,
     cursor_blink: CursorBlink,
+    pub(crate) body_scroll: ScrollHandle,
     label_bounds: Option<Bounds<Pixels>>,
     label_caret_x: Option<Pixels>,
     api_key_bounds: Option<Bounds<Pixels>>,
@@ -221,6 +223,7 @@ impl AddAccountModal {
             theme_mode: ThemeMode::Dark,
             state: AddAccountModalState::default(),
             cursor_blink: CursorBlink::default(),
+            body_scroll: ScrollHandle::new(),
             label_bounds: None,
             label_caret_x: None,
             api_key_bounds: None,
@@ -688,20 +691,22 @@ impl gpui::Element for AccountFieldInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
-            let _ = line.paint(origin, px(20.0), window, cx);
-            if self.is_active && self.modal_focused {
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    self.selected.end.min(line.len())
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
+                let _ = line.paint(origin, px(20.0), window, cx);
+                if self.is_active && self.modal_focused {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        self.selected.end.min(line.len())
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -725,7 +730,7 @@ impl Render for AddAccountModal {
         let provider_label = display_provider_name(self.state.provider_kind()).to_string();
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
-        let mut card = div()
+        let card = div()
             .id("add-account-modal")
             .relative()
             .key_context("AddAccountModal")
@@ -733,8 +738,10 @@ impl Render for AddAccountModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(560.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(560.0))
+            .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -746,11 +753,15 @@ impl Render for AddAccountModal {
             .gap_3p5()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
@@ -759,6 +770,8 @@ impl Render for AddAccountModal {
                     .child(
                         div()
                             .id("add-account-close")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -771,16 +784,29 @@ impl Render for AddAccountModal {
                             .on_click(move |_, _, _| on_close_header())
                             .child("✕"),
                     ),
-            )
+            );
+
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .gap_3p5()
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_xs()
                     .child(
                         div()
                             .id("add-account-cycle-provider")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1p5()
                             .rounded_md()
@@ -799,6 +825,8 @@ impl Render for AddAccountModal {
                         row.child(
                             div()
                                 .id("add-account-auth-cli")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
@@ -828,6 +856,8 @@ impl Render for AddAccountModal {
                         .child(
                             div()
                                 .id("add-account-auth-key")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
@@ -850,8 +880,10 @@ impl Render for AddAccountModal {
             );
 
         if is_cloud {
-            card = card.child(
+            body = body.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_md()
@@ -865,8 +897,10 @@ impl Render for AddAccountModal {
         }
 
         let label_active = self.state.active_field == AddAccountField::Label;
-        card = card.child(
+        body = body.child(
             div()
+                .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -880,6 +914,9 @@ impl Render for AddAccountModal {
                 .child(
                     div()
                         .id("add-account-label-field")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .rounded_xl()
                         .bg(rgb(palette.sunk))
                         .border_1()
@@ -912,8 +949,10 @@ impl Render for AddAccountModal {
 
         if self.state.auth_mode == ProviderAccountAuthMode::ApiKey && !self.state.is_local_http() {
             let key_active = self.state.active_field == AddAccountField::ApiKey;
-            card = card.child(
+            body = body.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -927,6 +966,9 @@ impl Render for AddAccountModal {
                     .child(
                         div()
                             .id("add-account-key-field")
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .rounded_xl()
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -960,8 +1002,10 @@ impl Render for AddAccountModal {
 
         if self.state.needs_endpoint() {
             let ep_active = self.state.active_field == AddAccountField::Endpoint;
-            card = card.child(
+            body = body.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -975,6 +1019,9 @@ impl Render for AddAccountModal {
                     .child(
                         div()
                             .id("add-account-endpoint-field")
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .rounded_xl()
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -1007,8 +1054,10 @@ impl Render for AddAccountModal {
         }
 
         if let Some(err) = &self.state.error_message {
-            card = card.child(
+            body = body.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1021,9 +1070,17 @@ impl Render for AddAccountModal {
             );
         }
 
-        card.child(
+        let body_scroll = crate::ui_components::render_block_scroll_viewport(
+            "add-account-body",
+            &self.body_scroll,
+            body,
+        );
+
+        card.child(body_scroll).child(
             div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
@@ -1031,6 +1088,8 @@ impl Render for AddAccountModal {
                 .child(
                     div()
                         .id("add-account-cancel")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3()
                         .py_1p5()
                         .rounded_md()
@@ -1045,6 +1104,8 @@ impl Render for AddAccountModal {
                 .child(
                     div()
                         .id("add-account-submit")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3p5()
                         .py_1p5()
                         .rounded_md()

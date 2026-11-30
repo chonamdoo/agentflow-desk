@@ -818,21 +818,23 @@ impl gpui::Element for ModalPromptHook {
             cx,
         );
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
-            let _ = line.paint(origin, px(20.0), window, cx);
-            if self.focused {
-                let single_line_len = self.text.replace('\n', " ↵ ").len();
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    map_newline_offset(&self.text, self.selected.end).min(single_line_len)
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
+                let _ = line.paint(origin, px(20.0), window, cx);
+                if self.focused {
+                    let single_line_len = self.text.replace('\n', " ↵ ").len();
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        map_newline_offset(&self.text, self.selected.end).min(single_line_len)
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -879,7 +881,10 @@ impl Render for NewSessionModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(640.0))
+            .w_full()
+            .max_w(px(640.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -891,12 +896,17 @@ impl Render for NewSessionModal {
             .gap_3p5()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -918,6 +928,8 @@ impl Render for NewSessionModal {
                     .child(
                         div()
                             .id("new-session-close")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -1091,6 +1103,9 @@ impl Render for NewSessionModal {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .rounded_xl()
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1112,6 +1127,7 @@ impl Render for NewSessionModal {
         if let Some(err) = &self.state.error_message {
             card = card.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1126,7 +1142,9 @@ impl Render for NewSessionModal {
 
         card = card.child(
             div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
@@ -1134,6 +1152,8 @@ impl Render for NewSessionModal {
                 .child(
                     div()
                         .id("new-session-start-btn")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3p5()
                         .py_1p5()
                         .rounded_md()
