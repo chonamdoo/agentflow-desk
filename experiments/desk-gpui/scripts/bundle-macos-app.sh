@@ -201,8 +201,8 @@ if [ ! -d "$WEB_DIST_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REP
   WEB_DIST_DIR="$PRIMARY_REPO_ROOT/app/apps/web/dist"
 fi
 if [ ! -d "$WEB_DIST_DIR" ] && [ -d "$REPO_ROOT/app/node_modules" ] && command -v pnpm >/dev/null 2>&1; then
-  echo "Building Web UI (@codeden/web)..."
-  (cd "$REPO_ROOT/app" && pnpm --filter @codeden/web build)
+  echo "Building Web UI..."
+  (cd "$REPO_ROOT/app/apps/web" && pnpm build)
   WEB_DIST_DIR="$REPO_ROOT/app/apps/web/dist"
 fi
 if [ -d "$WEB_DIST_DIR" ]; then

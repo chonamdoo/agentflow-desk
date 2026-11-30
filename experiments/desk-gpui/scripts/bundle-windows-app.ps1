@@ -6,7 +6,7 @@
 .DESCRIPTION
     Mirrors experiments/desk-gpui/scripts/bundle-macos-app.sh for Windows x64/ARM64:
       1. Builds the release `desk-gpui.exe` and `af-desk-server.exe` binaries via Cargo.
-      2. Optionally builds the web UI (`@codeden/web`) when missing and pnpm is available.
+      2. Optionally builds the web UI when missing and pnpm is available.
       3. Stages a self-contained portable directory containing:
            - desk-gpui.exe
            - bin\af-desk-server.exe
@@ -163,8 +163,8 @@ if (-not $SkipBuild) {
     if ((-not (Test-Path -LiteralPath $WebDistDir -PathType Container)) -and
         (Test-Path -LiteralPath (Join-Path $AppDir "node_modules")) -and
         (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-        Write-Host "Building Web UI (@codeden/web)..."
-        Invoke-CheckedCommand -FilePath "pnpm" -ArgumentList @("--dir", $AppDir, "--filter", "@codeden/web", "build")
+        Write-Host "Building Web UI..."
+        Invoke-CheckedCommand -FilePath "pnpm" -ArgumentList @("--dir", (Join-Path $AppDir "apps\web"), "build")
     }
 }
 
