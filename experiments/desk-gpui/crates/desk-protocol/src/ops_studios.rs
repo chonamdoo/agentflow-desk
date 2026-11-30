@@ -1296,7 +1296,7 @@ impl DeskClient {
     }
 
     /// Queries global GitHub connection status via `GET /api/github/connection`.
-    pub async fn get_github_connection(&self) -> Result<GithubConnectionStatus, DeskError> {
+    pub async fn get_github_connection_status(&self) -> Result<GithubConnectionStatus, DeskError> {
         let url = self.config().http_url("api/github/connection")?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await

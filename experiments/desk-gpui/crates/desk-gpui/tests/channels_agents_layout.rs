@@ -350,6 +350,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 on_test_connector: Arc::new(|_| {}),
                 on_sync_connector: Arc::new(|_| {}),
                 on_delete_connector: Arc::new(|_| {}),
+                on_open_mobile_pairing: Arc::new(|| {}),
             },
         );
         p.apply_response(

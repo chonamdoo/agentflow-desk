@@ -21,6 +21,9 @@ mod bot_import_views;
 mod composer;
 #[path = "../src/connect_wizard_modal.rs"]
 mod connect_wizard_modal;
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
+
 #[path = "../src/connections_pane.rs"]
 mod connections_pane;
 #[path = "../src/icons.rs"]

@@ -345,7 +345,7 @@ impl WorkbenchGitPane {
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let conn = client.get_github_connection().await;
+            let conn = client.get_github_connection_status().await;
             let project_data = match pid.as_deref() {
                 Some(project_id) => Some((
                     client.list_project_github_issues(project_id).await,

@@ -35,7 +35,7 @@ use desk_protocol::{
     ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, StartSessionOutcome,
     StartSessionRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
-    TailscaleVpnProbe, ToolCallItemFields, TranscriptSearchQuery, TurnStatus,
+    TailscaleVpnProbe, ToolCallItemFields, TurnStatus,
     UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
     UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UpsertBotBindingRequest,
     UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse,
@@ -1828,10 +1828,6 @@ impl BackendController {
         });
     }
 
-    /// Returns a cloned handle to the currently connected [`DeskClient`], if any.
-    pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
-        self.client_slot.lock().expect("client").clone()
-    }
 
     pub fn refresh_settings_document(&self) {
         let Some(client) = self.current_desk_client() else {
@@ -3133,9 +3129,6 @@ impl BackendController {
         });
     }
 
-    pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
-        self.client_slot.lock().expect("client").clone()
-    }
 
     /// Queries `GET /api/search/transcripts` and posts [`BackendMsg::TranscriptSearchLoaded`].
     pub fn search_transcripts(
