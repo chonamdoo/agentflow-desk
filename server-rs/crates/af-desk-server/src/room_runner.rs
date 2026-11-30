@@ -666,11 +666,14 @@ async fn run_room_cli_pass(
 
     let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
     let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-    let cli_fut = params.cli.run_with_progress_and_usage_sink(
+    let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
+    let mut acp_cancel_tx = Some(acp_cancel_tx);
+    let mut cli_fut = std::pin::pin!(params.cli.run_with_progress_and_usage_sink_with_cancel(
         params.provider,
         &invocation,
         heartbeat_interval,
         Some(Arc::clone(&usage_sink)),
+        Some(acp_cancel_rx),
         |signal| {
             emit_room_progress(
                 params.runtime,
@@ -687,11 +690,17 @@ async fn run_room_cli_pass(
                 signal,
             );
         },
-    );
+    ));
 
     tokio::select! {
         biased;
         _ = &mut *cancel_rx => {
+            if let Some(tx) = acp_cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if invocation.acp_turn.is_some() {
+                let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+            }
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
             persist_room_pass_usage(params, last_usage.as_ref()).await;
             TurnExecutionResult::Cancelled
@@ -703,11 +712,17 @@ async fn run_room_cli_pass(
             params.bot_id,
             params.estop_epoch,
         ) => {
+            if let Some(tx) = acp_cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if invocation.acp_turn.is_some() {
+                let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+            }
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
             persist_room_pass_usage(params, last_usage.as_ref()).await;
             TurnExecutionResult::Stopped(trigger)
         }
-        output = cli_fut => {
+        output = &mut cli_fut => {
             match output {
                 Ok(out) => {
                     persist_room_pass_usage(params, out.usage.as_ref()).await;

@@ -134,6 +134,8 @@ pub struct CliUsageSnapshot {
     pub rate_limits: Vec<CliRateLimitWindow>,
     pub is_cumulative: bool,
     pub codex_thread_id: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub acp_is_resumed: bool,
 }
 
 impl CliUsageSnapshot {
@@ -3519,6 +3521,29 @@ impl ProviderCli {
     where
         F: FnMut(CliProgressSignal),
     {
+        self.run_with_progress_and_usage_sink_with_cancel(
+            provider,
+            invocation,
+            heartbeat_interval,
+            external_sink,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_progress_and_usage_sink_with_cancel<F>(
+        &self,
+        provider: &str,
+        invocation: &CliInvocation,
+        heartbeat_interval: Duration,
+        external_sink: Option<UsageSnapshotSink>,
+        cancel_rx: Option<oneshot::Receiver<()>>,
+        on_progress: F,
+    ) -> Result<ProviderCliOutput, CliTurnError>
+    where
+        F: FnMut(CliProgressSignal),
+    {
         if let Some(plan) = invocation.acp_turn.as_ref() {
             return run_agy_acp_turn(
                 self.command(invocation),
@@ -3527,11 +3552,13 @@ impl ProviderCli {
                     cwd: &self.cwd,
                     heartbeat_interval,
                     usage_sink: external_sink,
+                    cancel_rx,
                 },
                 on_progress,
             )
             .await;
         }
+        drop(cancel_rx);
         if is_agy_provider(provider) {
             return Err(CliTurnError::new(
                 "agy_acp_required",
@@ -3857,7 +3884,9 @@ async fn resolve_role_prompt_for_session(
     session: &SessionRecord,
     cwd: &str,
 ) -> Option<String> {
-    if !session_needs_role_prompt(&session.provider, session.resume_token.as_deref()) {
+    if !session_needs_role_prompt(&session.provider, session.resume_token.as_deref())
+        && !is_agy_provider(&session.provider)
+    {
         return None;
     }
     match session.role.trim().to_ascii_lowercase().as_str() {
@@ -4168,6 +4197,87 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) codex_is_resumed: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpCostState {
+    prev: f64,
+    last_turn_id: String,
+    last: f64,
+}
+
+fn resolve_agy_acp_cost_and_next_state(
+    d: &DeskDb,
+    acp_session_id: Option<&str>,
+    is_resumed: bool,
+    turn_id: &str,
+    raw_cost: f64,
+) -> (Option<f64>, Option<(String, AcpCostState)>) {
+    if !raw_cost.is_finite() || raw_cost < 0.0 {
+        return (None, None);
+    }
+    let Some(sid) = acp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ((!is_resumed).then_some(raw_cost), None);
+    };
+    let flag_key = format!("agy_acp_cost:{sid}");
+    let stored = d
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
+            let mut rows = stmt.query([flag_key.as_str()])?;
+            let raw = match rows.next()? {
+                Some(row) => Some(row.get::<_, String>(0)?),
+                None => None,
+            };
+            Ok(raw.and_then(|json_str| serde_json::from_str::<AcpCostState>(&json_str).ok()))
+        })
+        .ok()
+        .flatten();
+    if !is_resumed {
+        let baseline = stored
+            .as_ref()
+            .filter(|state| state.last_turn_id == turn_id)
+            .map_or(0.0, |state| state.prev);
+        let delta = (raw_cost - baseline).max(0.0);
+        let next = AcpCostState {
+            prev: baseline,
+            last_turn_id: turn_id.to_string(),
+            last: raw_cost,
+        };
+        return (Some(delta), Some((flag_key, next)));
+    }
+    match stored {
+        Some(state) => {
+            let baseline = if state.last_turn_id == turn_id {
+                state.prev
+            } else {
+                state.last
+            };
+            if raw_cost >= baseline {
+                let next = AcpCostState {
+                    prev: baseline,
+                    last_turn_id: turn_id.to_string(),
+                    last: raw_cost,
+                };
+                (Some(raw_cost - baseline), Some((flag_key, next)))
+            } else {
+                let next = AcpCostState {
+                    prev: raw_cost,
+                    last_turn_id: turn_id.to_string(),
+                    last: raw_cost,
+                };
+                (None, Some((flag_key, next)))
+            }
+        }
+        None => {
+            let next = AcpCostState {
+                prev: raw_cost,
+                last_turn_id: turn_id.to_string(),
+                last: raw_cost,
+            };
+            (None, Some((flag_key, next)))
+        }
+    }
+}
+
 pub(crate) async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
@@ -4227,7 +4337,22 @@ pub(crate) async fn persist_usage_snapshot(
     let codex_is_resumed = target.codex_is_resumed;
 
     if let Err(err) = run_db(db, move |d| {
-        let usage_input = snapshot.has_usage().then(|| RecordTurnUsageInput {
+        let (reported_cost_usd, acp_cost_update) = if provider == "agy" {
+            match snapshot.reported_cost_usd {
+                Some(raw_cost) => resolve_agy_acp_cost_and_next_state(
+                    d,
+                    snapshot.acp_session_id.as_deref(),
+                    snapshot.acp_is_resumed,
+                    &turn_id,
+                    raw_cost,
+                ),
+                None => (None, None),
+            }
+        } else {
+            (snapshot.reported_cost_usd, None)
+        };
+        let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
+        let usage_input = has_usage.then(|| RecordTurnUsageInput {
             session_id: session_id.clone(),
             turn_id,
             thread_id,
@@ -4243,7 +4368,7 @@ pub(crate) async fn persist_usage_snapshot(
             cache_read_tokens: snapshot.cache_read_tokens,
             cache_write_tokens: snapshot.cache_write_tokens,
             reasoning_tokens: snapshot.reasoning_tokens,
-            reported_cost_usd: snapshot.reported_cost_usd,
+            reported_cost_usd,
             ts: None,
         });
         let codex_ctx = (provider == "codex" && !codex_thread_id.trim().is_empty()).then_some(
@@ -4267,7 +4392,21 @@ pub(crate) async fn persist_usage_snapshot(
                 session_id: Some(session_id.clone()),
             })
             .collect();
-        d.record_turn_usage_and_limits(usage_input, codex_ctx, limits)
+        d.record_turn_usage_and_limits(usage_input, codex_ctx, limits)?;
+        if let Some((flag_key, next_state)) = acp_cost_update
+            && let Ok(payload) = serde_json::to_string(&next_state)
+        {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            d.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    af_desk_db::rusqlite::params![flag_key, payload, now_ms],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     })
     .await
     {
@@ -4546,9 +4685,35 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             Some(&trace),
         );
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
+        let mut acp_cancel_tx = Some(acp_cancel_tx);
+        let mut cli_fut = std::pin::pin!(cli.run_with_progress_and_usage_sink_with_cancel(
+            &session.provider,
+            &invocation,
+            heartbeat_interval,
+            Some(Arc::clone(&usage_sink)),
+            Some(acp_cancel_rx),
+            |signal| {
+                emit_turn_progress(
+                    &realtime,
+                    &session.id,
+                    &turn_id,
+                    NORMAL_TURN_PROGRESS_LABEL,
+                    Some("running"),
+                    signal,
+                    Some(&trace),
+                );
+            },
+        ));
         let outcome = tokio::select! {
             biased;
             _ = &mut cancel_rx => {
+                if let Some(tx) = acp_cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                if invocation.acp_turn.is_some() {
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
+                }
                 let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
                 persist_session_turn_usage(
                     &db,
@@ -4561,23 +4726,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 .await;
                 return;
             }
-            result = cli.run_with_progress_and_usage_sink(
-                &session.provider,
-                &invocation,
-                heartbeat_interval,
-                Some(Arc::clone(&usage_sink)),
-                |signal| {
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        NORMAL_TURN_PROGRESS_LABEL,
-                        Some("running"),
-                        signal,
-                        Some(&trace),
-                    );
-                },
-            ) => result,
+            result = &mut cli_fut => result,
         };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
@@ -4655,14 +4804,22 @@ mod tests {
     use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 
     fn acp_plan(invocation: &CliInvocation) -> &AcpTurnPlan {
-        assert_eq!(invocation.args, AGY_ACP_ARGS.to_vec());
+        let plan = invocation.acp_turn.as_ref().expect("agy turn runs over ACP");
+        let mut expected_args: Vec<&str> = AGY_ACP_ARGS.to_vec();
+        if matches!(
+            plan.tool_profile,
+            ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer
+        ) {
+            expected_args.push("--sandbox");
+        }
+        assert_eq!(invocation.args, expected_args);
         assert!(
             !invocation
                 .args
                 .iter()
                 .any(|arg| arg == "-p" || arg == "--print")
         );
-        invocation.acp_turn.as_ref().expect("agy turn runs over ACP")
+        plan
     }
 
     fn invocation_prompts(invocation: &CliInvocation) -> Vec<String> {
@@ -5520,7 +5677,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
     *'"method":"session/resume"'*)
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"session not found"}}\n' "$id" ;;
     *'"method":"session/new"'*)
@@ -5906,6 +6063,159 @@ done
             tool_profile: ToolProfile::ReadOnlyExplorer,
         });
         assert_eq!(acp_plan(&agy_ro).tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert!(agy_ro.args.iter().any(|arg| arg == "--sandbox"));
+    }
+
+    #[tokio::test]
+    async fn agy_acp_cumulative_cost_tracks_deltas_and_skips_unknown_resume_baseline() {
+        let dir = std::env::temp_dir().join(format!("af-acp-cost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "agy",
+                "model": "gemini-4-neon",
+                "role": "pm",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create session");
+        let sid = sess.id;
+
+        let target_for = |turn_id: &str| super::UsagePersistenceTarget {
+            session_id: sid.clone(),
+            turn_id: turn_id.to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: None,
+            provider: "agy".to_string(),
+            account_id: Some("default:agy".to_string()),
+            model: Some("gemini-4-neon".to_string()),
+            role: "pm".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            codex_thread_id: None,
+            codex_is_resumed: false,
+        };
+
+        super::persist_usage_snapshot(
+            &db,
+            target_for("turn-1"),
+            Some(&super::CliUsageSnapshot {
+                input_tokens: 10,
+                output_tokens: 5,
+                reported_cost_usd: Some(0.10),
+                acp_session_id: Some("acp-s1".to_string()),
+                acp_is_resumed: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        super::persist_usage_snapshot(
+            &db,
+            target_for("turn-2"),
+            Some(&super::CliUsageSnapshot {
+                input_tokens: 20,
+                output_tokens: 10,
+                reported_cost_usd: Some(0.25),
+                acp_session_id: Some("acp-s1".to_string()),
+                acp_is_resumed: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        super::persist_usage_snapshot(
+            &db,
+            target_for("turn-3"),
+            Some(&super::CliUsageSnapshot {
+                reported_cost_usd: Some(0.90),
+                acp_session_id: Some("acp-unknown-baseline".to_string()),
+                acp_is_resumed: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let rows: Vec<(String, Option<f64>)> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, reported_cost_usd FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid ASC",
+                )?;
+                let mut out = Vec::new();
+                let mut iter = stmt.query([sid.as_str()])?;
+                while let Some(row) = iter.next()? {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+                Ok(out)
+            })
+            .expect("query ledger");
+        assert_eq!(rows.len(), 2, "turn-3 with no tokens and unknown resume baseline must not insert cumulative cost: {rows:?}");
+        assert_eq!(rows[0].0, "turn-1");
+        assert!((rows[0].1.unwrap_or_default() - 0.10).abs() < 1e-9);
+        assert_eq!(rows[1].0, "turn-2");
+        assert!((rows[1].1.unwrap_or_default() - 0.15).abs() < 1e-9);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn resolve_role_prompt_preserves_pm_instructions_for_agy_resume_fallback() {
+        let dir = std::env::temp_dir().join(format!("af-acp-role-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Fallback PM", "path": dir.display().to_string() }))
+            .expect("project");
+        let pid = proj.id;
+        let (sess, _) = db
+            .create_session(&json!({
+                "projectId": pid,
+                "provider": "agy",
+                "role": "pm",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("session");
+        let sid = sess.id;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET resume_token = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![&sid, "old-acp-1"],
+            )?;
+            Ok(())
+        })
+        .expect("set resume token");
+        let record = db.get_session(&sid).expect("get session");
+        let role_prompt = super::resolve_role_prompt_for_session(&db, &record, &record.cwd)
+            .await
+            .expect("agy resume must still compute role_prompt for fallback_prompt");
+        assert!(role_prompt.contains("AgentFlow Project Manager (PM)"));
+        assert!(role_prompt.contains("Fallback PM"));
+
+        let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "계속",
+            resume_token: record.resume_token.as_deref(),
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&role_prompt),
+            handoff_context: Some("[Previous Conversation Handoff]\nUser: 이전"),
+            tool_profile: ToolProfile::WriteWorker,
+        });
+        let plan = acp_plan(&inv);
+        assert_eq!(plan.prompt, "계속");
+        let fallback = plan.fallback_prompt.as_deref().expect("fallback prompt");
+        assert!(fallback.contains("AgentFlow Project Manager (PM)"));
+        assert!(fallback.contains("[Previous Conversation Handoff]"));
+        assert!(fallback.ends_with("\n\n[User Message]\n계속"));
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]

@@ -863,8 +863,8 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     assert!(call3.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
 
     let call4 = fs::read_to_string(log_dir.join("call-4.argv")).expect("call 4");
-    assert_eq!(call4, "ARG:acp\nARG:--stdio\nARG:--process-per-session\n");
-    assert!(!call4.contains("ARG:-p\n") && !call4.contains("ARG:--mode\n") && !call4.contains("ARG:--sandbox\n"));
+    assert_eq!(call4, "ARG:acp\nARG:--stdio\nARG:--process-per-session\nARG:--sandbox\n");
+    assert!(!call4.contains("ARG:-p\n") && !call4.contains("ARG:--mode\n"));
     let call4_rpc = fs::read_to_string(log_dir.join("call-4.rpc")).expect("call 4 rpc");
     let call4_msgs: Vec<Value> = call4_rpc
         .lines()

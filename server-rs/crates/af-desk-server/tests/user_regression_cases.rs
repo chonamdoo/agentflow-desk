@@ -336,8 +336,7 @@ if [ "$1" = "acp" ]; then
 ' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
         ;;
       *'"method":"session/new"'*)
-        printf '%s
-' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-resume-tok-1\",\"configOptions\":[{{\"id\":\"model\",\"options\":[{{\"value\":\"gemini-4-neon\"}}]}},{{\"id\":\"thought_level\",\"options\":[{{\"value\":\"low\"}},{{\"value\":\"medium\"}},{{\"value\":\"high\"}}]}}]}}}}"
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-resume-tok-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}},\"configOptions\":[{{\"id\":\"model\",\"options\":[{{\"value\":\"gemini-4-neon\"}}]}},{{\"id\":\"thought_level\",\"options\":[{{\"value\":\"low\"}},{{\"value\":\"medium\"}},{{\"value\":\"high\"}}]}}]}}}}"
         ;;
       *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
         printf '%s
@@ -1220,7 +1219,10 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(orch_codex.contains("Alpha Service"));
     assert!(orch_codex.contains("Beta Mobile"));
 
-    assert_eq!(turns[6].1, vec!["acp", "--stdio", "--process-per-session"]);
+    assert_eq!(
+        turns[6].1,
+        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
+    );
     let orch_agy = rpcs[6]
         .iter()
         .find(|rpc| rpc["method"] == "session/prompt")

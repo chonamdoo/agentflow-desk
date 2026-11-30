@@ -2021,9 +2021,17 @@ fn resolve_subagent_pool_on_db(
     let slots = match config.mode.as_str() {
         SUBAGENT_MODE_MANUAL => explicit_slots.clone(),
         SUBAGENT_MODE_AUTO => {
+            let mut auto_explicit: Vec<ResolvedSubagentSlot> = explicit_slots
+                .iter()
+                .filter(|slot| is_auto_poolable_harness(&slot.harness))
+                .cloned()
+                .collect();
+            for (idx, item) in auto_explicit.iter_mut().enumerate() {
+                item.slot = idx;
+            }
             if !config.sub_agents.is_empty() {
-                if !explicit_slots.is_empty() {
-                    explicit_slots.clone()
+                if !auto_explicit.is_empty() {
+                    auto_explicit
                 } else if auto_poolable_accounts >= 2 {
                     auto_slots.clone()
                 } else {
@@ -3748,7 +3756,10 @@ mod tests {
             None,
             ToolProfile::NoTools,
         );
-        assert_eq!(agy.args, crate::agy_acp::AGY_ACP_ARGS.to_vec());
+        assert_eq!(
+            agy.args,
+            vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
+        );
         assert!(!agy.args.iter().any(|arg| arg == "-p" || arg == "--print"));
         let plan = agy.acp_turn.expect("agy runs over ACP");
         assert_eq!(
@@ -4469,6 +4480,51 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(no_agy(&manual_pool.failover_candidates));
         assert!(!manual_pool.failover_candidates.is_empty());
 
+        db.update_bot(
+            "agy-pool",
+            &json!({
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        { "harness": "agy", "model": "gemini-4-neon", "accountId": "acc-agy-2", "role": "조사" },
+                        { "harness": "claude", "role": "검토" }
+                    ]
+                }
+            }),
+        )
+        .expect("switch to auto with stale agy slot");
+        let switched_auto =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("auto pool with explicit agy slot");
+        assert_eq!(switched_auto.slots.len(), 1);
+        assert_eq!(switched_auto.slots[0].harness, "claude");
+        assert_eq!(switched_auto.slots[0].slot, 0);
+        assert!(no_agy(&switched_auto.slots));
+        assert!(no_agy(&switched_auto.failover_candidates));
+
+        db.update_bot(
+            "agy-pool",
+            &json!({
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        { "harness": "agy", "model": "gemini-4-neon", "accountId": "acc-agy-2", "role": "조사" }
+                    ]
+                }
+            }),
+        )
+        .expect("switch to auto with only agy slot");
+        let only_agy_auto =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("auto pool falls back to non-agy auto slots");
+        assert_eq!(only_agy_auto.slots.len(), 2);
+        assert!(no_agy(&only_agy_auto.slots));
+        assert!(no_agy(&only_agy_auto.failover_candidates));
+
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -4861,7 +4917,10 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     assert!(inv.args.iter().any(|a| a == "--sandbox"));
                 }
                 "agy" => {
-                    assert_eq!(inv.args, crate::agy_acp::AGY_ACP_ARGS.to_vec());
+                    assert_eq!(
+                        inv.args,
+                        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
+                    );
                     assert_eq!(
                         inv.acp_turn.as_ref().map(|plan| plan.tool_profile),
                         Some(ToolProfile::NoTools)

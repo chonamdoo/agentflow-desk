@@ -276,8 +276,7 @@ case "$*" in
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
 ' "$id" ;;
         *'"method":"session/new"'*)
-          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-usage-1","models":{{"currentModelId":"gemini-4-neon"}}}}}}
-' "$id" ;;
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-usage-1","modes":{{"availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon"}}}}}}\n' "$id" ;;
         *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
 ' "$id" ;;

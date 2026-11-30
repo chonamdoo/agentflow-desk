@@ -451,8 +451,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
 ' "$id" ;;
     *'"method":"session/new"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-sub-1","configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"medium"}},{{"value":"high"}}]}}]}}}}
-' "$id" ;;
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-sub-1","modes":{{"availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"medium"}},{{"value":"high"}}]}}]}}}}\n' "$id" ;;
     *'"method":"session/set_config_option"'*|*'"method":"session/set_mode"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
 ' "$id" ;;
@@ -636,11 +635,35 @@ done
 
     let argv_all = fs::read_to_string(&argv_log).expect("argv log");
     assert!(argv_all.contains("claude:") && argv_all.contains("--model claude-sonnet-5-5") && argv_all.contains("--effort high"), "{argv_all}");
-    assert!(argv_all.contains("agy:acp --stdio --process-per-session"), "{argv_all}");
+    assert!(argv_all.contains("agy:acp --stdio --process-per-session --sandbox"), "{argv_all}");
     assert!(!argv_all.contains("agy:-p") && !argv_all.contains("agy:--print"), "{argv_all}");
     let agy_rpc = fs::read_to_string(&agy_rpc_log).expect("agy rpc log");
-    assert!(agy_rpc.contains(r#""configId":"model","value":"gemini-4-neon""#) || agy_rpc.contains(r#""value":"gemini-4-neon""#), "{agy_rpc}");
-    assert!(agy_rpc.contains(r#""configId":"thought_level","value":"medium""#) || agy_rpc.contains(r#""value":"medium""#), "{agy_rpc}");
+    let agy_rpcs: Vec<Value> = agy_rpc
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid agy rpc json"))
+        .collect();
+    assert!(
+        agy_rpcs.iter().any(|rpc| {
+            rpc["method"] == "session/set_config_option"
+                && rpc["params"]["configId"] == "model"
+                && rpc["params"]["value"] == "gemini-4-neon"
+        }),
+        "expected model config RPC: {agy_rpcs:?}"
+    );
+    assert!(
+        agy_rpcs.iter().any(|rpc| {
+            rpc["method"] == "session/set_config_option"
+                && rpc["params"]["configId"] == "thought_level"
+                && rpc["params"]["value"] == "medium"
+        }),
+        "expected thought_level config RPC: {agy_rpcs:?}"
+    );
+    assert!(
+        agy_rpcs.iter().any(|rpc| {
+            rpc["method"] == "session/set_mode" && rpc["params"]["modeId"] == "plan"
+        }),
+        "expected plan mode RPC on NoTools subagent: {agy_rpcs:?}"
+    );
     assert!(argv_all.contains("codex:") && argv_all.contains("-m gpt-6.2-sol") && argv_all.contains("model_reasoning_effort=low"), "{argv_all}");
 
     let (st, csv_body) = fx

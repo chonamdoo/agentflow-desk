@@ -306,7 +306,7 @@ else
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
                 ;;
             *'"method":"session/new"'*)
-                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\"}}"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}"
                 ;;
             *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
@@ -1072,7 +1072,10 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
 
     let argv = fixture.invocation(1, "argv");
     let args: Vec<&str> = argv.lines().collect();
-    assert_eq!(args, vec!["acp", "--stdio", "--process-per-session"]);
+    assert_eq!(
+        args,
+        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
+    );
     assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
     fixture.finish().await;
 }
