@@ -38,6 +38,8 @@ pub struct RoomMessageMeta {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_events: Vec<Value>,
 }
 
 /// Snapshot of room state and transcript needed by the multi-bot execution engine.
@@ -87,6 +89,7 @@ pub struct RoomBotTurnCommit {
     pub model: Option<String>,
     pub handoff_summary: Option<String>,
     pub status: String,
+    pub tool_events: Vec<Value>,
     pub next: RoomTurnNext,
 }
 
@@ -262,6 +265,7 @@ fn serialize_room_message(input: &MessageWireInput<'_>) -> Value {
         "provider": input.meta.provider,
         "model": input.meta.model,
         "status": input.meta.status,
+        "toolEvents": input.meta.tool_events,
         "createdAt": input.created_at,
         "seqOrder": input.seq_order,
     })
@@ -1400,6 +1404,7 @@ impl DeskDb {
                                 provider: input.provider.clone(),
                                 model: input.model.clone(),
                                 status: Some(input.status.clone()),
+                                tool_events: input.tool_events.clone(),
                                 ..RoomMessageMeta::default()
                             };
                             let msg = insert_room_message_tx(
@@ -1455,6 +1460,7 @@ impl DeskDb {
                                 provider: input.provider.clone(),
                                 model: input.model.clone(),
                                 status: Some(input.status.clone()),
+                                tool_events: input.tool_events.clone(),
                                 ..RoomMessageMeta::default()
                             };
                             let msg = insert_room_message_tx(
@@ -1519,6 +1525,7 @@ impl DeskDb {
                             provider: input.provider.clone(),
                             model: input.model.clone(),
                             status: Some(input.status.clone()),
+                            tool_events: input.tool_events.clone(),
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -1588,6 +1595,7 @@ impl DeskDb {
                             provider: input.provider.clone(),
                             model: input.model.clone(),
                             status: Some(input.status.clone()),
+                            tool_events: input.tool_events.clone(),
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -1650,6 +1658,7 @@ impl DeskDb {
                             provider: input.provider.clone(),
                             model: input.model.clone(),
                             status: Some("failed".to_string()),
+                            tool_events: input.tool_events.clone(),
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -2500,6 +2509,7 @@ mod tests {
                 model: Some("gpt-5.4".to_string()),
                 handoff_summary: Some("Proposed LRU option".to_string()),
                 status: "done".to_string(),
+                tool_events: Vec::new(),
                 next: RoomTurnNext::Completed,
             })
             .expect("commit bot turn");

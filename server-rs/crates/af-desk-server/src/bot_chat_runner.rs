@@ -22,7 +22,8 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, InvocationTrace,
     MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, build_cli_turn_invocation, emit_turn_progress,
-    format_conversation_handoff, format_utc_date_instruction, resolve_agy_env_for_session,
+    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
+    push_activity_event, resolve_agy_env_for_session,
 };
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
@@ -129,6 +130,23 @@ pub fn extract_rewritten_prompt(pass1_output: &str) -> String {
         .to_owned()
 }
 
+pub(crate) fn strip_rewritten_prompt_tags(text: &str) -> String {
+    text.replace("<rewritten_prompt>", "")
+        .replace("</rewritten_prompt>", "")
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
+    if bot["executionMode"].as_str() == Some(REWRITE_AND_EXECUTE) {
+        return true;
+    }
+    bot["slug"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|slug| slug == "deep-drill" || slug.starts_with("deep-drill-"))
+}
+
 pub fn resolve_mentioned_bot<'a>(prompt: &str, bots: &'a [Value]) -> Option<(&'a Value, String)> {
     match_bot_mention(prompt, bots, "active")
 }
@@ -137,17 +155,44 @@ pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
     match_bot_mention(prompt, bots, "estopped").is_some()
 }
 
+const KOREAN_PARTICLES: &[&str] = &[
+    "에게", "에서", "으로", "한테", "이랑", "을", "를", "이", "가", "은", "는", "에", "로", "와",
+    "과", "도", "만", "께", "의", "랑",
+];
+
+pub(crate) fn strip_mention_boundary(after: &str) -> Option<&str> {
+    if after.chars().next().is_none_or(mention_boundary) {
+        return Some(after);
+    }
+    KOREAN_PARTICLES.iter().find_map(|particle| {
+        let rest = after.strip_prefix(particle)?;
+        rest.chars()
+            .next()
+            .is_none_or(mention_boundary)
+            .then_some(rest)
+    })
+}
+
 fn match_bot_mention<'a>(
     prompt: &str,
     bots: &'a [Value],
     state: &str,
 ) -> Option<(&'a Value, String)> {
-    let mut names: Vec<_> = bots
+    let mut names: Vec<(&Value, String)> = Vec::new();
+    for bot in bots
         .iter()
         .filter(|bot| bot["state"].as_str() == Some(state))
-        .flat_map(|bot| ["slug", "displayName"].map(|field| (bot, bot[field].as_str())))
-        .filter_map(|(bot, name)| name.filter(|name| !name.is_empty()).map(|name| (bot, name)))
-        .collect();
+    {
+        for field in ["slug", "displayName"] {
+            if let Some(name) = bot[field].as_str().filter(|name| !name.is_empty()) {
+                names.push((bot, name.to_owned()));
+                let compact: String = name.split_whitespace().collect();
+                if !compact.is_empty() && compact != name {
+                    names.push((bot, compact));
+                }
+            }
+        }
+    }
     names.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
 
     for (index, _) in prompt.match_indices('@') {
@@ -157,12 +202,9 @@ fn match_bot_mention<'a>(
         }
         let suffix = &prompt[index + 1..];
         if let Some((bot, after)) = names.iter().find_map(|(bot, name)| {
-            let after = suffix.strip_prefix(name)?;
-            after
-                .chars()
-                .next()
-                .is_none_or(mention_boundary)
-                .then_some((*bot, after))
+            let after = suffix.strip_prefix(name.as_str())?;
+            let after = strip_mention_boundary(after)?;
+            Some((*bot, after))
         }) {
             let task = if after.starts_with(char::is_whitespace) {
                 format!("{} {}", before.trim_end(), after.trim_start())
@@ -328,15 +370,21 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
     }
 }
 
-async fn publish_phase(
+async fn publish_phase_with_tool_events(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     phase: &'static str,
     content: String,
+    tool_events: Vec<Value>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
     run_db(&runtime.db, move |db| {
-        db.update_bot_chat_message_content_with_phase(&message_id, &content, phase)
+        db.update_bot_chat_message_content_with_phase_and_tool_events(
+            &message_id,
+            &content,
+            phase,
+            &tool_events,
+        )
     })
     .await
     .map_err(bot_db_error)?;
@@ -344,13 +392,21 @@ async fn publish_phase(
     Ok(())
 }
 
-async fn check_bot_active(
+async fn publish_phase(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
+    phase: &'static str,
+    content: String,
 ) -> Result<(), CliTurnError> {
-    let bot_id = turn.bot_id().to_owned();
-    let policy_epoch = turn.bot["policyEpoch"].clone();
-    let estop_epoch = turn.estop_epoch;
+    publish_phase_with_tool_events(runtime, turn, phase, content, Vec::new()).await
+}
+
+async fn check_bots_active(
+    runtime: &BotChatRuntime,
+    estop_epoch: i64,
+    targets: &[(String, Value)],
+) -> Result<(), CliTurnError> {
+    let targets = targets.to_vec();
     run_db(&runtime.db, move |db| {
         let (estop, _, current_estop_epoch) = db.get_estop_state()?;
         if estop || current_estop_epoch != estop_epoch {
@@ -359,12 +415,14 @@ async fn check_bot_active(
                 message: "Desk emergency stop interrupted the bot turn".to_string(),
             });
         }
-        let bot = db.get_bot(&bot_id)?;
-        if bot["state"] != "active" || bot["policyEpoch"] != policy_epoch {
-            return Err(DbError::Conflict {
-                code: "bot_not_active",
-                message: "Bot state or policy changed during the turn".to_string(),
-            });
+        for (bot_id, policy_epoch) in &targets {
+            let bot = db.get_bot(bot_id)?;
+            if bot["state"] != "active" || &bot["policyEpoch"] != policy_epoch {
+                return Err(DbError::Conflict {
+                    code: "bot_not_active",
+                    message: "Bot state or policy changed during the turn".to_string(),
+                });
+            }
         }
         Ok(())
     })
@@ -372,13 +430,38 @@ async fn check_bot_active(
     .map_err(bot_db_error)
 }
 
-async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliTurnError {
+async fn check_bot_active(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+) -> Result<(), CliTurnError> {
+    check_bots_active(
+        runtime,
+        turn.estop_epoch,
+        &[(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+    )
+    .await
+}
+
+async fn wait_for_bots_stop(
+    runtime: &BotChatRuntime,
+    estop_epoch: i64,
+    targets: Vec<(String, Value)>,
+) -> CliTurnError {
     loop {
         tokio::time::sleep(ESTOP_POLL_INTERVAL).await;
-        if let Err(error) = check_bot_active(runtime, turn).await {
+        if let Err(error) = check_bots_active(runtime, estop_epoch, &targets).await {
             return error;
         }
     }
+}
+
+async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliTurnError {
+    wait_for_bots_stop(
+        runtime,
+        turn.estop_epoch,
+        vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+    )
+    .await
 }
 
 async fn load_turn_context(
@@ -415,6 +498,27 @@ async fn load_turn_context(
     .map_err(bot_db_error)
 }
 
+pub(crate) fn collect_pinned_skill_events_from_db(
+    db: &DeskDb,
+    bot_id: &str,
+    out: &mut Vec<Value>,
+) {
+    let Ok(skills) = db.list_bot_skills(bot_id) else {
+        return;
+    };
+    for skill in skills {
+        let Some(name) = skill
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| skill.get("skillId").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        push_activity_event(out, "skill", name, "활성 스킬");
+    }
+}
+
 struct BotCliTurn {
     cli: ProviderCli,
     provider: String,
@@ -422,6 +526,7 @@ struct BotCliTurn {
     agy_env: Option<std::collections::BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
+    skill_events: Vec<Value>,
     tool_profile: ToolProfile,
     trace: InvocationTrace,
 }
@@ -469,23 +574,29 @@ pub fn build_bot_pass_invocation(
 }
 
 impl BotCliTurn {
-    async fn resolve(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<Self, CliTurnError> {
-        let bot_id = turn.bot_id().to_owned();
-        let (provider, model, account_id, instructions) = run_db(&runtime.db, move |db| {
-            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id)?;
-            Ok((
-                provider,
-                model,
-                account_id,
-                db.get_bot_instructions_md(&bot_id)?,
-            ))
-        })
-        .await
-        .map_err(bot_db_error)?;
-        let cwd = match &turn.origin {
-            BotChatOrigin::Direct => runtime.data_dir.as_path(),
-            BotChatOrigin::Session { cwd, .. } => cwd.as_path(),
-        };
+    async fn resolve_for_bot(
+        runtime: &BotChatRuntime,
+        bot: &Value,
+        cwd: &std::path::Path,
+        context: Option<String>,
+        trace: InvocationTrace,
+    ) -> Result<Self, CliTurnError> {
+        let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
+        let (provider, model, account_id, instructions, skill_events) =
+            run_db(&runtime.db, move |db| {
+                let (provider, model, account_id) = resolve_bot_provider(db, &bot_id)?;
+                let mut skill_events = Vec::new();
+                collect_pinned_skill_events_from_db(db, &bot_id, &mut skill_events);
+                Ok((
+                    provider,
+                    model,
+                    account_id,
+                    db.get_bot_instructions_md(&bot_id)?,
+                    skill_events,
+                ))
+            })
+            .await
+            .map_err(bot_db_error)?;
         let cli = ProviderCli::resolve(&runtime.state, &provider, &runtime.data_dir, cwd)?;
         let agy_env = if provider == "agy" {
             let home = resolve_user_home_dir(&runtime.data_dir);
@@ -506,20 +617,39 @@ impl BotCliTurn {
             provider,
             model,
             agy_env,
-            context: load_turn_context(runtime, turn).await?,
+            context,
             instructions,
-            tool_profile: tool_profile_for_bot(&turn.bot),
-            trace: turn.trace.clone(),
+            skill_events,
+            tool_profile: tool_profile_for_bot(bot),
+            trace,
         })
     }
 
-    async fn run_pass(
+    async fn resolve(
+        runtime: &BotChatRuntime,
+        turn: &BotChatTurn,
+        extra_context: Option<String>,
+    ) -> Result<Self, CliTurnError> {
+        let cwd = match &turn.origin {
+            BotChatOrigin::Direct => runtime.data_dir.as_path(),
+            BotChatOrigin::Session { cwd, .. } => cwd.as_path(),
+        };
+        let context = match (load_turn_context(runtime, turn).await?, extra_context) {
+            (Some(prior), Some(extra)) => Some(format!("{prior}\n\n{extra}")),
+            (None, Some(extra)) => Some(extra),
+            (prior, None) => prior,
+        };
+        Self::resolve_for_bot(runtime, &turn.bot, cwd, context, turn.trace.clone()).await
+    }
+
+    async fn run_pass_with_profile(
         &self,
         prompt: &str,
         role_prompt: &str,
+        tool_profile: ToolProfile,
         heartbeat_interval: Duration,
         on_progress: impl FnMut(CliProgressSignal),
-    ) -> Result<String, CliTurnError> {
+    ) -> Result<(String, Vec<Value>), CliTurnError> {
         let invocation = build_bot_pass_invocation(
             &self.provider,
             prompt,
@@ -527,7 +657,7 @@ impl BotCliTurn {
             self.agy_env.as_ref(),
             role_prompt,
             self.context.as_deref(),
-            self.tool_profile,
+            tool_profile,
         )
         .with_trace(&self.trace);
         let output = self
@@ -540,7 +670,24 @@ impl BotCliTurn {
                 "모델이 답변을 반환하지 않았습니다.",
             ));
         }
-        Ok(output.parsed.text)
+        Ok((output.parsed.text, output.parsed.tool_events))
+    }
+
+    async fn run_pass(
+        &self,
+        prompt: &str,
+        role_prompt: &str,
+        heartbeat_interval: Duration,
+        on_progress: impl FnMut(CliProgressSignal),
+    ) -> Result<(String, Vec<Value>), CliTurnError> {
+        self.run_pass_with_profile(
+            prompt,
+            role_prompt,
+            self.tool_profile,
+            heartbeat_interval,
+            on_progress,
+        )
+        .await
     }
 }
 
@@ -551,7 +698,7 @@ fn sanitize_progress_display_name(raw: Option<&str>) -> String {
         .unwrap_or_else(|| "Bot".to_string())
 }
 
-fn bot_progress_label(display_name: &str, phase: &str) -> String {
+pub(crate) fn bot_progress_label(display_name: &str, phase: &str) -> String {
     match phase {
         "pass1" => format!("{display_name} · 1단계: 4항목 분석 및 프롬프트 심화 중…"),
         "pass2" => format!("{display_name} · 2단계: 재작성된 프롬프트 자동 실행 중…"),
@@ -562,6 +709,7 @@ fn bot_progress_label(display_name: &str, phase: &str) -> String {
 fn emit_bot_progress(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
+    trace: &InvocationTrace,
     phase: &'static str,
     label: &str,
     signal: CliProgressSignal,
@@ -578,8 +726,8 @@ fn emit_bot_progress(
             "label": label,
             "heartbeat": signal.heartbeat,
             "hasOutput": signal.has_output,
-            "invocationId": turn.trace.invocation_id,
-            "parentInvocationId": turn.trace.parent_invocation_id,
+            "invocationId": trace.invocation_id,
+            "parentInvocationId": trace.parent_invocation_id,
         }),
     );
     if let BotChatOrigin::Session {
@@ -595,7 +743,7 @@ fn emit_bot_progress(
             label,
             Some(phase),
             signal,
-            Some(&turn.trace),
+            Some(trace),
         );
     }
 }
@@ -610,15 +758,15 @@ pub fn build_bot_identity_prompt_for_date(
     format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}\n{date_line}")
 }
 
-fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
+pub(crate) fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
     build_bot_identity_prompt_for_date(display_name, role, chrono::Utc::now().date_naive())
 }
 
-fn build_deep_drill_pass1_role_prompt(
+pub(crate) fn build_deep_drill_pass1_role_prompt(
     identity: &str,
     custom_instructions: Option<&str>,
 ) -> String {
-    match custom_instructions {
+    match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         Some(instructions) => format!(
             "{identity}\n\n{instructions}\n\n{DEEP_DRILL_PASS1_BOUNDARY}\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags."
         ),
@@ -630,13 +778,14 @@ fn build_deep_drill_pass2_role_prompt(identity: &str) -> String {
     format!("{identity}\n\n{DEEP_DRILL_PASS2_BOUNDARY}")
 }
 
-async fn run_pass(
+async fn run_cancellable_pass<T>(
     runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
+    estop_epoch: i64,
+    targets: Vec<(String, Value)>,
     cancel: Option<&mut oneshot::Receiver<()>>,
-    cli_pass: impl Future<Output = Result<String, CliTurnError>>,
-) -> Result<String, CliTurnError> {
-    check_bot_active(runtime, turn).await?;
+    cli_pass: impl Future<Output = Result<T, CliTurnError>>,
+) -> Result<T, CliTurnError> {
+    check_bots_active(runtime, estop_epoch, &targets).await?;
     let cancelled = async {
         if let Some(receiver) = cancel {
             let _ = receiver.await;
@@ -647,9 +796,19 @@ async fn run_pass(
     tokio::select! {
         biased;
         _ = cancelled => Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")),
-        error = wait_for_bot_stop(runtime, turn) => Err(error),
+        error = wait_for_bots_stop(runtime, estop_epoch, targets) => Err(error),
         result = cli_pass => result,
     }
+}
+
+async fn run_pass<T>(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    cancel: Option<&mut oneshot::Receiver<()>>,
+    cli_pass: impl Future<Output = Result<T, CliTurnError>>,
+) -> Result<T, CliTurnError> {
+    let targets = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
+    run_cancellable_pass(runtime, turn.estop_epoch, targets, cancel, cli_pass).await
 }
 
 fn combine_passes(pass1: &str, pass2: &str) -> String {
@@ -658,19 +817,227 @@ fn combine_passes(pass1: &str, pass2: &str) -> String {
     )
 }
 
-async fn run_bot_passes(
+async fn run_delegated_bot_turn(
+    runtime: &BotChatRuntime,
+    host_turn: &BotChatTurn,
+    mentioned_bot: &Value,
+    task: &str,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<(String, Vec<Value>), CliTurnError> {
+    let mentioned_id = mentioned_bot["botId"]
+        .as_str()
+        .expect("stored mentioned bot id")
+        .to_owned();
+    let targets = vec![
+        (
+            host_turn.bot_id().to_owned(),
+            host_turn.bot["policyEpoch"].clone(),
+        ),
+        (mentioned_id, mentioned_bot["policyEpoch"].clone()),
+    ];
+    check_bots_active(runtime, host_turn.estop_epoch, &targets).await?;
+    let trace = InvocationTrace::child(host_turn.trace.invocation_id.clone());
+    let cli = BotCliTurn::resolve_for_bot(
+        runtime,
+        mentioned_bot,
+        runtime.data_dir.as_path(),
+        None,
+        trace.clone(),
+    )
+    .await?;
+    let mut delegated_events = Vec::new();
+    merge_activity_events(&mut delegated_events, &cli.skill_events);
+    let display_name = sanitize_progress_display_name(mentioned_bot["displayName"].as_str());
+    let role = mentioned_bot["role"].as_str().unwrap_or("assistant");
+    let identity = build_bot_identity_prompt(&display_name, role);
+    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
+
+    if !is_deep_drill_bot(mentioned_bot) {
+        let instructions = cli.instructions.as_deref().unwrap_or_default();
+        let role_prompt = format!("{identity}\n\n{instructions}");
+        let single_label = bot_progress_label(&display_name, "single");
+        emit_bot_progress(
+            runtime,
+            host_turn,
+            &trace,
+            "single",
+            &single_label,
+            CliProgressSignal::PHASE_START,
+        );
+        let (raw, events) = run_cancellable_pass(
+            runtime,
+            host_turn.estop_epoch,
+            targets,
+            cancel,
+            cli.run_pass(task, &role_prompt, heartbeat_interval, |signal| {
+                emit_bot_progress(runtime, host_turn, &trace, "single", &single_label, signal);
+            }),
+        )
+        .await?;
+        merge_activity_events(&mut delegated_events, &events);
+        return Ok((
+            redact_bot_response(&strip_rewritten_prompt_tags(&raw)),
+            delegated_events,
+        ));
+    }
+
+    let pass1_label = bot_progress_label(&display_name, "pass1");
+    emit_bot_progress(
+        runtime,
+        host_turn,
+        &trace,
+        "pass1",
+        &pass1_label,
+        CliProgressSignal::PHASE_START,
+    );
+    let rewrite_prompt =
+        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
+    let (raw_analysis, pass1_events) = run_cancellable_pass(
+        runtime,
+        host_turn.estop_epoch,
+        targets.clone(),
+        cancel.as_deref_mut(),
+        cli.run_pass_with_profile(
+            task,
+            &rewrite_prompt,
+            ToolProfile::NoTools,
+            heartbeat_interval,
+            |signal| {
+                emit_bot_progress(runtime, host_turn, &trace, "pass1", &pass1_label, signal);
+            },
+        ),
+    )
+    .await?;
+    merge_activity_events(&mut delegated_events, &pass1_events);
+    let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&raw_analysis));
+    let rewritten = redact_bot_response(if extracted.is_empty() {
+        task
+    } else {
+        &extracted
+    });
+
+    let pass2_label = bot_progress_label(&display_name, "pass2");
+    emit_bot_progress(
+        runtime,
+        host_turn,
+        &trace,
+        "pass2",
+        &pass2_label,
+        CliProgressSignal::PHASE_START,
+    );
+    let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let (raw_result, pass2_events) = run_cancellable_pass(
+        runtime,
+        host_turn.estop_epoch,
+        targets,
+        cancel,
+        cli.run_pass(&rewritten, &pass2_role_prompt, heartbeat_interval, |signal| {
+            emit_bot_progress(runtime, host_turn, &trace, "pass2", &pass2_label, signal);
+        }),
+    )
+    .await?;
+    merge_activity_events(&mut delegated_events, &pass2_events);
+    Ok((
+        redact_bot_response(&strip_rewritten_prompt_tags(&raw_result)),
+        delegated_events,
+    ))
+}
+
+fn find_direct_delegation_target<'a>(
+    turn: &'a BotChatTurn,
+    host_instructions: Option<&str>,
+    bots: &'a [Value],
+) -> Result<Option<(&'a Value, String)>, CliTurnError> {
+    let host_id = turn.bot_id();
+    let mut sources: Vec<(&str, Option<String>)> = vec![(turn.prompt.as_str(), None)];
+    if let Some(instructions) = host_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push((instructions, Some(turn.prompt.clone())));
+    }
+    if let Some(role) = turn.bot["role"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sources.push((role, Some(turn.prompt.clone())));
+    }
+
+    for (source, override_task) in sources {
+        if !source.contains('@') {
+            continue;
+        }
+        if let Some((mentioned, parsed_task)) = resolve_mentioned_bot(source, bots) {
+            if mentioned["botId"].as_str() != Some(host_id) {
+                let task = override_task.unwrap_or(parsed_task);
+                return Ok(Some((mentioned, task)));
+            }
+        } else if mentions_estopped_bot(source, bots) {
+            return Err(CliTurnError::new(
+                "estop_active",
+                "Desk emergency stop is active",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_direct_delegation_context(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
+) -> Result<(Option<String>, Vec<Value>), CliTurnError> {
+    if !matches!(turn.origin, BotChatOrigin::Direct) {
+        return Ok((None, Vec::new()));
+    }
+    let host_id = turn.bot_id().to_owned();
+    let host_instructions = run_db(&runtime.db, move |db| db.get_bot_instructions_md(&host_id))
+        .await
+        .map_err(bot_db_error)?;
+    let has_any_at = turn.prompt.contains('@')
+        || host_instructions.as_deref().is_some_and(|s| s.contains('@'))
+        || turn.bot["role"].as_str().is_some_and(|s| s.contains('@'));
+    if !has_any_at {
+        return Ok((None, Vec::new()));
+    }
+    let bots = run_db(&runtime.db, DeskDb::list_bots)
+        .await
+        .map_err(bot_db_error)?;
+    let Some((mentioned, task)) =
+        find_direct_delegation_target(turn, host_instructions.as_deref(), &bots)?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mentioned_name = sanitize_progress_display_name(mentioned["displayName"].as_str());
+    let (delegated_output, delegated_events) =
+        run_delegated_bot_turn(runtime, turn, mentioned, &task, cancel).await?;
+    let mut activity = Vec::new();
+    push_activity_event(&mut activity, "bot", &mentioned_name, "협업 분석");
+    merge_activity_events(&mut activity, &delegated_events);
+    Ok((
+        Some(format!(
+            "[협업 봇 @{mentioned_name} 분석 결과]\n{delegated_output}"
+        )),
+        activity,
+    ))
+}
+
+async fn run_bot_passes(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
     pass1: &mut Option<String>,
+    tool_events: &mut Vec<Value>,
 ) -> Result<String, CliTurnError> {
     check_bot_active(runtime, turn).await?;
-    let cli = BotCliTurn::resolve(runtime, turn).await?;
+    let (delegation_context, delegation_events) =
+        resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
+    merge_activity_events(tool_events, &delegation_events);
+    check_bot_active(runtime, turn).await?;
+    let cli = BotCliTurn::resolve(runtime, turn, delegation_context).await?;
+    merge_activity_events(tool_events, &cli.skill_events);
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role);
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
-    let mut cancel = cancel;
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
         let role_prompt = format!("{identity}\n\n{instructions}");
@@ -678,20 +1045,29 @@ async fn run_bot_passes(
         emit_bot_progress(
             runtime,
             turn,
+            &turn.trace,
             "single",
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        return run_pass(
+        let (text, single_events) = run_pass(
             runtime,
             turn,
             cancel,
             cli.run_pass(&turn.prompt, &role_prompt, heartbeat_interval, |signal| {
-                emit_bot_progress(runtime, turn, "single", &single_label, signal);
+                emit_bot_progress(
+                    runtime,
+                    turn,
+                    &turn.trace,
+                    "single",
+                    &single_label,
+                    signal,
+                );
             }),
         )
-        .await
-        .map(|text| redact_bot_response(&text));
+        .await?;
+        merge_activity_events(tool_events, &single_events);
+        return Ok(redact_bot_response(&text));
     }
 
     publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
@@ -699,21 +1075,23 @@ async fn run_bot_passes(
     emit_bot_progress(
         runtime,
         turn,
+        &turn.trace,
         "pass1",
         &pass1_label,
         CliProgressSignal::PHASE_START,
     );
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
-    let analysis = run_pass(
+    let (analysis, pass1_events) = run_pass(
         runtime,
         turn,
         cancel.as_deref_mut(),
         cli.run_pass(&turn.prompt, &rewrite_prompt, heartbeat_interval, |signal| {
-            emit_bot_progress(runtime, turn, "pass1", &pass1_label, signal);
+            emit_bot_progress(runtime, turn, &turn.trace, "pass1", &pass1_label, signal);
         }),
     )
     .await?;
+    merge_activity_events(tool_events, &pass1_events);
     let (rewritten, analysis) = prepare_rewrite(&analysis);
     *pass1 = Some(analysis);
     let analysis = pass1.as_deref().expect("completed rewrite");
@@ -722,20 +1100,22 @@ async fn run_bot_passes(
     emit_bot_progress(
         runtime,
         turn,
+        &turn.trace,
         "pass2",
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
-    let result = run_pass(
+    let (result, pass2_events) = run_pass(
         runtime,
         turn,
         cancel,
         cli.run_pass(&rewritten, &pass2_role_prompt, heartbeat_interval, |signal| {
-            emit_bot_progress(runtime, turn, "pass2", &pass2_label, signal);
+            emit_bot_progress(runtime, turn, &turn.trace, "pass2", &pass2_label, signal);
         }),
     )
     .await?;
+    merge_activity_events(tool_events, &pass2_events);
     Ok(combine_passes(analysis, &redact_bot_response(&result)))
 }
 
@@ -795,12 +1175,13 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     semaphore: Arc<Semaphore>,
 ) -> Result<String, CliTurnError> {
     let mut pass1 = None;
+    let mut tool_events = Vec::new();
     let mut result: Result<_, CliTurnError> = async {
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
-        let text = run_bot_passes(runtime, turn, cancel, &mut pass1).await?;
+        let text = run_bot_passes(runtime, turn, cancel, &mut pass1, &mut tool_events).await?;
         check_bot_active(runtime, turn).await?;
-        publish_phase(runtime, turn, "done", text.clone()).await?;
+        publish_phase_with_tool_events(runtime, turn, "done", text.clone(), tool_events).await?;
         Ok(text)
     }
     .await;
@@ -1407,5 +1788,201 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn deep_drill_detection_and_tag_stripping_handle_presets_and_stray_tags() {
+        assert!(is_deep_drill_bot(
+            &json!({"slug": "custom", "executionMode": "rewrite_and_execute"})
+        ));
+        assert!(is_deep_drill_bot(
+            &json!({"slug": "deep-drill", "executionMode": "single_pass"})
+        ));
+        assert!(is_deep_drill_bot(
+            &json!({"slug": "deep-drill-2", "executionMode": "single_pass"})
+        ));
+        assert!(!is_deep_drill_bot(
+            &json!({"slug": "deep-driller", "executionMode": "single_pass"})
+        ));
+        assert!(!is_deep_drill_bot(
+            &json!({"slug": "market-research", "executionMode": "single_pass"})
+        ));
+
+        assert_eq!(
+            strip_rewritten_prompt_tags(
+                "<rewritten_prompt>  clean answer  </rewritten_prompt>"
+            ),
+            "clean answer"
+        );
+        assert_eq!(
+            strip_rewritten_prompt_tags("summary<rewritten_prompt>\n</rewritten_prompt>"),
+            "summary"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_delegation_respects_cancellation_and_skips_self_mention() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-deleg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let cli = dir.join("slow-deleg-cli.sh");
+        fs::write(
+            &cli,
+            "#!/bin/sh\nset -eu\nwhile true; do /bin/sleep 0.05; done\n",
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "host-id",
+            "slug": "market-research",
+            "displayName": "시장조사 봇",
+            "agentHarness": "codex",
+        }))
+        .expect("create host");
+        db.create_bot(&json!({
+            "botId": "drill-id",
+            "slug": "deep-drill",
+            "displayName": "딥 드릴",
+            "executionMode": "rewrite_and_execute",
+            "agentHarness": "codex",
+        }))
+        .expect("create drill");
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+
+        let (_, self_turn) = prepare_bot_chat_turn(
+            &db,
+            "host-id",
+            &json!({"content": "@market-research 자체 점검"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare self turn");
+        let self_turn = self_turn.expect("self turn");
+        let self_ctx = resolve_direct_delegation_context(&runtime, &self_turn, None)
+            .await
+            .expect("self mention skips delegation");
+        assert_eq!(self_ctx, (None, Vec::new()));
+
+        let (_, deleg_turn) = prepare_bot_chat_turn(
+            &db,
+            "host-id",
+            &json!({"content": "@deep-drill AI 코딩 툴 시장 조사"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare deleg turn");
+        let deleg_turn = deleg_turn.expect("deleg turn");
+        let (tx, mut rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            resolve_direct_delegation_context(&runtime, &deleg_turn, Some(&mut rx)).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = tx.send(());
+        let err = handle
+            .await
+            .expect("join")
+            .expect_err("cancellation must abort delegation");
+        assert_eq!(err.code, "turn_cancelled");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn korean_compact_mentions_and_particles_and_instruction_delegation_work() {
+        let drill = json!({
+            "botId": "drill-id",
+            "state": "active",
+            "slug": "deep-drill",
+            "displayName": "딥 드릴",
+            "executionMode": "rewrite_and_execute"
+        });
+        let drill2 = json!({
+            "botId": "drill-2",
+            "state": "active",
+            "slug": "deep-drill-2",
+            "displayName": "딥 드릴 2",
+            "executionMode": "rewrite_and_execute"
+        });
+        let host = json!({
+            "botId": "host-id",
+            "state": "active",
+            "slug": "market-research",
+            "displayName": "시장조사 봇",
+            "role": "시장조사 전문가"
+        });
+        let bots = [drill.clone(), drill2.clone(), host.clone()];
+
+        assert_eq!(
+            resolve_mentioned_bot("@딥드릴 조사해 줘", &bots),
+            Some((&bots[0], "조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("먼저 @딥드릴을 호출해 분석해", &bots),
+            Some((&bots[0], "먼저 호출해 분석해".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥드릴로 시장조사", &bots),
+            Some((&bots[0], "시장조사".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥드릴에게 물어봐", &bots),
+            Some((&bots[0], "물어봐".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥 드릴한테 맡겨", &bots),
+            Some((&bots[0], "맡겨".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥드릴2를 호출해", &bots),
+            Some((&bots[1], "호출해".to_string()))
+        );
+        assert_eq!(resolve_mentioned_bot("@딥드릴러 조사", &bots), None);
+
+        let turn = BotChatTurn {
+            bot: host,
+            conversation_id: "conv-host".to_string(),
+            message_id: "msg-1".to_string(),
+            user_seq: 1,
+            prompt: "B2B SaaS 온보딩 시장 조사".to_string(),
+            estop_epoch: 0,
+            trace: InvocationTrace::root(),
+            origin: BotChatOrigin::Direct,
+        };
+        let target = find_direct_delegation_target(
+            &turn,
+            Some("먼저 @딥드릴을 호출해 심화 분석한 뒤 시장 조사를 정리해 줘"),
+            &bots,
+        )
+        .expect("no estop error")
+        .expect("instructions mention resolved");
+        assert_eq!(target.0["botId"], "drill-id");
+        assert_eq!(target.1, "B2B SaaS 온보딩 시장 조사");
+
+        let mut role_bot = turn.bot.clone();
+        role_bot["role"] = json!("먼저 @딥드릴에게 심화 분석을 맡기는 역할");
+        let role_turn = BotChatTurn {
+            bot: role_bot,
+            ..turn
+        };
+        let role_target = find_direct_delegation_target(&role_turn, None, &bots)
+            .expect("no estop error")
+            .expect("role mention resolved");
+        assert_eq!(role_target.0["botId"], "drill-id");
+        assert_eq!(role_target.1, "B2B SaaS 온보딩 시장 조사");
     }
 }
