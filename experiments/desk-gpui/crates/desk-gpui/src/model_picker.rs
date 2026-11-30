@@ -731,18 +731,21 @@ pub fn render_model_picker_popover(
                         })
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.5))
-                                .min_w_0()
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .min_w_0()
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(12.0))
                                                 .font_weight(if is_selected {
                                                     FontWeight::SEMIBOLD
@@ -760,6 +763,8 @@ pub fn render_model_picker_popover(
                                         .when(opt.is_default, |d| {
                                             d.child(
                                                 div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .px(px(5.0))
                                                     .py(px(1.0))
                                                     .rounded(px(radius::XS))

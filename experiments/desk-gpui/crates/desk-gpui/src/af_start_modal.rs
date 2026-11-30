@@ -1673,7 +1673,7 @@ impl Render for AfStartTaskModal {
                             .when(!self.state.project_name.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .max_w(px(260.0))
                                         .truncate()
                                         .px(px(8.0))

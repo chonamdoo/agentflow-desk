@@ -407,7 +407,9 @@ impl Render for InboxPane {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .max_w_full()
                             .text_size(px(22.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
@@ -737,6 +739,7 @@ fn render_inbox_detail(
                                 .gap(px(2.0))
                                 .child(
                                     div()
+                                        .w_full()
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(13.5))
@@ -1301,8 +1304,9 @@ fn render_bot_approval_inbox_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w(px(140.0))
+                        .max_w_full()
                         .flex_1()
-                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -1315,6 +1319,7 @@ fn render_bot_approval_inbox_card(
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(13.0))

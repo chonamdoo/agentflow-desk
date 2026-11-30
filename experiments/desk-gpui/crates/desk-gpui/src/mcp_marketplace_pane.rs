@@ -457,7 +457,7 @@ impl McpMarketplacePane {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(120.0))
                                     .max_w_full()
                                     .truncate()
                                     .text_size(px(12.5))

@@ -999,8 +999,6 @@ impl Render for WorkflowModal {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .min_w_0()
-                            .flex_1()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -1014,7 +1012,8 @@ impl Render for WorkflowModal {
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .max_w_full()
                                             .truncate()
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
                                             .text_xs()
@@ -1445,8 +1444,9 @@ impl Render for WorkflowModal {
                 .pt_1()
                 .child(
                     div()
+                        .min_w(px(140.0))
+                        .max_w_full()
                         .flex_1()
-                        .min_w_0()
                         .text_xs()
                         .text_color(rgb(palette.fg4))
                         .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),

@@ -682,8 +682,9 @@ impl SchedulePane {
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .max_w_full()
                             .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
@@ -835,10 +836,11 @@ impl SchedulePane {
                                     .gap(px(4.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -848,6 +850,7 @@ impl SchedulePane {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
                                                     .min_w_0()
                                                     .truncate()
                                                     .font_family(MONO_FONT_FAMILY)
@@ -942,8 +945,8 @@ impl SchedulePane {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .min_w_0()
-                                        .truncate()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_today {

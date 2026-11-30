@@ -7844,7 +7844,8 @@ impl DeskApp {
             )
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(px(64.0))
+                    .max_w_full()
                     .truncate()
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)

@@ -1207,8 +1207,9 @@ impl Render for McpInstallModal {
                                 .gap(px(8.0))
                                 .child(
                                     div()
+                                        .min_w(px(140.0))
+                                        .max_w_full()
                                         .flex_1()
-                                        .min_w_0()
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
@@ -1291,8 +1292,9 @@ impl Render for McpInstallModal {
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
                                     .flex_1()
-                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
@@ -1577,7 +1579,7 @@ impl Render for McpInstallModal {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .flex_shrink_0()
                                     .max_w_full()
                                     .truncate()
                                     .text_size(px(15.0))

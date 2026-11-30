@@ -3053,7 +3053,9 @@ impl AddBotModal {
                             )
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
+                                    .flex_1()
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg4))
                                     .child(
@@ -4461,7 +4463,9 @@ impl AddBotModal {
                         .gap_2()
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .max_w_full()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
@@ -4668,7 +4672,8 @@ impl AddBotModal {
                         .gap_2p5()
                         .child(
                             div()
-                                .min_w_0()
+                                .min_w(px(120.0))
+                                .max_w_full()
                                 .truncate()
                                 .text_size(px(11.0))
                                 .text_color(rgb(palette.fg4))
@@ -4798,6 +4803,7 @@ impl AddBotModal {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()
@@ -5298,6 +5304,7 @@ impl AddBotModal {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()

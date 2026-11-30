@@ -1004,7 +1004,8 @@ pub fn render_chat_image_gallery_observed(
                             )
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .min_w(px(60.0))
+                                    .max_w_full()
                                     .flex()
                                     .items_center()
                                     .gap(px(3.0))
@@ -1108,8 +1109,8 @@ pub fn render_chat_loopback_links(
         };
         let mut chip = div()
             .id(chip_id)
+            .flex_shrink_0()
             .max_w_full()
-            .min_w_0()
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(radius::PILL))
@@ -1132,7 +1133,13 @@ pub fn render_chat_loopback_links(
                 12.0,
                 Hsla::from(rgb(palette.running)),
             ))
-            .child(div().min_w_0().truncate().child(display_label))
+            .child(
+                div()
+                    .min_w(px(60.0))
+                    .max_w_full()
+                    .truncate()
+                    .child(display_label),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -1183,6 +1190,7 @@ pub fn render_image_preview_panel_observed(
     let active = gallery.active_item();
 
     let mut header_left = div()
+        .flex_1()
         .min_w_0()
         .flex()
         .items_center()
@@ -1194,8 +1202,8 @@ pub fn render_image_preview_panel_observed(
         ))
         .child(
             div()
-                .min_w_0()
-                .truncate()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
@@ -1458,8 +1466,8 @@ pub fn render_image_preview_panel_observed(
             picker_strip = picker_strip.child(
                 div()
                     .id(("image-preview-pill", ix))
+                    .flex_shrink_0()
                     .max_w(px(140.0))
-                    .min_w_0()
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(radius::SM))
@@ -1484,7 +1492,7 @@ pub fn render_image_preview_panel_observed(
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
                     .on_click(move |_, _, _| on_select(ix))
-                    .child(div().min_w_0().truncate().child(format!("{}. {}", ix + 1, item.label))),
+                    .child(div().w_full().min_w_0().truncate().child(format!("{}. {}", ix + 1, item.label))),
             );
         }
         footer = footer.child(

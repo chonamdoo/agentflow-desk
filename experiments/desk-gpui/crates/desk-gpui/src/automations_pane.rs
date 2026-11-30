@@ -1033,13 +1033,16 @@ impl AutomationsPane {
             .gap(px(10.0))
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(px(180.0))
+                    .max_w_full()
+                    .flex_1()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
