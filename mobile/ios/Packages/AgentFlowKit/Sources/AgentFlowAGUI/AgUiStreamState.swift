@@ -83,6 +83,7 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var lastHeartbeatSequence: Int
     public var roomProgressByRoomId: [String: RoomProgressEvent]
     public var progressGuard: ProgressLivenessGuard
+    public var completedBotMessageCount: Int
 
     public init(
         connectionStatus: AgUiStreamConnectionStatus = .disconnected,
@@ -105,7 +106,8 @@ public struct AgUiSessionState: Sendable, Equatable {
         lastProgressTimestampMs: Int64? = nil,
         lastHeartbeatSequence: Int = 0,
         roomProgressByRoomId: [String: RoomProgressEvent] = [:],
-        progressGuard: ProgressLivenessGuard = ProgressLivenessGuard()
+        progressGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
+        completedBotMessageCount: Int = 0
     ) {
         self.connectionStatus = connectionStatus
         self.activeRunId = activeRunId
@@ -128,6 +130,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.lastHeartbeatSequence = lastHeartbeatSequence
         self.roomProgressByRoomId = roomProgressByRoomId
         self.progressGuard = progressGuard
+        self.completedBotMessageCount = completedBotMessageCount
     }
 
     public var estopActive: Bool {
@@ -366,6 +369,7 @@ public enum AgUiStateReducer {
                     next.progressGuard.markMessageTerminal(messageId)
                     next.liveProgressLabel = nil
                     next.liveProgressPhase = nil
+                    next.completedBotMessageCount += 1
                 }
             }
 

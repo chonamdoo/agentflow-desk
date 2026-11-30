@@ -152,7 +152,6 @@ public enum UserFacingCopy {
     public static let connectorDesktopOnlyNotice = "연결 추가·수정은 데스크톱에서만"
     public static let deleteBotConfirmTitle = "봇을 삭제할까요?"
     public static let deleteBotLabel = "봇 삭제"
-    public static let executionModeDeepDrillBadge = "2단계 심화 자동 실행"
     public static let createRoomTitle = "새 그룹 대화"
     public static let editRoomMembersTitle = "구성원 편집"
 
@@ -227,7 +226,6 @@ public enum UserFacingCopy {
             connectorDesktopOnlyNotice,
             deleteBotConfirmTitle,
             deleteBotLabel,
-            executionModeDeepDrillBadge,
             createRoomTitle,
             editRoomMembersTitle,
             BotBrowserWallAlert.canonicalTitleKo

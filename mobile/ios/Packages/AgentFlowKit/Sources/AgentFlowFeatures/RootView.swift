@@ -255,6 +255,7 @@ public struct RootView: View {
                 botName: botName,
                 runId: runId ?? stores.bots.state.queuedRunIds[botId],
                 botSummary: stores.bots.state.bots.first { $0.id == botId },
+                chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
                 deliverables: stores.bots.state.deliverables,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.botId == botId },
                 promptError: stores.bots.state.promptErrors[botId],
@@ -332,10 +333,14 @@ public struct RootView: View {
                     stores.bots.send(.dismissResumableNotice)
                 },
                 onLoadPreSendContext: {
+                    stores.bots.send(.loadBotMessages(botId: botId))
                     stores.bots.send(.loadMcpPreview(projectId: stores.projects.state.selectedProjectId, botId: botId))
                     stores.bots.send(.loadBotIntegrations(botId: botId))
                     stores.bots.send(.loadBotAutomations(botId: botId))
                     stores.bots.send(.loadResumableSessions)
+                },
+                onRefreshMessages: {
+                    stores.bots.send(.loadBotMessages(botId: botId))
                 },
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },

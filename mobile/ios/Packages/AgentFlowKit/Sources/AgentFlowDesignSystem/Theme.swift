@@ -477,30 +477,46 @@ public struct AgentFlowWrapLayout: Layout {
 
     public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let result = arrange(width: bounds.width, subviews: subviews)
-        for (index, origin) in result.origins.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        for index in subviews.indices {
+            let origin = result.origins[index]
+            subviews[index].place(
+                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                proposal: result.proposals[index]
+            )
         }
     }
 
-    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
+    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint], proposals: [ProposedViewSize]) {
+        let maxWidth = width.isFinite && width > 0 ? width : nil
         var origins: [CGPoint] = []
+        var proposals: [ProposedViewSize] = []
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var maxX: CGFloat = 0
         for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
+            let intrinsic = view.sizeThatFits(.unspecified)
+            let itemProposal: ProposedViewSize
+            let size: CGSize
+            if let maxWidth, intrinsic.width > maxWidth {
+                itemProposal = ProposedViewSize(width: maxWidth, height: nil)
+                size = view.sizeThatFits(itemProposal)
+            } else {
+                itemProposal = .unspecified
+                size = intrinsic
+            }
+            if x > 0, let maxWidth, x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
             origins.append(CGPoint(x: x, y: y))
+            proposals.append(itemProposal)
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             maxX = max(maxX, x - spacing)
         }
-        return (CGSize(width: maxX, height: y + rowHeight), origins)
+        return (CGSize(width: maxX, height: y + rowHeight), origins, proposals)
     }
 }
 

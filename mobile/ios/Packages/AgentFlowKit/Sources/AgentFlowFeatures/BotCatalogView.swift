@@ -83,10 +83,6 @@ public struct BotCatalogView: View {
                                         .foregroundStyle(palette.fg)
                                     AgentFlowWrapLayout(spacing: 6) {
                                         KindTag(UserFacingCopy.botRoleLabelKo(bot.role))
-                                        if let modeBadge = bot.executionMode.badgeLabelKo {
-                                            KindTag(modeBadge)
-                                                .accessibilityIdentifier("catalog-bot-exec-mode-\(bot.id)")
-                                        }
                                     }
                                 }
                                 Spacer(minLength: 0)
@@ -209,9 +205,6 @@ public struct BotCatalogView: View {
             }
 
             AgentFlowWrapLayout(spacing: 7) {
-                if let modeBadge = template.executionMode.badgeLabelKo {
-                    KindTag(modeBadge)
-                }
                 if let trigger = template.defaultTriggerWhenKo, !trigger.isEmpty {
                     KindTag(trigger)
                 }
@@ -234,9 +227,6 @@ public struct BotCatalogView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack {
                         KindTag(template.categoryLabelKo)
-                        if let modeBadge = template.executionMode.badgeLabelKo {
-                            KindTag(modeBadge)
-                        }
                         Spacer(minLength: 0)
                         KindTag("v\(template.packVersion)")
                     }

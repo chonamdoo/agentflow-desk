@@ -18,14 +18,116 @@ public enum BotExecutionMode: String, CaseIterable, Codable, Sendable, Equatable
     public var isDeepDrill: Bool {
         self == .rewriteAndExecute
     }
+}
 
-    public var badgeLabelKo: String? {
-        switch self {
-        case .rewriteAndExecute:
-            return UserFacingCopy.executionModeDeepDrillBadge
-        case .singlePass:
-            return nil
+public enum BotToolActivityKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case tool
+    case skill
+    case bot
+}
+
+public struct BotToolActivity: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let kind: BotToolActivityKind
+    public let name: String
+    public let detail: String?
+
+    public init(id: String? = nil, kind: BotToolActivityKind, name: String, detail: String? = nil) {
+        let cleanedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedDetail = (cleanedDetail?.isEmpty == false) ? cleanedDetail : nil
+        self.id = id ?? "\(kind.rawValue):\(name):\(normalizedDetail ?? "")"
+        self.kind = kind
+        self.name = name
+        self.detail = normalizedDetail
+    }
+
+    public var displayLabelKo: String {
+        switch kind {
+        case .skill:
+            return "스킬 · \(name)"
+        case .bot:
+            let handle = name.hasPrefix("@") ? name : "@\(name)"
+            return "협업 · \(handle)"
+        case .tool:
+            return "도구 · \(name)"
         }
+    }
+}
+
+public enum BotChatRole: String, Codable, Sendable, Equatable, Hashable {
+    case user
+    case assistant
+    case system
+    case tool
+
+    public init(rawOptional: String?) {
+        switch rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "user", "owner":
+            self = .user
+        case "assistant", "bot":
+            self = .assistant
+        case "system":
+            self = .system
+        case "tool":
+            self = .tool
+        default:
+            self = .assistant
+        }
+    }
+}
+
+public struct BotChatMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let messageId: String
+    public let conversationId: String
+    public let botId: String
+    public let seq: Int
+    public let role: BotChatRole
+    public let content: String
+    public let linkedRunId: String?
+    public let linkedApprovalId: String?
+    public let statusCode: String?
+    public let reasonCode: String?
+    public let toolEvents: [BotToolActivity]
+    public let createdAt: Date?
+
+    public var id: String { messageId }
+
+    public init(
+        messageId: String,
+        conversationId: String = "",
+        botId: String = "",
+        seq: Int = 0,
+        role: BotChatRole,
+        content: String,
+        linkedRunId: String? = nil,
+        linkedApprovalId: String? = nil,
+        statusCode: String? = nil,
+        reasonCode: String? = nil,
+        toolEvents: [BotToolActivity] = [],
+        createdAt: Date? = nil
+    ) {
+        self.messageId = messageId
+        self.conversationId = conversationId
+        self.botId = botId
+        self.seq = seq
+        self.role = role
+        self.content = content
+        self.linkedRunId = linkedRunId
+        self.linkedApprovalId = linkedApprovalId
+        self.statusCode = statusCode
+        self.reasonCode = reasonCode
+        self.toolEvents = toolEvents
+        self.createdAt = createdAt
+    }
+}
+
+public struct BotChatThread: Sendable, Equatable, Hashable {
+    public let conversationId: String?
+    public let messages: [BotChatMessage]
+
+    public init(conversationId: String? = nil, messages: [BotChatMessage] = []) {
+        self.conversationId = conversationId
+        self.messages = messages
     }
 }
 

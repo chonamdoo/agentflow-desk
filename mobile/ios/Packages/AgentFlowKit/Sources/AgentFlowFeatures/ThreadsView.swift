@@ -116,9 +116,6 @@ public struct ThreadsView: View {
                                 Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
-                                if let modeBadge = bot.executionMode.badgeLabelKo {
-                                    KindTag(modeBadge)
-                                }
                             }
                             Spacer(minLength: 0)
                             VStack(alignment: .trailing, spacing: 4) {
@@ -286,6 +283,7 @@ public struct BotLiveRunView: View {
     private let botName: String
     private let runId: String?
     private let botSummary: BotSummary?
+    private let chatMessages: [BotChatMessage]
     private let deliverables: [DeliverableReceipt]
     private let hasPendingApproval: Bool
     private let promptError: String?
@@ -339,6 +337,7 @@ public struct BotLiveRunView: View {
     private let onResumeSession: ((String) -> Void)?
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
+    private let onRefreshMessages: (() -> Void)?
     private let onSendPrompt: (String) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
@@ -359,6 +358,7 @@ public struct BotLiveRunView: View {
         botName: String,
         runId: String?,
         botSummary: BotSummary? = nil,
+        chatMessages: [BotChatMessage] = [],
         deliverables: [DeliverableReceipt] = [],
         hasPendingApproval: Bool,
         promptError: String? = nil,
@@ -412,6 +412,7 @@ public struct BotLiveRunView: View {
         onResumeSession: ((String) -> Void)? = nil,
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
+        onRefreshMessages: (() -> Void)? = nil,
         onSendPrompt: @escaping (String) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
@@ -421,6 +422,7 @@ public struct BotLiveRunView: View {
         self.botName = botName
         self.runId = runId
         self.botSummary = botSummary
+        self.chatMessages = chatMessages
         self.deliverables = deliverables
         self.hasPendingApproval = hasPendingApproval
         self.promptError = promptError
@@ -474,6 +476,7 @@ public struct BotLiveRunView: View {
         self.onResumeSession = onResumeSession
         self.onDismissResumableNotice = onDismissResumableNotice
         self.onLoadPreSendContext = onLoadPreSendContext
+        self.onRefreshMessages = onRefreshMessages
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -507,10 +510,6 @@ public struct BotLiveRunView: View {
                         HStack(spacing: AgentFlowSpace.u2) {
                             KindTag(UserFacingCopy.botRoleLabelKo(botSummary.role))
                             KindTag("확인 기준 · \(botSummary.approvalMode.labelKo)")
-                            if let modeBadge = botSummary.executionMode.badgeLabelKo {
-                                KindTag(modeBadge)
-                                    .accessibilityIdentifier("bot-detail-exec-mode-badge")
-                            }
                             if browserCapabilities.readEnabled {
                                 KindTag(browserCapabilities.statusLabelKo)
                             }
@@ -556,7 +555,7 @@ public struct BotLiveRunView: View {
                     )
                 }
 
-                let isBeforeFirstTurn = state.messages.isEmpty && !state.isRunning && runId == nil
+                let isBeforeFirstTurn = chatMessages.isEmpty && state.messages.isEmpty && !state.isRunning && runId == nil
                 if isBeforeFirstTurn, !mcpPreviewServers.isEmpty || mcpPreviewError != nil {
                     PreSendMcpPreviewCard(
                         servers: mcpPreviewServers,
@@ -610,7 +609,22 @@ public struct BotLiveRunView: View {
                     )
                 }
 
-                ForEach(state.messages.filter(\.isFinished)) { message in
+                ForEach(chatMessages) { message in
+                    botChatMessageCard(message, palette: palette)
+                }
+
+                let persistedIds = Set(chatMessages.map(\.messageId))
+                let lastPersistedText = chatMessages
+                    .last(where: { $0.role == .assistant })?
+                    .content
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let unpersistedStreamMessages = state.messages.filter { msg in
+                    guard msg.isFinished else { return false }
+                    if persistedIds.contains(msg.id) { return false }
+                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty || trimmed != lastPersistedText
+                }
+                ForEach(unpersistedStreamMessages) { message in
                     BotProseCard(agentName: botName, text: message.text)
                 }
 
@@ -830,7 +844,11 @@ public struct BotLiveRunView: View {
                    let last = viewModel.sessionState.messages.last?.text {
                     SpeechReader.shared.speak(last)
                 }
+                onRefreshMessages?()
             }
+        }
+        .onChange(of: state.completedBotMessageCount) { _, _ in
+            onRefreshMessages?()
         }
         .onChange(of: state.lastHeartbeatSequence) { _, _ in
             if state.isRunning {
@@ -909,6 +927,50 @@ public struct BotLiveRunView: View {
         case .connected: return "연결됨"
         case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
         case .failed(let message): return "연결 실패 · \(message)"
+        }
+    }
+
+    @ViewBuilder
+    private func botChatMessageCard(_ message: BotChatMessage, palette: AgentFlowPalette) -> some View {
+        switch message.role {
+        case .user:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("나")
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    if let createdAt = message.createdAt {
+                        Text(RelativeAge.label(from: createdAt, now: Date()))
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                }
+                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(AgentFlowSpace.u3)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+
+        case .system:
+            InlineNotice(
+                tone: message.statusCode?.lowercased() == "failed" ? .failed : .idle,
+                icon: message.statusCode?.lowercased() == "failed" ? "exclamationmark.triangle" : "info.circle",
+                title: "시스템 안내",
+                detail: message.content
+            )
+
+        case .assistant, .tool:
+            BotProseCard(
+                agentName: botName,
+                text: UnicodeSafeText.preserveTranscriptBlock(message.content),
+                toolEvents: message.toolEvents
+            )
+            .accessibilityIdentifier("bot-chat-message-\(message.messageId)")
         }
     }
 
