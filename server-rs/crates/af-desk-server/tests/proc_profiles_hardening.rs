@@ -677,17 +677,47 @@ async fn orchestrator_and_explorer_bot_enforce_readonly_tool_profiles_and_utc_da
     let log_dir = std::env::temp_dir().join(format!("af-profiles-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&log_dir).expect("log dir");
     let cli_body = format!(
-        "#!/bin/sh\n\
-set -eu\n\
-seq_file=\"{}/seq\"\n\
-count=0\n\
-if [ -f \"$seq_file\" ]; then read -r count < \"$seq_file\"; fi\n\
-count=$((count + 1))\n\
-printf '%s\\n' \"$count\" > \"$seq_file\"\n\
-for arg in \"$@\"; do printf 'ARG:%s\\n' \"$arg\"; done > \"{}/call-$count.argv\"\n\
-printf '%s\\n' '{{\"result\":\"profile ok\",\"session_id\":\"prof-sess\",\"thread_id\":\"prof-thread\",\"conversation_id\":\"prof-conv\"}}'\n",
-        log_dir.display(),
-        log_dir.display()
+        r#"#!/bin/sh
+set -eu
+seq_file="{log}/seq"
+count=0
+if [ -f "$seq_file" ]; then read -r count < "$seq_file"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$seq_file"
+for arg in "$@"; do printf 'ARG:%s\n' "$arg"; done > "{log}/call-$count.argv"
+if [ "${{1:-}}" = "acp" ]; then
+  rpc_log="{log}/call-$count.rpc"
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$rpc_log"
+    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
+        ;;
+      *'"method":"session/new"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"prof-conv\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '%s\n' '{{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{{"sessionId":"prof-conv","toolCall":{{"toolCallId":"edit-1","kind":"edit"}},"options":[{{"optionId":"allow-edit","kind":"allow_once"}},{{"optionId":"reject-edit","kind":"reject_once"}}]}}}}'
+        IFS= read -r perm_reply
+        printf '%s\n' "$perm_reply" >> "$rpc_log"
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"prof-conv","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"profile ok"}}}}}}}}'
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+        ;;
+      *'"method":"session/close"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        exit 0
+        ;;
+    esac
+  done
+  exit 0
+fi
+printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"prof-thread","conversation_id":"prof-conv"}}'
+"#,
+        log = log_dir.display()
     );
     let fixture = Fixture::start("tool-profiles", &cli_body).await;
     let today_line = current_utc_date_instruction();
@@ -833,8 +863,36 @@ printf '%s\\n' '{{\"result\":\"profile ok\",\"session_id\":\"prof-sess\",\"threa
     assert!(call3.contains("ARG:-c\nARG:sandbox_mode=\"read-only\"\n"));
 
     let call4 = fs::read_to_string(log_dir.join("call-4.argv")).expect("call 4");
-    assert!(call4.contains("ARG:--mode\nARG:plan\nARG:--sandbox\n"));
-    assert!(call4.contains(&today_line));
+    assert_eq!(call4, "ARG:acp\nARG:--stdio\nARG:--process-per-session\n");
+    assert!(!call4.contains("ARG:-p\n") && !call4.contains("ARG:--mode\n") && !call4.contains("ARG:--sandbox\n"));
+    let call4_rpc = fs::read_to_string(log_dir.join("call-4.rpc")).expect("call 4 rpc");
+    let call4_msgs: Vec<Value> = call4_rpc
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid rpc json"))
+        .collect();
+    assert!(
+        call4_msgs.iter().any(|msg| {
+            (msg["method"] == "session/set_mode" && msg["params"]["modeId"] == "plan")
+                || (msg["method"] == "session/set_config_option"
+                    && msg["params"]["configId"] == "mode"
+                    && msg["params"]["value"] == "plan")
+        }),
+        "expected plan mode on agy ReadOnlyExplorer: {call4_msgs:?}"
+    );
+    let call4_prompt = call4_msgs
+        .iter()
+        .find(|msg| msg["method"] == "session/prompt")
+        .and_then(|msg| msg["params"]["prompt"][0]["text"].as_str())
+        .expect("call 4 session/prompt text");
+    assert!(call4_prompt.contains(&today_line), "missing UTC date in {call4_prompt}");
+    assert!(
+        call4_msgs.iter().any(|msg| {
+            msg["id"] == 501
+                && msg["result"]["outcome"]["outcome"] == "selected"
+                && msg["result"]["outcome"]["optionId"] == "reject-edit"
+        }),
+        "ReadOnlyExplorer must reject edit permission request: {call4_msgs:?}"
+    );
 
     let call5 = fs::read_to_string(log_dir.join("call-5.argv")).expect("call 5");
     assert!(call5.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
