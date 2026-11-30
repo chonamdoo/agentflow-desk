@@ -9,7 +9,7 @@ use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
     AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
     AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest,
-    ApprovalDecider, ApprovalDecision, AutomationItemRecord,
+    AfState, ApprovalDecider, ApprovalDecision, AutomationItemRecord,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
@@ -18,23 +18,27 @@ use desk_protocol::{
     ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
     DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
-    ExternalConnectorStatus, FactorySettings, GenUiBlock, HostMode, HostResumeResponse,
-    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
+    ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
+    HostResumeResponse, HostStatusResponse, ImageEnginesResponse, ImageTestResponse,
+    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, OAuthCompleteRequest,
-    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectRemoveBlocker, ProviderAccountsListResponse,
+    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, NetworkPutRequest,
+    NetworkSettingsResponse, OAuthCompleteRequest, OAuthStartRequest, OAuthStartResponse,
+    OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest, ProjectAddFailure,
+    ProjectPatchResult, ProjectRemoveBlocker, ProjectSettingsPatch, ProviderAccountsListResponse,
     ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
-    RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
-    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest, UpdateRoomRequest,
-    SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RefreshProviderModelsResponse,
+    ResumableSessionEntry, ResumeRecoveryResponse, RoomDetail, RoomMemberRef, RoomMessage,
+    RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse,
+    SecretsListResponse, SendExecuteRequest, SendRoomMessageRequest, SetNetworkPasswordResponse,
+    SessionSnapshot, SessionStatus, SettingsDocument, StartSessionOutcome, StartSessionRequest,
+    ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
+    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
+    UpsertBotBindingRequest, UpsertConnectorRequest, VoiceInventoryResponse, WalkthroughGraph,
+    WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -448,6 +452,23 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
+    SettingsDocumentLoaded(Result<Box<SettingsDocument>, String>),
+    ProjectSettingsPatched(Result<ProjectPatchResult, String>),
+    SecretsLoaded(Result<SecretsListResponse, String>),
+    SecretActionDone(Result<String, String>),
+    KillSwitchUpdated(Result<KillSwitchResponse, String>),
+    AfStateLoaded(Result<AfState, String>),
+    UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
+    UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
+    UpdateActionDone(Result<String, String>),
+    ImageEnginesLoaded(Result<ImageEnginesResponse, String>),
+    ImageTestDone(Result<ImageTestResponse, String>),
+    VoiceLocalLoaded(Result<VoiceInventoryResponse, String>),
+    VoicesLoaded(Result<VoiceInventoryResponse, String>),
+    GitHubConnectionLoaded(Result<GitHubConnectionResponse, String>),
+    NetworkSettingsUpdated(Result<NetworkSettingsResponse, String>),
+    NetworkPasswordUpdated(Result<SetNetworkPasswordResponse, String>),
+    ProviderModelsRefreshed(Result<RefreshProviderModelsResponse, String>),
 }
 
 #[derive(Debug, Default)]
@@ -1751,6 +1772,345 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::FactorySettingsLoaded(res)).await;
+        });
+    }
+
+    /// Returns a cloned handle to the currently connected [`DeskClient`], if any.
+    pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
+        self.client_slot.lock().expect("client").clone()
+    }
+
+    pub fn refresh_settings_document(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_settings_document()
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(res)).await;
+        });
+    }
+
+    pub fn patch_settings_document(&self, patch: serde_json::Value) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .patch_settings_document(&patch)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(res)).await;
+        });
+    }
+
+    pub fn patch_project_settings(&self, project_id: String, patch: ProjectSettingsPatch) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ProjectSettingsPatched(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .patch_project_settings(&project_id, &patch)
+                .await
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+            let _ = tx.send(BackendMsg::ProjectSettingsPatched(res)).await;
+        });
+    }
+
+    pub fn refresh_secrets(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.list_secrets().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::SecretsLoaded(res)).await;
+        });
+    }
+
+    pub fn put_secret(&self, key: String, value: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SecretActionDone(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.put_secret(&key, &value).await {
+                Ok(_) => {
+                    if let Ok(list) = client.list_secrets().await {
+                        let _ = tx.send(BackendMsg::SecretsLoaded(Ok(list))).await;
+                    }
+                    Ok(format!("시크릿 '{key}' 저장됨"))
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::SecretActionDone(res)).await;
+        });
+    }
+
+    pub fn delete_secret(&self, key: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SecretActionDone(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.delete_secret(&key).await {
+                Ok(_) => {
+                    if let Ok(list) = client.list_secrets().await {
+                        let _ = tx.send(BackendMsg::SecretsLoaded(Ok(list))).await;
+                    }
+                    Ok(format!("시크릿 '{key}' 삭제됨"))
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::SecretActionDone(res)).await;
+        });
+    }
+
+    pub fn set_global_kill_switch(&self, active: bool) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::KillSwitchUpdated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_global_kill_switch(active)
+                .await
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+            let _ = tx.send(BackendMsg::KillSwitchUpdated(res)).await;
+        });
+    }
+
+    pub fn refresh_af_state(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_af_state().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::AfStateLoaded(res)).await;
+        });
+    }
+
+    pub fn refresh_updates(&self, refresh: bool) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_updates(refresh).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UpdatesStatusLoaded(res)).await;
+        });
+    }
+
+    pub fn fetch_update_notes(&self, version: Option<String>) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_update_notes(version.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UpdateNotesLoaded(res)).await;
+        });
+    }
+
+    pub fn install_update(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.install_update(None, None).await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_updates(false).await {
+                        let _ = tx.send(BackendMsg::UpdatesStatusLoaded(Ok(status))).await;
+                    }
+                    Ok("업데이트 설치를 요청했습니다.".to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
+        });
+    }
+
+    pub fn restart_for_update(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .restart_for_update()
+                .await
+                .map(|_| "업데이트 재시작을 요청했습니다.".to_string())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
+        });
+    }
+
+    pub fn rollback_update(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.rollback_update().await {
+                Ok(_) => {
+                    if let Ok(status) = client.get_updates(false).await {
+                        let _ = tx.send(BackendMsg::UpdatesStatusLoaded(Ok(status))).await;
+                    }
+                    Ok("이전 버전으로 롤백을 요청했습니다.".to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::UpdateActionDone(res)).await;
+        });
+    }
+
+    pub fn refresh_image_engines(&self, project_id: Option<String>) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_image_engines(project_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ImageEnginesLoaded(res)).await;
+        });
+    }
+
+    pub fn test_image_generation(&self, project_id: Option<String>) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ImageTestDone(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .test_image_generation(project_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ImageTestDone(res)).await;
+        });
+    }
+
+    pub fn refresh_voice_inventory(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let local_res = client
+                .get_local_voice_status()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::VoiceLocalLoaded(local_res)).await;
+            let voices_res = client.get_voices().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::VoicesLoaded(voices_res)).await;
+        });
+    }
+
+    pub fn refresh_github_connection(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_github_connection()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::GitHubConnectionLoaded(res)).await;
+        });
+    }
+
+    pub fn set_network_password(&self, password: String) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkPasswordUpdated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .set_network_password(&password)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::NetworkPasswordUpdated(res)).await;
+        });
+    }
+
+    pub fn update_network_settings(&self, req: NetworkPutRequest) {
+        let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkSettingsUpdated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .update_network_settings(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::NetworkSettingsUpdated(res)).await;
+        });
+    }
+
+    pub fn refresh_provider_models_detail(&self, provider_id: String) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .refresh_provider_models_detail(&provider_id)
+                .await
+                .map_err(|e| e.to_string());
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx.send(BackendMsg::ProviderModelsRefreshed(res)).await;
         });
     }
 

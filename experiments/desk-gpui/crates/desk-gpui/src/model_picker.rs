@@ -1,6 +1,7 @@
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::ProviderInfo;
+use desk_protocol::{CustomModelEntry, ModelPickerSettings, ProviderInfo};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -134,6 +135,93 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
             }
         })
         .collect()
+}
+
+/// Filters `models.hidden` and merges `models.custom` after listed models per provider.
+pub fn apply_model_settings_to_picker_providers(
+    providers: Vec<PickerProvider>,
+    hidden: &BTreeMap<String, Vec<String>>,
+    custom: &BTreeMap<String, Vec<CustomModelEntry>>,
+) -> Vec<PickerProvider> {
+    providers
+        .into_iter()
+        .map(|mut provider| {
+            let (custom_efforts, custom_default_effort) = if provider.supports_effort {
+                let default_opt = provider
+                    .models
+                    .iter()
+                    .find(|m| m.is_default)
+                    .or_else(|| provider.models.first());
+                (
+                    default_opt.map(|m| m.efforts.clone()).unwrap_or_default(),
+                    default_opt.and_then(|m| m.default_effort.clone()),
+                )
+            } else {
+                (Vec::new(), None)
+            };
+
+            let hidden_ids: HashSet<&str> = hidden
+                .get(&provider.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let listed_ids: HashSet<String> =
+                provider.models.iter().map(|m| m.id.clone()).collect();
+
+            provider
+                .models
+                .retain(|m| !hidden_ids.contains(m.id.as_str()));
+
+            if let Some(custom_entries) = custom.get(&provider.id) {
+                let mut seen_custom: HashSet<String> = HashSet::new();
+                for entry in custom_entries {
+                    let clean_id = entry.id.trim();
+                    if clean_id.is_empty()
+                        || listed_ids.contains(clean_id)
+                        || hidden_ids.contains(clean_id)
+                        || !seen_custom.insert(clean_id.to_string())
+                    {
+                        continue;
+                    }
+                    let label = entry
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(clean_id)
+                        .to_string();
+                    provider.models.push(PickerModelOption {
+                        id: clean_id.to_string(),
+                        label,
+                        resolved_id: None,
+                        description: Some("사용자 지정 모델".to_string()),
+                        efforts: custom_efforts.clone(),
+                        default_effort: custom_default_effort.clone(),
+                        is_default: false,
+                    });
+                }
+            }
+
+            provider
+        })
+        .collect()
+}
+
+/// Parses runner providers and applies `settings.models.hidden` and `settings.models.custom`.
+pub fn parse_picker_providers_with_settings(
+    providers: &[ProviderInfo],
+    model_settings: &ModelPickerSettings,
+) -> Vec<PickerProvider> {
+    apply_model_settings_to_picker_providers(
+        parse_picker_providers(providers),
+        &model_settings.hidden,
+        &model_settings.custom,
+    )
 }
 
 /// Maps known reasoning-effort tiers to Korean labels while preserving any future unknown tier verbatim.
@@ -1117,5 +1205,45 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn filters_hidden_models_and_merges_custom_models_cleanly() {
+        let mut hidden = BTreeMap::new();
+        hidden.insert("claude".to_string(), vec!["sonnet".to_string()]);
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            "claude".to_string(),
+            vec![
+                CustomModelEntry {
+                    id: "opus".to_string(),
+                    label: Some("Duplicate Listed Wins".to_string()),
+                },
+                CustomModelEntry {
+                    id: "claude-experimental".to_string(),
+                    label: Some("Claude Exp".to_string()),
+                },
+                CustomModelEntry {
+                    id: "claude-no-label".to_string(),
+                    label: None,
+                },
+            ],
+        );
+
+        let model_settings = ModelPickerSettings { hidden, custom };
+        let parsed = parse_picker_providers_with_settings(&sample_providers(), &model_settings);
+
+        let claude = parsed.iter().find(|p| p.id == "claude").unwrap();
+        let ids: Vec<&str> = claude.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["opus", "claude-experimental", "claude-no-label"]);
+        assert_eq!(claude.models[0].label, "Claude Opus 5.5");
+        assert_eq!(claude.models[1].label, "Claude Exp");
+        assert_eq!(
+            claude.models[1].efforts,
+            vec!["low", "medium", "high", "max"]
+        );
+        assert_eq!(claude.models[1].default_effort.as_deref(), Some("medium"));
+        assert_eq!(claude.models[2].label, "claude-no-label");
     }
 }

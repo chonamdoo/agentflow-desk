@@ -41,6 +41,7 @@ pub mod routine_framing;
 pub mod schedule;
 pub mod search;
 pub mod sessions;
+pub mod settings_ext;
 pub mod state;
 pub mod tool_search;
 pub mod transcript;
@@ -208,6 +209,23 @@ pub use sessions::{
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
     StartSessionOutcome, StartSessionRequest, UpdateSessionRequest, WorkSummary,
     WorktreeCleanupOutcome, WorktreeCleanupStatus,
+};
+pub use settings_ext::{
+    ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,
+    CustomModelEntry, DeleteSecretResponse, DictationSettings, FollowupsSettings,
+    GitHubConnectionResponse, ImageArtifactRef, ImageEngineInfo, ImageEnginesResponse,
+    ImageGenerationOverride, ImageGenerationSettings, ImageTestError, ImageTestResponse,
+    ImageUsageSummary, InstalledVersionInfo, KillSwitchResponse, LocalDictationSettings,
+    LocalVoiceModel, ModelPickerSettings, NetworkPutRequest, NetworkSettingsResponse,
+    NotificationCategories, NotificationSettings, ProjectPatchResult, ProjectSettingsPatch,
+    ProvidersSettings, PutSecretResponse, QuietHoursWindow, ReadAloudSettings,
+    RefreshProviderModelsResponse, RoleDefaults, SecretEntryStatus, SecretsListResponse,
+    SessionBehaviorSettings, SetNetworkPasswordResponse, SettingsDocument,
+    TokenSaverLevel, TokenSaverProjectOverride, TokenSaverRoleDefaults, TokenSaverSettings,
+    UpdateActionResponse, UpdateMode, UpdateModeSettings, UpdateNotesResponse,
+    UpdateStatusResponse, UtilityJobsSettings, UtilityModelSettings, VoiceEntry,
+    VoiceInventoryResponse, VoiceSettings, WorktreeSettings, is_valid_http_endpoint_host,
+    validate_network_password, validate_secret_key,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{
