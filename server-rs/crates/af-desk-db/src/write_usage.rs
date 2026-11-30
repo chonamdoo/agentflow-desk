@@ -1,5 +1,6 @@
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::migrate::{DbError, DeskDb};
@@ -210,6 +211,275 @@ struct RawSessionAttributionRow {
     automation_run_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CodexCumulativeContext {
+    pub codex_thread_id: String,
+    pub is_resumed: bool,
+    pub is_cumulative: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CumulativeTokenCounts {
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCodexCumulativeState {
+    prev: CumulativeTokenCounts,
+    last_turn_id: String,
+    last: CumulativeTokenCounts,
+}
+
+fn load_codex_cumulative_state(
+    conn: &Connection,
+    flag_key: &str,
+) -> Result<Option<StoredCodexCumulativeState>, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [flag_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str::<StoredCodexCumulativeState>(&s).ok()))
+}
+
+fn load_legacy_codex_prior_totals(
+    conn: &Connection,
+    session_id: &str,
+    exclude_turn_id: &str,
+) -> Result<CumulativeTokenCounts, DbError> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(reasoning_tokens), 0)
+         FROM usage_ledger
+         WHERE session_id = ?1 AND provider = 'codex' AND source != 'bot' AND turn_id != ?2",
+        params![session_id, exclude_turn_id],
+        |r| {
+            Ok(CumulativeTokenCounts {
+                input_tokens: r.get(0)?,
+                output_tokens: r.get(1)?,
+                cache_read_tokens: r.get(2)?,
+                cache_write_tokens: r.get(3)?,
+                reasoning_tokens: r.get(4)?,
+            })
+        },
+    )
+    .map_err(DbError::from)
+}
+
+fn apply_codex_cumulative_delta(
+    conn: &Connection,
+    input: &mut RecordTurnUsageInput,
+    ctx: &CodexCumulativeContext,
+) -> Result<bool, DbError> {
+    let tid = ctx.codex_thread_id.trim();
+    if tid.is_empty() || !ctx.is_cumulative {
+        let total = input.input_tokens.max(0)
+            + input.output_tokens.max(0)
+            + input.cache_read_tokens.max(0)
+            + input.cache_write_tokens.max(0)
+            + input.reasoning_tokens.max(0);
+        return Ok(total > 0 || input.reported_cost_usd.is_some());
+    }
+    let session_id = input.session_id.trim();
+    let turn_id = input.turn_id.trim();
+    let flag_key = format!("codex_cum:{session_id}:{tid}");
+    let cur = CumulativeTokenCounts {
+        input_tokens: input.input_tokens.max(0),
+        output_tokens: input.output_tokens.max(0),
+        cache_read_tokens: input.cache_read_tokens.max(0),
+        cache_write_tokens: input.cache_write_tokens.max(0),
+        reasoning_tokens: input.reasoning_tokens.max(0),
+    };
+    let stored = load_codex_cumulative_state(conn, &flag_key)?;
+    let mut baseline = if !ctx.is_resumed {
+        CumulativeTokenCounts::default()
+    } else if let Some(ref state) = stored {
+        if state.last_turn_id == turn_id {
+            state.prev.clone()
+        } else {
+            state.last.clone()
+        }
+    } else {
+        load_legacy_codex_prior_totals(conn, session_id, turn_id)?
+    };
+    let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
+    let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
+    if ctx.is_resumed && (cur_raw_in < base_raw_in || cur.output_tokens < baseline.output_tokens) {
+        baseline = CumulativeTokenCounts::default();
+    }
+    let delta_cr = cur.cache_read_tokens.saturating_sub(baseline.cache_read_tokens);
+    let delta_raw_in = cur_raw_in.saturating_sub(baseline.input_tokens + baseline.cache_read_tokens);
+    let delta_inp = delta_raw_in.saturating_sub(delta_cr);
+    let delta_outp = cur.output_tokens.saturating_sub(baseline.output_tokens);
+    let delta_cw = cur.cache_write_tokens.saturating_sub(baseline.cache_write_tokens);
+    let delta_reas = cur.reasoning_tokens.saturating_sub(baseline.reasoning_tokens);
+
+    let next_state = StoredCodexCumulativeState {
+        prev: baseline,
+        last_turn_id: turn_id.to_string(),
+        last: cur,
+    };
+    let encoded = serde_json::to_string(&next_state)?;
+    let updated_ms = Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![flag_key, encoded, updated_ms],
+    )?;
+
+    input.input_tokens = delta_inp;
+    input.output_tokens = delta_outp;
+    input.cache_read_tokens = delta_cr;
+    input.cache_write_tokens = delta_cw;
+    input.reasoning_tokens = delta_reas;
+    let delta_total = delta_inp + delta_outp + delta_cr + delta_cw + delta_reas;
+    Ok(delta_total > 0 || input.reported_cost_usd.is_some())
+}
+
+fn record_turn_usage_on_conn(
+    conn: &Connection,
+    input: &RecordTurnUsageInput,
+) -> Result<(), DbError> {
+    let session_id = input.session_id.trim();
+    let turn_id = input.turn_id.trim();
+    let thread_id = input.thread_id.trim();
+    if session_id.is_empty() || turn_id.is_empty() || thread_id.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_usage_record",
+            message: "session_id, turn_id, and thread_id are required".to_string(),
+        });
+    }
+    let provider = normalize_ledger_provider(&input.provider);
+    let account_id = non_empty_trimmed(input.account_id.as_deref())
+        .unwrap_or_else(|| format!("default:{provider}"));
+    let model = non_empty_trimmed(Some(&input.model)).unwrap_or_else(|| "default".to_string());
+    let role = non_empty_trimmed(Some(&input.role)).unwrap_or_else(|| "agent".to_string());
+    let source = non_empty_trimmed(Some(&input.source)).unwrap_or_else(|| "user".to_string());
+    let project_id = non_empty_trimmed(input.project_id.as_deref());
+    let automation_id = non_empty_trimmed(input.automation_id.as_deref());
+    let input_tokens = input.input_tokens.max(0);
+    let output_tokens = input.output_tokens.max(0);
+    let cache_read_tokens = input.cache_read_tokens.max(0);
+    let cache_write_tokens = input.cache_write_tokens.max(0);
+    let reasoning_tokens = input.reasoning_tokens.max(0);
+    let total_tokens =
+        input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens;
+    let reported_cost_usd = normalize_reported_cost(input.reported_cost_usd, total_tokens);
+    let ts = non_empty_trimmed(input.ts.as_deref()).unwrap_or_else(now_iso);
+
+    conn.execute(
+        "INSERT INTO usage_ledger (
+            session_id, turn_id, thread_id, project_id, provider, account_id,
+            model, role, source, automation_id,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+            reported_cost_usd, ts, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+        ON CONFLICT(session_id, turn_id) DO UPDATE SET
+            thread_id = excluded.thread_id,
+            project_id = excluded.project_id,
+            provider = excluded.provider,
+            account_id = excluded.account_id,
+            model = excluded.model,
+            role = excluded.role,
+            source = excluded.source,
+            automation_id = excluded.automation_id,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            cache_read_tokens = excluded.cache_read_tokens,
+            cache_write_tokens = excluded.cache_write_tokens,
+            reasoning_tokens = excluded.reasoning_tokens,
+            reported_cost_usd = excluded.reported_cost_usd,
+            updated_at = excluded.updated_at",
+        params![
+            session_id,
+            turn_id,
+            thread_id,
+            project_id,
+            provider,
+            account_id,
+            model,
+            role,
+            source,
+            automation_id,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            reported_cost_usd,
+            ts,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_rate_limit_window_on_conn(
+    conn: &Connection,
+    input: &RecordRateLimitWindowInput,
+) -> Result<(), DbError> {
+    let provider = normalize_ledger_provider(&input.provider);
+    let account_id = non_empty_trimmed(Some(&input.account_id))
+        .unwrap_or_else(|| format!("default:{provider}"));
+    let window_id = non_empty_trimmed(Some(&input.window_id)).ok_or_else(|| {
+        DbError::InvalidInput {
+            code: "invalid_rate_limit_window",
+            message: "window_id is required".to_string(),
+        }
+    })?;
+    let status = non_empty_trimmed(Some(&input.status)).unwrap_or_else(|| "ok".to_string());
+    let observed_at = non_empty_trimmed(input.observed_at.as_deref()).unwrap_or_else(now_iso);
+    let next_resets_at = non_empty_trimmed(input.resets_at.as_deref());
+    let session_id = non_empty_trimmed(input.session_id.as_deref());
+
+    let prev = load_stored_window(conn, &account_id, &window_id)?;
+    let (used_percent, used_percent_at) =
+        resolve_percent_fields(input.used_percent, prev.as_ref(), &observed_at);
+    let resets_at = match (
+        prev.as_ref().and_then(|p| p.resets_at.as_deref()),
+        next_resets_at.as_deref(),
+    ) {
+        (Some(stored), Some(next)) if same_reset(stored, next) => Some(stored.to_string()),
+        _ => next_resets_at,
+    };
+    conn.execute(
+        "INSERT INTO rate_limit_windows (
+            account_id, provider, window_id, status, used_percent, used_percent_at,
+            resets_at, observed_at, session_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(account_id, window_id) DO UPDATE SET
+            provider = excluded.provider,
+            status = excluded.status,
+            used_percent = excluded.used_percent,
+            used_percent_at = excluded.used_percent_at,
+            resets_at = excluded.resets_at,
+            observed_at = excluded.observed_at,
+            session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id)",
+        params![
+            account_id,
+            provider,
+            window_id,
+            status,
+            used_percent,
+            used_percent_at,
+            resets_at,
+            observed_at,
+            session_id,
+        ],
+    )?;
+    Ok(())
+}
+
 impl DeskDb {
     pub fn session_usage_attribution(
         &self,
@@ -290,140 +560,41 @@ impl DeskDb {
     }
 
     pub fn record_turn_usage(&self, input: RecordTurnUsageInput) -> Result<(), DbError> {
-        let session_id = input.session_id.trim().to_string();
-        let turn_id = input.turn_id.trim().to_string();
-        let thread_id = input.thread_id.trim().to_string();
-        if session_id.is_empty() || turn_id.is_empty() || thread_id.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_usage_record",
-                message: "session_id, turn_id, and thread_id are required".to_string(),
-            });
-        }
-        let provider = normalize_ledger_provider(&input.provider);
-        let account_id = non_empty_trimmed(input.account_id.as_deref())
-            .unwrap_or_else(|| format!("default:{provider}"));
-        let model = non_empty_trimmed(Some(&input.model)).unwrap_or_else(|| "default".to_string());
-        let role = non_empty_trimmed(Some(&input.role)).unwrap_or_else(|| "agent".to_string());
-        let source = non_empty_trimmed(Some(&input.source)).unwrap_or_else(|| "user".to_string());
-        let project_id = non_empty_trimmed(input.project_id.as_deref());
-        let automation_id = non_empty_trimmed(input.automation_id.as_deref());
-        let input_tokens = input.input_tokens.max(0);
-        let output_tokens = input.output_tokens.max(0);
-        let cache_read_tokens = input.cache_read_tokens.max(0);
-        let cache_write_tokens = input.cache_write_tokens.max(0);
-        let reasoning_tokens = input.reasoning_tokens.max(0);
-        let total_tokens =
-            input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens;
-        let reported_cost_usd = normalize_reported_cost(input.reported_cost_usd, total_tokens);
-        let ts = non_empty_trimmed(input.ts.as_deref()).unwrap_or_else(now_iso);
-
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO usage_ledger (
-                        session_id, turn_id, thread_id, project_id, provider, account_id,
-                        model, role, source, automation_id,
-                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                        reported_cost_usd, ts, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
-                    ON CONFLICT(session_id, turn_id) DO UPDATE SET
-                        thread_id = excluded.thread_id,
-                        project_id = excluded.project_id,
-                        provider = excluded.provider,
-                        account_id = excluded.account_id,
-                        model = excluded.model,
-                        role = excluded.role,
-                        source = excluded.source,
-                        automation_id = excluded.automation_id,
-                        input_tokens = excluded.input_tokens,
-                        output_tokens = excluded.output_tokens,
-                        cache_read_tokens = excluded.cache_read_tokens,
-                        cache_write_tokens = excluded.cache_write_tokens,
-                        reasoning_tokens = excluded.reasoning_tokens,
-                        reported_cost_usd = excluded.reported_cost_usd,
-                        updated_at = excluded.updated_at",
-                    params![
-                        session_id,
-                        turn_id,
-                        thread_id,
-                        project_id,
-                        provider,
-                        account_id,
-                        model,
-                        role,
-                        source,
-                        automation_id,
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        reasoning_tokens,
-                        reported_cost_usd,
-                        ts,
-                    ],
-                )?;
-                Ok(())
-            })
-        })
+        self.with_conn(|conn| with_write_tx(conn, |tx| record_turn_usage_on_conn(tx, &input)))
     }
 
     pub fn upsert_rate_limit_window(
         &self,
         input: RecordRateLimitWindowInput,
     ) -> Result<(), DbError> {
-        let provider = normalize_ledger_provider(&input.provider);
-        let account_id = non_empty_trimmed(Some(&input.account_id))
-            .unwrap_or_else(|| format!("default:{provider}"));
-        let window_id = non_empty_trimmed(Some(&input.window_id))
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_rate_limit_window",
-                message: "window_id is required".to_string(),
-            })?;
-        let status = non_empty_trimmed(Some(&input.status)).unwrap_or_else(|| "ok".to_string());
-        let observed_at =
-            non_empty_trimmed(input.observed_at.as_deref()).unwrap_or_else(now_iso);
-        let next_resets_at = non_empty_trimmed(input.resets_at.as_deref());
-        let session_id = non_empty_trimmed(input.session_id.as_deref());
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| upsert_rate_limit_window_on_conn(tx, &input))
+        })
+    }
 
+    pub fn record_turn_usage_and_limits(
+        &self,
+        usage: Option<RecordTurnUsageInput>,
+        codex_cumulative: Option<CodexCumulativeContext>,
+        limits: Vec<RecordRateLimitWindowInput>,
+    ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let prev = load_stored_window(tx, &account_id, &window_id)?;
-                let (used_percent, used_percent_at) =
-                    resolve_percent_fields(input.used_percent, prev.as_ref(), &observed_at);
-                let resets_at = match (
-                    prev.as_ref().and_then(|p| p.resets_at.as_deref()),
-                    next_resets_at.as_deref(),
-                ) {
-                    (Some(stored), Some(next)) if same_reset(stored, next) => {
-                        Some(stored.to_string())
+                if let Some(mut usage_input) = usage {
+                    let should_write = if let Some(ref ctx) = codex_cumulative
+                        && normalize_ledger_provider(&usage_input.provider) == "codex"
+                    {
+                        apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
+                    } else {
+                        true
+                    };
+                    if should_write {
+                        record_turn_usage_on_conn(tx, &usage_input)?;
                     }
-                    _ => next_resets_at,
-                };
-                tx.execute(
-                    "INSERT INTO rate_limit_windows (
-                        account_id, provider, window_id, status, used_percent, used_percent_at,
-                        resets_at, observed_at, session_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                    ON CONFLICT(account_id, window_id) DO UPDATE SET
-                        provider = excluded.provider,
-                        status = excluded.status,
-                        used_percent = excluded.used_percent,
-                        used_percent_at = excluded.used_percent_at,
-                        resets_at = excluded.resets_at,
-                        observed_at = excluded.observed_at,
-                        session_id = COALESCE(excluded.session_id, rate_limit_windows.session_id)",
-                    params![
-                        account_id,
-                        provider,
-                        window_id,
-                        status,
-                        used_percent,
-                        used_percent_at,
-                        resets_at,
-                        observed_at,
-                        session_id,
-                    ],
-                )?;
+                }
+                for window in &limits {
+                    upsert_rate_limit_window_on_conn(tx, window)?;
+                }
                 Ok(())
             })
         })
@@ -433,6 +604,8 @@ impl DeskDb {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use chrono::Duration;
 
     use super::*;
 
@@ -491,24 +664,40 @@ mod tests {
         assert_eq!(report.totals.turns, 1);
         assert_eq!(report.totals.input_tokens, 2_000);
         assert_eq!(report.totals.output_tokens, 1_000);
+        assert_eq!(report.totals.reasoning_tokens, 100);
+        assert_eq!(report.totals.total_tokens, 4_000);
         assert!((report.totals.cost_usd - 0.02025).abs() < 1e-9);
 
         let sess = db.usage_session("s-est").expect("session usage");
         assert_eq!(sess.turns, 1);
+        assert_eq!(sess.totals.total_tokens, 4_000);
         assert!((sess.totals.cost_usd - 0.02025).abs() < 1e-9);
     }
 
     #[test]
     fn upsert_rate_limit_window_preserves_percent_while_reset_is_future() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let base = Utc::now();
+        let future_reset_a = (base + Duration::hours(3))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_reset_b = (base + Duration::hours(3) + Duration::seconds(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let future_reset_next = (base + Duration::hours(8))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs_1 = base.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs_2 = (base + Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let obs_after = (base + Duration::hours(4))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "default:claude".to_string(),
             provider: "claude".to_string(),
             window_id: "5h".to_string(),
             status: "warning".to_string(),
             used_percent: Some(67.5),
-            resets_at: Some("2026-11-30T18:00:00Z".to_string()),
-            observed_at: Some("2026-11-30T15:00:00Z".to_string()),
+            resets_at: Some(future_reset_a.clone()),
+            observed_at: Some(obs_1.clone()),
             session_id: Some("s1".to_string()),
         })
         .expect("initial window");
@@ -519,8 +708,8 @@ mod tests {
             window_id: "5h".to_string(),
             status: "limited".to_string(),
             used_percent: None,
-            resets_at: Some("2026-11-30T18:01:00Z".to_string()),
-            observed_at: Some("2026-11-30T16:00:00Z".to_string()),
+            resets_at: Some(future_reset_b),
+            observed_at: Some(obs_2),
             session_id: Some("s1".to_string()),
         })
         .expect("status-only window");
@@ -529,13 +718,10 @@ mod tests {
         assert_eq!(limits.windows.len(), 1);
         assert_eq!(limits.windows[0].status, "limited");
         assert_eq!(limits.windows[0].used_percent, Some(67.5));
-        assert_eq!(
-            limits.windows[0].used_percent_at.as_deref(),
-            Some("2026-11-30T15:00:00Z")
-        );
+        assert_eq!(limits.windows[0].used_percent_at.as_deref(), Some(obs_1.as_str()));
         assert_eq!(
             limits.windows[0].resets_at.as_deref(),
-            Some("2026-11-30T18:00:00Z")
+            Some(future_reset_a.as_str())
         );
 
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
@@ -544,8 +730,8 @@ mod tests {
             window_id: "5h".to_string(),
             status: "ok".to_string(),
             used_percent: None,
-            resets_at: Some("2026-11-30T23:00:00Z".to_string()),
-            observed_at: Some("2026-11-30T18:05:00Z".to_string()),
+            resets_at: Some(future_reset_next),
+            observed_at: Some(obs_after),
             session_id: Some("s1".to_string()),
         })
         .expect("expired window cleared");
@@ -553,5 +739,118 @@ mod tests {
         let limits_after = db.usage_limits().expect("limits after reset");
         assert_eq!(limits_after.windows[0].status, "ok");
         assert_eq!(limits_after.windows[0].used_percent, None);
+    }
+
+    #[test]
+    fn record_turn_usage_and_limits_is_atomic_and_subtracts_codex_resumed_cumulative_deltas() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let err = db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-atomic".to_string(),
+                turn_id: "t-fail".to_string(),
+                thread_id: "th-1".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T01:00:00Z".to_string()),
+            }),
+            None,
+            vec![RecordRateLimitWindowInput {
+                account_id: "default:codex".to_string(),
+                provider: "codex".to_string(),
+                window_id: "   ".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(10.0),
+                resets_at: None,
+                observed_at: None,
+                session_id: Some("s-atomic".to_string()),
+            }],
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            db.usage_session("s-atomic").expect("sess").turns,
+            0,
+            "failed rate-limit write must roll back usage_ledger write"
+        );
+
+        let ctx_turn1 = CodexCumulativeContext {
+            codex_thread_id: "codex-th-1".to_string(),
+            is_resumed: false,
+            is_cumulative: true,
+        };
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-cum".to_string(),
+                turn_id: "t-1".to_string(),
+                thread_id: "th-root".to_string(),
+                project_id: None,
+                provider: "codex".to_string(),
+                account_id: None,
+                model: "gpt-5.4".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 80,
+                output_tokens: 20,
+                cache_read_tokens: 20,
+                cache_write_tokens: 0,
+                reasoning_tokens: 5,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T01:00:00Z".to_string()),
+            }),
+            Some(ctx_turn1),
+            Vec::new(),
+        )
+        .expect("turn 1");
+
+        let ctx_turn2 = CodexCumulativeContext {
+            codex_thread_id: "codex-th-1".to_string(),
+            is_resumed: true,
+            is_cumulative: true,
+        };
+        for _ in 0..2 {
+            db.record_turn_usage_and_limits(
+                Some(RecordTurnUsageInput {
+                    session_id: "s-cum".to_string(),
+                    turn_id: "t-2".to_string(),
+                    thread_id: "th-root".to_string(),
+                    project_id: None,
+                    provider: "codex".to_string(),
+                    account_id: None,
+                    model: "gpt-5.4".to_string(),
+                    role: "agent".to_string(),
+                    source: "user".to_string(),
+                    automation_id: None,
+                    input_tokens: 100,
+                    output_tokens: 35,
+                    cache_read_tokens: 35,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 15,
+                    reported_cost_usd: None,
+                    ts: Some("2026-11-30T01:05:00Z".to_string()),
+                }),
+                Some(ctx_turn2.clone()),
+                Vec::new(),
+            )
+            .expect("turn 2");
+        }
+
+        let summary = db.usage_session("s-cum").expect("summary");
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.totals.input_tokens, 100);
+        assert_eq!(summary.totals.cache_read_tokens, 35);
+        assert_eq!(summary.totals.output_tokens, 35);
+        assert_eq!(summary.totals.reasoning_tokens, 15);
+        assert_eq!(summary.totals.total_tokens, 170);
     }
 }

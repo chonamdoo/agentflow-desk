@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
+use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionRecord,
     normalize_provider_id,
@@ -128,6 +129,8 @@ pub struct CliUsageSnapshot {
     pub reported_cost_usd: Option<f64>,
     pub model: Option<String>,
     pub rate_limits: Vec<CliRateLimitWindow>,
+    pub is_cumulative: bool,
+    pub codex_thread_id: Option<String>,
 }
 
 impl CliUsageSnapshot {
@@ -137,7 +140,10 @@ impl CliUsageSnapshot {
             || self.cache_read_tokens > 0
             || self.cache_write_tokens > 0
             || self.reasoning_tokens > 0
-            || self.reported_cost_usd.is_some()
+    }
+
+    pub fn has_usage(&self) -> bool {
+        self.has_tokens() || self.reported_cost_usd.is_some()
     }
 }
 
@@ -1806,69 +1812,74 @@ fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot
     }
 }
 
-fn extract_claude_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
-    for val in values {
-        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
-        if val.get("type").and_then(Value::as_str) == Some("system")
-            && snapshot.model.is_none()
-        {
-            snapshot.model = non_empty_trimmed(val.get("model"));
-        }
+fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
+    snapshot.input_tokens = 0;
+    snapshot.output_tokens = 0;
+    snapshot.cache_read_tokens = 0;
+    snapshot.cache_write_tokens = 0;
+    snapshot.reasoning_tokens = 0;
+    snapshot.reported_cost_usd = None;
+
+    if let Some(m) = non_empty_trimmed(res.get("model")) {
+        snapshot.model = Some(m);
     }
-    let result_obj = values
-        .iter()
-        .rev()
-        .find(|val| val.get("type").and_then(Value::as_str) == Some("result"))
-        .or_else(|| {
-            values.iter().rev().find(|val| {
-                val.get("usage").is_some()
-                    || val.get("modelUsage").is_some()
-                    || val.get("total_cost_usd").is_some()
-                    || val.get("cost_usd").is_some()
-            })
-        });
-    if let Some(res) = result_obj {
-        if let Some(m) = non_empty_trimmed(res.get("model")) {
-            snapshot.model = Some(m);
-        }
-        if let Some(cost) = json_f64(res, &["total_cost_usd", "cost_usd", "costUsd"])
-            && cost >= 0.0
-        {
-            snapshot.reported_cost_usd = Some(cost);
-        }
-        if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
-            snapshot.input_tokens =
-                json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
-            snapshot.output_tokens =
-                json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
-            snapshot.cache_read_tokens = json_i64(
-                usage,
-                &[
-                    "cache_read_input_tokens",
-                    "cacheReadInputTokens",
-                    "cache_read_tokens",
-                    "cached_input_tokens",
-                ],
-            )
-            .unwrap_or(0);
-            snapshot.cache_write_tokens = json_i64(
-                usage,
-                &[
-                    "cache_creation_input_tokens",
-                    "cacheCreationInputTokens",
-                    "cache_write_tokens",
-                ],
-            )
-            .unwrap_or(0);
-            snapshot.reasoning_tokens = json_i64(
-                usage,
-                &["thinking_tokens", "thinkingTokens", "reasoning_tokens", "reasoningTokens"],
-            )
-            .unwrap_or(0);
-        }
-        if let Some(model_usage) = res.get("modelUsage") {
-            apply_claude_model_usage(model_usage, snapshot);
-        }
+    if let Some(cost) = json_f64(res, &["total_cost_usd", "cost_usd", "costUsd"])
+        && cost >= 0.0
+    {
+        snapshot.reported_cost_usd = Some(cost);
+    }
+    if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
+        snapshot.input_tokens = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
+        snapshot.output_tokens = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
+        snapshot.cache_read_tokens = json_i64(
+            usage,
+            &[
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cache_read_tokens",
+                "cached_input_tokens",
+            ],
+        )
+        .unwrap_or(0);
+        snapshot.cache_write_tokens = json_i64(
+            usage,
+            &[
+                "cache_creation_input_tokens",
+                "cacheCreationInputTokens",
+                "cache_write_tokens",
+            ],
+        )
+        .unwrap_or(0);
+        snapshot.reasoning_tokens = json_i64(
+            usage,
+            &[
+                "thinking_tokens",
+                "thinkingTokens",
+                "reasoning_tokens",
+                "reasoningTokens",
+            ],
+        )
+        .unwrap_or(0);
+    }
+    if let Some(model_usage) = res.get("modelUsage") {
+        apply_claude_model_usage(model_usage, snapshot);
+    }
+}
+
+fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: &mut bool) {
+    if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
+        snapshot.model = non_empty_trimmed(val.get("model"));
+    }
+    let is_result = val.get("type").and_then(Value::as_str) == Some("result");
+    let has_usage_fields = val.get("usage").is_some()
+        || val.get("modelUsage").is_some()
+        || val.get("total_cost_usd").is_some()
+        || val.get("cost_usd").is_some();
+    if is_result {
+        *saw_result = true;
+        apply_claude_result_object(val, snapshot);
+    } else if !*saw_result && has_usage_fields {
+        apply_claude_result_object(val, snapshot);
     }
 }
 
@@ -1911,58 +1922,65 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
     snapshot.reasoning_tokens = reasoning;
 }
 
-fn extract_codex_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
-    for val in values {
-        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
-        if snapshot.model.is_none() {
-            snapshot.model = non_empty_trimmed(val.get("model")).or_else(|| {
-                val.get("info")
-                    .and_then(|info| non_empty_trimmed(info.get("model")))
-            });
-        }
+fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
+    let is_token_count = val.get("type").and_then(Value::as_str) == Some("token_count")
+        || val.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
+        || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count");
+    if !is_token_count {
+        return None;
     }
-    let completed = values
-        .iter()
-        .rev()
-        .find(|val| {
-            val.get("type").and_then(Value::as_str) == Some("turn.completed")
-                && val.get("usage").is_some_and(Value::is_object)
+    if let Some(u) = val
+        .pointer("/payload/info/last_token_usage")
+        .or_else(|| val.pointer("/info/last_token_usage"))
+        .or_else(|| val.pointer("/msg/info/last_token_usage"))
+        .filter(|u| u.is_object())
+    {
+        return Some((u, false));
+    }
+    if let Some(u) = val
+        .pointer("/payload/info/total_token_usage")
+        .or_else(|| val.pointer("/info/total_token_usage"))
+        .filter(|u| u.is_object())
+    {
+        return Some((u, true));
+    }
+    val.get("usage")
+        .filter(|u| u.is_object())
+        .map(|u| (u, false))
+}
+
+fn ingest_codex_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_turn_completed: &mut bool) {
+    if snapshot.codex_thread_id.is_none() {
+        snapshot.codex_thread_id = non_empty_trimmed(val.get("thread_id"))
+            .or_else(|| non_empty_trimmed(val.pointer("/payload/thread_id")));
+    }
+    if snapshot.model.is_none() {
+        snapshot.model = non_empty_trimmed(val.get("model")).or_else(|| {
+            val.get("info")
+                .and_then(|info| non_empty_trimmed(info.get("model")))
         });
-    if let Some(ev) = completed {
-        if let Some(m) = non_empty_trimmed(ev.get("model")) {
+    }
+    if val.get("type").and_then(Value::as_str) == Some("turn.completed")
+        && let Some(usage) = val.get("usage").filter(|u| u.is_object())
+    {
+        *saw_turn_completed = true;
+        if let Some(m) = non_empty_trimmed(val.get("model")) {
             snapshot.model = Some(m);
         }
-        if let Some(cost) = json_f64(ev, &["total_cost_usd", "cost_usd", "costUsd"])
+        if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
             && cost >= 0.0
         {
             snapshot.reported_cost_usd = Some(cost);
         }
-        if let Some(usage) = ev.get("usage") {
-            apply_codex_usage_object(usage, snapshot);
-        }
+        apply_codex_usage_object(usage, snapshot);
+        snapshot.is_cumulative = true;
         return;
     }
-
-    let token_count_usage = values.iter().rev().find_map(|val| {
-        let is_token_count = val.get("type").and_then(Value::as_str) == Some("token_count")
-            || val
-                .pointer("/payload/type")
-                .and_then(Value::as_str)
-                == Some("token_count")
-            || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count");
-        if !is_token_count {
-            return None;
-        }
-        val.pointer("/payload/info/last_token_usage")
-            .or_else(|| val.pointer("/payload/info/total_token_usage"))
-            .or_else(|| val.pointer("/info/last_token_usage"))
-            .or_else(|| val.pointer("/info/total_token_usage"))
-            .or_else(|| val.pointer("/msg/info/last_token_usage"))
-            .or_else(|| val.get("usage"))
-            .filter(|u| u.is_object())
-    });
-    if let Some(usage) = token_count_usage {
+    if !*saw_turn_completed
+        && let Some((usage, is_cum)) = extract_codex_token_count_usage(val)
+    {
         apply_codex_usage_object(usage, snapshot);
+        snapshot.is_cumulative = is_cum;
     }
 }
 
@@ -1977,6 +1995,8 @@ fn apply_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
             "cachedContentTokenCount",
             "cached_content_token_count",
             "cache_read_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_tokens",
             "cached_input_tokens",
             "cacheReadTokens",
         ],
@@ -1999,6 +2019,7 @@ fn apply_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
             "thoughts_token_count",
             "reasoning_tokens",
             "thinking_tokens",
+            "thinkingTokens",
             "reasoningTokens",
         ],
     )
@@ -2023,81 +2044,249 @@ fn apply_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
     snapshot.reasoning_tokens = thoughts;
 }
 
-fn extract_agy_or_gemini_usage(values: &[Value], snapshot: &mut CliUsageSnapshot) {
-    for val in values {
-        collect_rate_limits_from_value(val, &mut snapshot.rate_limits);
+fn ingest_agy_or_gemini_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
+    if let Some(m) = non_empty_trimmed(val.get("model"))
+        .or_else(|| non_empty_trimmed(val.get("modelVersion")))
+        .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")))
+        .or_else(|| non_empty_trimmed(val.pointer("/result/model")))
+        .or_else(|| non_empty_trimmed(val.pointer("/step_update/model")))
+        .or_else(|| non_empty_trimmed(val.pointer("/stepUpdate/model")))
+    {
+        snapshot.model = Some(m);
     }
-    for val in values.iter().rev() {
-        if snapshot.model.is_none() {
-            snapshot.model = non_empty_trimmed(val.get("model"))
-                .or_else(|| non_empty_trimmed(val.get("modelVersion")))
-                .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")));
+    if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
+        .or_else(|| {
+            val.get("result")
+                .and_then(|r| json_f64(r, &["total_cost_usd", "cost_usd", "costUsd"]))
+        })
+        .filter(|c| *c >= 0.0)
+    {
+        snapshot.reported_cost_usd = Some(cost);
+    }
+    let meta = val
+        .get("usageMetadata")
+        .or_else(|| val.pointer("/response/usageMetadata"))
+        .or_else(|| val.pointer("/result/usageMetadata"))
+        .or_else(|| val.pointer("/result/usage"))
+        .or_else(|| val.pointer("/step_update/usage"))
+        .or_else(|| val.pointer("/stepUpdate/usage"))
+        .or_else(|| val.get("usage"))
+        .filter(|v| v.is_object());
+    if let Some(m) = meta {
+        let mut candidate = CliUsageSnapshot::default();
+        apply_gemini_usage_object(m, &mut candidate);
+        if candidate.has_tokens() {
+            snapshot.input_tokens = candidate.input_tokens;
+            snapshot.output_tokens = candidate.output_tokens;
+            snapshot.cache_read_tokens = candidate.cache_read_tokens;
+            snapshot.cache_write_tokens = candidate.cache_write_tokens;
+            snapshot.reasoning_tokens = candidate.reasoning_tokens;
+            return;
         }
-        if snapshot.reported_cost_usd.is_none()
-            && let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
-            && cost >= 0.0
-        {
-            snapshot.reported_cost_usd = Some(cost);
-        }
-        let meta = val
-            .get("usageMetadata")
-            .or_else(|| val.pointer("/response/usageMetadata"))
-            .or_else(|| val.pointer("/result/usageMetadata"))
-            .or_else(|| val.get("usage"))
-            .filter(|v| v.is_object());
-        if let Some(m) = meta {
-            apply_gemini_usage_object(m, snapshot);
-            if snapshot.has_tokens() {
-                break;
+    }
+    if let Some(models) = val.pointer("/stats/models").and_then(Value::as_object) {
+        let mut inp = 0i64;
+        let mut outp = 0i64;
+        let mut cached = 0i64;
+        let mut thoughts = 0i64;
+        for (model_name, entry) in models {
+            if snapshot.model.is_none() && !model_name.trim().is_empty() {
+                snapshot.model = Some(model_name.trim().to_string());
+            }
+            if let Some(tokens) = entry.get("tokens") {
+                let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
+                let c = json_i64(tokens, &["cached"]).unwrap_or(0);
+                inp += p.saturating_sub(c);
+                cached += c;
+                outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
+                thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
             }
         }
-        if let Some(models) = val.pointer("/stats/models").and_then(Value::as_object) {
-            let mut inp = 0i64;
-            let mut outp = 0i64;
-            let mut cached = 0i64;
-            let mut thoughts = 0i64;
-            for (model_name, entry) in models {
-                if snapshot.model.is_none() && !model_name.trim().is_empty() {
-                    snapshot.model = Some(model_name.trim().to_string());
-                }
-                if let Some(tokens) = entry.get("tokens") {
-                    let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
-                    let c = json_i64(tokens, &["cached"]).unwrap_or(0);
-                    inp += p.saturating_sub(c);
-                    cached += c;
-                    outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
-                    thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
-                }
-            }
-            if inp + outp + cached + thoughts > 0 {
-                snapshot.input_tokens = inp;
-                snapshot.output_tokens = outp;
-                snapshot.cache_read_tokens = cached;
-                snapshot.reasoning_tokens = thoughts;
-                break;
-            }
+        if inp + outp + cached + thoughts > 0 {
+            snapshot.input_tokens = inp;
+            snapshot.output_tokens = outp;
+            snapshot.cache_read_tokens = cached;
+            snapshot.reasoning_tokens = thoughts;
         }
     }
 }
 
-pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
-    let values = parse_json_values_fwd(stdout);
-    if values.is_empty() {
-        return None;
+const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
+
+struct StreamingUsageTracker {
+    provider: String,
+    snapshot: CliUsageSnapshot,
+    line_buf: Vec<u8>,
+    multi_line_buf: Vec<u8>,
+    drop_until_newline: bool,
+    claude_saw_result: bool,
+    codex_saw_turn_completed: bool,
+    sink: Option<UsageSnapshotSink>,
+}
+
+impl StreamingUsageTracker {
+    fn new(provider: &str, sink: Option<UsageSnapshotSink>) -> Self {
+        Self {
+            provider: normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string(),
+            snapshot: CliUsageSnapshot::default(),
+            line_buf: Vec::new(),
+            multi_line_buf: Vec::new(),
+            drop_until_newline: false,
+            claude_saw_result: false,
+            codex_saw_turn_completed: false,
+            sink,
+        }
     }
-    let mut snapshot = CliUsageSnapshot::default();
-    match normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "claude" => extract_claude_usage(&values, &mut snapshot),
-        "codex" => extract_codex_usage(&values, &mut snapshot),
-        "agy" | "gemini" => extract_agy_or_gemini_usage(&values, &mut snapshot),
-        _ => {
-            extract_claude_usage(&values, &mut snapshot);
-            if !snapshot.has_tokens() {
-                extract_agy_or_gemini_usage(&values, &mut snapshot);
+
+    fn feed_bytes(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            if self.drop_until_newline {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    self.drop_until_newline = false;
+                    chunk = &chunk[pos + 1..];
+                } else {
+                    return;
+                }
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let piece = &chunk[..pos];
+                if self.line_buf.is_empty() {
+                    self.process_line(piece);
+                } else if self.line_buf.len() + piece.len() <= MAX_USAGE_LINE_BYTES {
+                    self.line_buf.extend_from_slice(piece);
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.process_line(&line);
+                } else {
+                    self.line_buf.clear();
+                    self.multi_line_buf.clear();
+                }
+                chunk = &chunk[pos + 1..];
+            } else {
+                if self.line_buf.len() + chunk.len() <= MAX_USAGE_LINE_BYTES {
+                    self.line_buf.extend_from_slice(chunk);
+                } else {
+                    self.line_buf.clear();
+                    self.multi_line_buf.clear();
+                    self.drop_until_newline = true;
+                }
+                return;
             }
         }
     }
-    (snapshot.has_tokens() || !snapshot.rate_limits.is_empty()).then_some(snapshot)
+
+    fn process_line(&mut self, raw_line: &[u8]) {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
+            && self.ingest_parsed_json(&val)
+        {
+            self.multi_line_buf.clear();
+            return;
+        }
+        if !self.multi_line_buf.is_empty() {
+            if self.multi_line_buf.len() + trimmed.len() < MAX_USAGE_MULTILINE_BYTES {
+                self.multi_line_buf.push(b'\n');
+                self.multi_line_buf.extend_from_slice(trimmed);
+                if let Ok(val) = serde_json::from_slice::<Value>(&self.multi_line_buf)
+                    && self.ingest_parsed_json(&val)
+                {
+                    self.multi_line_buf.clear();
+                }
+            } else {
+                self.multi_line_buf.clear();
+            }
+        } else if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+            && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
+        {
+            self.multi_line_buf.extend_from_slice(trimmed);
+        }
+    }
+
+    fn ingest_parsed_json(&mut self, val: &Value) -> bool {
+        match val {
+            Value::Object(_) => {
+                self.ingest_value(val);
+                true
+            }
+            Value::Array(items) => {
+                let mut any = false;
+                for item in items {
+                    if item.is_object() {
+                        self.ingest_value(item);
+                        any = true;
+                    }
+                }
+                any
+            }
+            _ => false,
+        }
+    }
+
+    fn ingest_value(&mut self, val: &Value) {
+        collect_rate_limits_from_value(val, &mut self.snapshot.rate_limits);
+        match self.provider.as_str() {
+            "claude" => ingest_claude_value(val, &mut self.snapshot, &mut self.claude_saw_result),
+            "codex" => {
+                ingest_codex_value(val, &mut self.snapshot, &mut self.codex_saw_turn_completed)
+            }
+            "agy" | "gemini" => ingest_agy_or_gemini_value(val, &mut self.snapshot),
+            _ => {
+                ingest_claude_value(val, &mut self.snapshot, &mut self.claude_saw_result);
+                if !self.snapshot.has_tokens() {
+                    ingest_agy_or_gemini_value(val, &mut self.snapshot);
+                }
+            }
+        }
+        self.sync_sink();
+    }
+
+    fn flush_remaining(&mut self) {
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            self.process_line(&tail);
+        }
+        if !self.multi_line_buf.is_empty() {
+            let rem = std::mem::take(&mut self.multi_line_buf);
+            if let Ok(val) = serde_json::from_slice::<Value>(&rem) {
+                self.ingest_parsed_json(&val);
+            }
+        }
+    }
+
+    fn sync_sink(&self) {
+        if let Some(sink) = &self.sink
+            && (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
+            && let Ok(mut guard) = sink.lock()
+        {
+            *guard = Some(self.snapshot.clone());
+        }
+    }
+
+    fn finish(mut self) -> Option<CliUsageSnapshot> {
+        self.flush_remaining();
+        (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
+            .then(|| self.snapshot.clone())
+    }
+}
+
+impl Drop for StreamingUsageTracker {
+    fn drop(&mut self) {
+        self.flush_remaining();
+    }
+}
+
+pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    let mut tracker = StreamingUsageTracker::new(provider, None);
+    tracker.feed_bytes(stdout.as_bytes());
+    tracker.finish()
 }
 
 fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
@@ -2872,18 +3061,30 @@ pub(crate) struct ProviderCli {
     cwd: PathBuf,
 }
 
-async fn collect_child_output_with_limits<F>(
-    mut child: tokio::process::Child,
+struct ChildCollectConfig {
     child_pgid: Option<u32>,
     reap_grace: Duration,
     stdout_cap: usize,
     stderr_cap: usize,
     heartbeat_interval: Duration,
+}
+
+async fn collect_child_output_with_limits<F>(
+    mut child: tokio::process::Child,
+    cfg: ChildCollectConfig,
+    mut tracker: StreamingUsageTracker,
     mut on_progress: F,
-) -> Result<(std::process::ExitStatus, String, Vec<u8>), std::io::Error>
+) -> Result<(std::process::ExitStatus, String, Vec<u8>, Option<CliUsageSnapshot>), std::io::Error>
 where
     F: FnMut(CliProgressSignal),
 {
+    let ChildCollectConfig {
+        child_pgid,
+        reap_grace,
+        stdout_cap,
+        stderr_cap,
+        heartbeat_interval,
+    } = cfg;
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
 
@@ -2920,6 +3121,7 @@ where
                 match res? {
                     0 => stdout_reader = None,
                     n => {
+                        tracker.feed_bytes(&stdout_chunk[..n]);
                         append_capped_chunk(
                             &mut stdout_kept,
                             &mut stdout_truncated,
@@ -2986,6 +3188,7 @@ where
         reap_process_group_async(pgid, reap_grace).await;
     }
 
+    let usage = tracker.finish();
     let stdout_text =
         finalize_capped_stream_bytes(&stdout_kept, stdout_cap, stdout_truncated, "stdout");
     let stderr_bytes =
@@ -2995,6 +3198,7 @@ where
         exit_status.expect("child process exited before collection finished"),
         stdout_text,
         stderr_bytes,
+        usage,
     ))
 }
 
@@ -3019,11 +3223,12 @@ impl ProviderCli {
         })
     }
 
-    pub(crate) async fn run_with_progress<F>(
+    pub(crate) async fn run_with_progress_and_usage_sink<F>(
         &self,
         provider: &str,
         invocation: &CliInvocation,
         heartbeat_interval: Duration,
+        external_sink: Option<UsageSnapshotSink>,
         on_progress: F,
     ) -> Result<ProviderCliOutput, CliTurnError>
     where
@@ -3055,20 +3260,25 @@ impl ProviderCli {
         let reap_grace = pgid_reap_grace_duration();
         let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
         let timeout = turn_timeout_duration();
+        let usage_sink = external_sink.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
+        let tracker = StreamingUsageTracker::new(provider, Some(Arc::clone(&usage_sink)));
         let collected = tokio::time::timeout(
             timeout,
             collect_child_output_with_limits(
                 child,
-                child_pgid,
-                reap_grace,
-                MAX_CLI_STDOUT_BYTES,
-                MAX_CLI_STDERR_BYTES,
-                heartbeat_interval,
+                ChildCollectConfig {
+                    child_pgid,
+                    reap_grace,
+                    stdout_cap: MAX_CLI_STDOUT_BYTES,
+                    stderr_cap: MAX_CLI_STDERR_BYTES,
+                    heartbeat_interval,
+                },
+                tracker,
                 on_progress,
             ),
         )
         .await;
-        let (status, stdout, stderr_bytes) = match collected {
+        let (status, stdout, stderr_bytes, streamed_usage) = match collected {
             Ok(Ok(output)) => {
                 pgid_guard.disarm();
                 output
@@ -3079,10 +3289,16 @@ impl ProviderCli {
                     reap_process_group_async(pgid, reap_grace).await;
                 }
                 pgid_guard.disarm();
-                return Err(CliTurnError::new(
+                let mut cli_err = CliTurnError::new(
                     "cli_wait_failed",
                     format!("Failed waiting on provider CLI: {err}"),
-                ));
+                );
+                cli_err.usage = usage_sink
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(Box::new);
+                return Err(cli_err);
             }
             Err(_) => {
                 #[cfg(unix)]
@@ -3090,14 +3306,20 @@ impl ProviderCli {
                     reap_process_group_async(pgid, reap_grace).await;
                 }
                 pgid_guard.disarm();
-                return Err(CliTurnError::new(
+                let mut cli_err = CliTurnError::new(
                     "turn_timeout",
                     format!("Turn timed out after {}s", timeout.as_secs()),
-                ));
+                );
+                cli_err.usage = usage_sink
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(Box::new);
+                return Err(cli_err);
             }
         };
 
-        let usage = extract_cli_usage_snapshot(provider, &stdout);
+        let usage = streamed_usage.or_else(|| extract_cli_usage_snapshot(provider, &stdout));
         if status.success() && !is_cli_error_output(provider, &stdout) {
             let parsed = parse_cli_output(provider, &stdout);
             let machine_fallback =
@@ -3388,6 +3610,8 @@ async fn run_session_bot_handoff(
     let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
     let display_name = bot["displayName"].as_str().unwrap_or("Bot");
     let session_id = turn.session.id.clone();
+    let project_id = turn.session.project_id.clone();
+    let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
     let cwd = PathBuf::from(&turn.session.cwd);
@@ -3402,6 +3626,8 @@ async fn run_session_bot_handoff(
             &body,
             BotChatOrigin::Session {
                 session_id,
+                project_id,
+                thread_id,
                 turn_id,
                 cwd,
                 context,
@@ -3490,6 +3716,8 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) role: String,
     pub(crate) source: String,
     pub(crate) automation_id: Option<String>,
+    pub(crate) codex_thread_id: Option<String>,
+    pub(crate) codex_is_resumed: bool,
 }
 
 pub(crate) async fn persist_usage_snapshot(
@@ -3534,31 +3762,53 @@ pub(crate) async fn persist_usage_snapshot(
     let role = target.role;
     let source = target.source;
     let automation_id = target.automation_id;
+    let codex_thread_id = snapshot
+        .codex_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            target
+                .codex_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(&thread_id)
+        .to_string();
+    let codex_is_resumed = target.codex_is_resumed;
 
     if let Err(err) = run_db(db, move |d| {
-        if snapshot.has_tokens() {
-            d.record_turn_usage(RecordTurnUsageInput {
-                session_id: session_id.clone(),
-                turn_id,
-                thread_id,
-                project_id,
-                provider: provider.clone(),
-                account_id: Some(account_id.clone()),
-                model,
-                role,
-                source,
-                automation_id,
-                input_tokens: snapshot.input_tokens,
-                output_tokens: snapshot.output_tokens,
-                cache_read_tokens: snapshot.cache_read_tokens,
-                cache_write_tokens: snapshot.cache_write_tokens,
-                reasoning_tokens: snapshot.reasoning_tokens,
-                reported_cost_usd: snapshot.reported_cost_usd,
-                ts: None,
-            })?;
-        }
-        for window in snapshot.rate_limits {
-            d.upsert_rate_limit_window(RecordRateLimitWindowInput {
+        let usage_input = snapshot.has_usage().then(|| RecordTurnUsageInput {
+            session_id: session_id.clone(),
+            turn_id,
+            thread_id,
+            project_id,
+            provider: provider.clone(),
+            account_id: Some(account_id.clone()),
+            model,
+            role,
+            source,
+            automation_id,
+            input_tokens: snapshot.input_tokens,
+            output_tokens: snapshot.output_tokens,
+            cache_read_tokens: snapshot.cache_read_tokens,
+            cache_write_tokens: snapshot.cache_write_tokens,
+            reasoning_tokens: snapshot.reasoning_tokens,
+            reported_cost_usd: snapshot.reported_cost_usd,
+            ts: None,
+        });
+        let codex_ctx = (provider == "codex" && snapshot.is_cumulative).then_some(
+            CodexCumulativeContext {
+                codex_thread_id,
+                is_resumed: codex_is_resumed,
+                is_cumulative: snapshot.is_cumulative,
+            },
+        );
+        let limits: Vec<RecordRateLimitWindowInput> = snapshot
+            .rate_limits
+            .into_iter()
+            .map(|window| RecordRateLimitWindowInput {
                 account_id: account_id.clone(),
                 provider: provider.clone(),
                 window_id: window.window_id,
@@ -3567,9 +3817,9 @@ pub(crate) async fn persist_usage_snapshot(
                 resets_at: window.resets_at,
                 observed_at: None,
                 session_id: Some(session_id.clone()),
-            })?;
-        }
-        Ok(())
+            })
+            .collect();
+        d.record_turn_usage_and_limits(usage_input, codex_ctx, limits)
     })
     .await
     {
@@ -3582,6 +3832,7 @@ async fn persist_session_turn_usage(
     session: &SessionRecord,
     thread_id: &str,
     turn_id: &str,
+    parsed_resume_token: Option<&str>,
     snapshot: Option<&CliUsageSnapshot>,
 ) {
     let Some(snapshot) = snapshot else {
@@ -3592,6 +3843,21 @@ async fn persist_session_turn_usage(
         .await
         .ok()
         .flatten();
+    let codex_is_resumed = session
+        .resume_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let codex_thread_id = parsed_resume_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session
+                .resume_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
     let target = match attr {
         Some(a) => UsagePersistenceTarget {
             session_id: session.id.clone(),
@@ -3604,6 +3870,8 @@ async fn persist_session_turn_usage(
             role: a.role,
             source: a.source,
             automation_id: a.automation_id,
+            codex_thread_id,
+            codex_is_resumed,
         },
         None => UsagePersistenceTarget {
             session_id: session.id.clone(),
@@ -3620,6 +3888,8 @@ async fn persist_session_turn_usage(
             role: session.role.clone(),
             source: "user".to_string(),
             automation_id: None,
+            codex_thread_id,
+            codex_is_resumed,
         },
     };
     persist_usage_snapshot(db, target, Some(snapshot)).await;
@@ -3779,22 +4049,48 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             CliProgressSignal::PHASE_START,
             Some(&trace),
         );
+        let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let outcome = tokio::select! {
             biased;
-            _ = &mut cancel_rx => return,
-            result = cli.run_with_progress(&session.provider, &invocation, heartbeat_interval, |signal| {
-                emit_turn_progress(
-                    &realtime,
-                    &session.id,
+            _ = &mut cancel_rx => {
+                let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+                persist_session_turn_usage(
+                    &db,
+                    &session,
+                    &thread_id,
                     &turn_id,
-                    NORMAL_TURN_PROGRESS_LABEL,
-                    Some("running"),
-                    signal,
-                    Some(&trace),
-                );
-            }) => result,
+                    None,
+                    last_usage.as_ref(),
+                )
+                .await;
+                return;
+            }
+            result = cli.run_with_progress_and_usage_sink(
+                &session.provider,
+                &invocation,
+                heartbeat_interval,
+                Some(Arc::clone(&usage_sink)),
+                |signal| {
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        NORMAL_TURN_PROGRESS_LABEL,
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                },
+            ) => result,
         };
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            let (resume_tok, usage) = match &outcome {
+                Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
+                Err(error) => (None, error.usage.as_deref().cloned()),
+            };
+            let fallback = usage.or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+            persist_session_turn_usage(&db, &session, &thread_id, &turn_id, resume_tok, fallback.as_ref())
+                .await;
             return;
         }
         match outcome {
@@ -3804,6 +4100,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                     &session,
                     &thread_id,
                     &turn_id,
+                    output.parsed.resume_token.as_deref(),
                     output.usage.as_ref(),
                 )
                 .await;
@@ -3822,6 +4119,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                     &session,
                     &thread_id,
                     &turn_id,
+                    None,
                     error.usage.as_deref(),
                 )
                 .await;
@@ -4646,10 +4944,11 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
         let signals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&signals);
         let output = cli
-            .run_with_progress(
+            .run_with_progress_and_usage_sink(
                 "codex",
                 &invocation,
                 std::time::Duration::from_millis(30),
+                None,
                 move |signal| {
                     sink.lock().expect("signals lock").push(signal);
                 },
@@ -4705,10 +5004,11 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
 
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {}
-            _ = cli.run_with_progress(
+            _ = cli.run_with_progress_and_usage_sink(
                 "codex",
                 &invocation,
                 std::time::Duration::from_millis(25),
+                None,
                 move |_| {
                     sink.fetch_add(1, Ordering::Relaxed);
                 },
@@ -4962,10 +5262,11 @@ exit 0\n",
         let invocation = build_cli_invocation("claude", "check", None, None, None, None);
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            cli.run_with_progress(
+            cli.run_with_progress_and_usage_sink(
                 "claude",
                 &invocation,
                 std::time::Duration::from_millis(50),
+                None,
                 |_| {},
             ),
         )
@@ -5057,15 +5358,18 @@ python3 -c 'import sys; sys.stdout.buffer.write(b\"A\" * 1200000); sys.stderr.bu
             .process_group(0);
         let child = cmd.spawn().expect("spawn flood");
         let pgid = child.id();
-        let (status, stdout, stderr) = tokio::time::timeout(
+        let (status, stdout, stderr, _) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::collect_child_output_with_limits(
                 child,
-                pgid,
-                std::time::Duration::from_millis(150),
-                super::MAX_CLI_STDOUT_BYTES,
-                super::MAX_CLI_STDERR_BYTES,
-                std::time::Duration::from_millis(50),
+                super::ChildCollectConfig {
+                    child_pgid: pgid,
+                    reap_grace: std::time::Duration::from_millis(150),
+                    stdout_cap: super::MAX_CLI_STDOUT_BYTES,
+                    stderr_cap: super::MAX_CLI_STDERR_BYTES,
+                    heartbeat_interval: std::time::Duration::from_millis(50),
+                },
+                super::StreamingUsageTracker::new("codex", None),
                 |_| {},
             ),
         )

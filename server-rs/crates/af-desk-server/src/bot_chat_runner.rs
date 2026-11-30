@@ -22,7 +22,7 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ToolProfile, UsagePersistenceTarget,
-    build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
+    UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
     format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
     push_activity_event, resolve_agy_env_for_session,
 };
@@ -285,6 +285,8 @@ pub(crate) enum BotChatOrigin {
     Direct,
     Session {
         session_id: String,
+        project_id: Option<String>,
+        thread_id: String,
         turn_id: String,
         cwd: PathBuf,
         context: Option<String>,
@@ -520,9 +522,67 @@ pub(crate) fn collect_pinned_skill_events_from_db(
     }
 }
 
+#[derive(Clone)]
+struct BotUsageAttribution {
+    session_id: String,
+    project_id: Option<String>,
+    thread_id_override: Option<String>,
+    turn_id_override: Option<String>,
+    role: String,
+    source: String,
+}
+
+impl BotUsageAttribution {
+    fn from_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+        match origin {
+            BotChatOrigin::Direct => Self {
+                session_id: format!("bot:{bot_id}"),
+                project_id: None,
+                thread_id_override: None,
+                turn_id_override: None,
+                role: "bot".to_string(),
+                source: "bot".to_string(),
+            },
+            BotChatOrigin::Session {
+                session_id,
+                project_id,
+                thread_id,
+                turn_id,
+                ..
+            } => Self {
+                session_id: session_id.clone(),
+                project_id: project_id.clone(),
+                thread_id_override: Some(thread_id.clone()),
+                turn_id_override: Some(turn_id.clone()),
+                role: format!("bot:{bot_id}"),
+                source: "bot".to_string(),
+            },
+        }
+    }
+
+    fn resolve_target_ids(&self, pass_thread_id: &str, pass_turn_id: &str) -> (String, String) {
+        let thread_id = self
+            .thread_id_override
+            .clone()
+            .unwrap_or_else(|| pass_thread_id.to_string());
+        let turn_id = match self.turn_id_override.as_deref() {
+            Some(base) => {
+                if let Some(suffix) = pass_turn_id.rsplit_once(':').and_then(|(_, s)| {
+                    matches!(s, "pass1" | "pass2").then_some(s)
+                }) {
+                    format!("{base}:{suffix}")
+                } else {
+                    base.to_string()
+                }
+            }
+            None => pass_turn_id.to_string(),
+        };
+        (thread_id, turn_id)
+    }
+}
+
 struct BotCliTurn {
     db: Arc<DeskDb>,
-    bot_id: String,
     cli: ProviderCli,
     provider: String,
     account_id: Option<String>,
@@ -533,6 +593,8 @@ struct BotCliTurn {
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
     trace: InvocationTrace,
+    usage_attribution: BotUsageAttribution,
+    pending_usage: std::sync::Mutex<Option<(String, String, UsageSnapshotSink)>>,
 }
 
 /// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
@@ -584,6 +646,7 @@ impl BotCliTurn {
         cwd: &std::path::Path,
         context: Option<String>,
         trace: InvocationTrace,
+        origin: &BotChatOrigin,
     ) -> Result<Self, CliTurnError> {
         let bot_id = bot["botId"].as_str().expect("stored bot id").to_owned();
         let bot_id_for_db = bot_id.clone();
@@ -617,9 +680,9 @@ impl BotCliTurn {
         } else {
             None
         };
+        let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
         Ok(Self {
             db: Arc::clone(&runtime.db),
-            bot_id,
             cli,
             provider,
             account_id,
@@ -630,6 +693,8 @@ impl BotCliTurn {
             skill_events,
             tool_profile: tool_profile_for_bot(bot),
             trace,
+            usage_attribution,
+            pending_usage: std::sync::Mutex::new(None),
         })
     }
 
@@ -647,35 +712,61 @@ impl BotCliTurn {
             (None, Some(extra)) => Some(extra),
             (prior, None) => prior,
         };
-        Self::resolve_for_bot(runtime, &turn.bot, cwd, context, turn.trace.clone()).await
+        Self::resolve_for_bot(
+            runtime,
+            &turn.bot,
+            cwd,
+            context,
+            turn.trace.clone(),
+            &turn.origin,
+        )
+        .await
     }
 
     async fn persist_pass_usage(
         &self,
-        thread_id: &str,
-        turn_id: &str,
+        pass_thread_id: &str,
+        pass_turn_id: &str,
         snapshot: Option<&CliUsageSnapshot>,
     ) {
         if snapshot.is_none() {
             return;
         }
+        let (thread_id, turn_id) = self
+            .usage_attribution
+            .resolve_target_ids(pass_thread_id, pass_turn_id);
         persist_usage_snapshot(
             &self.db,
             UsagePersistenceTarget {
-                session_id: format!("bot:{}", self.bot_id),
-                turn_id: turn_id.to_string(),
-                thread_id: thread_id.to_string(),
-                project_id: None,
+                session_id: self.usage_attribution.session_id.clone(),
+                turn_id,
+                thread_id,
+                project_id: self.usage_attribution.project_id.clone(),
                 provider: self.provider.clone(),
                 account_id: self.account_id.clone(),
                 model: self.model.clone(),
-                role: "bot".to_string(),
-                source: "bot".to_string(),
+                role: self.usage_attribution.role.clone(),
+                source: self.usage_attribution.source.clone(),
                 automation_id: None,
+                codex_thread_id: None,
+                codex_is_resumed: false,
             },
             snapshot,
         )
         .await;
+    }
+
+    async fn persist_pending_usage_on_interrupt(&self) {
+        let pending = self
+            .pending_usage
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((thread_id, turn_id, sink)) = pending {
+            let last_usage = sink.lock().ok().and_then(|g| g.clone());
+            self.persist_pass_usage(&thread_id, &turn_id, last_usage.as_ref())
+                .await;
+        }
     }
 
     async fn run_pass_with_profile(
@@ -698,10 +789,27 @@ impl BotCliTurn {
             tool_profile,
         )
         .with_trace(&self.trace);
+        let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        if let Ok(mut guard) = self.pending_usage.lock() {
+            *guard = Some((
+                thread_id.to_string(),
+                turn_id.to_string(),
+                Arc::clone(&usage_sink),
+            ));
+        }
         let outcome = self
             .cli
-            .run_with_progress(&self.provider, &invocation, heartbeat_interval, on_progress)
+            .run_with_progress_and_usage_sink(
+                &self.provider,
+                &invocation,
+                heartbeat_interval,
+                Some(Arc::clone(&usage_sink)),
+                on_progress,
+            )
             .await;
+        if let Ok(mut guard) = self.pending_usage.lock() {
+            *guard = None;
+        }
         match outcome {
             Ok(output) => {
                 self.persist_pass_usage(thread_id, turn_id, output.usage.as_ref())
@@ -715,7 +823,12 @@ impl BotCliTurn {
                 Ok((output.parsed.text, output.parsed.tool_events))
             }
             Err(err) => {
-                self.persist_pass_usage(thread_id, turn_id, err.usage.as_deref())
+                let fallback = err
+                    .usage
+                    .as_deref()
+                    .cloned()
+                    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                self.persist_pass_usage(thread_id, turn_id, fallback.as_ref())
                     .await;
                 Err(err)
             }
@@ -895,6 +1008,7 @@ async fn run_delegated_bot_turn(
         runtime.data_dir.as_path(),
         None,
         trace.clone(),
+        &BotChatOrigin::Direct,
     )
     .await?;
     let mut delegated_events = Vec::new();
@@ -918,7 +1032,7 @@ async fn run_delegated_bot_turn(
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        let (raw, events) = run_cancellable_pass(
+        let (raw, events) = match run_cancellable_pass(
             runtime,
             host_turn.estop_epoch,
             targets,
@@ -934,7 +1048,14 @@ async fn run_delegated_bot_turn(
                 },
             ),
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                cli.persist_pending_usage_on_interrupt().await;
+                return Err(err);
+            }
+        };
         merge_activity_events(&mut delegated_events, &events);
         return Ok((
             redact_bot_response(&strip_rewritten_prompt_tags(&raw)),
@@ -954,7 +1075,7 @@ async fn run_delegated_bot_turn(
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
-    let (raw_analysis, pass1_events) = run_cancellable_pass(
+    let (raw_analysis, pass1_events) = match run_cancellable_pass(
         runtime,
         host_turn.estop_epoch,
         targets.clone(),
@@ -970,7 +1091,14 @@ async fn run_delegated_bot_turn(
             },
         ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cli.persist_pending_usage_on_interrupt().await;
+            return Err(err);
+        }
+    };
     merge_activity_events(&mut delegated_events, &pass1_events);
     let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&raw_analysis));
     let rewritten = redact_bot_response(if extracted.is_empty() {
@@ -990,7 +1118,7 @@ async fn run_delegated_bot_turn(
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
     let pass2_turn_id = format!("{delegated_turn_base}:pass2");
-    let (raw_result, pass2_events) = run_cancellable_pass(
+    let (raw_result, pass2_events) = match run_cancellable_pass(
         runtime,
         host_turn.estop_epoch,
         targets,
@@ -1006,7 +1134,14 @@ async fn run_delegated_bot_turn(
             },
         ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cli.persist_pending_usage_on_interrupt().await;
+            return Err(err);
+        }
+    };
     merge_activity_events(&mut delegated_events, &pass2_events);
     Ok((
         redact_bot_response(&strip_rewritten_prompt_tags(&raw_result)),
@@ -1121,7 +1256,7 @@ async fn run_bot_passes(
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        let (text, single_events) = run_pass(
+        let (text, single_events) = match run_pass(
             runtime,
             turn,
             cancel,
@@ -1143,7 +1278,14 @@ async fn run_bot_passes(
                 },
             ),
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                cli.persist_pending_usage_on_interrupt().await;
+                return Err(err);
+            }
+        };
         merge_activity_events(tool_events, &single_events);
         return Ok(redact_bot_response(&text));
     }
@@ -1161,7 +1303,7 @@ async fn run_bot_passes(
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
     let pass1_turn_id = format!("{}:pass1", turn.message_id);
-    let (analysis, pass1_events) = run_pass(
+    let (analysis, pass1_events) = match run_pass(
         runtime,
         turn,
         cancel.as_deref_mut(),
@@ -1176,7 +1318,14 @@ async fn run_bot_passes(
             },
         ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cli.persist_pending_usage_on_interrupt().await;
+            return Err(err);
+        }
+    };
     merge_activity_events(tool_events, &pass1_events);
     let (rewritten, analysis) = prepare_rewrite(&analysis);
     *pass1 = Some(analysis);
@@ -1193,7 +1342,7 @@ async fn run_bot_passes(
     );
     let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
     let pass2_turn_id = format!("{}:pass2", turn.message_id);
-    let (result, pass2_events) = run_pass(
+    let (result, pass2_events) = match run_pass(
         runtime,
         turn,
         cancel,
@@ -1208,7 +1357,14 @@ async fn run_bot_passes(
             },
         ),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cli.persist_pending_usage_on_interrupt().await;
+            return Err(err);
+        }
+    };
     merge_activity_events(tool_events, &pass2_events);
     Ok(combine_passes(analysis, &redact_bot_response(&result)))
 }
