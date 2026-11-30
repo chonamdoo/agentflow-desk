@@ -66,8 +66,14 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React 웹·CLI·서
 - **GPUI/Taffy 스크롤·중첩 레이아웃 주의**: `overflow_y_scroll()`에 `.flex().flex_col()` + 내부 `.w_full().max_w(...)` + 다중 줄바꿈 카드를 중첩하면 Taffy 1차 측정(`SizingMode::ContentSize`)과 최종 배치 간 높이 불일치가 발생할 수 있으므로, 스크롤 컨테이너 `Display::Block`·`.grid().grid_cols(...)` 등을 우선 검토하고 반드시 실측으로 확인한다.
 - **보고 기준**: UI 레이아웃 수정 완료 보고에는 ① 실제 측정으로 확인한 원인, ② 목록 수·창 너비별 수정 전/후 실측 수치 비교 표를 반드시 포함한다.
 
+## 작업 시 회귀·결함 방지 필수 유의사항 (Postmortem Guardrails)
+
+- **서버 스텁 상태의 선행 UI 포팅 금지 및 실사용 계약 검증**: 백엔드가 더미 응답이나 로컬 전용(`127.0.0.1`) 스텁인 채 UI만 먼저 포팅하지 않는다. 단위 테스트가 더미 응답만 통과시켜 실사용 실패를 가리지 않도록, 실제 프로토콜 경로(예: `tailscale serve` 전용 수신 포트·호스트 검증·`pair/exchange`·모바일 세션 토큰 교환) 통합 테스트를 반드시 함께 작성한다.
+- **레이아웃 실측 시 외곽 박스뿐 아니라 내부 텍스트 찌그러짐(Vertical Crush) 자동 검출**: 모달·패널의 외곽 경계만 검사하지 않는다. GPUI/Taffy `.flex()` / `.flex().flex_wrap()` 행에서 `.flex_shrink_0()` 배지 옆 텍스트 `div`에 단독 `.min_w_0()`만 두면 Taffy가 폭 ~8px(한 글자)로 찌그러뜨려 세로로 한 글자씩 쌓이므로 금지한다(단일 줄 제목·배지는 `.flex_shrink_0().whitespace_nowrap()`, 줄바꿈 제목은 `.min_w(px(...)).flex_1()` 명시). CoreText+Taffy 실측 테스트에는 내부 제목의 최소 폭·최대 높이 검증과 세로 찌그러짐(`width < 28px && height > 44px`) 자동 실패 검사를 반드시 포함한다.
+- **병렬 대량 포팅 시 한국어 UI 문구·실기기 E2E 검수 분리 금지**: 병렬 포팅 직후 머지·릴리스 전에 ① 영문 직역·개발자 내부 용어(`상태 뿌리`, 환경변수명, 원시 내부 코드 등)를 `docs/adr/0003-ui-copy-and-naming.md`와 평이한 업무 한국어 기준으로 점검하고, ② 실제 빌드 바이너리·실기기 경로(모바일 QR 연결, 배포 서명·프로비저닝, 실제 스케줄·봇 실행) E2E 확인을 함께 통과시킨다.
+
 ## 적용 및 확인 기준 (Consequences)
 
-- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙을 점검한다.
+- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙, 작업 시 회귀·결함 방지 필수 유의사항(Postmortem Guardrails)을 점검한다.
 - 본 ADR은 `design/SPEC/CONTRACTS.md`·`design/model/*.py`·`AGENTS.md` 절대 규칙을 대체하지 않으며, 요청 범위를 벗어난 리팩터링("작업 범위")과 회귀 유발("회귀 방지")을 금지한다.
 - `agentflow-core`에도 동일 파일(`docs/adr/0001-coding-and-design-principles.md`)을 동기화해 두 저장소의 개발·리뷰 기준을 일치시킨다.
