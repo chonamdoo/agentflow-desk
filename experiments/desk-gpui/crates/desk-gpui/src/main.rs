@@ -36,6 +36,7 @@ mod media_preview;
 mod mobile_pairing_view;
 mod model_picker;
 mod new_session_modal;
+#[allow(dead_code)]
 mod provider_accounts_view;
 mod qa_browser_backend;
 mod qa_browser_field;
@@ -62,7 +63,8 @@ mod workbench_git_pane;
 mod workflow_modal;
 mod working_card;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -73,12 +75,15 @@ use desk_protocol::{
     AbortTarget, AccountAuthState, BotChatMessage, BotRunSummary, BotSummary, ConnectionState,
     ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
     HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
-    ResumableSessionEntry, StartSessionOutcome, WalkthroughGraph,
+    ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageSessionSummary,
+    WalkthroughGraph,
 };
 use gpui::{
-    Animation, AnimationExt, App, Application, Bounds, Context, Entity, FocusHandle, FontWeight,
-    HighlightStyle, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
-    Styled, StyledText, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point,
+    Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
+    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    FontWeight, HighlightStyle, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, Pixels,
+    Point, ScrollHandle, SharedString, Styled, StyledText, TextRun, TitlebarOptions,
+    UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, point,
     prelude::*, px, rgb, rgba, size,
 };
 
@@ -104,7 +109,9 @@ use crate::global_search_modal::{
     SearchSessionMeta,
 };
 use crate::provider_accounts_view::{
-    ProviderAccountsViewState, ProviderSettingsAction, render_provider_accounts_settings,
+    ProviderAccountSearchAction, ProviderAccountSearchState, ProviderAccountsViewState,
+    ProviderSettingsAction, StatusBarQuotaMeter, StatusBarQuotaWindow,
+    render_provider_accounts_settings_observed_with_search,
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
@@ -145,8 +152,10 @@ use crate::new_session_modal::{
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
+use crate::composer::ComposerBuffer;
 use crate::reports_pane::{
     ReportProjectOption, ReportSessionOption, ReportsPane, ReportsPaneCallbacks, ReportsPaste,
+    format_tokens_compact, format_usd, format_ymd, local_today_civil, local_tz_offset_minutes,
 };
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
@@ -188,6 +197,7 @@ actions!(
         OpenNewSession,
         SelectPrevProject,
         SelectNextProject,
+        ProviderAccountSearchPaste,
         CloseWindow,
         QuitApp
     ]
@@ -250,6 +260,750 @@ const SIDEBAR_WIDTH_PX: f32 = 260.0;
 const TOP_HEADER_HEIGHT_PX: f32 = 52.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
+const MAX_SESSION_USAGE_CACHE_ENTRIES: usize = 64;
+const MAX_AF_COMPOSITIONS_CACHE_ENTRIES: usize = 24;
+const MAX_QA_VERDICTS_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusBarWidthTier {
+    Wide,
+    Medium,
+    Narrow,
+}
+
+impl StatusBarWidthTier {
+    fn from_width(width_px: f32) -> Self {
+        if width_px >= 1180.0 {
+            Self::Wide
+        } else if width_px >= 880.0 {
+            Self::Medium
+        } else {
+            Self::Narrow
+        }
+    }
+}
+
+fn status_bar_meter_windows(
+    meter: &StatusBarQuotaMeter,
+    tier: StatusBarWidthTier,
+) -> Vec<&StatusBarQuotaWindow> {
+    if meter.windows.is_empty() {
+        return meter.primary_window.iter().collect();
+    }
+    match tier {
+        StatusBarWidthTier::Wide => {
+            let mut out: Vec<&StatusBarQuotaWindow> = meter.windows.iter().take(2).collect();
+            if let Some(primary) = meter.primary_window.as_ref()
+                && !out.iter().any(|w| w.window_id == primary.window_id)
+            {
+                if out.len() >= 2 {
+                    out[1] = primary;
+                } else {
+                    out.push(primary);
+                }
+            }
+            out
+        }
+        StatusBarWidthTier::Medium | StatusBarWidthTier::Narrow => meter
+            .primary_window
+            .as_ref()
+            .or_else(|| meter.windows.first())
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn format_status_bar_window_label(
+    win: &StatusBarQuotaWindow,
+    index: usize,
+    tier: StatusBarWidthTier,
+) -> String {
+    match tier {
+        StatusBarWidthTier::Wide => {
+            if index == 0 {
+                win.window_label_ko.clone()
+            } else {
+                win.window_label_ko
+                    .strip_suffix(" 남음")
+                    .unwrap_or(&win.window_label_ko)
+                    .trim()
+                    .to_string()
+            }
+        }
+        StatusBarWidthTier::Medium => win
+            .window_label_ko
+            .strip_suffix(" 남음")
+            .unwrap_or(&win.window_label_ko)
+            .trim()
+            .to_string(),
+        StatusBarWidthTier::Narrow => String::new(),
+    }
+}
+
+fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalette) -> u32 {
+    if win.is_limited {
+        palette.failed
+    } else if win.is_warning {
+        palette.needs
+    } else {
+        palette.done
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusBarUsagePillContent {
+    label: String,
+    has_data: bool,
+}
+
+fn format_status_bar_usage_pill(
+    center_mode: CenterMode,
+    active_session_id: Option<&str>,
+    session_usage: Option<&UsageSessionSummary>,
+    today_usage: Option<&TokenCountsSummary>,
+    width_tier: StatusBarWidthTier,
+) -> StatusBarUsagePillContent {
+    if center_mode == CenterMode::Project && active_session_id.is_some() {
+        if let Some(su) = session_usage {
+            let tokens = format_tokens_compact(su.totals.total_tokens);
+            let cost = format_usd(su.totals.cost_usd);
+            let label = if width_tier == StatusBarWidthTier::Narrow {
+                format!("{tokens} · {cost}")
+            } else {
+                format!("세션 {tokens} · {cost}")
+            };
+            return StatusBarUsagePillContent {
+                label,
+                has_data: true,
+            };
+        }
+        return StatusBarUsagePillContent {
+            label: if width_tier == StatusBarWidthTier::Narrow {
+                "세션 · 리포트".to_string()
+            } else {
+                "사용량 · 리포트".to_string()
+            },
+            has_data: false,
+        };
+    }
+
+    if let Some(totals) = today_usage {
+        let tokens = format_tokens_compact(totals.total_tokens);
+        let cost = format_usd(totals.cost_usd);
+        let label = if width_tier == StatusBarWidthTier::Narrow {
+            format!("오늘 {cost}")
+        } else {
+            format!("오늘 {tokens} · {cost}")
+        };
+        return StatusBarUsagePillContent {
+            label,
+            has_data: true,
+        };
+    }
+
+    StatusBarUsagePillContent {
+        label: "사용량 · 리포트".to_string(),
+        has_data: false,
+    }
+}
+
+fn has_unread_confirm_notifications(confirm_count: usize, open_items: &[InboxItemView]) -> bool {
+    confirm_count > 0 || open_items.iter().any(InboxItemView::is_open)
+}
+
+fn apply_account_search_action(
+    state: &mut ProviderAccountSearchState,
+    action: ProviderAccountSearchAction,
+) -> bool {
+    match action {
+        ProviderAccountSearchAction::FocusSearch => true,
+        ProviderAccountSearchAction::SetQuery(query) => {
+            state.set_query(query);
+            false
+        }
+        ProviderAccountSearchAction::ClearQuery => {
+            state.clear();
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BoundedSessionUsageCache {
+    entries: HashMap<String, UsageSessionSummary>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl BoundedSessionUsageCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
+        self.entries.get(session_id)
+    }
+
+    fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
+        self.order.retain(|id| id != &session_id);
+        self.order.push_back(session_id.clone());
+        self.entries.insert(session_id, summary);
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_missing(&mut self, valid_ids: &HashSet<String>) {
+        self.entries.retain(|id, _| valid_ids.contains(id));
+        self.order.retain(|id| valid_ids.contains(id));
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SecondaryHydrationTracker {
+    qa_hydrated: bool,
+    qa_dirty: bool,
+    connections_hydrated: bool,
+    mcp_marketplace_hydrated: bool,
+    bots_dirty: bool,
+    pending_diff_session_id: Option<String>,
+}
+
+impl SecondaryHydrationTracker {
+    fn should_hydrate_qa_now(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
+        center_mode == CenterMode::Bots
+            || (center_mode == CenterMode::Project && project_tab == ProjectTab::Qa)
+    }
+
+    fn should_hydrate_connections_now(
+        center_mode: CenterMode,
+        show_connect_wizard: bool,
+    ) -> bool {
+        show_connect_wizard
+            || matches!(
+                center_mode,
+                CenterMode::Connections | CenterMode::Settings | CenterMode::Bots
+            )
+    }
+
+    fn should_hydrate_mcp_marketplace_now(center_mode: CenterMode) -> bool {
+        center_mode == CenterMode::Settings
+    }
+
+    fn should_hydrate_diff_now(diff_open: bool, bench_enabled: bool) -> bool {
+        diff_open || bench_enabled
+    }
+
+    fn should_fetch_bot_scope_in_background(
+        center_mode: CenterMode,
+        active_bot_id: Option<&str>,
+        target_bot_id: &str,
+    ) -> bool {
+        center_mode == CenterMode::Bots
+            && active_bot_id.is_none_or(|active| active == target_bot_id)
+    }
+
+    fn should_fetch_project_compositions(
+        center_mode: CenterMode,
+        active_project_id: Option<&str>,
+        modal_open: bool,
+        target_project_id: &str,
+    ) -> bool {
+        modal_open
+            || (center_mode == CenterMode::Project
+                && active_project_id == Some(target_project_id))
+    }
+}
+
+fn cap_af_compositions_cache(
+    cache: &mut HashMap<String, desk_protocol::AfCompositionListResponse>,
+    projects: &[ProjectOverview],
+) {
+    let valid: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+    cache.retain(|pid, _| valid.contains(pid.as_str()));
+    while cache.len() > MAX_AF_COMPOSITIONS_CACHE_ENTRIES {
+        if let Some(key) = cache.keys().next().cloned() {
+            cache.remove(&key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn cap_qa_verdicts_cache(cache: &mut HashMap<String, OverallQaVerdict>) {
+    while cache.len() > MAX_QA_VERDICTS_CACHE_ENTRIES {
+        if let Some(key) = cache.keys().next().cloned() {
+            cache.remove(&key);
+        } else {
+            break;
+        }
+    }
+}
+
+struct ProviderAccountSearchInput {
+    pub focus_handle: FocusHandle,
+    composer: ComposerBuffer,
+    theme_mode: ThemeMode,
+    bounds: Option<Bounds<Pixels>>,
+    caret_x: Option<Pixels>,
+    on_query_change: Arc<dyn Fn(String) + Send + Sync>,
+    on_clear: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ProviderAccountSearchInput {
+    fn new(
+        cx: &mut Context<Self>,
+        on_query_change: Arc<dyn Fn(String) + Send + Sync>,
+        on_clear: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            composer: ComposerBuffer::new(),
+            theme_mode: ThemeMode::Dark,
+            bounds: None,
+            caret_x: None,
+            on_query_change,
+            on_clear,
+        }
+    }
+
+    fn set_theme(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+    }
+
+    fn sync_query(&mut self, query: &str) {
+        if self.composer.text() != query {
+            self.composer = ComposerBuffer::new();
+            if !query.is_empty() {
+                self.composer.replace_text_in_range(None, query);
+            }
+        }
+    }
+
+    fn emit_query_change(&self) {
+        (self.on_query_change)(self.composer.text().to_string());
+    }
+
+    fn on_paste(
+        &mut self,
+        _: &ProviderAccountSearchPaste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        let single = text.replace(['\r', '\n'], "");
+        self.composer.replace_text_in_range(None, &single);
+        self.emit_query_change();
+        cx.notify();
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+
+        if primary && key.eq_ignore_ascii_case("v") {
+            self.on_paste(&ProviderAccountSearchPaste, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("a") {
+            self.composer.select_all();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("c") {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.composer.text().to_string()));
+            cx.stop_propagation();
+            return;
+        }
+        if self.composer.is_composing() {
+            return;
+        }
+
+        match key {
+            "backspace" => {
+                self.composer.backspace();
+                self.emit_query_change();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "delete" => {
+                self.composer.delete();
+                self.emit_query_change();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.composer.move_left();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.composer.move_right();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.composer.move_home();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.composer.move_end();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if !self.composer.text().is_empty() {
+                    self.composer = ComposerBuffer::new();
+                    (self.on_clear)();
+                }
+                window.blur();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && !ch.chars().all(|c| c.is_control())
+                {
+                    let clean = ch.replace(['\r', '\n'], "");
+                    self.composer.replace_text_in_range(None, &clean);
+                    self.emit_query_change();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+}
+
+impl Focusable for ProviderAccountSearchInput {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for ProviderAccountSearchInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.composer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composer.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.composer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.unmark_text();
+        self.emit_query_change();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer.replace_text_in_range(range_utf16, &single);
+        self.emit_query_change();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer
+            .replace_and_mark_text_in_range(range_utf16, &single, new_selected_range_utf16);
+        self.emit_query_change();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let base = self.bounds.unwrap_or(element_bounds);
+        let x = self.caret_x.unwrap_or_else(|| base.left() + px(8.0));
+        Some(Bounds::new(
+            Point::new(x, base.top() + px(4.0)),
+            size(px(2.0), px(16.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct ProviderAccountSearchHook {
+    entity: Entity<ProviderAccountSearchInput>,
+    palette: &'static ThemePalette,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_focused: bool,
+}
+
+impl IntoElement for ProviderAccountSearchHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ProviderAccountSearchHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(if self.is_focused { 22.0 } else { 1.0 }).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if !self.is_focused {
+            self.entity.update(cx, |input, _| {
+                input.bounds = Some(bounds);
+                input.caret_x = Some(bounds.left());
+            });
+            return None;
+        }
+        let display: SharedString = if self.text.is_empty() {
+            "검색어 입력 중… (Esc로 닫기)".into()
+        } else {
+            self.text.clone().into()
+        };
+        let color = rgb(if self.text.is_empty() {
+            self.palette.text_tertiary
+        } else {
+            self.palette.text_primary
+        });
+        let font = gpui::font(".SystemUIFont");
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color: color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.text_primary).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(1.5),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color: color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color: color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(11.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        self.entity.update(cx, |input, _| {
+            input.bounds = Some(bounds);
+            input.caret_x = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !self.is_focused {
+            return;
+        }
+        let focus_handle = self.entity.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.entity.clone()),
+            cx,
+        );
+        if let Some(line) = prepaint.take() {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let origin = Point::new(bounds.left() + px(8.0), bounds.top() + px(3.0));
+                let _ = line.paint(origin, px(15.0), window, cx);
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(line.len())
+                };
+                let caret_x = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(Point::new(caret_x, origin.y), size(px(1.5), px(14.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            });
+        }
+    }
+}
+
+impl Render for ProviderAccountSearchInput {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let text = self.composer.text().to_string();
+        let selected = self.composer.selected_text_range_utf16();
+        let marked = self.composer.marked_text_range_utf16();
+        div()
+            .id("provider-account-search-input-host")
+            .key_context("ProviderAccountSearchInput")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .when(is_focused, |d| {
+                d.rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.running))
+            })
+            .child(ProviderAccountSearchHook {
+                entity: cx.entity().clone(),
+                palette,
+                text,
+                selected,
+                marked,
+                is_focused,
+            })
+    }
+}
 
 type PendingProjectTaskSlot = Arc<Mutex<Option<(String, Option<String>)>>>;
 
@@ -742,8 +1496,16 @@ struct DeskApp {
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
     provider_accounts_state: ProviderAccountsViewState,
+    provider_account_search_state: ProviderAccountSearchState,
+    provider_account_search_input: Entity<ProviderAccountSearchInput>,
+    pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     refreshing_usage: bool,
+    status_bar_session_usage_cache: BoundedSessionUsageCache,
+    status_bar_today_usage: Option<(String, TokenCountsSummary)>,
+    status_bar_last_session_usage_fetch: Option<(String, Instant)>,
+    status_bar_last_today_usage_fetch: Option<Instant>,
+    hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
     resumable_sessions: Vec<ResumableSessionEntry>,
     project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
@@ -2308,6 +3070,24 @@ impl DeskApp {
             )
         });
 
+        let search_change_tx = backend.ui_tx.clone();
+        let search_clear_tx = backend.ui_tx.clone();
+        let provider_account_search_input = cx.new(|cx| {
+            ProviderAccountSearchInput::new(
+                cx,
+                Arc::new(move |query| {
+                    let _ = search_change_tx.try_send(BackendMsg::ProviderAccountSearch(
+                        ProviderAccountSearchAction::SetQuery(query),
+                    ));
+                }),
+                Arc::new(move || {
+                    let _ = search_clear_tx.try_send(BackendMsg::ProviderAccountSearch(
+                        ProviderAccountSearchAction::ClearQuery,
+                    ));
+                }),
+            )
+        });
+
         let center_mode = CenterMode::Home;
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -2364,8 +3144,18 @@ impl DeskApp {
             show_add_account_modal: false,
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
+            provider_account_search_state: ProviderAccountSearchState::default(),
+            provider_account_search_input,
+            pending_account_search_focus: false,
             provider_accounts_slot,
             refreshing_usage: false,
+            status_bar_session_usage_cache: BoundedSessionUsageCache::new(
+                MAX_SESSION_USAGE_CACHE_ENTRIES,
+            ),
+            status_bar_today_usage: None,
+            status_bar_last_session_usage_fetch: None,
+            status_bar_last_today_usage_fetch: None,
+            hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
             resumable_sessions: Vec::new(),
             project_delete_blocker: None,
@@ -2459,12 +3249,10 @@ impl DeskApp {
         }
 
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
-            app.backend.refresh_bots();
+            app.backend.refresh_bots_summary();
             app.backend.fetch_host_status();
-            app.backend.refresh_qa_requests(None, None);
-            app.backend.refresh_mcp_marketplace();
-            app.backend.refresh_connectors();
             app.backend.refresh_factory_settings();
+            app.sync_status_bar_usage(true);
         }
 
         match app.center_mode {
@@ -2542,8 +3330,11 @@ impl DeskApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
                 let alive = this.update(cx, |app, cx| {
-                    if app.surface_state.connection.connected && !app.refreshing_usage {
-                        app.refresh_provider_usage(cx);
+                    if app.surface_state.connection.connected {
+                        if !app.refreshing_usage {
+                            app.refresh_provider_usage(cx);
+                        }
+                        app.sync_status_bar_usage(false);
                     }
                 });
                 if alive.is_err() {
@@ -3161,7 +3952,88 @@ impl DeskApp {
         (project_name, branch, worktree_path)
     }
 
+    fn sync_status_bar_usage(&mut self, force: bool) {
+        if !self.surface_state.connection.connected {
+            return;
+        }
+        let now = Instant::now();
+        if self.center_mode == CenterMode::Project
+            && let Some(sid) = self.active_session_id.as_deref()
+        {
+            let recently_fetched = !force
+                && self
+                    .status_bar_last_session_usage_fetch
+                    .as_ref()
+                    .is_some_and(|(last_sid, ts)| {
+                        last_sid == sid && now.duration_since(*ts) < Duration::from_secs(3)
+                    });
+            if !recently_fetched {
+                self.status_bar_last_session_usage_fetch = Some((sid.to_string(), now));
+                self.backend.refresh_status_bar_session_usage(sid.to_string());
+            }
+        }
+        let today = format_ymd(local_today_civil());
+        let date_changed = self
+            .status_bar_today_usage
+            .as_ref()
+            .is_none_or(|(cached_date, _)| cached_date != &today);
+        let recently_fetched_today = !force
+            && !date_changed
+            && self
+                .status_bar_last_today_usage_fetch
+                .is_some_and(|ts| now.duration_since(ts) < Duration::from_secs(15));
+        if !recently_fetched_today {
+            self.status_bar_last_today_usage_fetch = Some(now);
+            self.backend
+                .refresh_status_bar_today_usage(today, local_tz_offset_minutes());
+        }
+    }
+
+    fn ensure_qa_hydrated(&mut self, project_id: Option<String>, af_run: Option<String>) {
+        if !self.hydration.qa_hydrated || self.hydration.qa_dirty || af_run.is_some() {
+            self.hydration.qa_hydrated = true;
+            self.hydration.qa_dirty = false;
+            self.backend.refresh_qa_requests(project_id, af_run);
+        }
+    }
+
+    fn ensure_connections_hydrated(&mut self, force: bool) {
+        if force || !self.hydration.connections_hydrated {
+            self.hydration.connections_hydrated = true;
+            self.backend.refresh_connectors();
+        }
+    }
+
+    fn ensure_mcp_marketplace_hydrated(&mut self, force: bool) {
+        if force || !self.hydration.mcp_marketplace_hydrated {
+            self.hydration.mcp_marketplace_hydrated = true;
+            self.backend.refresh_mcp_marketplace();
+        }
+    }
+
+    fn hydrate_diff_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self
+            .hydration
+            .pending_diff_session_id
+            .take()
+            .or_else(|| self.active_session_id.clone())
+        else {
+            return;
+        };
+        if self.active_session_id.as_deref() == Some(sid.as_str()) {
+            self.refresh_active_workspace_inspector(&sid, cx);
+        }
+    }
+
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if !SecondaryHydrationTracker::should_hydrate_diff_now(
+            self.right_panel.diff_open,
+            self.bench_enabled,
+        ) {
+            self.hydration.pending_diff_session_id = Some(sid.to_string());
+            return;
+        }
+        self.hydration.pending_diff_session_id = None;
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3180,9 +4052,9 @@ impl DeskApp {
     }
 
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
-        let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diff_gen.fetch_add(1, Ordering::Relaxed);
+        self.files_gen.fetch_add(1, Ordering::Relaxed);
+        self.git_status_gen.fetch_add(1, Ordering::Relaxed);
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
@@ -3206,10 +4078,21 @@ impl DeskApp {
             cx.notify();
         });
         self.sync_thread_model_picker(cx);
-        self.backend
-            .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
-        self.backend.load_session_files(sid.to_string(), f_gen);
-        self.backend.load_session_git_status(sid.to_string(), g_gen);
+        if SecondaryHydrationTracker::should_hydrate_diff_now(
+            self.right_panel.diff_open,
+            self.bench_enabled,
+        ) {
+            self.hydration.pending_diff_session_id = None;
+            let d_gen = self.diff_gen.load(Ordering::Relaxed);
+            let f_gen = self.files_gen.load(Ordering::Relaxed);
+            let g_gen = self.git_status_gen.load(Ordering::Relaxed);
+            self.backend
+                .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
+            self.backend.load_session_files(sid.to_string(), f_gen);
+            self.backend.load_session_git_status(sid.to_string(), g_gen);
+        } else {
+            self.hydration.pending_diff_session_id = Some(sid.to_string());
+        }
         self.backend.request_thread(sid.to_string(), t_gen);
         let pid = self
             .sessions_meta
@@ -3218,6 +4101,7 @@ impl DeskApp {
             .or_else(|| self.active_project_id.clone());
         self.backend.refresh_mcp_preview(pid, None);
         self.sync_thread_resumable_session(cx);
+        self.sync_status_bar_usage(true);
     }
 
     fn activate_home_session(
@@ -3390,17 +4274,41 @@ impl DeskApp {
                     .lock()
                     .expect("bench")
                     .mark_auto_discovered(auto_discovered);
-                self.backend.refresh_bots();
-                self.backend.refresh_connectors();
+                if self.center_mode == CenterMode::Bots {
+                    self.backend.refresh_bots();
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bots_summary();
+                    self.hydration.bots_dirty = true;
+                }
+                if SecondaryHydrationTracker::should_hydrate_connections_now(
+                    self.center_mode,
+                    self.show_connect_wizard,
+                ) {
+                    self.ensure_connections_hydrated(true);
+                } else {
+                    self.hydration.connections_hydrated = false;
+                }
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
-                self.backend.refresh_qa_requests(None, None);
+                if SecondaryHydrationTracker::should_hydrate_qa_now(
+                    self.center_mode,
+                    self.project_tab,
+                ) {
+                    self.ensure_qa_hydrated(self.active_project_id.clone(), self.active_qa_run.clone());
+                } else {
+                    self.hydration.qa_dirty = true;
+                }
+                if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(self.center_mode) {
+                    self.ensure_mcp_marketplace_hydrated(true);
+                }
                 self.backend.refresh_resumable_sessions();
                 self.backend
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
+                self.sync_status_bar_usage(true);
                 if self.center_mode == CenterMode::Connections
                     && self.connections_pane.read(cx).active_tab
                         != crate::connections_pane::ConnectionsTab::Connectors
@@ -3509,7 +4417,16 @@ impl DeskApp {
             }
             BackendMsg::QaResultUpdated { project_id, af_run } => {
                 let target_pid = project_id.or_else(|| self.active_project_id.clone());
-                self.backend.refresh_qa_requests(target_pid, Some(af_run));
+                if SecondaryHydrationTracker::should_hydrate_qa_now(
+                    self.center_mode,
+                    self.project_tab,
+                ) {
+                    self.hydration.qa_hydrated = true;
+                    self.hydration.qa_dirty = false;
+                    self.backend.refresh_qa_requests(target_pid, Some(af_run));
+                } else {
+                    self.hydration.qa_dirty = true;
+                }
             }
             BackendMsg::HostStatusLoaded(res) => {
                 if let Ok(st) = res {
@@ -3577,6 +4494,7 @@ impl DeskApp {
                             by_run.insert(req.af_run.clone(), v);
                         }
                         self.qa_verdicts_by_run = by_run.clone();
+                        cap_qa_verdicts_cache(&mut self.qa_verdicts_by_run);
                         self.task_pane.update(cx, |pane, cx| {
                             for run in &mut pane.runs {
                                 run.qa_verdict = by_run.get(&run.run_id).copied();
@@ -3690,7 +4608,7 @@ impl DeskApp {
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.set_context(pid.clone(), Some(af_run.clone()), pr_sha, cx);
                 });
-                self.backend.refresh_qa_requests(pid, Some(af_run));
+                self.ensure_qa_hydrated(pid, Some(af_run));
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -3709,21 +4627,38 @@ impl DeskApp {
                     self.backend.request_thread(sid, t_gen);
                 }
                 if let Some(pid) = self.active_project_id.clone() {
-                    self.backend.list_af_compositions(pid);
+                    let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
+                    if SecondaryHydrationTracker::should_fetch_project_compositions(
+                        self.center_mode,
+                        self.active_project_id.as_deref(),
+                        modal_open,
+                        &pid,
+                    ) {
+                        self.backend.list_af_compositions(pid);
+                    } else {
+                        self.af_compositions_by_project.remove(&pid);
+                    }
                 }
                 if self.center_mode == CenterMode::Schedule {
                     self.schedule_pane.update(cx, |pane, cx| {
                         pane.reload_current_range(cx);
                     });
                 }
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.reset_chat_streams();
-                    pane.notify_wake(cx);
-                });
-                self.backend.refresh_bots();
-                if let Some(bot_id) = self.active_bot_id.clone() {
-                    self.backend.load_bot_scope(bot_id);
+                if self.center_mode == CenterMode::Bots {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.reset_chat_streams();
+                        pane.notify_wake(cx);
+                    });
+                    self.backend.refresh_bots();
+                    if let Some(bot_id) = self.active_bot_id.clone() {
+                        self.backend.load_bot_scope(bot_id);
+                    }
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bots_summary();
+                    self.hydration.bots_dirty = true;
                 }
+                self.sync_status_bar_usage(false);
             }
             BackendMsg::ProvidersUpdated { reason } => {
                 if reason.as_deref() == Some("account_changed")
@@ -3739,12 +4674,14 @@ impl DeskApp {
                     });
                 }
                 if let Some(bid) = bot_id {
-                    if self.active_bot_id.is_none()
-                        || self.active_bot_id.as_deref() == Some(bid.as_str())
-                    {
+                    if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                        self.center_mode,
+                        self.active_bot_id.as_deref(),
+                        &bid,
+                    ) {
                         self.backend.load_bot_scope(bid);
                     } else {
-                        self.backend.refresh_bot_scope(bid);
+                        self.hydration.bots_dirty = true;
                     }
                 }
                 cx.notify();
@@ -3753,7 +4690,15 @@ impl DeskApp {
                 let target_pid = project_id.or_else(|| self.active_project_id.clone());
                 if let Some(pid) = target_pid {
                     self.af_compositions_by_project.remove(&pid);
-                    self.backend.list_af_compositions(pid);
+                    let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
+                    if SecondaryHydrationTracker::should_fetch_project_compositions(
+                        self.center_mode,
+                        self.active_project_id.as_deref(),
+                        modal_open,
+                        &pid,
+                    ) {
+                        self.backend.list_af_compositions(pid);
+                    }
                 }
                 cx.notify();
             }
@@ -3765,7 +4710,13 @@ impl DeskApp {
                     });
                     self.sync_safety_gates(cx);
                 }
-                self.backend.refresh_bots();
+                if self.center_mode == CenterMode::Bots {
+                    self.backend.refresh_bots();
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bots_summary();
+                    self.hydration.bots_dirty = true;
+                }
                 if self.center_mode == CenterMode::Schedule {
                     self.schedule_pane.update(cx, |pane, cx| {
                         pane.reload_current_range(cx);
@@ -3774,25 +4725,40 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::BotsListChanged { bot_id } => {
-                self.backend.refresh_bots();
-                if let Some(bid) = bot_id
-                    && (self.active_bot_id.is_none()
-                        || self.active_bot_id.as_deref() == Some(bid.as_str()))
-                {
-                    self.backend.load_bot_scope(bid);
+                if self.center_mode == CenterMode::Bots {
+                    self.backend.refresh_bots();
+                    if let Some(bid) = bot_id
+                        && SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                            self.center_mode,
+                            self.active_bot_id.as_deref(),
+                            &bid,
+                        )
+                    {
+                        self.backend.load_bot_scope(bid);
+                    }
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bots_summary();
+                    self.hydration.bots_dirty = true;
                 }
                 cx.notify();
             }
             BackendMsg::BotApprovalsChanged { bot_id } => {
-                self.backend.refresh_bots();
-                if let Some(bid) = bot_id {
-                    if self.active_bot_id.is_none()
-                        || self.active_bot_id.as_deref() == Some(bid.as_str())
+                if self.center_mode == CenterMode::Bots {
+                    self.backend.refresh_bots();
+                    if let Some(bid) = bot_id
+                        && SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                            self.center_mode,
+                            self.active_bot_id.as_deref(),
+                            &bid,
+                        )
                     {
                         self.backend.load_bot_scope(bid);
-                    } else {
-                        self.backend.refresh_bot_scope(bid);
                     }
+                    self.hydration.bots_dirty = false;
+                } else {
+                    self.backend.refresh_bot_approvals();
+                    self.hydration.bots_dirty = true;
                 }
                 cx.notify();
             }
@@ -3964,6 +4930,7 @@ impl DeskApp {
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;
                 self.activate_home_session(session_slot, cx);
+                self.sync_status_bar_usage(false);
                 cx.notify();
             }
             BackendMsg::NavigateConfirm => {
@@ -3973,8 +4940,8 @@ impl DeskApp {
             }
             BackendMsg::NavigateSettings => {
                 self.center_mode = CenterMode::Settings;
-                self.backend.refresh_mcp_marketplace();
-                self.backend.refresh_connectors();
+                self.ensure_mcp_marketplace_hydrated(true);
+                self.ensure_connections_hydrated(true);
                 self.backend.refresh_network_status();
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
@@ -3986,7 +4953,7 @@ impl DeskApp {
             }
             BackendMsg::NavigateConnections => {
                 self.center_mode = CenterMode::Connections;
-                self.backend.refresh_connectors();
+                self.ensure_connections_hydrated(true);
                 self.backend.refresh_network_status();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -4023,6 +4990,7 @@ impl DeskApp {
             }
             BackendMsg::OpenConnectWizard(kind) => {
                 let target_kind = kind.unwrap_or(ExternalConnectorKind::Slack);
+                self.ensure_connections_hydrated(false);
                 let is_remote = self.connection_mode.is_remote();
                 let gate_blocked = !self.surface_state.can_start_work()
                     || self.bots_estop
@@ -4376,6 +5344,9 @@ impl DeskApp {
                         });
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
+                        }
+                        if prev_running != now_running || now_running {
+                            self.sync_status_bar_usage(prev_running && !now_running);
                         }
                         self.bench
                             .lock()
@@ -4903,6 +5874,12 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.select_bot_external(bot_id.clone(), cx);
                 });
+                if self.hydration.bots_dirty {
+                    self.hydration.bots_dirty = false;
+                    self.backend.refresh_bots();
+                }
+                self.ensure_connections_hydrated(false);
+                self.ensure_qa_hydrated(None, None);
                 self.backend.load_bot_scope(bot_id);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -4913,6 +5890,12 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.select_room(Some(room_id.clone()), cx);
                 });
+                if self.hydration.bots_dirty {
+                    self.hydration.bots_dirty = false;
+                    self.backend.refresh_bots();
+                }
+                self.ensure_connections_hydrated(false);
+                self.ensure_qa_hydrated(None, None);
                 self.backend.load_room(room_id);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -5861,10 +6844,26 @@ impl DeskApp {
                         pane.apply_chat_progress(&bot_id, progress, cx);
                     });
                 }
-                self.backend.refresh_bot_messages(bot_id);
+                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &bot_id,
+                ) {
+                    self.backend.refresh_bot_messages(bot_id);
+                } else {
+                    self.hydration.bots_dirty = true;
+                }
             }
             BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotScopeChanged(bot_id) => {
-                self.backend.refresh_bot_scope(bot_id);
+                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &bot_id,
+                ) {
+                    self.backend.refresh_bot_scope(bot_id);
+                } else {
+                    self.hydration.bots_dirty = true;
+                }
             }
             BackendMsg::BotMessagesLoaded {
                 bot_id,
@@ -5892,8 +6891,17 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::BotBrowserScreenshot { event, png_bytes } => {
+                let keep_png = if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &event.bot_id,
+                ) {
+                    png_bytes
+                } else {
+                    None
+                };
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.apply_browser_screenshot(event, png_bytes, cx);
+                    pane.apply_browser_screenshot(event, keep_png, cx);
                 });
                 cx.notify();
             }
@@ -6442,6 +7450,8 @@ impl DeskApp {
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
                 self.center_mode = CenterMode::Settings;
+                self.ensure_mcp_marketplace_hydrated(false);
+                self.ensure_connections_hydrated(false);
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
@@ -6656,6 +7666,12 @@ impl DeskApp {
                 request_gen,
                 result,
             } => {
+                if let Ok(report) = &result {
+                    let today = format_ymd(local_today_civil());
+                    if report.from == today && report.to == today {
+                        self.status_bar_today_usage = Some((today, report.totals.clone()));
+                    }
+                }
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_report_result(request_gen, result, cx);
                 });
@@ -6684,6 +7700,10 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageSessionLoaded { session_id, result } => {
+                if let Ok(summary) = &result {
+                    self.status_bar_session_usage_cache
+                        .insert(session_id.clone(), summary.clone());
+                }
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_session_usage_result(&session_id, result, cx);
                 });
@@ -6697,6 +7717,35 @@ impl DeskApp {
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_csv_export_result(result, cx);
                 });
+            }
+            BackendMsg::StatusBarSessionUsageLoaded { session_id, result } => {
+                if let Ok(summary) = result {
+                    self.status_bar_session_usage_cache
+                        .insert(session_id, summary);
+                    cx.notify();
+                }
+            }
+            BackendMsg::StatusBarTodayUsageLoaded { date_ymd, result } => {
+                if let Ok(report) = result {
+                    self.status_bar_today_usage = Some((date_ymd, report.totals));
+                    cx.notify();
+                }
+            }
+            BackendMsg::ProviderAccountSearch(action) => {
+                let clear_requested = matches!(action, ProviderAccountSearchAction::ClearQuery);
+                let should_focus =
+                    apply_account_search_action(&mut self.provider_account_search_state, action);
+                if should_focus {
+                    self.pending_account_search_focus = true;
+                }
+                if clear_requested {
+                    let query_copy = self.provider_account_search_state.search_query.clone();
+                    self.provider_account_search_input.update(cx, |input, cx| {
+                        input.sync_query(&query_copy);
+                        cx.notify();
+                    });
+                }
+                cx.notify();
             }
         }
     }
@@ -7137,6 +8186,16 @@ impl DeskApp {
             .is_some_and(|snap| snap.runner.state == desk_protocol::RunnerState::Connected);
 
         self.projects = project_overviews;
+        cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
+        let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        self.status_bar_session_usage_cache
+            .prune_missing(&valid_session_ids);
+        let valid_project_ids: HashSet<String> =
+            self.projects.iter().map(|p| p.id.clone()).collect();
+        self.draft_models_by_project
+            .lock()
+            .expect("draft_models_by_project")
+            .retain(|pid, _| valid_project_ids.contains(pid));
         let agent_cfg_projects: Vec<AgentConfigProjectRef> = self
             .projects
             .iter()
@@ -7547,7 +8606,7 @@ impl DeskApp {
                 return;
             }
             CenterMode::Connections => {
-                self.backend.refresh_connectors();
+                self.ensure_connections_hydrated(true);
                 self.connections_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Schedule => {
@@ -7596,8 +8655,13 @@ impl DeskApp {
                 });
                 self.agent_config_pane.read(cx).focus_handle.focus(window);
             }
-            CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
+            CenterMode::Settings => {
+                self.ensure_mcp_marketplace_hydrated(false);
+                self.ensure_connections_hydrated(false);
+            }
+            CenterMode::WorkspaceEmpty => {}
         }
+        self.sync_status_bar_usage(false);
         cx.notify();
     }
 
@@ -7605,6 +8669,7 @@ impl DeskApp {
         let next = self.right_panel.toggle_diff_pane();
         self.diff_manual_override = Some(next);
         if next {
+            self.hydrate_diff_if_needed(cx);
             self.diff_pane.read(cx).focus_handle.focus(window);
         }
         cx.notify();
@@ -7626,6 +8691,8 @@ impl DeskApp {
         self.diff_manual_override = Some(true);
         if let Some(sid) = session_id {
             let _ = self.backend.ui_tx.try_send(BackendMsg::SelectSession(sid));
+        } else {
+            self.hydrate_diff_if_needed(cx);
         }
         self.sync_sidebar_selection(cx);
         self.diff_pane.read(cx).focus_handle.focus(window);
@@ -7637,7 +8704,11 @@ impl DeskApp {
         self.sync_sidebar_selection(cx);
         self.bots_pane
             .update(cx, |pane, cx| pane.focus_composer(window, cx));
+        self.hydration.bots_dirty = false;
         self.backend.refresh_bots();
+        self.ensure_connections_hydrated(false);
+        self.ensure_qa_hydrated(None, None);
+        self.sync_status_bar_usage(false);
         cx.notify();
     }
 
@@ -7696,6 +8767,10 @@ impl DeskApp {
         let mode = self.theme_mode;
         self.task_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
+            cx.notify();
+        });
+        self.provider_account_search_input.update(cx, |input, cx| {
+            input.set_theme(mode);
             cx.notify();
         });
         self.thread_pane.update(cx, |p, cx| {
@@ -8140,7 +9215,58 @@ impl DeskApp {
         }
 
         let estop_active = self.bots_estop;
+        let has_unread_dot =
+            has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
         right = right
+            .child(
+                div()
+                    .id("header-confirm-bell-btn")
+                    .relative()
+                    .size(px(28.0))
+                    .rounded(px(radius::MD))
+                    .bg(if self.center_mode == CenterMode::Confirm {
+                        rgb(palette.surface_popover)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(if self.center_mode == CenterMode::Confirm {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .shadow(palette.lift_1())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_session_submode(CenterMode::Confirm, window, cx);
+                    }))
+                    .child(icon_svg(
+                        IconName::Inbox,
+                        13.0,
+                        Hsla::from(rgb(if has_unread_dot {
+                            palette.text_primary
+                        } else {
+                            palette.fg3
+                        })),
+                    ))
+                    .when(has_unread_dot, |btn| {
+                        btn.child(
+                            div()
+                                .id("header-confirm-bell-dot")
+                                .absolute()
+                                .top(px(5.0))
+                                .right(px(5.0))
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(rgb(palette.needs)),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("header-search-pill-btn")
@@ -8802,7 +9928,7 @@ impl DeskApp {
                                 this.qa_pane.update(cx, |pane, cx| {
                                     pane.set_context(pid.clone(), run.clone(), pr_sha, cx);
                                 });
-                                this.backend.refresh_qa_requests(pid, run);
+                                this.ensure_qa_hydrated(pid, run);
                                 cx.notify();
                             }))
                             .child("QA"),
@@ -9694,8 +10820,12 @@ impl DeskApp {
         let provider_accounts_section = {
             let backend = self.backend.clone();
             let ui_tx = self.backend.ui_tx.clone();
-            render_provider_accounts_settings(&self.provider_accounts_state, palette, move |action| {
-                match action {
+            let search_tx = self.backend.ui_tx.clone();
+            let card = render_provider_accounts_settings_observed_with_search(
+                &self.provider_accounts_state,
+                &self.provider_account_search_state.search_query,
+                palette,
+                move |action| match action {
                     ProviderSettingsAction::OpenAddAccount => {
                         let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal);
                     }
@@ -9725,8 +10855,21 @@ impl DeskApp {
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
                         backend.patch_provider_settings(patch);
                     }
-                }
-            })
+                },
+                move |search_action| {
+                    let _ = search_tx.try_send(BackendMsg::ProviderAccountSearch(search_action));
+                },
+                None,
+            );
+            div()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(card)
+                .child(self.provider_account_search_input.clone())
         };
 
         let connections_card = {
@@ -10613,6 +11756,7 @@ impl DeskApp {
         &self,
         palette: &'static ThemePalette,
         confirm_count: usize,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
@@ -10634,229 +11778,415 @@ impl DeskApp {
         };
         let working_count = self.total_working_count();
         let meters = self.provider_accounts_state.status_bar_meters();
-        let has_meters = !meters.is_empty();
-        let mut meters_strip = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .overflow_hidden()
-            .min_w_0();
-        if has_meters {
+        let session_usage = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.status_bar_session_usage_cache.get(sid));
+        let today_usage = self
+            .status_bar_today_usage
+            .as_ref()
+            .map(|(_, totals)| totals);
+        let usage_pill = format_status_bar_usage_pill(
+            self.center_mode,
+            self.active_session_id.as_deref(),
+            session_usage,
+            today_usage,
+            StatusBarWidthTier::from_width(viewport_width),
+        );
+        let has_unread_dot =
+            has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
+
+        let on_refresh = cx.listener(|this, _, _, cx| {
+            this.refresh_provider_usage(cx);
+            this.sync_status_bar_usage(true);
+        });
+        let on_open_reports = cx.listener(|this, _, window, cx| {
+            this.switch_session_submode(CenterMode::Reports, window, cx);
+        });
+        let on_open_confirm = cx.listener(|this, _, window, cx| {
+            this.switch_session_submode(CenterMode::Confirm, window, cx);
+        });
+
+        build_status_bar_element(
+            palette,
+            dot_color,
+            status_copy,
+            meters,
+            self.refreshing_usage,
+            usage_pill,
+            has_unread_dot,
+            working_count,
+            viewport_width,
+            on_refresh,
+            on_open_reports,
+            on_open_confirm,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_bar_element(
+    palette: &'static ThemePalette,
+    dot_color: gpui::Rgba,
+    status_copy: String,
+    meters: Vec<StatusBarQuotaMeter>,
+    refreshing_usage: bool,
+    usage_pill: StatusBarUsagePillContent,
+    has_unread_dot: bool,
+    working_count: usize,
+    viewport_width: f32,
+    on_refresh: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_open_reports: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_open_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let width_tier = StatusBarWidthTier::from_width(viewport_width);
+    let bar_width = if width_tier == StatusBarWidthTier::Narrow {
+        22.0
+    } else {
+        28.0
+    };
+    let mut meters_strip = div()
+        .flex()
+        .items_center()
+        .gap(px(if width_tier == StatusBarWidthTier::Narrow {
+            6.0
+        } else {
+            8.0
+        }))
+        .overflow_hidden()
+        .min_w_0()
+        .flex_1();
+
+    for (idx, meter) in meters.into_iter().enumerate() {
+        if idx > 0 {
             meters_strip = meters_strip.child(
                 div()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.0))
-                    .text_color(rgb(palette.text_tertiary))
-                    .whitespace_nowrap()
+                    .text_color(rgb(palette.text_disabled))
                     .flex_shrink_0()
-                    .child("남음 |"),
+                    .child("|"),
             );
         }
-        for (idx, meter) in meters.into_iter().enumerate() {
+
+        let windows = status_bar_meter_windows(&meter, width_tier);
+        let mut item = div()
+            .id(("status-quota-meter", idx))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .font_family(crate::theme::MONO_FONT_FAMILY)
+            .text_size(px(10.0))
+            .text_color(rgb(palette.text_secondary))
+            .child(div().whitespace_nowrap().child(meter.label.clone()));
+
+        if !windows.is_empty() {
+            for (win_idx, win) in windows.into_iter().enumerate() {
+                if win_idx > 0 {
+                    item = item.child(
+                        div()
+                            .text_color(rgb(palette.text_disabled))
+                            .whitespace_nowrap()
+                            .child("·"),
+                    );
+                }
+                let win_color = status_bar_window_tone_color(win, palette);
+                let win_label = format_status_bar_window_label(win, win_idx, width_tier);
+                if !win_label.is_empty() {
+                    item = item.child(
+                        div()
+                            .text_color(rgb(palette.text_tertiary))
+                            .whitespace_nowrap()
+                            .child(win_label),
+                    );
+                }
+                let remaining = win.remaining_percent.clamp(0, 100);
+                item = item.child(
+                    div()
+                        .text_color(rgb(win_color))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .child(format!("{remaining}%")),
+                );
+                if width_tier != StatusBarWidthTier::Narrow
+                    && let Some(sev) = win.severity_label_ko.as_ref()
+                {
+                    item = item.child(
+                        div()
+                            .text_color(rgb(win_color))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(sev.clone()),
+                    );
+                }
+                let fill_ratio = remaining as f32 / 100.0;
+                item = item.child(
+                    div()
+                        .w(px(bar_width))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgb(palette.sunk))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(bar_width * fill_ratio))
+                                .rounded_full()
+                                .bg(rgb(win_color)),
+                        ),
+                );
+                let show_reset = match width_tier {
+                    StatusBarWidthTier::Wide => true,
+                    StatusBarWidthTier::Medium => win_idx == 0,
+                    StatusBarWidthTier::Narrow => false,
+                };
+                if show_reset && let Some(reset) = win.resets_at_short.as_ref() {
+                    item = item.child(
+                        div()
+                            .text_color(rgb(palette.text_tertiary))
+                            .whitespace_nowrap()
+                            .child(format!("↻ {reset}")),
+                    );
+                }
+            }
+        } else if let Some(remaining) = meter.remaining_percent {
             let pct_color = if meter.is_limited {
                 palette.failed
             } else if meter.is_warning {
                 palette.needs
-            } else if meter.remaining_percent.is_some() {
+            } else {
                 palette.done
+            };
+            let fill_ratio = remaining as f32 / 100.0;
+            item = item
+                .child(
+                    div()
+                        .w(px(bar_width))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgb(palette.sunk))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(bar_width * fill_ratio))
+                                .rounded_full()
+                                .bg(rgb(pct_color)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(pct_color))
+                        .whitespace_nowrap()
+                        .child(format!("{remaining}%")),
+                );
+        } else {
+            let pct_color = if meter.is_limited {
+                palette.failed
+            } else if meter.is_warning {
+                palette.needs
             } else {
                 palette.text_tertiary
             };
-            let mut item = div()
-                .id(("status-quota-meter", idx))
+            let status_text = match meter.status_label_ko.as_deref() {
+                Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
+                Some(text) => text.to_string(),
+                None => "—".to_string(),
+            };
+            if meter.is_warning {
+                item = item.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(radius::SM))
+                        .bg(palette.tint_bg(pct_color))
+                        .border_1()
+                        .border_color(palette.tint_border(pct_color))
+                        .text_color(rgb(pct_color))
+                        .whitespace_nowrap()
+                        .child(status_text),
+                );
+            } else {
+                item = item.child(
+                    div()
+                        .text_color(rgb(pct_color))
+                        .whitespace_nowrap()
+                        .child(status_text),
+                );
+            }
+        }
+        meters_strip = meters_strip.child(item);
+    }
+
+    let refresh_btn = div()
+        .id("status-quota-refresh-btn")
+        .size(px(20.0))
+        .rounded(px(radius::SM))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!refreshing_usage, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .on_click(on_refresh)
+        })
+        .child(icon_svg(
+            IconName::Refresh,
+            11.5,
+            Hsla::from(rgb(if refreshing_usage {
+                palette.running
+            } else {
+                palette.text_secondary
+            })),
+        ));
+
+    let usage_pill_fg = if usage_pill.has_data {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    let active_usage_btn = div()
+        .id("status-open-reports-btn")
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .font_family(crate::theme::MONO_FONT_FAMILY)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(usage_pill_fg))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_click(on_open_reports)
+        .child(icon_svg(
+            IconName::Sparkles,
+            10.5,
+            Hsla::from(rgb(if usage_pill.has_data {
+                palette.running
+            } else {
+                palette.text_tertiary
+            })),
+        ))
+        .child(usage_pill.label);
+
+    div()
+        .h(px(STATUS_BAR_HEIGHT_PX))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .bg(rgb(palette.surface_card))
+        .border_t_1()
+        .border_color(rgba(palette.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            div()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(8.0))
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_shrink_0()
+                        .child(div().size(px(6.5)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_secondary))
+                                .whitespace_nowrap()
+                                .child(status_copy),
+                        ),
+                )
+                .child(meters_strip)
+                .child(refresh_btn)
+                .child(active_usage_btn),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
                 .flex_shrink_0()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.0))
-                .text_color(rgb(palette.text_secondary))
-                .child(div().whitespace_nowrap().child(meter.label));
-            if let Some(remaining) = meter.remaining_percent {
-                let fill_ratio = remaining as f32 / 100.0;
-                item = item
-                    .child(
-                        div()
-                            .w(px(32.0))
-                            .h(px(4.0))
-                            .rounded_full()
-                            .bg(rgb(palette.sunk))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(32.0 * fill_ratio))
-                                    .rounded_full()
-                                    .bg(rgb(pct_color)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(pct_color))
-                            .whitespace_nowrap()
-                            .child(format!("{remaining}%")),
-                    );
-            } else {
-                let status_text = match meter.status_label_ko.as_deref() {
-                    Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
-                    Some(_) => meter.status_label_ko.unwrap_or_else(|| "—".to_string()),
-                    None => "—".to_string(),
-                };
-                if meter.is_warning {
-                    item = item.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(radius::SM))
-                            .bg(palette.tint_bg(pct_color))
-                            .border_1()
-                            .border_color(palette.tint_border(pct_color))
-                            .text_color(rgb(pct_color))
-                            .whitespace_nowrap()
-                            .child(status_text),
-                    );
-                } else {
-                    item = item.child(
-                        div()
-                            .text_color(rgb(pct_color))
-                            .whitespace_nowrap()
-                            .child(status_text),
-                    );
-                }
-            }
-            meters_strip = meters_strip.child(item);
-        }
-
-        let refresh_btn = div()
-            .id("status-quota-refresh-btn")
-            .size(px(20.0))
-            .rounded(px(radius::SM))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!self.refreshing_usage, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_provider_usage(cx);
-                    }))
-            })
-            .child(icon_svg(
-                IconName::Refresh,
-                11.5,
-                Hsla::from(rgb(if self.refreshing_usage {
-                    palette.running
-                } else {
-                    palette.text_secondary
-                })),
-            ));
-
-        div()
-            .h(px(STATUS_BAR_HEIGHT_PX))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(14.0))
-            .bg(rgb(palette.surface_card))
-            .border_t_1()
-            .border_color(rgba(palette.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .flex_shrink_0()
-                            .child(div().size(px(6.5)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.text_secondary))
-                                    .whitespace_nowrap()
-                                    .child(status_copy),
-                            ),
-                    )
-                    .child(meters_strip)
-                    .child(refresh_btn)
-                    .child(
-                        div()
-                            .id("status-open-reports-btn")
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_secondary))
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_session_submode(CenterMode::Reports, window, cx);
-                            }))
-                            .child("사용량 · 리포트"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if confirm_count > 0 {
-                                rgb(palette.needs)
-                            } else {
-                                rgb(palette.text_tertiary)
-                            })
-                            .whitespace_nowrap()
-                            .child(format!("확인 {confirm_count}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.text_disabled))
-                            .child("·"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if working_count > 0 {
-                                rgb(palette.running)
-                            } else {
-                                rgb(palette.text_tertiary)
-                            })
-                            .whitespace_nowrap()
-                            .child(format!("작업 중 {working_count}")),
-                    ),
-            )
-    }
+                .child(
+                    div()
+                        .id("status-confirm-indicator")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .font_weight(if has_unread_dot {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if has_unread_dot {
+                            rgb(palette.text_primary)
+                        } else {
+                            rgb(palette.text_tertiary)
+                        })
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(on_open_confirm)
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(if has_unread_dot {
+                                    rgb(palette.needs)
+                                } else {
+                                    rgb(palette.text_disabled)
+                                }),
+                        )
+                        .child("확인"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.text_disabled))
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if working_count > 0 {
+                            rgb(palette.running)
+                        } else {
+                            rgb(palette.text_tertiary)
+                        })
+                        .whitespace_nowrap()
+                        .child(format!("작업 중 {working_count}")),
+                ),
+        )
 }
 
 fn looks_like_uuid(raw: &str) -> bool {
@@ -11131,6 +12461,13 @@ impl Render for DeskApp {
             self.pending_add_account_focus = false;
             self.add_account_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_account_search_focus {
+            self.pending_account_search_focus = false;
+            self.provider_account_search_input
+                .read(cx)
+                .focus_handle
+                .focus(window);
+        }
         if self.pending_global_search_focus {
             self.pending_global_search_focus = false;
             self.global_search_modal.update(cx, |modal, cx| {
@@ -11177,6 +12514,7 @@ impl Render for DeskApp {
         });
         let palette = ThemePalette::for_mode(self.theme_mode);
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
+        let viewport_width: f32 = window.viewport_size().width.into();
 
         let mut workspace_col = div()
             .flex_1()
@@ -11419,6 +12757,7 @@ impl Render for DeskApp {
                 this.right_panel.close_image_preview();
                 this.right_panel.set_diff_open(true);
                 this.diff_manual_override = Some(true);
+                this.hydrate_diff_if_needed(cx);
                 this.sync_sidebar_selection(cx);
                 this.diff_pane.read(cx).focus_handle.focus(window);
                 cx.notify();
@@ -11502,7 +12841,7 @@ impl Render for DeskApp {
                     })
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette, confirm_count, cx));
+            .child(self.render_status_bar(palette, confirm_count, viewport_width, cx));
 
         if self.show_new_session_modal {
             root = root.child(render_modal_scrim(palette, self.new_session_modal.clone()));
@@ -11637,6 +12976,11 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
         KeyBinding::new("secondary-v", DiffFilterPaste, Some("DiffPane")),
         KeyBinding::new("secondary-v", SettingsPanePaste, Some("SettingsPane")),
+        KeyBinding::new(
+            "secondary-v",
+            ProviderAccountSearchPaste,
+            Some("ProviderAccountSearchInput"),
+        ),
         KeyBinding::new("secondary-v", ChannelsOpsPaste, Some("ChannelsOpsView")),
         KeyBinding::new("secondary-c", ChannelsOpsCopy, Some("ChannelsOpsView")),
         KeyBinding::new("secondary-v", AgentConfigPaste, Some("AgentConfigPane")),
@@ -13406,5 +14750,369 @@ mod tests {
     #[test]
     fn studios_think_entry_is_hidden_while_scope_unfinalized() {
         assert!(!studios_think_entry_visible());
+    }
+
+    #[test]
+    fn status_bar_quota_windows_and_usage_pill_adapt_across_widths_and_themes() {
+        let meters = vec![
+            StatusBarQuotaMeter {
+                account_key: "claude-1".to_string(),
+                provider_kind: "claude".to_string(),
+                label: "Claude".to_string(),
+                remaining_percent: Some(0),
+                status_label_ko: None,
+                is_warning: false,
+                is_limited: true,
+                primary_window: Some(StatusBarQuotaWindow {
+                    window_id: "weekly".to_string(),
+                    window_label_ko: "주간 남음".to_string(),
+                    remaining_percent: 0,
+                    resets_at_short: Some("12/1 13:00".to_string()),
+                    severity_label_ko: Some("없음".to_string()),
+                    is_warning: false,
+                    is_limited: true,
+                }),
+                windows: vec![StatusBarQuotaWindow {
+                    window_id: "weekly".to_string(),
+                    window_label_ko: "주간 남음".to_string(),
+                    remaining_percent: 0,
+                    resets_at_short: Some("12/1 13:00".to_string()),
+                    severity_label_ko: Some("없음".to_string()),
+                    is_warning: false,
+                    is_limited: true,
+                }],
+            },
+            StatusBarQuotaMeter {
+                account_key: "codex-1".to_string(),
+                provider_kind: "codex".to_string(),
+                label: "Codex".to_string(),
+                remaining_percent: Some(45),
+                status_label_ko: None,
+                is_warning: false,
+                is_limited: false,
+                primary_window: Some(StatusBarQuotaWindow {
+                    window_id: "weekly".to_string(),
+                    window_label_ko: "주간 남음".to_string(),
+                    remaining_percent: 45,
+                    resets_at_short: Some("12/3 15:52".to_string()),
+                    severity_label_ko: None,
+                    is_warning: false,
+                    is_limited: false,
+                }),
+                windows: vec![StatusBarQuotaWindow {
+                    window_id: "weekly".to_string(),
+                    window_label_ko: "주간 남음".to_string(),
+                    remaining_percent: 45,
+                    resets_at_short: Some("12/3 15:52".to_string()),
+                    severity_label_ko: None,
+                    is_warning: false,
+                    is_limited: false,
+                }],
+            },
+            StatusBarQuotaMeter {
+                account_key: "gemini-1".to_string(),
+                provider_kind: "gemini".to_string(),
+                label: "Gemini".to_string(),
+                remaining_percent: Some(21),
+                status_label_ko: None,
+                is_warning: true,
+                is_limited: false,
+                primary_window: Some(StatusBarQuotaWindow {
+                    window_id: "weekly".to_string(),
+                    window_label_ko: "주간 남음".to_string(),
+                    remaining_percent: 21,
+                    resets_at_short: Some("12/3".to_string()),
+                    severity_label_ko: Some("적음".to_string()),
+                    is_warning: true,
+                    is_limited: false,
+                }),
+                windows: vec![
+                    StatusBarQuotaWindow {
+                        window_id: "5h".to_string(),
+                        window_label_ko: "5시간 남음".to_string(),
+                        remaining_percent: 74,
+                        resets_at_short: Some("11/30 13:30".to_string()),
+                        severity_label_ko: None,
+                        is_warning: false,
+                        is_limited: false,
+                    },
+                    StatusBarQuotaWindow {
+                        window_id: "weekly".to_string(),
+                        window_label_ko: "주간 남음".to_string(),
+                        remaining_percent: 21,
+                        resets_at_short: Some("12/3".to_string()),
+                        severity_label_ko: Some("적음".to_string()),
+                        is_warning: true,
+                        is_limited: false,
+                    },
+                ],
+            },
+            StatusBarQuotaMeter {
+                account_key: "agy-1".to_string(),
+                provider_kind: "agy".to_string(),
+                label: "Antigravity".to_string(),
+                remaining_percent: None,
+                status_label_ko: Some("로그아웃됨".to_string()),
+                is_warning: true,
+                is_limited: false,
+                primary_window: None,
+                windows: Vec::new(),
+            },
+        ];
+
+        assert_eq!(StatusBarWidthTier::from_width(1440.0), StatusBarWidthTier::Wide);
+        assert_eq!(StatusBarWidthTier::from_width(1024.0), StatusBarWidthTier::Medium);
+        assert_eq!(StatusBarWidthTier::from_width(720.0), StatusBarWidthTier::Narrow);
+
+        let gemini_wide = status_bar_meter_windows(&meters[2], StatusBarWidthTier::Wide);
+        assert_eq!(gemini_wide.len(), 2);
+        assert_eq!(
+            format_status_bar_window_label(gemini_wide[0], 0, StatusBarWidthTier::Wide),
+            "5시간 남음"
+        );
+        assert_eq!(
+            format_status_bar_window_label(gemini_wide[1], 1, StatusBarWidthTier::Wide),
+            "주간"
+        );
+
+        let gemini_med = status_bar_meter_windows(&meters[2], StatusBarWidthTier::Medium);
+        assert_eq!(gemini_med.len(), 1);
+        assert_eq!(gemini_med[0].window_id, "weekly");
+        assert_eq!(
+            format_status_bar_window_label(gemini_med[0], 0, StatusBarWidthTier::Medium),
+            "주간"
+        );
+        assert_eq!(
+            format_status_bar_window_label(gemini_med[0], 0, StatusBarWidthTier::Narrow),
+            ""
+        );
+
+        let sess_usage = UsageSessionSummary {
+            session_id: "sess-1".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 124_500,
+                cost_usd: 0.42,
+                ..Default::default()
+            },
+            turns: 4,
+        };
+        let today_usage = TokenCountsSummary {
+            total_tokens: 1_250_000,
+            cost_usd: 3.18,
+            ..Default::default()
+        };
+
+        let proj_pill = format_status_bar_usage_pill(
+            CenterMode::Project,
+            Some("sess-1"),
+            Some(&sess_usage),
+            Some(&today_usage),
+            StatusBarWidthTier::Wide,
+        );
+        assert!(proj_pill.has_data);
+        assert_eq!(proj_pill.label, "세션 124k · $0.42");
+
+        let proj_narrow = format_status_bar_usage_pill(
+            CenterMode::Project,
+            Some("sess-1"),
+            Some(&sess_usage),
+            Some(&today_usage),
+            StatusBarWidthTier::Narrow,
+        );
+        assert_eq!(proj_narrow.label, "124k · $0.42");
+
+        let home_pill = format_status_bar_usage_pill(
+            CenterMode::Home,
+            Some("orch-1"),
+            Some(&sess_usage),
+            Some(&today_usage),
+            StatusBarWidthTier::Wide,
+        );
+        assert!(home_pill.has_data);
+        assert_eq!(home_pill.label, "오늘 1.2M · $3.18");
+
+        let empty_pill = format_status_bar_usage_pill(
+            CenterMode::Home,
+            None,
+            None,
+            None,
+            StatusBarWidthTier::Wide,
+        );
+        assert!(!empty_pill.has_data);
+        assert_eq!(empty_pill.label, "사용량 · 리포트");
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for width in [1440.0, 1024.0, 720.0] {
+                let _ = build_status_bar_element(
+                    palette,
+                    rgb(palette.done),
+                    "연결됨".to_string(),
+                    meters.clone(),
+                    false,
+                    proj_pill.clone(),
+                    true,
+                    2,
+                    width,
+                    |_, _, _| {},
+                    |_, _, _| {},
+                    |_, _, _| {},
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_dot_notification_bell_reflects_confirm_and_unread_open_items() {
+        assert!(!has_unread_confirm_notifications(0, &[]));
+        assert!(has_unread_confirm_notifications(1, &[]));
+
+        let closed_item = InboxItemView {
+            id: "i-1".to_string(),
+            kind: "message".to_string(),
+            status: "resolved".to_string(),
+            priority: "normal".to_string(),
+            title: "완료됨".to_string(),
+            body: String::new(),
+            project_id: None,
+            session_id: None,
+            request_id: None,
+        };
+        assert!(!has_unread_confirm_notifications(0, &[closed_item]));
+
+        let unread_message = InboxItemView {
+            id: "i-2".to_string(),
+            kind: "message".to_string(),
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            title: "새 알림".to_string(),
+            body: String::new(),
+            project_id: None,
+            session_id: None,
+            request_id: None,
+        };
+        assert!(has_unread_confirm_notifications(0, &[unread_message]));
+    }
+
+    #[test]
+    fn lazy_hydration_gates_secondary_views_and_caps_caches() {
+        assert!(!SecondaryHydrationTracker::should_hydrate_qa_now(
+            CenterMode::Home,
+            ProjectTab::Chat
+        ));
+        assert!(!SecondaryHydrationTracker::should_hydrate_qa_now(
+            CenterMode::Project,
+            ProjectTab::TasksPr
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_qa_now(
+            CenterMode::Project,
+            ProjectTab::Qa
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_qa_now(
+            CenterMode::Bots,
+            ProjectTab::Chat
+        ));
+
+        assert!(!SecondaryHydrationTracker::should_hydrate_connections_now(
+            CenterMode::Home,
+            false
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_connections_now(
+            CenterMode::Connections,
+            false
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_connections_now(
+            CenterMode::Home,
+            true
+        ));
+
+        assert!(!SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+            CenterMode::Home
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+            CenterMode::Settings
+        ));
+
+        assert!(!SecondaryHydrationTracker::should_hydrate_diff_now(
+            false, false
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_diff_now(
+            true, false
+        ));
+
+        assert!(!SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+            CenterMode::Home,
+            Some("bot-1"),
+            "bot-1"
+        ));
+        assert!(!SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+            CenterMode::Bots,
+            Some("bot-1"),
+            "bot-2"
+        ));
+        assert!(SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+            CenterMode::Bots,
+            Some("bot-1"),
+            "bot-1"
+        ));
+
+        assert!(!SecondaryHydrationTracker::should_fetch_project_compositions(
+            CenterMode::Project,
+            Some("proj-a"),
+            false,
+            "proj-b"
+        ));
+        assert!(SecondaryHydrationTracker::should_fetch_project_compositions(
+            CenterMode::Project,
+            Some("proj-a"),
+            false,
+            "proj-a"
+        ));
+
+        let mut usage_cache = BoundedSessionUsageCache::new(3);
+        for i in 0..5 {
+            usage_cache.insert(
+                format!("s-{i}"),
+                UsageSessionSummary {
+                    session_id: format!("s-{i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(usage_cache.get("s-0").is_none());
+        assert!(usage_cache.get("s-1").is_none());
+        assert!(usage_cache.get("s-2").is_some());
+        assert!(usage_cache.get("s-4").is_some());
+
+        let mut verdicts = HashMap::new();
+        for i in 0..(MAX_QA_VERDICTS_CACHE_ENTRIES + 20) {
+            verdicts.insert(format!("run-{i}"), OverallQaVerdict::Pass);
+        }
+        cap_qa_verdicts_cache(&mut verdicts);
+        assert!(verdicts.len() <= MAX_QA_VERDICTS_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn provider_account_search_wiring_handles_focus_set_and_clear_actions() {
+        let mut search_state = ProviderAccountSearchState::default();
+        assert!(!search_state.is_active());
+
+        assert!(apply_account_search_action(
+            &mut search_state,
+            ProviderAccountSearchAction::FocusSearch
+        ));
+        assert!(!apply_account_search_action(
+            &mut search_state,
+            ProviderAccountSearchAction::SetQuery("claude".to_string())
+        ));
+        assert!(search_state.is_active());
+        assert_eq!(search_state.search_query, "claude");
+
+        assert!(!apply_account_search_action(
+            &mut search_state,
+            ProviderAccountSearchAction::ClearQuery
+        ));
+        assert!(!search_state.is_active());
+        assert!(search_state.search_query.is_empty());
     }
 }

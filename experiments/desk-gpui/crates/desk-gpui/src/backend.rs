@@ -534,6 +534,15 @@ pub enum BackendMsg {
     },
     UsageProjectLoaded(Result<UsageProjectSummary, String>),
     UsageCsvExported(Result<String, String>),
+    StatusBarSessionUsageLoaded {
+        session_id: String,
+        result: Result<UsageSessionSummary, String>,
+    },
+    StatusBarTodayUsageLoaded {
+        date_ymd: String,
+        result: Result<UsageReportResponse, String>,
+    },
+    ProviderAccountSearch(crate::provider_accounts_view::ProviderAccountSearchAction),
     CloseGlobalSearchModal,
 }
 
@@ -1028,6 +1037,7 @@ impl BackendController {
             let res = client
                 .read_session_file(&session_id, &path)
                 .await
+                .map(cap_session_file_content)
                 .map_err(|e| e.to_string());
             let _ = tx
                 .send(BackendMsg::SessionFileContentLoaded {
@@ -2212,6 +2222,30 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_bots_summary(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = fetch_and_emit_bots_summary(&client, &tx).await {
+                let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
+            }
+        });
+    }
+
+    pub fn refresh_bot_approvals(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(cards) = client.list_bot_approvals().await {
+                let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
+            }
+        });
+    }
+
     pub fn create_bot(&self, req: CreateBotRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotCreated(Err(
@@ -3337,6 +3371,50 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::UsageSessionLoaded {
                     session_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn refresh_status_bar_session_usage(&self, session_id: String) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_session_with_query(&session_id, &UsageReportQuery::default())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::StatusBarSessionUsageLoaded {
+                    session_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn refresh_status_bar_today_usage(&self, date_ymd: String, tz_offset_minutes: i32) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let query = UsageReportQuery {
+            from: Some(date_ymd.clone()),
+            to: Some(date_ymd.clone()),
+            project_id: None,
+            tz_offset_minutes: Some(tz_offset_minutes),
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .get_usage_report(&query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::StatusBarTodayUsageLoaded {
+                    date_ymd,
                     result: res,
                 })
                 .await;
@@ -4744,6 +4822,27 @@ async fn fetch_and_emit_bots(
     Ok(())
 }
 
+async fn fetch_and_emit_bots_summary(
+    client: &DeskClient,
+    tx: &async_channel::Sender<BackendMsg>,
+) -> std::result::Result<(), String> {
+    let requested_at = Instant::now();
+    let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    let status = status_res.map_err(|e| e.to_string())?;
+    let bots = bots_res.map_err(|e| e.to_string())?;
+    let _ = tx
+        .send(BackendMsg::BotsLoaded {
+            estop: status.estop,
+            bots,
+            requested_at,
+        })
+        .await;
+    if let Ok(cards) = client.list_bot_approvals().await {
+        let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
+    }
+    Ok(())
+}
+
 async fn fetch_network_bundle(client: &DeskClient) -> std::result::Result<NetworkStateBundle, String> {
     let network = client
         .get_network_status()
@@ -5475,7 +5574,8 @@ async fn start_realtime_with_policy(
                                     let png_bytes = client_shot
                                         .get_bot_browser_screenshot(&ev.bot_id, &ev.artifact_id)
                                         .await
-                                        .ok();
+                                        .ok()
+                                        .and_then(cap_screenshot_bytes);
                                     let _ = tx_shot
                                         .send(BackendMsg::BotBrowserScreenshot {
                                             event: ev,
@@ -5549,13 +5649,56 @@ const SYSTEM_PROMPT_TAGS: [&str; 5] = [
 ];
 
 const MAX_INLINE_SUMMARY_CHARS: usize = 160;
+const MAX_DIFF_FILES_IN_MEMORY: usize = 250;
+const MAX_DIFF_PATCH_BYTES_PER_FILE: usize = 256 * 1024;
+const MAX_SESSION_FILE_PREVIEW_BYTES: usize = 512 * 1024;
+const MAX_SCREENSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn cap_diff_result(mut diff: DiffResult) -> DiffResult {
+    diff.files.truncate(MAX_DIFF_FILES_IN_MEMORY);
+    for file in &mut diff.files {
+        if file.patch.len() > MAX_DIFF_PATCH_BYTES_PER_FILE {
+            let mut end = MAX_DIFF_PATCH_BYTES_PER_FILE;
+            while end > 0 && !file.patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(nl) = file.patch[..end].rfind('\n') {
+                end = nl + 1;
+            }
+            file.patch.truncate(end);
+        }
+    }
+    diff
+}
+
+pub fn cap_session_file_content(
+    mut content: SessionFileContentResponse,
+) -> SessionFileContentResponse {
+    if content.content.len() > MAX_SESSION_FILE_PREVIEW_BYTES {
+        let mut end = MAX_SESSION_FILE_PREVIEW_BYTES;
+        while end > 0 && !content.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content.content.truncate(end);
+        content.truncated = true;
+    }
+    content
+}
+
+pub fn cap_screenshot_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_SCREENSHOT_BYTES {
+        None
+    } else {
+        Some(bytes)
+    }
+}
 
 pub fn map_diff_response(
     response: std::result::Result<DiffResult, DeskError>,
     scope: DiffScope,
 ) -> std::result::Result<DiffResult, String> {
     match response {
-        Ok(diff) => Ok(diff),
+        Ok(diff) => Ok(cap_diff_result(diff)),
         Err(err) if is_no_checkpoints_error(&err) => Ok(DiffResult {
             scope,
             files: Vec::new(),
@@ -7308,5 +7451,46 @@ Idle: 2
         assert_eq!(req.agent_harness.as_deref(), Some("codex"));
         assert_eq!(req.role, "리스크·반론 검증");
         assert_eq!(req.instructions_md.as_deref(), Some("칭찬 금지."));
+    }
+
+    #[test]
+    fn cap_diff_file_and_screenshot_enforce_memory_bounds() {
+        use desk_protocol::{DiffChange, DiffFile};
+
+        let big_patch = "a\n".repeat(MAX_DIFF_PATCH_BYTES_PER_FILE);
+        let file = DiffFile {
+            path: "a.rs".to_string(),
+            previous_path: None,
+            change: DiffChange::Modify,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+            patch: big_patch,
+        };
+        let diff = DiffResult {
+            scope: DiffScope::Session,
+            files: vec![file; MAX_DIFF_FILES_IN_MEMORY + 20],
+            turns: Vec::new(),
+            against: None,
+        };
+        let capped = cap_diff_result(diff);
+        assert_eq!(capped.files.len(), MAX_DIFF_FILES_IN_MEMORY);
+        assert!(capped.files[0].patch.len() <= MAX_DIFF_PATCH_BYTES_PER_FILE);
+        assert!(capped.files[0].patch.ends_with('\n'));
+
+        let oversized_file = SessionFileContentResponse {
+            path: "big.txt".to_string(),
+            content: "한".repeat(MAX_SESSION_FILE_PREVIEW_BYTES),
+            size_bytes: 2_000_000,
+            binary: false,
+            truncated: false,
+        };
+        let capped_file = cap_session_file_content(oversized_file);
+        assert!(capped_file.truncated);
+        assert!(capped_file.content.len() <= MAX_SESSION_FILE_PREVIEW_BYTES);
+
+        assert!(cap_screenshot_bytes(Vec::new()).is_none());
+        assert!(cap_screenshot_bytes(vec![1u8; MAX_SCREENSHOT_BYTES + 1]).is_none());
+        assert!(cap_screenshot_bytes(vec![1u8; 1024]).is_some());
     }
 }
