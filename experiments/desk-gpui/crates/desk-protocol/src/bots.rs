@@ -102,6 +102,114 @@ pub struct BotSummary {
     pub provider_preference: Option<BotProviderPreference>,
     #[serde(default)]
     pub provider_binding: Option<BotProviderBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_config: Option<BotSubagentConfig>,
+}
+
+fn default_subagent_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_subagent_max_concurrency() -> u8 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Multi-subscription auto sub-agent and explicit sub-agent routing configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSubagentConfig {
+    #[serde(default = "default_subagent_mode")]
+    pub mode: String,
+    #[serde(default = "default_subagent_max_concurrency")]
+    pub max_concurrency: u8,
+    #[serde(default = "default_true")]
+    pub failover_on_limit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<BotSubagentSpec>,
+}
+
+impl Default for BotSubagentConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_subagent_mode(),
+            max_concurrency: default_subagent_max_concurrency(),
+            failover_on_limit: true,
+            sub_agents: Vec::new(),
+        }
+    }
+}
+
+impl BotSubagentConfig {
+    /// Returns a normalized copy with valid mode, `1..=3` concurrency, and at most 3 trimmed slots.
+    pub fn normalized(&self) -> Self {
+        let mode = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off",
+            "manual" => "manual",
+            _ => "auto",
+        }
+        .to_string();
+        let max_concurrency = self.max_concurrency.clamp(1, 3);
+        let sub_agents = self
+            .sub_agents
+            .iter()
+            .filter_map(BotSubagentSpec::normalized)
+            .take(3)
+            .collect();
+        Self {
+            mode,
+            max_concurrency,
+            failover_on_limit: self.failover_on_limit,
+            sub_agents,
+        }
+    }
+}
+
+/// Explicit sub-agent slot specification attached to [`BotSubagentConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSubagentSpec {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl BotSubagentSpec {
+    /// Trims optional fields and returns `None` when `harness` is blank.
+    pub fn normalized(&self) -> Option<Self> {
+        let harness = self.harness.trim().to_ascii_lowercase();
+        if harness.is_empty() {
+            return None;
+        }
+        let clean = |opt: &Option<String>| -> Option<String> {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let effort = clean(&self.effort).and_then(|raw| {
+            match raw.to_ascii_lowercase().as_str() {
+                "low" | "medium" | "high" | "xhigh" => Some(raw.to_ascii_lowercase()),
+                _ => None,
+            }
+        });
+        Some(Self {
+            harness,
+            model: clean(&self.model),
+            effort,
+            account_id: clean(&self.account_id),
+            role: clean(&self.role),
+        })
+    }
 }
 
 impl BotSummary {
@@ -538,6 +646,8 @@ pub struct BotDetail {
     pub vault_credential_refs: Vec<BotVaultCredentialRef>,
     #[serde(default)]
     pub usage_summary: Option<BotUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_config: Option<BotSubagentConfig>,
 }
 
 /// Authentication mechanism for a bot integration returned by `GET /api/bots/:id/integrations`.
@@ -854,6 +964,8 @@ pub struct BotPatchRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub model: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_config: Option<BotSubagentConfig>,
 }
 
 impl BotPatchRequest {
@@ -873,6 +985,7 @@ impl BotPatchRequest {
             && self.avatar_seed.is_none()
             && self.agent_harness.is_none()
             && self.model.is_none()
+            && self.subagent_config.is_none()
     }
 }
 
@@ -1041,7 +1154,7 @@ struct EstopToggleBody {
 }
 
 /// Request payload for `POST /api/bots` to create a new workspace bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateBotRequest {
     pub slug: String,
@@ -1063,6 +1176,8 @@ pub struct CreateBotRequest {
     pub capabilities: Option<Vec<BotCapabilityInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_config: Option<BotSubagentConfig>,
 }
 
 impl DeskClient {
@@ -2070,6 +2185,7 @@ mod tests {
             agent_harness: None,
             capabilities: None,
             avatar_seed: None,
+            subagent_config: None,
         };
         let value = serde_json::to_value(&req).expect("serialize");
         assert_eq!(value["slug"], "research-brief-12ab");
@@ -2080,6 +2196,7 @@ mod tests {
         assert!(value.get("executionMode").is_none());
         assert!(value.get("originTemplateId").is_none());
         assert!(value.get("capabilities").is_none());
+        assert!(value.get("subagentConfig").is_none());
         assert_eq!(
             serde_json::from_value::<CreateBotRequest>(value).unwrap(),
             req
@@ -2119,6 +2236,7 @@ mod tests {
                 agent_harness: None,
                 capabilities: None,
                 avatar_seed: None,
+                subagent_config: None,
             };
             let create_json = serde_json::to_value(&create).unwrap();
             assert_eq!(create_json["executionMode"], mode);
@@ -2331,5 +2449,101 @@ mod tests {
         assert_eq!(entries[1].auth_kind.label_ko(), "헤더 · API 키");
         assert!(entries[1].has_vault_ref);
         assert!(entries[1].verified_read_only);
+    }
+
+    #[test]
+    fn subagent_config_roundtrips_camel_case_across_summary_detail_create_and_patch() {
+        let config = BotSubagentConfig {
+            mode: "manual".to_string(),
+            max_concurrency: 3,
+            failover_on_limit: true,
+            sub_agents: vec![
+                BotSubagentSpec {
+                    harness: "codex".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    effort: Some("high".to_string()),
+                    account_id: Some("acct-codex-1".to_string()),
+                    role: Some("코드 구현 및 테스트".to_string()),
+                },
+                BotSubagentSpec {
+                    harness: "gemini".to_string(),
+                    model: None,
+                    effort: None,
+                    account_id: None,
+                    role: None,
+                },
+            ],
+        };
+
+        let serialized_cfg = serde_json::to_value(&config).expect("serialize config");
+        assert_eq!(serialized_cfg["mode"], "manual");
+        assert_eq!(serialized_cfg["maxConcurrency"], 3);
+        assert_eq!(serialized_cfg["failoverOnLimit"], true);
+        assert_eq!(serialized_cfg["subAgents"][0]["harness"], "codex");
+        assert_eq!(serialized_cfg["subAgents"][0]["model"], "gpt-5.4");
+        assert_eq!(serialized_cfg["subAgents"][0]["effort"], "high");
+        assert_eq!(serialized_cfg["subAgents"][0]["accountId"], "acct-codex-1");
+        assert_eq!(serialized_cfg["subAgents"][0]["role"], "코드 구현 및 테스트");
+        assert!(serialized_cfg["subAgents"][1].get("model").is_none());
+        assert_eq!(
+            serde_json::from_value::<BotSubagentConfig>(serialized_cfg).unwrap(),
+            config
+        );
+
+        let defaulted: BotSubagentConfig =
+            serde_json::from_value(serde_json::json!({})).expect("defaults");
+        assert_eq!(defaulted.mode, "auto");
+        assert_eq!(defaulted.max_concurrency, 2);
+        assert!(defaulted.failover_on_limit);
+        assert!(defaulted.sub_agents.is_empty());
+
+        let create = CreateBotRequest {
+            slug: "multi-sub-bot".to_string(),
+            display_name: "멀티 서브 봇".to_string(),
+            kind: "specialist".to_string(),
+            role: "협업 실행".to_string(),
+            subagent_config: Some(config.clone()),
+            ..Default::default()
+        };
+        let create_json = serde_json::to_value(&create).expect("create json");
+        assert_eq!(create_json["subagentConfig"]["maxConcurrency"], 3);
+        assert_eq!(
+            serde_json::from_value::<CreateBotRequest>(create_json).unwrap(),
+            create
+        );
+
+        let patch = BotPatchRequest {
+            subagent_config: Some(config.clone()),
+            ..Default::default()
+        };
+        assert!(!patch.is_empty());
+        let patch_json = serde_json::to_value(&patch).expect("patch json");
+        assert_eq!(patch_json["subagentConfig"]["mode"], "manual");
+        assert_eq!(
+            serde_json::from_value::<BotPatchRequest>(patch_json).unwrap(),
+            patch
+        );
+
+        let summary_json = serde_json::json!({
+            "botId": "bot-sub-1",
+            "slug": "multi-sub-bot",
+            "subagentConfig": {
+                "mode": "auto",
+                "maxConcurrency": 2,
+                "failoverOnLimit": true
+            }
+        });
+        let summary: BotSummary = serde_json::from_value(summary_json).expect("summary");
+        assert_eq!(
+            summary.subagent_config.as_ref().map(|c| c.mode.as_str()),
+            Some("auto")
+        );
+
+        let detail_json = serde_json::json!({
+            "bot": { "botId": "bot-sub-1" },
+            "subagentConfig": config
+        });
+        let detail: BotDetail = serde_json::from_value(detail_json).expect("detail");
+        assert_eq!(detail.subagent_config, Some(config));
     }
 }

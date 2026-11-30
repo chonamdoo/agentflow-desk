@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
@@ -2472,6 +2473,15 @@ impl BackendController {
         });
     }
 
+    #[allow(dead_code)]
+    pub fn patch_bot_subagent_config(&self, bot_id: String, subagent_config: BotSubagentConfig) {
+        let patch = BotPatchRequest {
+            subagent_config: Some(subagent_config),
+            ..Default::default()
+        };
+        self.patch_bot_settings(bot_id, patch);
+    }
+
     pub fn submit_bot_genui(&self, bot_id: String, block_id: String, values: serde_json::Value) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
@@ -4709,6 +4719,7 @@ fn build_preset_bot_create_request(
         agent_harness: Some(spec.agent_harness.clone()),
         capabilities: None,
         avatar_seed: Some(spec.avatar_seed.clone()),
+        subagent_config: None,
     }
 }
 

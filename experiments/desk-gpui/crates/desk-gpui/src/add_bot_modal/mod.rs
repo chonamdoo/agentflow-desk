@@ -3,8 +3,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use desk_protocol::bots::{BotSubagentConfig, BotSubagentSpec};
 use desk_protocol::{
-    BotCapabilityInput, CreateBotRequest, CreateRoomRequest, ProviderAccountWithStatus, RoomMode,
+    BotCapabilityInput, BotPatchRequest, CreateBotRequest, CreateRoomRequest,
+    ProviderAccountWithStatus, RoomMode,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -26,6 +28,7 @@ use crate::composer::{
     compute_wrapped_caret, paint_wrapped_selection,
 };
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::selectable_text::selection_highlight_color;
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
@@ -48,8 +51,178 @@ pub enum AddBotModalMode {
     Picker,
     CreateForm,
     EditInstructions,
+    #[allow(dead_code)]
+    EditSubagents,
     ImportPack,
     CreateRoom,
+}
+
+pub const MAX_SUBAGENT_SLOTS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubagentModeChoice {
+    #[default]
+    Auto,
+    Manual,
+    Off,
+}
+
+impl SubagentModeChoice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Manual, Self::Off];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Off => "off",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "manual" => Self::Manual,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "자동 (구독 2개 이상)",
+            Self::Manual => "직접 지정",
+            Self::Off => "끄기",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentEffortChoice {
+    pub wire: Option<&'static str>,
+    pub label: &'static str,
+}
+
+pub const SUBAGENT_EFFORT_CHOICES: [SubagentEffortChoice; 5] = [
+    SubagentEffortChoice {
+        wire: None,
+        label: "기본",
+    },
+    SubagentEffortChoice {
+        wire: Some("low"),
+        label: "낮음",
+    },
+    SubagentEffortChoice {
+        wire: Some("medium"),
+        label: "중간",
+    },
+    SubagentEffortChoice {
+        wire: Some("high"),
+        label: "높음",
+    },
+    SubagentEffortChoice {
+        wire: Some("xhigh"),
+        label: "최고",
+    },
+];
+
+pub const SUBAGENT_ROLE_PRESETS: [&str; 3] = ["코드 구현", "검증 · 리뷰", "자료 조사"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSlotDraft {
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub account_id: Option<String>,
+    pub role_composer: ComposerBuffer,
+}
+
+impl SubagentSlotDraft {
+    pub fn with_harness(harness: String, default_model: Option<String>) -> Self {
+        Self {
+            harness,
+            model: default_model,
+            effort: None,
+            account_id: None,
+            role_composer: ComposerBuffer::default(),
+        }
+    }
+}
+
+pub fn default_subagent_provider_catalog() -> Vec<PickerProvider> {
+    let std_efforts = vec![
+        "low".to_string(),
+        "medium".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+    ];
+    let make_model = |id: &str, label: &str, is_default: bool, efforts: &[String]| {
+        PickerModelOption {
+            id: id.to_string(),
+            label: label.to_string(),
+            resolved_id: None,
+            description: None,
+            efforts: efforts.to_vec(),
+            default_effort: None,
+            is_default,
+        }
+    };
+    vec![
+        PickerProvider {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![
+                make_model("sonnet", "Sonnet", true, &std_efforts[..3]),
+                make_model("opus", "Opus", false, &std_efforts),
+                make_model("haiku", "Haiku", false, &std_efforts[..2]),
+            ],
+        },
+        PickerProvider {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![
+                make_model("gpt-5.4", "GPT-5.4", true, &std_efforts),
+                make_model("gpt-5.4-mini", "GPT-5.4 Mini", false, &std_efforts[..3]),
+            ],
+        },
+        PickerProvider {
+            id: "gemini".to_string(),
+            display_name: "Gemini".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![
+                make_model("gemini-2.5-pro", "Gemini 2.5 Pro", true, &std_efforts[..3]),
+                make_model(
+                    "gemini-2.5-flash",
+                    "Gemini 2.5 Flash",
+                    false,
+                    &std_efforts[..2],
+                ),
+            ],
+        },
+        PickerProvider {
+            id: "opencode".to_string(),
+            display_name: "OpenCode".to_string(),
+            supports_effort: false,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![make_model("default", "기본 모델", true, &[])],
+        },
+        PickerProvider {
+            id: "agy".to_string(),
+            display_name: "AGY".to_string(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![make_model("auto", "자동", true, &std_efforts[..3])],
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +503,9 @@ pub enum AddBotField {
     RoomName,
     RoomStarter,
     Instructions,
+    SubagentRole0,
+    SubagentRole1,
+    SubagentRole2,
 }
 
 impl AddBotField {
@@ -346,6 +522,18 @@ impl AddBotField {
             Self::RoomName => 8,
             Self::RoomStarter => 9,
             Self::Instructions => 10,
+            Self::SubagentRole0 => 11,
+            Self::SubagentRole1 => 12,
+            Self::SubagentRole2 => 13,
+        }
+    }
+
+    pub const fn subagent_role(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::SubagentRole0),
+            1 => Some(Self::SubagentRole1),
+            2 => Some(Self::SubagentRole2),
+            _ => None,
         }
     }
 }
@@ -573,6 +761,11 @@ pub struct AddBotModalState {
     pub custom_avatar_preview: Option<Arc<gpui::Image>>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
+    pub providers: Vec<PickerProvider>,
+    pub subagent_mode: SubagentModeChoice,
+    pub subagent_max_concurrency: u8,
+    pub subagent_failover_on_limit: bool,
+    pub subagent_slots: Vec<SubagentSlotDraft>,
     pub room_name_composer: ComposerBuffer,
     pub room_starter_composer: ComposerBuffer,
     pub room_mode: RoomMode,
@@ -616,6 +809,11 @@ impl Default for AddBotModalState {
             custom_avatar_preview: None,
             accounts: Vec::new(),
             selected_account_id: None,
+            providers: default_subagent_provider_catalog(),
+            subagent_mode: SubagentModeChoice::Auto,
+            subagent_max_concurrency: 2,
+            subagent_failover_on_limit: true,
+            subagent_slots: Vec::new(),
             room_name_composer: ComposerBuffer::default(),
             room_starter_composer: ComposerBuffer::default(),
             room_mode: RoomMode::Pipeline,
@@ -641,6 +839,21 @@ impl AddBotModalState {
             AddBotField::ImportBundleText => &self.import_state.bundle_composer,
             AddBotField::RoomName => &self.room_name_composer,
             AddBotField::RoomStarter => &self.room_starter_composer,
+            AddBotField::SubagentRole0 => self
+                .subagent_slots
+                .first()
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.role_composer),
+            AddBotField::SubagentRole1 => self
+                .subagent_slots
+                .get(1)
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.role_composer),
+            AddBotField::SubagentRole2 => self
+                .subagent_slots
+                .get(2)
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.role_composer),
         }
     }
 
@@ -657,6 +870,27 @@ impl AddBotModalState {
             AddBotField::ImportBundleText => &mut self.import_state.bundle_composer,
             AddBotField::RoomName => &mut self.room_name_composer,
             AddBotField::RoomStarter => &mut self.room_starter_composer,
+            AddBotField::SubagentRole0 => {
+                if let Some(slot) = self.subagent_slots.get_mut(0) {
+                    &mut slot.role_composer
+                } else {
+                    &mut self.role_composer
+                }
+            }
+            AddBotField::SubagentRole1 => {
+                if let Some(slot) = self.subagent_slots.get_mut(1) {
+                    &mut slot.role_composer
+                } else {
+                    &mut self.role_composer
+                }
+            }
+            AddBotField::SubagentRole2 => {
+                if let Some(slot) = self.subagent_slots.get_mut(2) {
+                    &mut slot.role_composer
+                } else {
+                    &mut self.role_composer
+                }
+            }
         }
     }
 
@@ -740,6 +974,7 @@ impl AddBotModalState {
     pub fn open_blank_form(&mut self) {
         self.mode = AddBotModalMode::CreateForm;
         self.active_field = AddBotField::Name;
+        self.editing_bot_id = None;
         self.selected_preset = None;
         self.selected_template_id = None;
         self.selected_template_badge_chips.clear();
@@ -750,6 +985,7 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.lock_safe_tier = false;
         self.link_import_open = false;
+        self.reset_subagent_defaults();
         self.error_message = None;
     }
 
@@ -774,6 +1010,7 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.lock_safe_tier = true;
         self.link_import_open = false;
+        self.reset_subagent_defaults();
         self.error_message = None;
 
         let mut chips = Vec::new();
@@ -869,6 +1106,7 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.lock_safe_tier = true;
         self.link_import_open = false;
+        self.reset_subagent_defaults();
         self.error_message = None;
         Ok(())
     }
@@ -894,6 +1132,7 @@ impl AddBotModalState {
         self.instructions_composer.set_cursor_utf8(0);
         self.execution_mode = BotExecutionMode::from_wire(Some(preset.execution_mode));
         self.lock_safe_tier = false;
+        self.reset_subagent_defaults();
         self.error_message = None;
     }
 
@@ -925,6 +1164,7 @@ impl AddBotModalState {
         self.custom_avatar_seed = None;
         self.custom_avatar_preview = None;
         self.selected_account_id = None;
+        self.reset_subagent_defaults();
         self.room_name_composer.clear();
         self.room_starter_composer.clear();
         self.room_mode = RoomMode::Pipeline;
@@ -1080,6 +1320,294 @@ impl AddBotModalState {
         {
             self.selected_account_id = None;
         }
+        for slot in &mut self.subagent_slots {
+            if let Some(aid) = &slot.account_id
+                && !self.accounts.iter().any(|a| {
+                    a.account.enabled
+                        && a.account.archived_at.is_none()
+                        && &a.account.id == aid
+                        && provider_kind_matches_harness(&a.account.provider_kind, &slot.harness)
+                })
+            {
+                slot.account_id = None;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_providers(&mut self, providers: Vec<PickerProvider>) {
+        if providers.is_empty() {
+            self.providers = default_subagent_provider_catalog();
+        } else {
+            self.providers = providers;
+        }
+    }
+
+    pub fn reset_subagent_defaults(&mut self) {
+        self.subagent_mode = SubagentModeChoice::Auto;
+        self.subagent_max_concurrency = 2;
+        self.subagent_failover_on_limit = true;
+        self.subagent_slots.clear();
+        if matches!(
+            self.active_field,
+            AddBotField::SubagentRole0 | AddBotField::SubagentRole1 | AddBotField::SubagentRole2
+        ) {
+            self.active_field = AddBotField::Name;
+        }
+    }
+
+    pub fn effective_subagent_providers(&self) -> &[PickerProvider] {
+        &self.providers
+    }
+
+    pub fn models_for_subagent_provider(&self, harness: &str) -> Vec<PickerModelOption> {
+        let needle = normalize_subagent_harness(harness);
+        self.providers
+            .iter()
+            .find(|p| normalize_subagent_harness(&p.id) == needle)
+            .map(|p| p.models.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn default_model_for_subagent_provider(&self, harness: &str) -> Option<String> {
+        let models = self.models_for_subagent_provider(harness);
+        models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| models.first())
+            .map(|m| m.id.clone())
+    }
+
+    pub fn accounts_for_subagent_provider(&self, harness: &str) -> Vec<&ProviderAccountWithStatus> {
+        self.accounts
+            .iter()
+            .filter(|a| {
+                a.account.enabled
+                    && a.account.archived_at.is_none()
+                    && provider_kind_matches_harness(&a.account.provider_kind, harness)
+            })
+            .collect()
+    }
+
+    pub fn set_subagent_mode(&mut self, mode: SubagentModeChoice) {
+        self.subagent_mode = mode;
+        if mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
+            self.add_subagent_slot();
+        }
+        self.error_message = None;
+    }
+
+    pub fn add_subagent_slot(&mut self) {
+        if self.subagent_slots.len() >= MAX_SUBAGENT_SLOTS {
+            return;
+        }
+        let next_ix = self.subagent_slots.len();
+        let harness = self
+            .providers
+            .get(next_ix % self.providers.len().max(1))
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "claude".to_string());
+        let default_model = self.default_model_for_subagent_provider(&harness);
+        self.subagent_slots
+            .push(SubagentSlotDraft::with_harness(harness, default_model));
+        self.error_message = None;
+    }
+
+    pub fn remove_subagent_slot(&mut self, idx: usize) {
+        if idx >= self.subagent_slots.len() {
+            return;
+        }
+        self.subagent_slots.remove(idx);
+        if matches!(
+            self.active_field,
+            AddBotField::SubagentRole0 | AddBotField::SubagentRole1 | AddBotField::SubagentRole2
+        ) {
+            self.active_field = AddBotField::Name;
+        }
+        self.error_message = None;
+    }
+
+    pub fn set_subagent_slot_harness(&mut self, idx: usize, harness: &str) {
+        let default_model = self.default_model_for_subagent_provider(harness);
+        let accounts = self.accounts_for_subagent_provider(harness);
+        let keep_account = self
+            .subagent_slots
+            .get(idx)
+            .and_then(|s| s.account_id.as_ref())
+            .is_some_and(|aid| accounts.iter().any(|a| &a.account.id == aid));
+        if let Some(slot) = self.subagent_slots.get_mut(idx) {
+            slot.harness = harness.to_string();
+            slot.model = default_model;
+            slot.effort = None;
+            if !keep_account {
+                slot.account_id = None;
+            }
+        }
+    }
+
+    pub fn set_subagent_slot_model(&mut self, idx: usize, model: Option<String>) {
+        if let Some(slot) = self.subagent_slots.get_mut(idx) {
+            slot.model = model;
+        }
+    }
+
+    pub fn set_subagent_slot_effort(&mut self, idx: usize, effort: Option<String>) {
+        if let Some(slot) = self.subagent_slots.get_mut(idx) {
+            slot.effort = effort;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_subagent_slot_account(&mut self, idx: usize, account_id: Option<String>) {
+        if let Some(slot) = self.subagent_slots.get_mut(idx) {
+            slot.account_id = account_id;
+        }
+    }
+
+    pub fn cycle_subagent_slot_account(&mut self, idx: usize) {
+        let Some(harness) = self.subagent_slots.get(idx).map(|s| s.harness.clone()) else {
+            return;
+        };
+        let active_ids: Vec<String> = self
+            .accounts_for_subagent_provider(&harness)
+            .into_iter()
+            .map(|a| a.account.id.clone())
+            .collect();
+        if let Some(slot) = self.subagent_slots.get_mut(idx) {
+            if active_ids.is_empty() {
+                slot.account_id = None;
+                return;
+            }
+            match &slot.account_id {
+                None => slot.account_id = Some(active_ids[0].clone()),
+                Some(cur) => {
+                    let pos = active_ids.iter().position(|id| id == cur);
+                    slot.account_id = pos.and_then(|i| active_ids.get(i + 1).cloned());
+                }
+            }
+        }
+    }
+
+    pub fn subagent_slot_account_label(&self, slot: &SubagentSlotDraft) -> String {
+        slot.account_id
+            .as_deref()
+            .and_then(|aid| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.account.id == aid)
+                    .map(|a| a.account.label.clone())
+            })
+            .unwrap_or_else(|| "자동 선택".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn hydrate_subagent_config(&mut self, config: Option<&BotSubagentConfig>) {
+        let Some(cfg) = config else {
+            self.reset_subagent_defaults();
+            return;
+        };
+        self.subagent_mode = SubagentModeChoice::from_wire(&cfg.mode);
+        self.subagent_max_concurrency = cfg.max_concurrency.clamp(1, 3);
+        self.subagent_failover_on_limit = cfg.failover_on_limit;
+        self.subagent_slots = cfg
+            .sub_agents
+            .iter()
+            .take(MAX_SUBAGENT_SLOTS)
+            .map(|spec| {
+                let mut role_composer = ComposerBuffer::default();
+                if let Some(role) = spec.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    role_composer.replace_text_in_range(None, role);
+                }
+                SubagentSlotDraft {
+                    harness: spec.harness.clone(),
+                    model: spec.model.clone(),
+                    effort: spec.effort.clone(),
+                    account_id: spec.account_id.clone(),
+                    role_composer,
+                }
+            })
+            .collect();
+    }
+
+    #[allow(dead_code)]
+    pub fn hydrate_for_edit(
+        &mut self,
+        bot_id: String,
+        display_name: &str,
+        role: &str,
+        instructions: Option<&str>,
+        agent_harness: Option<&str>,
+        subagent_config: Option<&BotSubagentConfig>,
+    ) {
+        self.reset();
+        self.mode = AddBotModalMode::CreateForm;
+        self.active_field = AddBotField::Name;
+        self.editing_bot_id = Some(bot_id);
+        self.name_composer
+            .replace_text_in_range(None, display_name.trim());
+        self.role_composer.replace_text_in_range(None, role.trim());
+        if let Some(inst) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            self.instructions_composer.replace_text_in_range(None, inst);
+            self.instructions_composer.set_cursor_utf8(0);
+        }
+        if let Some(harness) = agent_harness.map(str::trim).filter(|s| !s.is_empty()) {
+            self.selected_agent_harness = harness.to_string();
+        }
+        self.hydrate_subagent_config(subagent_config);
+    }
+
+    pub fn build_subagent_config(&mut self) -> BotSubagentConfig {
+        let mut sub_agents = Vec::new();
+        for slot in self.subagent_slots.iter_mut().take(MAX_SUBAGENT_SLOTS) {
+            slot.role_composer.unmark_text();
+            let role_text = slot.role_composer.text().trim();
+            let role = (!role_text.is_empty()).then(|| role_text.to_string());
+            let spec = BotSubagentSpec {
+                harness: slot.harness.clone(),
+                model: slot.model.clone(),
+                effort: slot.effort.clone(),
+                account_id: slot.account_id.clone(),
+                role,
+            };
+            if let Some(clean) = spec.normalized() {
+                sub_agents.push(clean);
+            }
+        }
+        BotSubagentConfig {
+            mode: self.subagent_mode.as_str().to_string(),
+            max_concurrency: self.subagent_max_concurrency.clamp(1, 3),
+            failover_on_limit: self.subagent_failover_on_limit,
+            sub_agents,
+        }
+    }
+
+    pub fn build_patch_request(&mut self) -> Result<BotPatchRequest, String> {
+        self.name_composer.unmark_text();
+        self.role_composer.unmark_text();
+        self.instructions_composer.unmark_text();
+        let display_name = self.name_composer.text().trim().to_string();
+        if display_name.is_empty() {
+            return Err("봇 이름을 입력해 주세요.".to_string());
+        }
+        if self.subagent_mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
+            return Err("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
+        }
+        let role_raw = self.role_composer.text().trim();
+        let role = if role_raw.is_empty() {
+            DEFAULT_BOT_ROLE.to_string()
+        } else {
+            role_raw.to_string()
+        };
+        let subagent_config = self.build_subagent_config();
+        Ok(BotPatchRequest {
+            display_name: Some(display_name),
+            role: Some(role),
+            instructions_md: Some(self.instructions_composer.text().to_string()),
+            execution_mode: Some(self.execution_mode.as_str().to_string()),
+            agent_harness: Some(Some(self.selected_agent_harness.clone())),
+            subagent_config: Some(subagent_config),
+            ..Default::default()
+        })
     }
 
     pub fn cycle_account(&mut self) {
@@ -1151,7 +1679,7 @@ impl AddBotModalState {
                 )
             }
         };
-        let instructions = self.instructions_composer.text();
+        let instructions = self.instructions_composer.text().to_string();
         let tier = if self.lock_safe_tier {
             ApprovalTier::AskEveryTime
         } else {
@@ -1172,19 +1700,25 @@ impl AddBotModalState {
         } else {
             None
         };
+        if self.subagent_mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
+            return Err("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
+        }
+        let subagent_config = Some(self.build_subagent_config());
+        let instructions_md = (!instructions.trim().is_empty()).then_some(instructions);
         Ok(CreateBotRequest {
             slug,
             display_name,
             kind: "specialist".to_string(),
             role,
             autonomy_level: tier.autonomy_level(),
-            instructions_md: (!instructions.trim().is_empty()).then(|| instructions.to_string()),
+            instructions_md,
             execution_mode: Some(self.execution_mode.as_str().to_string()),
             origin_template_id: self.selected_template_id.clone(),
             exec_host_id: Some(self.selected_host_id.clone()),
             agent_harness: Some(self.selected_agent_harness.clone()),
             capabilities,
             avatar_seed: Some(self.effective_avatar_seed()),
+            subagent_config,
         })
     }
 
@@ -1194,6 +1728,18 @@ impl AddBotModalState {
             .iter()
             .any(|bot| bot.slug == DEEP_DRILL_SLUG)
     }
+}
+
+fn normalize_subagent_harness(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" => "agy".to_string(),
+        "gemini-cli" => "gemini".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn provider_kind_matches_harness(provider_kind: &str, harness: &str) -> bool {
+    normalize_subagent_harness(provider_kind) == normalize_subagent_harness(harness)
 }
 
 fn is_archived_picker_bot(bot: &PickerBotEntry) -> bool {
@@ -1386,11 +1932,13 @@ pub struct AddBotModal {
     pub(crate) detail_scroll: ScrollHandle,
     pub(crate) form_scroll: ScrollHandle,
     pub(crate) import_scroll: ScrollHandle,
-    field_bounds: [Option<Bounds<Pixels>>; 11],
-    field_caret_x: [Option<Pixels>; 11],
+    field_bounds: [Option<Bounds<Pixels>>; 14],
+    field_caret_x: [Option<Pixels>; 14],
     instructions_layout: Option<Rc<InstructionsLayout>>,
     instructions_scroll: Option<Pixels>,
     on_save_instructions: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    on_save_bot_patch: Option<Arc<dyn Fn(String, BotPatchRequest) + Send + Sync>>,
     on_submit: SubmitBotHandler,
     on_create_room: Option<CreateRoomHandler>,
     on_create_room_preset: Option<CreateRoomPresetHandler>,
@@ -1414,11 +1962,13 @@ impl AddBotModal {
             detail_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
             import_scroll: ScrollHandle::new(),
-            field_bounds: [None; 11],
-            field_caret_x: [None; 11],
+            field_bounds: [None; 14],
+            field_caret_x: [None; 14],
             instructions_layout: None,
             instructions_scroll: None,
             on_save_instructions: None,
+            on_save_subagent_config: None,
+            on_save_bot_patch: None,
             on_submit,
             on_create_room: None,
             on_create_room_preset: None,
@@ -1430,6 +1980,78 @@ impl AddBotModal {
 
     pub fn set_on_save_instructions(&mut self, handler: Arc<dyn Fn(String, String) + Send + Sync>) {
         self.on_save_instructions = Some(handler);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_on_save_subagent_config(
+        &mut self,
+        handler: Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>,
+    ) {
+        self.on_save_subagent_config = Some(handler);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_on_save_bot_patch(
+        &mut self,
+        handler: Arc<dyn Fn(String, BotPatchRequest) + Send + Sync>,
+    ) {
+        self.on_save_bot_patch = Some(handler);
+    }
+
+    #[allow(dead_code)]
+    pub fn providers(&self) -> &[PickerProvider] {
+        &self.state.providers
+    }
+
+    #[allow(dead_code)]
+    pub fn set_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
+        self.state.set_providers(providers);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn open_subagent_editor(&mut self, bot_id: String, config: Option<&BotSubagentConfig>) {
+        self.state.reset();
+        self.state.mode = AddBotModalMode::EditSubagents;
+        self.state.editing_bot_id = Some(bot_id);
+        self.state.hydrate_subagent_config(config);
+        self.state.active_field = if self.state.subagent_slots.is_empty() {
+            AddBotField::Name
+        } else {
+            AddBotField::SubagentRole0
+        };
+    }
+
+    fn save_subagents(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        if self.state.subagent_mode == SubagentModeChoice::Manual
+            && self.state.subagent_slots.is_empty()
+        {
+            self.state.error_message =
+                Some("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(bot_id) = self.state.editing_bot_id.clone() else {
+            return;
+        };
+        let config = self.state.build_subagent_config();
+        self.state.submitting = true;
+        self.state.error_message = None;
+        if let Some(save) = &self.on_save_subagent_config {
+            save(bot_id, config);
+        } else if let Some(patch_save) = &self.on_save_bot_patch {
+            patch_save(
+                bot_id,
+                BotPatchRequest {
+                    subagent_config: Some(config),
+                    ..Default::default()
+                },
+            );
+        }
+        cx.notify();
     }
 
     pub fn open_instructions_editor(&mut self, bot_id: String, instructions: &str) {
@@ -1715,6 +2337,24 @@ impl AddBotModal {
             AddBotField::ImportBundleText => &self.state.import_state.bundle_composer,
             AddBotField::RoomName => &self.state.room_name_composer,
             AddBotField::RoomStarter => &self.state.room_starter_composer,
+            AddBotField::SubagentRole0 => self
+                .state
+                .subagent_slots
+                .first()
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.state.role_composer),
+            AddBotField::SubagentRole1 => self
+                .state
+                .subagent_slots
+                .get(1)
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.state.role_composer),
+            AddBotField::SubagentRole2 => self
+                .state
+                .subagent_slots
+                .get(2)
+                .map(|s| &s.role_composer)
+                .unwrap_or(&self.state.role_composer),
         };
         let is_active = self.state.active_field == field;
         div()
@@ -1754,6 +2394,27 @@ impl AddBotModal {
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
+            return;
+        }
+        if let Some(bot_id) = self.state.editing_bot_id.clone() {
+            match self.state.build_patch_request() {
+                Ok(patch) => {
+                    self.state.submitting = true;
+                    self.state.error_message = None;
+                    if let Some(handler) = &self.on_save_bot_patch {
+                        handler(bot_id, patch);
+                    } else if let Some(handler) = &self.on_save_subagent_config
+                        && let Some(cfg) = patch.subagent_config
+                    {
+                        handler(bot_id, cfg);
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.state.error_message = Some(err);
+                    cx.notify();
+                }
+            }
             return;
         }
         match self.state.build_request() {
@@ -1896,11 +2557,18 @@ impl AddBotModal {
                 }
                 match self.state.mode {
                     AddBotModalMode::CreateForm => {
-                        let fields = [
+                        let mut fields = vec![
                             AddBotField::Name,
                             AddBotField::Role,
                             AddBotField::Instructions,
                         ];
+                        if self.state.subagent_mode != SubagentModeChoice::Off {
+                            for idx in 0..self.state.subagent_slots.len() {
+                                if let Some(field) = AddBotField::subagent_role(idx) {
+                                    fields.push(field);
+                                }
+                            }
+                        }
                         let current = fields
                             .iter()
                             .position(|field| *field == self.state.active_field)
@@ -1927,6 +2595,24 @@ impl AddBotModal {
                             self.form_scroll.set_offset(offset);
                         }
                         cx.stop_propagation();
+                    }
+                    AddBotModalMode::EditSubagents => {
+                        let fields: Vec<AddBotField> = (0..self.state.subagent_slots.len())
+                            .filter_map(AddBotField::subagent_role)
+                            .collect();
+                        if !fields.is_empty() {
+                            let current = fields
+                                .iter()
+                                .position(|field| *field == self.state.active_field)
+                                .unwrap_or(0);
+                            let step = if ks.modifiers.shift {
+                                fields.len() - 1
+                            } else {
+                                1
+                            };
+                            self.switch_field(fields[(current + step) % fields.len()], window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     AddBotModalMode::CreateRoom => {
                         let next = match self.state.active_field {
@@ -1968,6 +2654,9 @@ impl AddBotModal {
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     }
                     AddBotModalMode::EditInstructions => {}
+                    AddBotModalMode::EditSubagents => {
+                        self.save_subagents(cx);
+                    }
                     AddBotModalMode::CreateForm => {
                         self.submit(cx);
                     }
@@ -4824,6 +5513,7 @@ impl AddBotModal {
                             ),
                     ),
             )
+            .child(self.render_subagent_section(caret_visible, palette, cx))
             .when(!self.state.accounts.is_empty(), |body| {
                 let acct_label = self.state.selected_account_label();
                 body.child(
@@ -4923,6 +5613,7 @@ impl AddBotModal {
             form_body,
         );
 
+        let is_editing = self.state.editing_bot_id.is_some();
         let card = div()
             .id("add-bot-modal")
             .relative()
@@ -4957,7 +5648,7 @@ impl AddBotModal {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child("새 봇"),
+                            .child(if is_editing { "봇 수정" } else { "새 봇" }),
                     )
                     .child(
                         div()
@@ -5071,13 +5762,756 @@ impl AddBotModal {
                                     this.submit(cx);
                                 }))
                                 .child(if submitting {
-                                    "만드는 중…"
+                                    if is_editing { "저장 중…" } else { "만드는 중…" }
+                                } else if is_editing {
+                                    "저장"
                                 } else {
                                     "만들기"
                                 }),
                         ),
                 ),
         )
+    }
+
+    fn render_subagent_section(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mode = self.state.subagent_mode;
+        let summary_badge = match mode {
+            SubagentModeChoice::Off => "끄기".to_string(),
+            SubagentModeChoice::Auto => format!("자동 · 최대 {}개", self.state.subagent_max_concurrency),
+            SubagentModeChoice::Manual => format!(
+                "직접 지정 · {}개",
+                self.state.subagent_slots.len()
+            ),
+        };
+
+        let mut mode_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
+        for (idx, choice) in SubagentModeChoice::ALL.iter().copied().enumerate() {
+            let active = mode == choice;
+            mode_row = mode_row.child(
+                div()
+                    .id(("add-bot-subagent-mode", idx))
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_subagent_mode(choice);
+                        cx.notify();
+                    }))
+                    .child(choice.label()),
+            );
+        }
+
+        let mut card = div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("서브 에이전트"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.0))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(summary_badge),
+                    ),
+            )
+            .child(mode_row);
+
+        if mode == SubagentModeChoice::Off {
+            return card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg4))
+                    .child("서브 에이전트 위임 및 한도 도달 시 자동 전환을 사용하지 않습니다."),
+            );
+        }
+
+        let failover = self.state.subagent_failover_on_limit;
+        let mut concurrency_pills = div().flex().items_center().gap_1();
+        for count in 1u8..=3 {
+            let active = self.state.subagent_max_concurrency == count;
+            concurrency_pills = concurrency_pills.child(
+                div()
+                    .id(("add-bot-subagent-conc", count as usize))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.subagent_max_concurrency = count;
+                        cx.notify();
+                    }))
+                    .child(format!("{count}")),
+            );
+        }
+
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("add-bot-subagent-failover")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(radius::SM))
+                        .bg(if failover {
+                            rgb(palette.s2)
+                        } else {
+                            crate::theme::transparent()
+                        })
+                        .border_1()
+                        .border_color(if failover {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_xs()
+                        .font_weight(if failover {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if failover {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.subagent_failover_on_limit =
+                                !this.state.subagent_failover_on_limit;
+                            cx.notify();
+                        }))
+                        .child(if failover {
+                            "✓ 한도 도달 시 자동 전환"
+                        } else {
+                            "한도 도달 시 자동 전환"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .whitespace_nowrap()
+                                .child("동시 실행"),
+                        )
+                        .child(concurrency_pills),
+                ),
+        );
+
+        if mode == SubagentModeChoice::Auto && self.state.subagent_slots.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg4))
+                    .child("연결된 구독 계정이 2개 이상이면 작업 특성에 맞게 서브 에이전트를 자동 배정합니다."),
+            );
+        }
+
+        for (slot_idx, slot) in self.state.subagent_slots.iter().enumerate() {
+            card = card.child(self.render_subagent_slot_card(
+                slot_idx,
+                slot,
+                caret_visible,
+                palette,
+                cx,
+            ));
+        }
+
+        if self.state.subagent_slots.len() < MAX_SUBAGENT_SLOTS {
+            card = card.child(
+                div()
+                    .id("add-bot-subagent-add")
+                    .w_full()
+                    .py_1p5()
+                    .px_2p5()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.add_subagent_slot();
+                        cx.notify();
+                    }))
+                    .child("+ 서브 에이전트 추가"),
+            );
+        }
+
+        card
+    }
+
+    fn render_subagent_slot_card(
+        &self,
+        slot_idx: usize,
+        slot: &SubagentSlotDraft,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let providers = self.state.effective_subagent_providers();
+        let mut provider_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        for (p_ix, prov) in providers.iter().enumerate() {
+            let active =
+                normalize_subagent_harness(&slot.harness) == normalize_subagent_harness(&prov.id);
+            let pid = prov.id.clone();
+            provider_pills = provider_pills.child(
+                div()
+                    .id(("add-bot-subagent-prov", slot_idx * 32 + p_ix))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_subagent_slot_harness(slot_idx, &pid);
+                        cx.notify();
+                    }))
+                    .child(prov.display_name.clone()),
+            );
+        }
+
+        let models = self.state.models_for_subagent_provider(&slot.harness);
+        let mut model_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        let default_model_active = slot.model.is_none();
+        model_pills = model_pills.child(
+            div()
+                .id(("add-bot-subagent-model-default", slot_idx))
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(radius::SM))
+                .bg(if default_model_active {
+                    rgb(palette.s2)
+                } else {
+                    crate::theme::transparent()
+                })
+                .border_1()
+                .border_color(if default_model_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(10.5))
+                .text_color(if default_model_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.set_subagent_slot_model(slot_idx, None);
+                    cx.notify();
+                }))
+                .child("기본"),
+        );
+        for (m_ix, m) in models.iter().enumerate() {
+            let active = slot.model.as_deref() == Some(m.id.as_str());
+            let mid = m.id.clone();
+            model_pills = model_pills.child(
+                div()
+                    .id(("add-bot-subagent-model", slot_idx * 32 + m_ix))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .set_subagent_slot_model(slot_idx, Some(mid.clone()));
+                        cx.notify();
+                    }))
+                    .child(m.label.clone()),
+            );
+        }
+
+        let mut effort_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        for (e_ix, choice) in SUBAGENT_EFFORT_CHOICES.iter().enumerate() {
+            let active = slot.effort.as_deref() == choice.wire;
+            let next_effort = choice.wire.map(str::to_string);
+            effort_pills = effort_pills.child(
+                div()
+                    .id(("add-bot-subagent-effort", slot_idx * 16 + e_ix))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .set_subagent_slot_effort(slot_idx, next_effort.clone());
+                        cx.notify();
+                    }))
+                    .child(choice.label),
+            );
+        }
+
+        let matching_accounts = self.state.accounts_for_subagent_provider(&slot.harness);
+        let acct_label = self.state.subagent_slot_account_label(slot);
+
+        let role_field = AddBotField::subagent_role(slot_idx);
+        let role_preset_row = {
+            let mut row = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+            for (r_ix, preset) in SUBAGENT_ROLE_PRESETS.iter().enumerate() {
+                let text = (*preset).to_string();
+                row = row.child(
+                    div()
+                        .id(("add-bot-subagent-role-preset", slot_idx * 16 + r_ix))
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = this.state.subagent_slots.get_mut(slot_idx) {
+                                s.role_composer.clear();
+                                s.role_composer.replace_text_in_range(None, &text);
+                                cx.notify();
+                            }
+                        }))
+                        .child(*preset),
+                );
+            }
+            row
+        };
+
+        let mut card = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p_2p5()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("서브 에이전트 #{}", slot_idx + 1)),
+                    )
+                    .child(
+                        div()
+                            .id(("add-bot-subagent-remove", slot_idx))
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.remove_subagent_slot(slot_idx);
+                                cx.notify();
+                            }))
+                            .child("삭제"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("프로바이더"),
+                    )
+                    .child(provider_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("모델"),
+                    )
+                    .child(model_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("추론 강도"),
+                    )
+                    .child(effort_pills),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child("구독 계정"),
+                    )
+                    .child(if matching_accounts.is_empty() {
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child("자동 선택")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("add-bot-subagent-account", slot_idx))
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.cycle_subagent_slot_account(slot_idx);
+                                cx.notify();
+                            }))
+                            .child(acct_label)
+                            .into_any_element()
+                    }),
+            );
+
+        if let Some(field) = role_field {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("역할 메모 (선택)"),
+                    )
+                    .child(self.render_input_box(
+                        field,
+                        "예: 코드 검증 및 테스트 보완",
+                        palette,
+                        caret_visible,
+                        caret_visible,
+                        cx,
+                    ))
+                    .child(role_preset_row),
+            );
+        }
+
+        card
+    }
+
+    fn render_edit_subagents(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let submitting = self.state.submitting;
+        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
+        let on_close = self.on_close.clone();
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "edit-bot-subagents-scroll",
+            &self.form_scroll,
+            self.render_subagent_section(caret_visible, palette, cx),
+        );
+        div()
+            .id("edit-bot-subagents")
+            .key_context("AddBotModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .max_w(px(620.0))
+            .h(px(620.0))
+            .max_h_full()
+            .overflow_hidden()
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("서브 에이전트 설정"),
+            )
+            .child(scroll)
+            .when_some(self.state.error_message.clone(), |dialog, error| {
+                dialog.child(div().text_xs().text_color(rgb(palette.failed)).child(error))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-bot-subagents")
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|style| style.bg(rgb(palette.s3)))
+                            .text_xs()
+                            .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
+                            .when(!submitting, |button| {
+                                button.cursor_pointer().on_click(move |_, _, _| on_close())
+                            })
+                            .child("취소"),
+                    )
+                    .child(
+                        div()
+                            .id("save-bot-subagents")
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .text_xs()
+                            .text_color(action_fg)
+                            .whitespace_nowrap()
+                            .when(!submitting, |button| button.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| this.save_subagents(cx)))
+                            .child(if submitting { "저장 중…" } else { "저장" }),
+                    ),
+            )
     }
 
     fn render_import_pack_view(
@@ -6049,6 +7483,7 @@ impl Render for AddBotModal {
             AddBotModalMode::Picker
             | AddBotModalMode::CreateForm
             | AddBotModalMode::EditInstructions
+            | AddBotModalMode::EditSubagents
             | AddBotModalMode::CreateRoom => self.state.submitting,
         };
         let caret_visible = CursorBlink::sync(
@@ -6065,6 +7500,9 @@ impl Render for AddBotModal {
             AddBotModalMode::CreateForm => self.render_create_form(caret_visible, palette, cx),
             AddBotModalMode::EditInstructions => {
                 self.render_edit_instructions(caret_visible, palette, cx)
+            }
+            AddBotModalMode::EditSubagents => {
+                self.render_edit_subagents(caret_visible, palette, cx)
             }
             AddBotModalMode::ImportPack => {
                 self.render_import_pack_view(is_focused, caret_visible, palette, cx)
@@ -6920,5 +8358,138 @@ mod tests {
             assert_eq!(req.slug, format!("{base_slug}-2"));
             assert!(is_valid_server_slug(&req.slug));
         }
+    }
+
+    fn sample_provider_account(
+        id: &str,
+        provider_kind: &str,
+        label: &str,
+        enabled: bool,
+    ) -> ProviderAccountWithStatus {
+        use desk_protocol::{
+            AccountAuthState, AccountQuotaSnapshot, HostCompatibility, ProfileIsolation,
+            ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+        };
+        ProviderAccountWithStatus {
+            account: ProviderAccount {
+                id: id.to_string(),
+                provider_kind: provider_kind.to_string(),
+                label: label.to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: ProfileIsolation::IsolatedDir,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled,
+                priority: 1,
+                default_model: None,
+                default_effort: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: None,
+            },
+            status: ProviderAccountStatus {
+                account_id: id.to_string(),
+                auth_state: AccountAuthState::Ready,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: AccountQuotaSnapshot::default(),
+                cooldown_until: None,
+                last_checked_at: None,
+                host_compatibility: HostCompatibility::default(),
+                error_message: None,
+            },
+        }
+    }
+
+    #[test]
+    fn subagent_config_modal_create_and_edit_state_builds_and_hydrates_payloads() {
+        let mut state = AddBotModalState::default();
+        assert_eq!(state.subagent_mode, SubagentModeChoice::Auto);
+        assert_eq!(state.subagent_max_concurrency, 2);
+        assert!(state.subagent_failover_on_limit);
+        assert!(state.subagent_slots.is_empty());
+        assert!(state.providers.iter().any(|p| p.id == "claude"));
+        assert!(state.providers.iter().any(|p| p.id == "codex"));
+        assert!(state.providers.iter().any(|p| p.id == "gemini"));
+        assert!(state.providers.iter().any(|p| p.id == "opencode"));
+
+        state.sync_accounts(vec![
+            sample_provider_account("acct-codex-pro", "codex", "Codex Pro", true),
+            sample_provider_account("acct-claude-max", "claude", "Claude Max", true),
+            sample_provider_account("acct-disabled", "codex", "Disabled", false),
+        ]);
+
+        state.open_blank_form();
+        state.name_composer.replace_text_in_range(None, "협업 봇");
+        state.set_subagent_mode(SubagentModeChoice::Manual);
+        assert_eq!(state.subagent_slots.len(), 1);
+        state.set_subagent_slot_harness(0, "codex");
+        state.set_subagent_slot_model(0, Some("gpt-5.4".to_string()));
+        state.set_subagent_slot_effort(0, Some("xhigh".to_string()));
+        state.cycle_subagent_slot_account(0);
+        assert_eq!(
+            state.subagent_slots[0].account_id.as_deref(),
+            Some("acct-codex-pro")
+        );
+        state.subagent_slots[0]
+            .role_composer
+            .replace_text_in_range(None, "코드 리뷰");
+
+        state.add_subagent_slot();
+        state.add_subagent_slot();
+        state.add_subagent_slot();
+        assert_eq!(state.subagent_slots.len(), 3);
+        state.subagent_max_concurrency = 3;
+        state.subagent_failover_on_limit = true;
+
+        let create_req = state.build_request().expect("create request");
+        let cfg = create_req.subagent_config.clone().expect("subagentConfig");
+        assert_eq!(cfg.mode, "manual");
+        assert_eq!(cfg.max_concurrency, 3);
+        assert!(cfg.failover_on_limit);
+        assert_eq!(cfg.sub_agents.len(), 3);
+        assert_eq!(cfg.sub_agents[0].harness, "codex");
+        assert_eq!(cfg.sub_agents[0].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(cfg.sub_agents[0].effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            cfg.sub_agents[0].account_id.as_deref(),
+            Some("acct-codex-pro")
+        );
+        assert_eq!(cfg.sub_agents[0].role.as_deref(), Some("코드 리뷰"));
+
+        let payload = serde_json::to_value(&create_req).expect("serialize create");
+        assert_eq!(payload["subagentConfig"]["mode"], "manual");
+        assert_eq!(payload["subagentConfig"]["maxConcurrency"], 3);
+        assert_eq!(payload["subagentConfig"]["failoverOnLimit"], true);
+        assert_eq!(payload["subagentConfig"]["subAgents"][0]["effort"], "xhigh");
+
+        let mut edit_state = AddBotModalState::default();
+        edit_state.hydrate_for_edit(
+            "bot-1".to_string(),
+            "기존 봇",
+            "역할",
+            Some("지침"),
+            Some("claude"),
+            Some(&cfg),
+        );
+        assert_eq!(edit_state.editing_bot_id.as_deref(), Some("bot-1"));
+        assert_eq!(edit_state.subagent_mode, SubagentModeChoice::Manual);
+        assert_eq!(edit_state.subagent_slots.len(), 3);
+        assert_eq!(edit_state.subagent_slots[0].role_composer.text(), "코드 리뷰");
+
+        edit_state.remove_subagent_slot(2);
+        edit_state.set_subagent_mode(SubagentModeChoice::Off);
+        edit_state.subagent_failover_on_limit = false;
+        let patch = edit_state.build_patch_request().expect("patch request");
+        let patch_cfg = patch.subagent_config.expect("patch subagent config");
+        assert_eq!(patch_cfg.mode, "off");
+        assert!(!patch_cfg.failover_on_limit);
+        assert_eq!(patch_cfg.sub_agents.len(), 2);
+
+        edit_state.set_subagent_mode(SubagentModeChoice::Manual);
+        edit_state.remove_subagent_slot(1);
+        edit_state.remove_subagent_slot(0);
+        assert!(edit_state.build_patch_request().is_err());
     }
 }
