@@ -1,0 +1,2008 @@
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::pty::{PtyClient, PtyEvent};
+use desk_protocol::types::SessionGitStatusResponse;
+use desk_protocol::{
+    DeskClient, GitCommitRequest, GitPushRequest, GithubConnectionStatus, GithubIssueRecord,
+    GithubPrRecord, UpsertGithubIssueRequest,
+};
+use gpui::{
+    App, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, div, prelude::*, px, rgb, rgba, size,
+};
+use tokio::runtime::Runtime;
+
+use crate::composer::ComposerBuffer;
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
+    primary_action_style, radius, status_pill, type_scale,
+};
+use crate::ui_components::render_block_scroll_viewport;
+
+const MAX_TERMINAL_LINES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkbenchSectionTab {
+    #[default]
+    GitAndGithub,
+    Terminal,
+}
+
+impl WorkbenchSectionTab {
+    pub const ALL: [Self; 2] = [Self::GitAndGithub, Self::Terminal];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::GitAndGithub => "Git · GitHub",
+            Self::Terminal => "터미널",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WbField {
+    CommitMsg,
+    IssueTitle,
+    TerminalLine,
+}
+
+fn set_composer(buf: &mut ComposerBuffer, value: &str) {
+    *buf = ComposerBuffer::new();
+    if !value.is_empty() {
+        buf.replace_text_in_range(None, value);
+    }
+}
+
+/// Terminal scrollback line buffer with ANSI CSI/OSC stripping and carriage-return handling.
+#[derive(Debug, Clone)]
+pub struct TerminalScreenBuffer {
+    lines: VecDeque<String>,
+    current_line: String,
+    escape_state: EscapeParseState,
+    pending_cr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeParseState {
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+impl Default for TerminalScreenBuffer {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            current_line: String::new(),
+            escape_state: EscapeParseState::Normal,
+            pending_cr: false,
+        }
+    }
+}
+
+impl TerminalScreenBuffer {
+    pub fn push_output(&mut self, chunk: &str) {
+        for ch in chunk.chars() {
+            match self.escape_state {
+                EscapeParseState::Normal => match ch {
+                    '\u{001b}' => self.escape_state = EscapeParseState::Esc,
+                    '\r' => {
+                        self.pending_cr = true;
+                    }
+                    '\n' => {
+                        self.pending_cr = false;
+                        let finished = std::mem::take(&mut self.current_line);
+                        self.lines.push_back(finished);
+                        while self.lines.len() > MAX_TERMINAL_LINES {
+                            self.lines.pop_front();
+                        }
+                    }
+                    '\u{0008}' => {
+                        if !self.pending_cr {
+                            self.current_line.pop();
+                        }
+                    }
+                    c if c.is_control() && c != '\t' => {}
+                    c => {
+                        if std::mem::take(&mut self.pending_cr) {
+                            self.current_line.clear();
+                        }
+                        self.current_line.push(c);
+                    }
+                },
+                EscapeParseState::Esc => match ch {
+                    '[' => self.escape_state = EscapeParseState::Csi,
+                    ']' => self.escape_state = EscapeParseState::Osc,
+                    _ => self.escape_state = EscapeParseState::Normal,
+                },
+                EscapeParseState::Csi => {
+                    if ('@'..='~').contains(&ch) {
+                        self.escape_state = EscapeParseState::Normal;
+                    }
+                }
+                EscapeParseState::Osc => match ch {
+                    '\u{0007}' => self.escape_state = EscapeParseState::Normal,
+                    '\u{001b}' => self.escape_state = EscapeParseState::OscEsc,
+                    _ => {}
+                },
+                EscapeParseState::OscEsc => {
+                    self.escape_state = EscapeParseState::Normal;
+                }
+            }
+        }
+    }
+
+    pub fn visible_lines(&self, max_lines: usize) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .lines
+            .iter()
+            .rev()
+            .take(max_lines.saturating_sub(1))
+            .cloned()
+            .collect();
+        out.reverse();
+        if !self.current_line.is_empty() || out.is_empty() {
+            out.push(self.current_line.clone());
+        }
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.current_line.clear();
+        self.escape_state = EscapeParseState::Normal;
+        self.pending_cr = false;
+    }
+}
+
+/// Converts a GPUI keystroke into raw PTY bytes when direct terminal focus is active.
+pub fn keystroke_to_pty_input(key: &str, key_char: Option<&str>, ctrl: bool) -> Option<String> {
+    if ctrl {
+        return match key {
+            "c" => Some("\u{0003}".to_string()),
+            "d" => Some("\u{0004}".to_string()),
+            "l" => Some("\u{000c}".to_string()),
+            "z" => Some("\u{001a}".to_string()),
+            _ => None,
+        };
+    }
+    match key {
+        "enter" => Some("\r".to_string()),
+        "backspace" => Some("\u{007f}".to_string()),
+        "tab" => Some("\t".to_string()),
+        "escape" => Some("\u{001b}".to_string()),
+        "up" => Some("\u{001b}[A".to_string()),
+        "down" => Some("\u{001b}[B".to_string()),
+        "right" => Some("\u{001b}[C".to_string()),
+        "left" => Some("\u{001b}[D".to_string()),
+        _ => key_char.map(ToString::to_string),
+    }
+}
+
+/// Maps a GitHub PR state or review decision to a Korean label and [`StatusTone`].
+pub fn github_pr_badge(state: &str, review_decision: &str) -> (&'static str, StatusTone) {
+    if state.eq_ignore_ascii_case("merged") {
+        return ("병합됨", StatusTone::Merged);
+    }
+    if state.eq_ignore_ascii_case("closed") {
+        return ("닫힘", StatusTone::Idle);
+    }
+    match review_decision.trim().to_ascii_uppercase().as_str() {
+        "APPROVED" => ("승인됨", StatusTone::Done),
+        "CHANGES_REQUESTED" => ("수정 요청", StatusTone::Failed),
+        _ => ("열림", StatusTone::Running),
+    }
+}
+
+/// Callbacks connecting [`WorkbenchGitPane`] actions back to host diff/status refresh.
+#[derive(Clone, Default)]
+pub struct WorkbenchGitCallbacks {
+    pub on_git_mutated: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Native GPUI Workbench pane for Git Commit/Push, GitHub Issues/PRs, and `/ws/pty` Terminal.
+pub struct WorkbenchGitPane {
+    pub focus_handle: FocusHandle,
+    theme_mode: ThemeMode,
+    runtime: Arc<Runtime>,
+    client: Option<DeskClient>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    git_status: Option<SessionGitStatusResponse>,
+    active_tab: WorkbenchSectionTab,
+    github_conn: Option<GithubConnectionStatus>,
+    issues: Vec<GithubIssueRecord>,
+    prs: Vec<GithubPrRecord>,
+    force_with_lease: bool,
+    busy: bool,
+    error_message: Option<String>,
+    status_message: Option<String>,
+    pty_client: Option<PtyClient>,
+    pty_id: Option<String>,
+    pty_pid: Option<u32>,
+    pty_connected: bool,
+    pty_direct_focus: bool,
+    pty_gen: u64,
+    terminal_buf: TerminalScreenBuffer,
+    commit_composer: ComposerBuffer,
+    issue_title_composer: ComposerBuffer,
+    terminal_line_composer: ComposerBuffer,
+    active_field: Option<WbField>,
+    field_bounds: [Option<Bounds<Pixels>>; 3],
+    field_caret_x: [Option<Pixels>; 3],
+    main_scroll: ScrollHandle,
+    terminal_scroll: ScrollHandle,
+    callbacks: WorkbenchGitCallbacks,
+}
+
+impl WorkbenchGitPane {
+    /// Creates a new [`WorkbenchGitPane`] bound to the shared Tokio runtime.
+    pub fn new(
+        cx: &mut Context<Self>,
+        runtime: Arc<Runtime>,
+        callbacks: WorkbenchGitCallbacks,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            runtime,
+            client: None,
+            project_id: None,
+            session_id: None,
+            git_status: None,
+            active_tab: WorkbenchSectionTab::GitAndGithub,
+            github_conn: None,
+            issues: Vec::new(),
+            prs: Vec::new(),
+            force_with_lease: false,
+            busy: false,
+            error_message: None,
+            status_message: None,
+            pty_client: None,
+            pty_id: None,
+            pty_pid: None,
+            pty_connected: false,
+            pty_direct_focus: false,
+            pty_gen: 0,
+            terminal_buf: TerminalScreenBuffer::default(),
+            commit_composer: ComposerBuffer::new(),
+            issue_title_composer: ComposerBuffer::new(),
+            terminal_line_composer: ComposerBuffer::new(),
+            active_field: None,
+            field_bounds: [None, None, None],
+            field_caret_x: [None, None, None],
+            main_scroll: ScrollHandle::new(),
+            terminal_scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: WorkbenchSectionTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn set_context(
+        &mut self,
+        client: Option<DeskClient>,
+        project_id: Option<String>,
+        session_id: Option<String>,
+        git_status: Option<SessionGitStatusResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let project_changed = self.project_id != project_id;
+        self.client = client;
+        self.project_id = project_id;
+        self.session_id = session_id;
+        self.git_status = git_status;
+        if project_changed {
+            self.reload_github(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Seeds fixture state for deterministic tests and layout measurement.
+    #[allow(dead_code)]
+    pub fn seed_fixtures(
+        &mut self,
+        git_status: Option<SessionGitStatusResponse>,
+        issues: Vec<GithubIssueRecord>,
+        prs: Vec<GithubPrRecord>,
+        terminal_lines: &[&str],
+    ) {
+        self.git_status = git_status;
+        self.issues = issues;
+        self.prs = prs;
+        self.terminal_buf.clear();
+        for line in terminal_lines {
+            self.terminal_buf.push_output(line);
+            self.terminal_buf.push_output("\n");
+        }
+    }
+
+    pub fn reload_github(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let pid = self.project_id.clone();
+        self.error_message = None;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let conn = client.get_github_connection().await;
+            let project_data = match pid.as_deref() {
+                Some(project_id) => Some((
+                    client.list_project_github_issues(project_id).await,
+                    client.list_project_github_prs(project_id).await,
+                )),
+                None => None,
+            };
+            let _ = tx.send((conn, project_data)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((conn, project_data)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if let Ok(c) = conn {
+                        pane.github_conn = Some(c);
+                    }
+                    if let Some((issues_res, prs_res)) = project_data {
+                        match issues_res {
+                            Ok(list) => pane.issues = list,
+                            Err(err) => pane.error_message = Some(err.to_string()),
+                        }
+                        match prs_res {
+                            Ok(list) => pane.prs = list,
+                            Err(err) => pane.error_message = Some(err.to_string()),
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn field_index(field: WbField) -> usize {
+        match field {
+            WbField::CommitMsg => 0,
+            WbField::IssueTitle => 1,
+            WbField::TerminalLine => 2,
+        }
+    }
+
+    fn composer_for(&self, field: WbField) -> &ComposerBuffer {
+        match field {
+            WbField::CommitMsg => &self.commit_composer,
+            WbField::IssueTitle => &self.issue_title_composer,
+            WbField::TerminalLine => &self.terminal_line_composer,
+        }
+    }
+
+    fn composer_for_mut(&mut self, field: WbField) -> &mut ComposerBuffer {
+        match field {
+            WbField::CommitMsg => &mut self.commit_composer,
+            WbField::IssueTitle => &mut self.issue_title_composer,
+            WbField::TerminalLine => &mut self.terminal_line_composer,
+        }
+    }
+
+    fn focus_field(&mut self, field: WbField, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_field = Some(field);
+        self.pty_direct_focus = false;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(sid) = self.session_id.clone() else {
+            self.error_message = Some("활성 세션이 없습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        let message = self.commit_composer.text().trim().to_string();
+        if message.is_empty() {
+            self.error_message = Some("커밋 메시지를 입력해 주세요.".to_string());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error_message = None;
+        let req = GitCommitRequest {
+            message,
+            paths: Vec::new(),
+            stage_all: Some(true),
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .git_commit_session(&sid, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(r) => {
+                            let short: String = r.sha.chars().take(7).collect();
+                            set_composer(&mut pane.commit_composer, "");
+                            pane.status_message = Some(format!("커밋 완료 ({short})"));
+                            if let Some(cb) = &pane.callbacks.on_git_mutated {
+                                cb();
+                            }
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn git_push(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(sid) = self.session_id.clone() else {
+            self.error_message = Some("활성 세션이 없습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        let branch = self.git_status.as_ref().and_then(|g| g.branch.clone());
+        let req = GitPushRequest {
+            remote: Some("origin".to_string()),
+            branch,
+            force_with_lease: Some(self.force_with_lease),
+        };
+        self.busy = true;
+        self.error_message = None;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .git_push_session(&sid, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(r) => {
+                            pane.status_message = Some(format!(
+                                "푸시 완료 ({}{})",
+                                r.remote,
+                                r.branch
+                                    .as_deref()
+                                    .map(|b| format!("/{b}"))
+                                    .unwrap_or_default()
+                            ));
+                            if let Some(cb) = &pane.callbacks.on_git_mutated {
+                                cb();
+                            }
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sync_github(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.project_id.clone() else {
+            return;
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .sync_project_github(&pid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some("GitHub 이슈/PR 동기화 완료".to_string());
+                            pane.reload_github(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn create_issue(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.project_id.clone() else {
+            self.error_message = Some("프로젝트를 먼저 선택해 주세요.".to_string());
+            cx.notify();
+            return;
+        };
+        let title = self.issue_title_composer.text().trim().to_string();
+        if title.is_empty() {
+            self.error_message = Some("이슈 제목을 입력해 주세요.".to_string());
+            cx.notify();
+            return;
+        }
+        let req = UpsertGithubIssueRequest {
+            title,
+            body: None,
+            labels: Vec::new(),
+            number: None,
+        };
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .upsert_project_github_issue(&pid, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(issue) => {
+                            set_composer(&mut pane.issue_title_composer, "");
+                            pane.status_message = Some(format!("이슈 생성됨 (#{})", issue.number));
+                            pane.reload_github(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn merge_pr(&mut self, number: i64, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let pr_id = number.to_string();
+        self.busy = true;
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client.merge_github_pr(&pr_id).await.map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.status_message = Some(format!("PR #{number} 병합 요청됨"));
+                            pane.reload_github(cx);
+                        }
+                        Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_or_attach_pty(&mut self, force_new: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        self.pty_client = None;
+        self.pty_connected = false;
+        self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
+        let expected_gen = self.pty_gen;
+        let attach_id = if force_new {
+            None
+        } else {
+            self.pty_id.clone()
+        };
+        let session_id = self.session_id.clone();
+
+        let (conn_tx, conn_rx) = async_channel::bounded(1);
+        let (ev_tx, ev_rx) = async_channel::unbounded::<PtyEvent>();
+        self.runtime.spawn(async move {
+            let res = match attach_id.as_deref() {
+                Some(pid) => PtyClient::attach_existing(&client, pid, 100, 28).await,
+                None => PtyClient::open_new(&client, session_id.as_deref(), 100, 28).await,
+            };
+            match res {
+                Ok((pty, mut rx)) => {
+                    let _ = conn_tx.send(Ok(pty)).await;
+                    while let Some(ev) = rx.recv().await {
+                        if ev_tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = conn_tx.send(Err(err.to_string())).await;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = conn_rx.recv().await {
+                let alive = this
+                    .update(cx, |pane, cx| {
+                        if pane.pty_gen != expected_gen {
+                            return false;
+                        }
+                        match res {
+                            Ok(pty) => {
+                                let info = pty.info().clone();
+                                pane.pty_id = Some(info.pty_id.clone());
+                                pane.pty_pid = Some(info.pid);
+                                pane.pty_connected = true;
+                                pane.pty_client = Some(pty);
+                                pane.status_message = Some(format!(
+                                    "터미널 연결됨 ({}, pid {})",
+                                    info.pty_id, info.pid
+                                ));
+                                cx.notify();
+                                true
+                            }
+                            Err(err) => {
+                                pane.error_message = Some(err);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+                while let Ok(ev) = ev_rx.recv().await {
+                    let keep = this
+                        .update(cx, |pane, cx| {
+                            if pane.pty_gen != expected_gen {
+                                return false;
+                            }
+                            pane.apply_pty_event(ev);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_pty_event(&mut self, ev: PtyEvent) {
+        match ev {
+            PtyEvent::Opened { pty_id, pid, .. } => {
+                self.pty_id = Some(pty_id);
+                self.pty_pid = Some(pid);
+                self.pty_connected = true;
+            }
+            PtyEvent::Output { data, .. } => {
+                self.terminal_buf.push_output(&data);
+            }
+            PtyEvent::Exited { exit_code, .. } => {
+                self.pty_connected = false;
+                self.pty_client = None;
+                self.terminal_buf.push_output(&format!(
+                    "\r\n[프로세스 종료: {}]\r\n",
+                    exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                ));
+            }
+            PtyEvent::Error { message } => {
+                self.error_message = Some(message);
+            }
+            PtyEvent::Closed => {
+                self.pty_connected = false;
+                self.pty_client = None;
+            }
+            PtyEvent::ScrollbackBoundary { .. } | PtyEvent::Ready { .. } => {}
+        }
+    }
+
+    fn detach_pty(&mut self, cx: &mut Context<Self>) {
+        self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
+        self.pty_client = None;
+        self.pty_connected = false;
+        self.status_message = Some("터미널 연결을 분리했습니다 (세션 유지).".to_string());
+        cx.notify();
+    }
+
+    fn kill_pty(&mut self, cx: &mut Context<Self>) {
+        if let Some(pty) = &self.pty_client {
+            if let Err(err) = pty.kill() {
+                self.error_message = Some(err.to_string());
+            } else {
+                self.status_message = Some("터미널 프로세스를 종료했습니다.".to_string());
+            }
+        }
+        self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
+        self.pty_client = None;
+        self.pty_id = None;
+        self.pty_pid = None;
+        self.pty_connected = false;
+        cx.notify();
+    }
+
+    fn send_terminal_command_line(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.terminal_line_composer.text().to_string();
+        let Some(pty) = &self.pty_client else {
+            self.error_message = Some("먼저 터미널을 연결해 주세요.".to_string());
+            cx.notify();
+            return;
+        };
+        if let Err(err) = pty.send_input(format!("{cmd}\r")) {
+            self.error_message = Some(err.to_string());
+        } else {
+            set_composer(&mut self.terminal_line_composer, "");
+        }
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.pty_direct_focus
+            && let Some(pty) = &self.pty_client
+            && let Some(bytes) = keystroke_to_pty_input(
+                event.keystroke.key.as_str(),
+                event.keystroke.key_char.as_deref(),
+                event.keystroke.modifiers.control,
+            )
+        {
+            if let Err(err) = pty.send_input(bytes) {
+                self.error_message = Some(err.to_string());
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        let Some(field) = self.active_field else {
+            return;
+        };
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control {
+            if ks.key.as_str() == "v"
+                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            {
+                self.composer_for_mut(field)
+                    .replace_text_in_range(None, &text);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if ks.key.as_str() == "enter" && field == WbField::TerminalLine {
+            self.send_terminal_command_line(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let buf = self.composer_for_mut(field);
+        if buf.is_composing() {
+            return;
+        }
+        match ks.key.as_str() {
+            "backspace" => {
+                buf.backspace();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "delete" => {
+                buf.delete();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "left" => {
+                buf.move_left();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                buf.move_right();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                buf.move_home();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                buf.move_end();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_input_box(
+        &self,
+        id: &'static str,
+        field: WbField,
+        placeholder: &'static str,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focused = self.active_field == Some(field) && self.focus_handle.is_focused(window);
+        let buf = self.composer_for(field);
+        div()
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .h(px(32.0))
+            .px(px(9.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(panel_border(palette, focused))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_field(field, window, cx);
+                }),
+            )
+            .child(WbFieldHook {
+                pane: cx.entity().clone(),
+                field,
+                palette,
+                placeholder,
+                text: buf.text().to_string(),
+                selected: buf.selected_range(),
+                marked: buf.marked_range(),
+                focused,
+                caret_visible: focused,
+            })
+    }
+
+    fn render_git_and_github_tab(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let branch = self
+            .git_status
+            .as_ref()
+            .and_then(|g| g.branch.as_deref())
+            .unwrap_or("detached");
+        let ahead = self.git_status.as_ref().map(|g| g.ahead).unwrap_or(0);
+        let behind = self.git_status.as_ref().map(|g| g.behind).unwrap_or(0);
+        let changed = self
+            .git_status
+            .as_ref()
+            .map(|g| g.files.len())
+            .unwrap_or(0);
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
+
+        let mut col = div().w_full().flex().flex_col().gap(px(10.0)).child(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(branch.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg3))
+                                        .whitespace_nowrap()
+                                        .child(format!("↑{ahead} ↓{behind} · 변경 {changed}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("wb-force-lease-toggle")
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(if self.force_with_lease {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(if self.force_with_lease {
+                                    palette.needs
+                                } else {
+                                    palette.fg3
+                                }))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.force_with_lease = !this.force_with_lease;
+                                    cx.notify();
+                                }))
+                                .child(if self.force_with_lease {
+                                    "force-with-lease: 켜짐"
+                                } else {
+                                    "force-with-lease"
+                                }),
+                        ),
+                )
+                .child(self.render_input_box(
+                    "wb-commit-msg",
+                    WbField::CommitMsg,
+                    "커밋 메시지 입력",
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("wb-git-commit-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(cta_bg)
+                                .text_color(cta_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
+                                .child("커밋 (Stage All)"),
+                        )
+                        .child(
+                            div()
+                                .id("wb-git-push-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
+                                .child("원격 푸시"),
+                        ),
+                ),
+        );
+
+        col = col.child(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("GitHub 저장소"),
+                        )
+                        .child(
+                            status_pill(
+                                palette,
+                                "•",
+                                if gh_connected { "연결됨" } else { "오프라인·로컬" },
+                                if gh_connected {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            )
+                            .flex_shrink_0(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("wb-gh-sync-btn")
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.sync_github(cx)))
+                        .child(icon_svg(
+                            IconName::Refresh,
+                            11.5,
+                            Hsla::from(rgb(palette.fg2)),
+                        ))
+                        .child("동기화"),
+                ),
+        );
+
+        col = col.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(format!("Pull Requests ({})", self.prs.len())),
+        );
+        if self.prs.is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("열려 있는 PR이 없습니다."),
+            );
+        } else {
+            for (ix, pr) in self.prs.iter().enumerate() {
+                let (label, tone) = github_pr_badge(&pr.state, &pr.review_decision);
+                let num = pr.number;
+                let can_merge = pr.state.eq_ignore_ascii_case("open");
+                col = col.child(
+                    div()
+                        .id(("wb-pr-row", ix))
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            status_pill(palette, "•", label, tone).flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(type_scale::XS2))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .child(format!("#{num} {}", pr.title)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!("{} → {}", pr.head_branch, pr.base_branch)),
+                                ),
+                        )
+                        .when(can_merge, |d| {
+                            d.child(
+                                div()
+                                    .id(("wb-pr-merge", ix))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(palette.tint_bg(palette.merged))
+                                    .border_1()
+                                    .border_color(palette.tint_border(palette.merged))
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.merged))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.merge_pr(num, cx);
+                                    }))
+                                    .child("병합"),
+                            )
+                        }),
+                );
+            }
+        }
+
+        col = col
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("이슈 ({})", self.issues.len())),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().min_w(px(160.0)).flex_1().child(self.render_input_box(
+                        "wb-issue-title",
+                        WbField::IssueTitle,
+                        "새 이슈 제목 입력",
+                        window,
+                        palette,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .id("wb-issue-create-btn")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.create_issue(cx)))
+                            .child("+ 이슈 등록"),
+                    ),
+            );
+
+        for (ix, issue) in self.issues.iter().enumerate() {
+            let open = issue.state.eq_ignore_ascii_case("open");
+            col = col.child(
+                div()
+                    .id(("wb-issue-row", ix))
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        status_pill(
+                            palette,
+                            "•",
+                            if open { "열림" } else { "닫힘" },
+                            if open {
+                                StatusTone::Done
+                            } else {
+                                StatusTone::Idle
+                            },
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(format!("#{} {}", issue.number, issue.title)),
+                    ),
+            );
+        }
+
+        col
+    }
+
+    fn render_terminal_tab(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let visible_lines = self.terminal_buf.visible_lines(120);
+
+        let mut term_lines_col = div()
+            .w_full()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for line in visible_lines {
+            term_lines_col = term_lines_col.child(
+                div()
+                    .w_full()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(16.0))
+                    .text_color(rgb(palette.fg2))
+                    .child(if line.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line
+                    }),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                status_pill(
+                                    palette,
+                                    "●",
+                                    if self.pty_connected {
+                                        "PTY 연결됨"
+                                    } else {
+                                        "대기 중"
+                                    },
+                                    if self.pty_connected {
+                                        StatusTone::Running
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )
+                                .flex_shrink_0(),
+                            )
+                            .when_some(self.pty_id.as_ref(), |d, pid| {
+                                d.child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!(
+                                            "{pid}{}",
+                                            self.pty_pid
+                                                .map(|p| format!(" (pid {p})"))
+                                                .unwrap_or_default()
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("wb-pty-new-btn")
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(cta_bg)
+                                    .text_color(cta_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_or_attach_pty(true, cx);
+                                    }))
+                                    .child("+ 새 터미널"),
+                            )
+                            .child(
+                                div()
+                                    .id("wb-pty-clear-btn")
+                                    .px(px(8.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_color(rgb(palette.fg2))
+                                    .text_size(px(type_scale::XS2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.terminal_buf.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("지우기"),
+                            )
+                            .when(self.pty_id.is_some() && !self.pty_connected, |d| {
+                                d.child(
+                                    div()
+                                        .id("wb-pty-attach-btn")
+                                        .px(px(9.0))
+                                        .py(px(4.5))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_or_attach_pty(false, cx);
+                                        }))
+                                        .child("다시 연결"),
+                                )
+                            })
+                            .when(self.pty_connected, |d| {
+                                d.child(
+                                    div()
+                                        .id("wb-pty-detach-btn")
+                                        .px(px(8.0))
+                                        .py(px(4.5))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.detach_pty(cx);
+                                        }))
+                                        .child("분리"),
+                                )
+                                .child(
+                                    div()
+                                        .id("wb-pty-kill-btn")
+                                        .px(px(8.0))
+                                        .py(px(4.5))
+                                        .rounded(px(radius::SM))
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(danger_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.kill_pty(cx);
+                                        }))
+                                        .child("종료"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("wb-pty-surface")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(180.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(panel_border(palette, self.pty_direct_focus))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.active_field = None;
+                            this.pty_direct_focus = true;
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }),
+                    )
+                    .child(render_block_scroll_viewport(
+                        "wb-pty-scroll",
+                        &self.terminal_scroll,
+                        term_lines_col,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().min_w(px(160.0)).flex_1().child(self.render_input_box(
+                        "wb-pty-cmd-input",
+                        WbField::TerminalLine,
+                        "명령어 입력 후 Enter (또는 위 터미널 클릭해 직접 키 입력)",
+                        window,
+                        palette,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .id("wb-pty-send-btn")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_terminal_command_line(cx);
+                            }))
+                            .child("전송"),
+                    ),
+            )
+    }
+}
+
+impl Focusable for WorkbenchGitPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for WorkbenchGitPane {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let field = self.active_field?;
+        self.composer_for_mut(field)
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let field = self.active_field?;
+        Some(UTF16Selection {
+            range: self.composer_for(field).selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let field = self.active_field?;
+        self.composer_for(field).marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field {
+            self.composer_for_mut(field).unmark_text();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        self.composer_for_mut(field)
+            .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        self.composer_for_mut(field).replace_and_mark_text_in_range(
+            range_utf16,
+            &new_text.replace('\n', " "),
+            new_selected_range,
+        );
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let ix = self.active_field.map(Self::field_index).unwrap_or(0);
+        let base = self.field_bounds[ix].unwrap_or(element_bounds);
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(4.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for WorkbenchGitPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut tab_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (ix, tab) in WorkbenchSectionTab::ALL.into_iter().enumerate() {
+            let active = self.active_tab == tab;
+            tab_row = tab_row.child(
+                div()
+                    .id(("wb-subtab", ix))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.s1)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_tab(tab, cx);
+                    }))
+                    .child(tab.label_ko()),
+            );
+        }
+
+        let mut root = div()
+            .id("workbench-git-pane")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_row);
+
+        if let Some(err) = &self.error_message {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        } else if let Some(msg) = &self.status_message {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(palette.tint_bg(palette.done))
+                    .border_b_1()
+                    .border_color(palette.tint_border(palette.done))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.done))
+                    .child(msg.clone()),
+            );
+        }
+
+        match self.active_tab {
+            WorkbenchSectionTab::GitAndGithub => {
+                let body = div()
+                    .w_full()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(self.render_git_and_github_tab(window, palette, cx));
+                root.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(render_block_scroll_viewport(
+                            "workbench-git-scroll",
+                            &self.main_scroll,
+                            body,
+                        )),
+                )
+            }
+            WorkbenchSectionTab::Terminal => {
+                let body = div()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_terminal_tab(window, palette, cx));
+                root.child(body)
+            }
+        }
+    }
+}
+
+struct WbFieldHook {
+    pane: Entity<WorkbenchGitPane>,
+    field: WbField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+    caret_visible: bool,
+}
+
+impl IntoElement for WbFieldHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for WbFieldHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(22.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let display: SharedString = if self.text.is_empty() {
+            self.placeholder.into()
+        } else {
+            self.text.replace('\n', " ").into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(type_scale::FONT_SANS);
+        let mut runs = Vec::new();
+        if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            if m_start > 0 {
+                runs.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                runs.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                runs.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        } else {
+            runs.push(TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        let ix = WorkbenchGitPane::field_index(self.field);
+        self.pane.update(cx, |pane, _| {
+            pane.field_bounds[ix] = Some(bounds);
+            pane.field_caret_x[ix] = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.pane.read(cx).focus_handle.clone();
+        if self.focused {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(line) = prepaint.take() {
+                let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
+                let _ = line.paint(origin, px(16.0), window, cx);
+                if self.caret_visible {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        self.selected.end.min(line.len())
+                    };
+                    let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(caret_x, bounds.top() + px(2.0)),
+                            size(px(1.5), px(16.0)),
+                        ),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_buffer_strips_ansi_csi_and_handles_carriage_return() {
+        let mut buf = TerminalScreenBuffer::default();
+        buf.push_output("\u{001b}[32mok\u{001b}[0m\r\nprogress 10%\rprogress 100%\nnext");
+        let lines = buf.visible_lines(10);
+        assert_eq!(lines, vec!["ok", "progress 100%", "next"]);
+    }
+
+    #[test]
+    fn keystroke_maps_ctrl_and_navigation_keys_to_pty_sequences() {
+        assert_eq!(keystroke_to_pty_input("c", None, true).as_deref(), Some("\u{0003}"));
+        assert_eq!(keystroke_to_pty_input("enter", None, false).as_deref(), Some("\r"));
+        assert_eq!(keystroke_to_pty_input("up", None, false).as_deref(), Some("\u{001b}[A"));
+        assert_eq!(keystroke_to_pty_input("a", Some("a"), false).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn github_pr_badge_reflects_state_and_review_decision() {
+        assert_eq!(github_pr_badge("merged", "").1, StatusTone::Merged);
+        assert_eq!(github_pr_badge("open", "APPROVED").1, StatusTone::Done);
+        assert_eq!(
+            github_pr_badge("open", "CHANGES_REQUESTED").1,
+            StatusTone::Failed
+        );
+    }
+}

@@ -6,6 +6,7 @@ mod add_project_modal;
 mod af_start_modal;
 mod af_workflow_codec;
 mod af_workflow_modal;
+mod automations_pane;
 mod backend;
 mod banners;
 #[allow(dead_code)]
@@ -18,6 +19,7 @@ mod composer;
 mod connect_wizard_modal;
 mod connections_pane;
 mod diff_pane;
+mod factory_incidents_pane;
 mod failover_toast;
 mod genui_view;
 mod global_search_modal;
@@ -48,11 +50,13 @@ mod schedule_pane;
 mod selectable_text;
 mod server_host;
 mod settings_pane;
+mod studios_think_pane;
 mod surface_state;
 mod task_pane;
 mod theme;
 mod thread_pane;
 mod ui_components;
+mod workbench_git_pane;
 mod workflow_modal;
 mod working_card;
 
@@ -81,6 +85,7 @@ use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
 use crate::af_start_modal::{AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal};
 use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste};
+use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, ResolvedConnection, open_in_browser,
@@ -111,6 +116,7 @@ use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
 };
+use crate::factory_incidents_pane::FactoryIncidentsPane;
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
@@ -138,6 +144,7 @@ use crate::reports_pane::{
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
+use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
@@ -189,6 +196,9 @@ enum CenterMode {
     Connections,
     Schedule,
     Reports,
+    Automations,
+    FactoryIncidents,
+    StudiosThink,
     Settings,
 }
 
@@ -754,6 +764,9 @@ struct DeskApp {
     global_search_modal: Entity<GlobalSearchModal>,
     show_global_search_modal: bool,
     pending_global_search_focus: bool,
+    automations_pane: Entity<AutomationsPane>,
+    factory_incidents_pane: Entity<FactoryIncidentsPane>,
+    studios_think_pane: Entity<StudiosThinkPane>,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -1555,10 +1568,13 @@ impl DeskApp {
         let git_gen_refresh = git_status_gen.clone();
         let file_content_gen_cb = file_content_gen.clone();
         let browser_backend = backend.clone();
+        let diff_runtime = backend.runtime.clone();
+        let initial_client = backend.current_desk_client();
         let diff_pane = cx.new(|cx| {
-            DiffPane::new(
+            let mut pane = DiffPane::new(
                 cx,
                 initial_diff_scope,
+                diff_runtime,
                 DiffPaneCallbacks {
                     on_browser_request: Arc::new(move |id, command| {
                         browser_backend.request_qa_browser(id, command);
@@ -1590,7 +1606,9 @@ impl DeskApp {
                         diff_backend_read.read_session_file(sid, path, c_gen);
                     }),
                 },
-            )
+            );
+            pane.set_workbench_client(initial_client, cx);
+            pane
         });
 
         let backend_for_modal = backend.clone();
@@ -1977,6 +1995,7 @@ impl DeskApp {
         let backend_sched_pause = backend.clone();
         let sched_new_tx = backend.ui_tx.clone();
         let sched_open_bot_tx = backend.ui_tx.clone();
+        let sched_open_auto_tx = backend.ui_tx.clone();
         let sched_default_bot_slot = schedule_default_bot_slot.clone();
         let schedule_pane = cx.new(|cx| {
             SchedulePane::new(
@@ -2024,6 +2043,44 @@ impl DeskApp {
                     }),
                     on_open_bot: Arc::new(move |bot_id| {
                         let _ = sched_open_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }),
+                    on_open_automations: Arc::new(move || {
+                        let _ = sched_open_auto_tx.try_send(BackendMsg::NavigateAutomations);
+                    }),
+                },
+            )
+        });
+
+        let auto_sched_tx = backend.ui_tx.clone();
+        let auto_sess_tx = backend.ui_tx.clone();
+        let auto_runtime = backend.runtime.clone();
+        let automations_pane = cx.new(|cx| {
+            AutomationsPane::new(
+                cx,
+                auto_runtime,
+                AutomationsPaneCallbacks {
+                    on_open_schedule: Arc::new(move || {
+                        let _ = auto_sched_tx.try_send(BackendMsg::SelectSchedule);
+                    }),
+                    on_open_session: Arc::new(move |sid| {
+                        let _ = auto_sess_tx.try_send(BackendMsg::SelectSession(sid));
+                    }),
+                },
+            )
+        });
+
+        let fi_runtime = backend.runtime.clone();
+        let factory_incidents_pane = cx.new(|cx| FactoryIncidentsPane::new(cx, fi_runtime));
+
+        let st_sess_tx = backend.ui_tx.clone();
+        let st_runtime = backend.runtime.clone();
+        let studios_think_pane = cx.new(|cx| {
+            StudiosThinkPane::new(
+                cx,
+                st_runtime,
+                StudiosThinkCallbacks {
+                    on_open_session: Arc::new(move |sid| {
+                        let _ = st_sess_tx.try_send(BackendMsg::SelectSession(sid));
                     }),
                 },
             )
@@ -2290,6 +2347,9 @@ impl DeskApp {
             global_search_modal,
             show_global_search_modal: false,
             pending_global_search_focus: false,
+            automations_pane,
+            factory_incidents_pane,
+            studios_think_pane,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -2367,6 +2427,13 @@ impl DeskApp {
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
             CenterMode::Schedule => app.schedule_pane.read(cx).focus_handle.focus(window),
             CenterMode::Reports => app.reports_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Automations => app.automations_pane.read(cx).focus_handle.focus(window),
+            CenterMode::FactoryIncidents => app
+                .factory_incidents_pane
+                .read(cx)
+                .focus_handle
+                .focus(window),
+            CenterMode::StudiosThink => app.studios_think_pane.read(cx).focus_handle.focus(window),
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
 
@@ -3262,6 +3329,10 @@ impl DeskApp {
                     pane.connected = true;
                     cx.notify();
                 });
+                let ready_client = self.backend.current_desk_client();
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.set_workbench_client(ready_client, cx);
+                });
                 self.bench
                     .lock()
                     .expect("bench")
@@ -3329,6 +3400,10 @@ impl DeskApp {
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
+                });
+                let ready_client = self.backend.current_desk_client();
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.set_workbench_client(ready_client, cx);
                 });
                 cx.notify();
             }
@@ -3843,6 +3918,17 @@ impl DeskApp {
                 self.center_mode = CenterMode::Connections;
                 self.backend.refresh_connectors();
                 self.backend.refresh_network_status();
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::NavigateAutomations => {
+                self.center_mode = CenterMode::Automations;
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                self.automations_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, cx);
+                });
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -7303,7 +7389,8 @@ impl DeskApp {
                 }
             }
             CenterMode::Connections => SidebarSelection::Connections,
-            CenterMode::Schedule => SidebarSelection::Schedule,
+            CenterMode::Schedule | CenterMode::Automations => SidebarSelection::Schedule,
+            CenterMode::FactoryIncidents | CenterMode::StudiosThink => SidebarSelection::Home,
             CenterMode::Reports | CenterMode::Settings => SidebarSelection::Settings,
         };
         self.task_pane.update(cx, |pane, cx| {
@@ -7352,6 +7439,34 @@ impl DeskApp {
                     pane.reload_all(cx);
                 });
                 self.reports_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::Automations => {
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                self.automations_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, cx);
+                });
+                self.automations_pane.read(cx).focus_handle.focus(window);
+            }
+            CenterMode::FactoryIncidents => {
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, cx);
+                });
+                self.factory_incidents_pane
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
+            }
+            CenterMode::StudiosThink => {
+                let client = self.backend.current_desk_client();
+                self.studios_think_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, cx);
+                });
+                self.studios_think_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
@@ -7517,17 +7632,24 @@ impl DeskApp {
         self.schedule_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
         });
-<<<<<<< HEAD
         self.settings_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
-=======
+        });
         self.reports_pane.update(cx, |p, cx| {
             p.set_theme_mode(mode, cx);
         });
         self.global_search_modal.update(cx, |p, cx| {
             p.set_theme_mode(mode, cx);
->>>>>>> b81ba6ccdad873d409ac316ead73f89a59ed8488
+        });
+        self.automations_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
+        });
+        self.factory_incidents_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
+        });
+        self.studios_think_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
         });
         self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -7790,6 +7912,36 @@ impl DeskApp {
                     rgb(palette.fg2)
                 };
                 right = right
+                    .child(
+                        div()
+                            .id("home-open-studios-think-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s1))
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .shadow(palette.lift_1())
+                            .text_color(rgb(palette.fg))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_session_submode(CenterMode::StudiosThink, window, cx);
+                            }))
+                            .child(icon_svg(
+                                IconName::Sparkles,
+                                11.5,
+                                Hsla::from(rgb(palette.fg2)),
+                            ))
+                            .child("스튜디오 · 생각"),
+                    )
                     .child(
                         div()
                             .id("home-start-fresh-btn")
@@ -8519,6 +8671,30 @@ impl DeskApp {
                                 cx.notify();
                             }))
                             .child("QA"),
+                    )
+                    .child(
+                        div()
+                            .id("project-tab-factory-incidents")
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .bg(rgb(palette.surface_elevated))
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_secondary))
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_session_submode(
+                                    CenterMode::FactoryIncidents,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("팩토리 · 장애"),
                     ),
             )
             .child(
@@ -10108,6 +10284,27 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.reports_pane.clone()),
+            CenterMode::Automations => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.automations_pane.clone()),
+            CenterMode::FactoryIncidents => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.factory_incidents_pane.clone()),
+            CenterMode::StudiosThink => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.studios_think_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, cx),
         };
 
@@ -10520,6 +10717,9 @@ fn resolve_context_label(
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "스케줄".to_string(),
         CenterMode::Reports => "사용량 · 리포트".to_string(),
+        CenterMode::Automations => "자동화 관리".to_string(),
+        CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),
+        CenterMode::StudiosThink => "스튜디오 · 생각".to_string(),
         CenterMode::Settings => "설정".to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -12515,6 +12715,9 @@ mod tests {
             CenterMode::Connections,
             CenterMode::Schedule,
             CenterMode::Reports,
+            CenterMode::Automations,
+            CenterMode::FactoryIncidents,
+            CenterMode::StudiosThink,
             CenterMode::WorkspaceEmpty,
         ] {
             assert!(!should_enter_workspace_empty_on_project_remove(
@@ -12562,6 +12765,9 @@ mod tests {
             CenterMode::Connections,
             CenterMode::Schedule,
             CenterMode::Reports,
+            CenterMode::Automations,
+            CenterMode::FactoryIncidents,
+            CenterMode::StudiosThink,
             CenterMode::WorkspaceEmpty,
         ] {
             assert_eq!(

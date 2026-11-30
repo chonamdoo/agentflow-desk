@@ -184,6 +184,7 @@ pub enum BackendMsg {
     NavigateConfirm,
     NavigateSettings,
     NavigateConnections,
+    NavigateAutomations,
     SelectSchedule,
     ScheduleCalendarLoaded {
         request_gen: u64,
@@ -790,6 +791,10 @@ impl BackendController {
                 .trim_end_matches('/')
                 .to_string(),
         )
+    }
+
+    pub(crate) fn current_desk_client(&self) -> Option<DeskClient> {
+        self.client_slot.lock().expect("client slot").clone()
     }
 
     pub fn connect_client(&self, client: DeskClient) {

@@ -45,3 +45,7 @@ harness = false
 [[test]]
 name = "search_reports_layout"
 harness = false
+
+[[test]]
+name = "ops_workbench_layout"
+harness = false
