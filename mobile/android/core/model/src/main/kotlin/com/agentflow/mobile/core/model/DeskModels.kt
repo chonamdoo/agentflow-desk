@@ -3,7 +3,12 @@ package com.agentflow.mobile.core.model
 import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 @Immutable
 @Serializable
@@ -457,6 +462,117 @@ enum class BotChatRole {
     }
 }
 
+@Serializable
+enum class BotToolActivityKind {
+    TOOL,
+    SKILL,
+    BOT,
+}
+
+@Immutable
+@Serializable
+data class BotToolActivity(
+    val kind: BotToolActivityKind,
+    val name: String,
+    val detail: String = "",
+) {
+    val badgeLabelKo: String
+        get() = when (kind) {
+            BotToolActivityKind.SKILL -> "스킬 · $name"
+            BotToolActivityKind.BOT -> {
+                val handle = if (name.startsWith("@")) name else "@$name"
+                "협업 · $handle"
+            }
+            BotToolActivityKind.TOOL -> "도구 · $name"
+        }
+
+    companion object {
+        private val INTERNAL_KINDS = setOf("bot_call", "bot_handoff", "outgoing", "incoming", "reply")
+        private val COLLAB_KINDS = setOf("bot", "collaboration", "collab")
+
+        fun normalizeAll(
+            primary: List<BotToolEventInput>,
+            fallback: List<BotToolEventInput> = emptyList(),
+        ): ImmutableList<BotToolActivity> {
+            val normalizedPrimary = normalizeAndDedup(primary)
+            if (normalizedPrimary.isNotEmpty()) return normalizedPrimary
+            return normalizeAndDedup(fallback)
+        }
+
+        private fun normalizeAndDedup(items: List<BotToolEventInput>): ImmutableList<BotToolActivity> {
+            if (items.isEmpty()) return persistentListOf()
+            val seen = HashSet<Triple<BotToolActivityKind, String, String>>(items.size)
+            val result = ArrayList<BotToolActivity>(items.size)
+            for (item in items) {
+                val activity = normalizeSingle(item) ?: continue
+                val dedupName = if (activity.kind == BotToolActivityKind.BOT) {
+                    activity.name.removePrefix("@").lowercase()
+                } else {
+                    activity.name.lowercase()
+                }
+                if (seen.add(Triple(activity.kind, dedupName, activity.detail))) {
+                    result.add(activity)
+                }
+            }
+            return result.toImmutableList()
+        }
+
+        private fun normalizeSingle(raw: BotToolEventInput): BotToolActivity? {
+            if (isInternalEnvelope(raw)) return null
+            val rawKind = (raw.kind ?: raw.type).orEmpty().trim().lowercase()
+            val rawActionClass = raw.actionClass.orEmpty().trim().lowercase()
+            val rawSkill = raw.skill?.trim()?.takeIf { it.isNotEmpty() }
+            val rawName = raw.name?.trim()?.takeIf { it.isNotEmpty() }
+            val rawTool = raw.tool?.trim()?.takeIf { it.isNotEmpty() }
+            val resolvedName = when (rawKind) {
+                "skill" -> rawName ?: rawSkill ?: rawTool
+                else -> rawName ?: rawSkill ?: rawTool
+            }?.takeIf { it.isNotBlank() } ?: return null
+
+            val kind = when {
+                rawKind == "skill" -> BotToolActivityKind.SKILL
+                rawKind in COLLAB_KINDS -> BotToolActivityKind.BOT
+                rawKind == "tool" -> if (resolvedName.startsWith("@")) BotToolActivityKind.BOT else BotToolActivityKind.TOOL
+                rawSkill != null || rawActionClass == "skill" -> BotToolActivityKind.SKILL
+                rawActionClass in COLLAB_KINDS || resolvedName.startsWith("@") -> BotToolActivityKind.BOT
+                else -> BotToolActivityKind.TOOL
+            }
+            val detail = raw.detail?.trim()?.takeIf { it.isNotEmpty() }
+                ?: raw.summary?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ""
+            return BotToolActivity(kind = kind, name = resolvedName, detail = detail)
+        }
+
+        private fun isInternalEnvelope(raw: BotToolEventInput): Boolean {
+            val toolLower = raw.tool?.trim()?.lowercase().orEmpty()
+            val typeLower = raw.type?.trim()?.lowercase().orEmpty()
+            val kindLower = raw.kind?.trim()?.lowercase().orEmpty()
+            val nameLower = raw.name?.trim()?.lowercase().orEmpty()
+            if (toolLower.startsWith("bot_call") || toolLower.startsWith("bot_handoff")) return true
+            if (typeLower.startsWith("bot_call") || typeLower.startsWith("bot_handoff")) return true
+            if (nameLower.startsWith("bot_call") || nameLower.startsWith("bot_handoff")) return true
+            if (kindLower in INTERNAL_KINDS) return true
+            val summaryTrimmed = raw.summary?.trim().orEmpty()
+            if (!summaryTrimmed.startsWith("{")) return false
+            val obj = runCatching { Json.parseToJsonElement(summaryTrimmed) as? JsonObject }.getOrNull() ?: return false
+            val envelopeKind = obj["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            return envelopeKind in INTERNAL_KINDS
+        }
+    }
+}
+
+data class BotToolEventInput(
+    val kind: String? = null,
+    val type: String? = null,
+    val name: String? = null,
+    val detail: String? = null,
+    val tool: String? = null,
+    val actionClass: String? = null,
+    val summary: String? = null,
+    val status: String? = null,
+    val skill: String? = null,
+)
+
 @Immutable
 @Serializable
 data class BotChatMessage(
@@ -468,6 +584,7 @@ data class BotChatMessage(
     val linkedRunId: String? = null,
     val linkedApprovalId: String? = null,
     val createdAtEpochMs: Long = 0L,
+    val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
 )
 
 data class BotChatThread(

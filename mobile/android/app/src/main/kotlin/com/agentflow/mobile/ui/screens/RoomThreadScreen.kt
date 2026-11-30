@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -592,6 +593,7 @@ private fun RoomMessageRow(
                         color = tokens.fg,
                     )
                 }
+                BotToolActivityStrip(activities = message.toolEvents)
                 if (!message.handoffTo.isNullOrBlank()) {
                     val handoffText = buildString {
                         append("다음 차례 전달 → @${message.handoffTo}")

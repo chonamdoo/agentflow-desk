@@ -1,9 +1,11 @@
 package com.agentflow.mobile.core.network.realtime
 
+import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.TailscaleHostValidator
+import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.channels.Channel
@@ -228,6 +230,10 @@ object DeskRealtimeEventParser {
             rawCreatedAt != null && rawCreatedAt > 0L -> rawCreatedAt
             else -> fallbackTimestampMs
         }
+        val toolEvents = BotToolActivity.normalizeAll(
+            primary = BotToolEventListSerializer.decodeFromElement(obj["toolEvents"]).map { it.toActivityInput() },
+            fallback = BotToolEventListSerializer.decodeFromElement(obj["toolCalls"]).map { it.toActivityInput() },
+        )
         return RoomMessage(
             messageId = id,
             roomId = obj.optionalString("roomId") ?: fallbackRoomId,
@@ -244,6 +250,7 @@ object DeskRealtimeEventParser {
             model = obj.optionalString("model"),
             status = obj.optionalString("status") ?: "done",
             createdAtEpochMs = createdAtMs,
+            toolEvents = toolEvents,
         )
     }
 

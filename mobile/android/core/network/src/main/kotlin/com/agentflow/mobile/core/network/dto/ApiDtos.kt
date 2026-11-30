@@ -1,10 +1,20 @@
 package com.agentflow.mobile.core.network.dto
 
+import com.agentflow.mobile.core.model.BotToolEventInput
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 @Serializable
 data class HealthResponseDto(
@@ -377,6 +387,75 @@ data class RoomMemberDto(
 )
 
 @Serializable
+data class BotToolEventDto(
+    val kind: String? = null,
+    val type: String? = null,
+    val name: String? = null,
+    val detail: String? = null,
+    val tool: String? = null,
+    val actionClass: String? = null,
+    val summary: String? = null,
+    val status: String? = null,
+    val skill: String? = null,
+) {
+    fun toActivityInput(): BotToolEventInput = BotToolEventInput(
+        kind = kind,
+        type = type,
+        name = name,
+        detail = detail,
+        tool = tool,
+        actionClass = actionClass,
+        summary = summary,
+        status = status,
+        skill = skill,
+    )
+}
+
+object BotToolEventListSerializer : KSerializer<List<BotToolEventDto>> {
+    private val delegate = ListSerializer(BotToolEventDto.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun serialize(encoder: Encoder, value: List<BotToolEventDto>) {
+        delegate.serialize(encoder, value)
+    }
+
+    override fun deserialize(decoder: Decoder): List<BotToolEventDto> {
+        val jsonDecoder = decoder as? JsonDecoder ?: return delegate.deserialize(decoder)
+        return decodeFromElement(jsonDecoder.decodeJsonElement())
+    }
+
+    fun decodeFromElement(element: JsonElement?): List<BotToolEventDto> {
+        val array = element as? JsonArray ?: return emptyList()
+        return array.mapNotNull { entry ->
+            when (entry) {
+                is JsonObject -> BotToolEventDto(
+                    kind = entry.safeString("kind"),
+                    type = entry.safeString("type"),
+                    name = entry.safeString("name"),
+                    detail = entry.safeString("detail"),
+                    tool = entry.safeString("tool"),
+                    actionClass = entry.safeString("actionClass"),
+                    summary = entry.safeString("summary"),
+                    status = entry.safeString("status"),
+                    skill = entry.safeString("skill"),
+                )
+                is JsonPrimitive -> entry.takeIf { it.isString }?.contentOrNull
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { toolName -> BotToolEventDto(tool = toolName, name = toolName) }
+                else -> null
+            }
+        }
+    }
+
+    private fun JsonObject.safeString(key: String): String? {
+        val prim = this[key] as? JsonPrimitive ?: return null
+        if (prim is JsonNull) return null
+        return prim.contentOrNull
+    }
+}
+
+@Serializable
 data class RoomMessageDto(
     val messageId: String = "",
     val msgId: String = "",
@@ -398,6 +477,10 @@ data class RoomMessageDto(
     val model: String? = null,
     val status: String = "done",
     val createdAt: Long = 0L,
+    @Serializable(with = BotToolEventListSerializer::class)
+    val toolEvents: List<BotToolEventDto> = emptyList(),
+    @Serializable(with = BotToolEventListSerializer::class)
+    val toolCalls: List<BotToolEventDto> = emptyList(),
 )
 
 @Serializable
@@ -730,6 +813,10 @@ data class BotChatMessageDto(
     val linkedRunId: String? = null,
     val linkedApprovalId: String? = null,
     val createdAt: Long = 0L,
+    @Serializable(with = BotToolEventListSerializer::class)
+    val toolEvents: List<BotToolEventDto> = emptyList(),
+    @Serializable(with = BotToolEventListSerializer::class)
+    val toolCalls: List<BotToolEventDto> = emptyList(),
 )
 
 @Serializable

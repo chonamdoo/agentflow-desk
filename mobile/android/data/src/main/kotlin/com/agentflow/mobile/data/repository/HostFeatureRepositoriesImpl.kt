@@ -293,16 +293,7 @@ class BotChatRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun mapMessage(dto: BotChatMessageDto): BotChatMessage = BotChatMessage(
-        messageId = dto.messageId.ifBlank { "msg-${dto.seq}-${dto.createdAt}" },
-        conversationId = dto.conversationId,
-        seq = dto.seq,
-        role = BotChatRole.fromWire(dto.role),
-        content = dto.content,
-        linkedRunId = dto.linkedRunId?.takeIf { it.isNotBlank() },
-        linkedApprovalId = dto.linkedApprovalId?.takeIf { it.isNotBlank() },
-        createdAtEpochMs = if (dto.createdAt > 0L) DeskMappers.normalizeEpochMs(dto.createdAt) else 0L,
-    )
+    private fun mapMessage(dto: BotChatMessageDto): BotChatMessage = DeskMappers.mapBotChatMessage(dto)
 
     private fun chatFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"
