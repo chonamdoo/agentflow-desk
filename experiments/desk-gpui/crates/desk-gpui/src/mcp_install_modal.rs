@@ -297,7 +297,7 @@ pub struct McpInstallModal {
     pub state: McpInstallModalState,
     cursor_blink: CursorBlink,
     field_bounds: BTreeMap<String, (Bounds<Pixels>, Pixels)>,
-    body_scroll: ScrollHandle,
+    pub(crate) body_scroll: ScrollHandle,
     callbacks: McpInstallCallbacks,
 }
 
@@ -798,22 +798,24 @@ impl gpui::Element for ModalInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
-            let _ = line.paint(origin, px(18.0), window, cx);
-            if self.is_active && self.modal_focused {
-                let cursor_idx = if self.text.is_empty() {
-                    0
-                } else if self.is_secret {
-                    masked_cursor_byte_index(&self.text, self.selected.end)
-                } else {
-                    self.selected.end.min(self.text.len())
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_idx);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
+                let _ = line.paint(origin, px(18.0), window, cx);
+                if self.is_active && self.modal_focused {
+                    let cursor_idx = if self.text.is_empty() {
+                        0
+                    } else if self.is_secret {
+                        masked_cursor_byte_index(&self.text, self.selected.end)
+                    } else {
+                        self.selected.end.min(self.text.len())
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_idx);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -837,7 +839,10 @@ impl Render for McpInstallModal {
         let Some(entry) = self.state.entry.clone() else {
             return div()
                 .id("mcp-install-modal-empty")
-                .w(px(640.0))
+                .w_full()
+                .max_w(px(640.0))
+                .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+                .overflow_hidden()
                 .p(px(20.0))
                 .rounded(px(radius::XXL))
                 .bg(rgb(palette.s3))
@@ -880,6 +885,9 @@ impl Render for McpInstallModal {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("mcp-cfg-{}", field.key)))
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .rounded(px(radius::MD))
                                         .bg(rgb(palette.sunk))
                                         .border_1()
@@ -964,6 +972,9 @@ impl Render for McpInstallModal {
                                             "mcp-sec-{}",
                                             sec.env_or_header
                                         )))
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .rounded(px(radius::MD))
                                         .bg(rgb(palette.sunk))
                                         .border_1()
@@ -1131,6 +1142,8 @@ impl Render for McpInstallModal {
                 body = body.child(
                     div()
                         .id("mcp-sync-native-toggle")
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -1141,6 +1154,7 @@ impl Render for McpInstallModal {
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
@@ -1161,6 +1175,8 @@ impl Render for McpInstallModal {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.fg2))
                                 .child("네이티브 설정 파일 동기화 (Claude / Codex / AGY)"),
@@ -1171,6 +1187,8 @@ impl Render for McpInstallModal {
                 if let Some(preview) = &self.state.preview {
                     let mut authority_card = div()
                         .relative()
+                        .w_full()
+                        .min_w_0()
                         .flex_shrink_0()
                         .p(px(14.0))
                         .rounded(px(radius::XL))
@@ -1183,10 +1201,14 @@ impl Render for McpInstallModal {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
@@ -1201,6 +1223,9 @@ impl Render for McpInstallModal {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .p(px(8.0))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.sunk))
@@ -1245,6 +1270,8 @@ impl Render for McpInstallModal {
                 }
 
                 let mut untrusted_tools = div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(radius::LG))
                     .bg(palette.bot_prose_bg())
@@ -1255,11 +1282,17 @@ impl Render for McpInstallModal {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
@@ -1268,6 +1301,8 @@ impl Render for McpInstallModal {
                             .child(
                                 div()
                                     .id("mcp-preview-test-btn")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -1333,6 +1368,8 @@ impl Render for McpInstallModal {
                 body = body.child(
                     div()
                         .id("mcp-owner-confirm-check")
+                        .w_full()
+                        .min_w_0()
                         .p(px(10.0))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
@@ -1353,6 +1390,7 @@ impl Render for McpInstallModal {
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
@@ -1373,6 +1411,8 @@ impl Render for McpInstallModal {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
@@ -1390,13 +1430,18 @@ impl Render for McpInstallModal {
 
         let footer = match self.state.step {
             McpInstallStep::Configure => div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .pt(px(4.0))
                 .child(
                     div()
                         .id("mcp-install-cancel")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(radius::MD))
@@ -1416,6 +1461,8 @@ impl Render for McpInstallModal {
                 .child(
                     div()
                         .id("mcp-install-next-preview")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(radius::MD))
@@ -1434,13 +1481,18 @@ impl Render for McpInstallModal {
                         }),
                 ),
             McpInstallStep::Confirm => div()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .pt(px(4.0))
                 .child(
                     div()
                         .id("mcp-install-back")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(radius::MD))
@@ -1460,6 +1512,8 @@ impl Render for McpInstallModal {
                 .child(
                     div()
                         .id("mcp-install-confirm-cta")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(radius::MD))
@@ -1493,8 +1547,10 @@ impl Render for McpInstallModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(660.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(660.0))
+            .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s3))
             .border_1()
@@ -1513,11 +1569,17 @@ impl Render for McpInstallModal {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
@@ -1528,6 +1590,8 @@ impl Render for McpInstallModal {
                     .child(
                         div()
                             .id("mcp-install-close-x")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(radius::SM))

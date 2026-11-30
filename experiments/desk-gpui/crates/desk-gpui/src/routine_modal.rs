@@ -522,7 +522,7 @@ pub struct RoutineModal {
     title_caret_x: Option<Pixels>,
     prompt_caret_x: Option<Pixels>,
     arg_caret_x: Option<Pixels>,
-    body_scroll: ScrollHandle,
+    pub(crate) body_scroll: ScrollHandle,
     on_submit: SubmitRoutineHandler,
     on_close: CloseRoutineHandler,
 }
@@ -950,20 +950,22 @@ impl gpui::Element for RoutineFieldInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(9.0));
-            let _ = line.paint(origin, px(20.0), window, cx);
-            if self.is_active && self.modal_focused {
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    self.selected.end.min(self.text.len())
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(9.0));
+                let _ = line.paint(origin, px(20.0), window, cx);
+                if self.is_active && self.modal_focused {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        self.selected.end.min(self.text.len())
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -1032,13 +1034,14 @@ impl Render for RoutineModal {
             );
         }
 
-        let mut missed_row = div().flex().gap_1p5();
+        let mut missed_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
         for (idx, pol) in MissedPolicyOption::ALL.iter().copied().enumerate() {
             let active = self.state.missed_policy == pol;
             missed_row = missed_row.child(
                 div()
                     .id(("routine-missed-pol", idx))
                     .flex_1()
+                    .min_w_0()
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -1056,6 +1059,8 @@ impl Render for RoutineModal {
                     } else {
                         rgb(palette.fg3)
                     })
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.missed_policy = pol;
@@ -1065,13 +1070,14 @@ impl Render for RoutineModal {
             );
         }
 
-        let mut overlap_row = div().flex().gap_1p5();
+        let mut overlap_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
         for (idx, pol) in OverlapPolicyOption::ALL.iter().copied().enumerate() {
             let active = self.state.overlap_policy == pol;
             overlap_row = overlap_row.child(
                 div()
                     .id(("routine-overlap-pol", idx))
                     .flex_1()
+                    .min_w_0()
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -1089,6 +1095,8 @@ impl Render for RoutineModal {
                     } else {
                         rgb(palette.fg3)
                     })
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.overlap_policy = pol;
@@ -1127,8 +1135,10 @@ impl Render for RoutineModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(640.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(640.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1217,6 +1227,9 @@ impl Render for RoutineModal {
                     .child(
                         div()
                             .id("routine-title-field")
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .rounded_xl()
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -1261,12 +1274,16 @@ impl Render for RoutineModal {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .gap_2()
                     .items_center()
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .id("routine-arg-field")
                             .rounded_xl()
                             .bg(rgb(palette.sunk))
@@ -1298,6 +1315,7 @@ impl Render for RoutineModal {
                     .child(
                         div()
                             .id("routine-tz-cycle")
+                            .flex_shrink_0()
                             .px_3()
                             .py_2()
                             .rounded_xl()
@@ -1307,6 +1325,7 @@ impl Render for RoutineModal {
                             .border_color(rgba(palette.line2))
                             .text_xs()
                             .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.timezone_idx =
@@ -1503,23 +1522,29 @@ impl Render for RoutineModal {
             div()
                 .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .pt_1()
                 .child(
                     div()
+                        .min_w_0()
                         .text_xs()
                         .text_color(rgb(palette.fg4))
                         .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
                                 .id("routine-modal-cancel")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_3()
                                 .py_1p5()
                                 .rounded_lg()
@@ -1536,6 +1561,8 @@ impl Render for RoutineModal {
                         .child(
                             div()
                                 .id("routine-modal-submit")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_3p5()
                                 .py_1p5()
                                 .rounded_lg()

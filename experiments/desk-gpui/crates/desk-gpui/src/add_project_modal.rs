@@ -257,8 +257,8 @@ pub struct AddProjectModal {
     pub theme_mode: ThemeMode,
     pub state: AddProjectModalState,
     cursor_blink: CursorBlink,
-    body_scroll: ScrollHandle,
-    error_scroll: ScrollHandle,
+    pub(crate) body_scroll: ScrollHandle,
+    pub(crate) error_scroll: ScrollHandle,
     path_bounds: Option<Bounds<Pixels>>,
     path_caret_x: Option<Pixels>,
     url_bounds: Option<Bounds<Pixels>>,
@@ -874,8 +874,10 @@ impl Render for AddProjectModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(580.0))
-            .max_h(px(600.0))
+            .w_full()
+            .max_w(px(580.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -894,6 +896,8 @@ impl Render for AddProjectModal {
                     .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -914,6 +918,8 @@ impl Render for AddProjectModal {
                     .child(
                         div()
                             .id("add-project-close")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -992,6 +998,8 @@ impl Render for AddProjectModal {
                                 .child(
                                     div()
                                         .id("add-project-browse-folder")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
@@ -1214,6 +1222,10 @@ impl Render for AddProjectModal {
                 err_box = err_box.child(
                     div()
                         .id("add-project-raw-details")
+                        .block()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .min_h_0()
                         .max_h(px(120.0))
                         .overflow_y_scroll()
@@ -1244,6 +1256,7 @@ impl Render for AddProjectModal {
             div()
                 .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap_2()
@@ -1252,6 +1265,8 @@ impl Render for AddProjectModal {
                 .child(
                     div()
                         .id("add-project-cancel")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3()
                         .py_1p5()
                         .rounded_md()
@@ -1267,6 +1282,8 @@ impl Render for AddProjectModal {
                 .child(
                     div()
                         .id("add-project-submit")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3p5()
                         .py_1p5()
                         .rounded_md()

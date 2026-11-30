@@ -1336,7 +1336,7 @@ pub struct AfWorkflowModal {
     yaml_bounds: Option<Bounds<Pixels>>,
     yaml_caret_pos: Option<Point<Pixels>>,
     yaml_lines: Vec<YamlLineMetrics>,
-    body_scroll: ScrollHandle,
+    pub(crate) body_scroll: ScrollHandle,
     callbacks: AfWorkflowModalCallbacks,
 }
 
@@ -1880,20 +1880,22 @@ impl gpui::Element for AfSingleLineInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
-            let _ = line.paint(origin, px(18.0), window, cx);
-            if self.is_active && self.modal_focused && !self.read_only {
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    floor_char_boundary(line.text.as_ref(), self.selected.end)
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
+                let _ = line.paint(origin, px(18.0), window, cx);
+                if self.is_active && self.modal_focused && !self.read_only {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        floor_char_boundary(line.text.as_ref(), self.selected.end)
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -2397,19 +2399,26 @@ impl Render for AfWorkflowModal {
             .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
                             .child("작업 흐름 편집"),
                     )
                     .when(!self.state.project_name.is_empty(), |d| {
                         d.child(
                             div()
+                                .min_w_0()
+                                .max_w(px(240.0))
+                                .truncate()
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(radius::PILL))
@@ -2424,12 +2433,14 @@ impl Render for AfWorkflowModal {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .child(
                         div()
                             .id("af-wf-refresh")
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(radius::MD))
@@ -2439,6 +2450,7 @@ impl Render for AfWorkflowModal {
                             .border_color(rgba(palette.line))
                             .text_xs()
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
                                 if !project_id.is_empty() {
@@ -2454,6 +2466,7 @@ impl Render for AfWorkflowModal {
                     .child(
                         div()
                             .id("af-wf-close")
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(radius::MD))
@@ -2463,6 +2476,7 @@ impl Render for AfWorkflowModal {
                             .border_color(rgba(palette.line))
                             .text_xs()
                             .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_header())
                             .child("✕"),
@@ -2471,6 +2485,7 @@ impl Render for AfWorkflowModal {
 
         let mut body_col = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -2479,6 +2494,7 @@ impl Render for AfWorkflowModal {
         body_col = body_col.child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .px(px(10.0))
                 .py(px(7.0))
@@ -2487,11 +2503,14 @@ impl Render for AfWorkflowModal {
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(rgb(palette.fg2))
                         .child(ACTIVE_RUN_IMMUTABILITY_NOTICE_KO),
@@ -2737,19 +2756,23 @@ impl Render for AfWorkflowModal {
         body_col = body_col.child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(
                             div()
                                 .id("af-wf-tab-stages")
+                                .flex_shrink_0()
                                 .px(px(12.0))
                                 .py(px(5.0))
                                 .rounded(px(radius::MD))
@@ -2771,6 +2794,7 @@ impl Render for AfWorkflowModal {
                                 } else {
                                     rgb(palette.fg3)
                                 })
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.switch_tab(AfWorkflowTab::Stages);
@@ -2781,6 +2805,7 @@ impl Render for AfWorkflowModal {
                         .child(
                             div()
                                 .id("af-wf-tab-yaml")
+                                .flex_shrink_0()
                                 .px(px(12.0))
                                 .py(px(5.0))
                                 .rounded(px(radius::MD))
@@ -2802,6 +2827,7 @@ impl Render for AfWorkflowModal {
                                 } else {
                                     rgb(palette.fg3)
                                 })
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.switch_tab(AfWorkflowTab::YamlRaw);
@@ -2819,8 +2845,10 @@ impl Render for AfWorkflowModal {
                         .gap(px(6.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(rgb(palette.fg3))
+                                .whitespace_nowrap()
                                 .child("흐름 이름"),
                         )
                         .child(
@@ -2828,6 +2856,7 @@ impl Render for AfWorkflowModal {
                                 .id("af-wf-id-input")
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.sunk))
                                 .border_1()
@@ -2990,23 +3019,29 @@ impl Render for AfWorkflowModal {
 
             let yaml_header = div()
                 .w_full()
+                .min_w_0()
                 .px(px(10.0))
                 .py(px(7.0))
                 .bg(rgb(palette.s2))
                 .border_b_1()
                 .border_color(rgba(palette.line))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
-                        .min_w_0()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -3032,6 +3067,7 @@ impl Render for AfWorkflowModal {
                             d.child(
                                 div()
                                     .id("af-wf-yaml-clone-builtin")
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .rounded(px(radius::SM))
@@ -3042,6 +3078,7 @@ impl Render for AfWorkflowModal {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.clone_builtin_template(&clone_id);
@@ -3053,6 +3090,9 @@ impl Render for AfWorkflowModal {
                         .when_some(rel_path_badge, |d, rel_path| {
                             d.child(
                                 div()
+                                    .min_w_0()
+                                    .max_w(px(220.0))
+                                    .truncate()
                                     .px(px(6.0))
                                     .py(px(1.5))
                                     .rounded(px(radius::SM))
@@ -3078,6 +3118,7 @@ impl Render for AfWorkflowModal {
                         .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_size(px(10.5))
                         .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
                         .child(format!("{yaml_line_count}줄")),
                 );
 
@@ -3217,6 +3258,7 @@ impl Render for AfWorkflowModal {
             .border_t_1()
             .border_color(rgba(palette.line))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -3229,6 +3271,7 @@ impl Render for AfWorkflowModal {
                         d.child(
                             div()
                                 .id("af-wf-delete-btn")
+                                .flex_shrink_0()
                                 .px(px(11.0))
                                 .py(px(6.0))
                                 .rounded(px(radius::MD))
@@ -3238,6 +3281,7 @@ impl Render for AfWorkflowModal {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(danger_fg)
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_delete(cx);
@@ -3248,12 +3292,14 @@ impl Render for AfWorkflowModal {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
                             .id("af-wf-cancel-btn")
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -3263,6 +3309,7 @@ impl Render for AfWorkflowModal {
                             .border_color(rgba(palette.line))
                             .text_xs()
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_footer())
                             .child("닫기"),
@@ -3270,6 +3317,7 @@ impl Render for AfWorkflowModal {
                     .child(
                         div()
                             .id("af-wf-check-btn")
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -3280,6 +3328,7 @@ impl Render for AfWorkflowModal {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_check(cx);
@@ -3289,6 +3338,7 @@ impl Render for AfWorkflowModal {
                     .child(
                         div()
                             .id("af-wf-save-btn")
+                            .flex_shrink_0()
                             .px(px(14.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -3296,6 +3346,7 @@ impl Render for AfWorkflowModal {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if can_save { action_fg } else { rgb(palette.fg3) })
+                            .whitespace_nowrap()
                             .when(can_save, |d| {
                                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_save(cx);
@@ -3313,8 +3364,10 @@ impl Render for AfWorkflowModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(720.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(720.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3694,12 +3747,16 @@ impl AfWorkflowModal {
                             .gap(px(3.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .max_w_full()
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
@@ -4076,13 +4133,16 @@ impl AfWorkflowModal {
                     inspector = inspector.child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg3))
+                                    .whitespace_nowrap()
                                     .child("안내 문서 경로"),
                             )
                             .child(
@@ -4090,6 +4150,7 @@ impl AfWorkflowModal {
                                     .id("af-stage-prompt-ref")
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
@@ -4434,6 +4495,8 @@ impl AfWorkflowModal {
             .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4441,11 +4504,14 @@ impl AfWorkflowModal {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -4464,6 +4530,7 @@ impl AfWorkflowModal {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -4471,6 +4538,7 @@ impl AfWorkflowModal {
                             .child(
                                 div()
                                     .id("af-wf-default-reset")
+                                    .flex_shrink_0()
                                     .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(radius::MD))
@@ -4480,6 +4548,7 @@ impl AfWorkflowModal {
                                     .border_color(rgba(palette.line))
                                     .text_size(px(11.0))
                                     .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_reset_model_default(cx);
@@ -4489,6 +4558,7 @@ impl AfWorkflowModal {
                             .child(
                                 div()
                                     .id("af-wf-default-apply-all")
+                                    .flex_shrink_0()
                                     .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(radius::MD))
@@ -4499,6 +4569,7 @@ impl AfWorkflowModal {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_apply_all_model_defaults(cx);
@@ -4508,6 +4579,7 @@ impl AfWorkflowModal {
                             .child(
                                 div()
                                     .id("af-wf-default-save")
+                                    .flex_shrink_0()
                                     .px(px(10.0))
                                     .py(px(4.0))
                                     .rounded(px(radius::MD))
@@ -4515,6 +4587,7 @@ impl AfWorkflowModal {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(save_def_fg)
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_save_model_default(cx);
@@ -4645,6 +4718,8 @@ impl AfWorkflowModal {
                 overview_row = overview_row.child(
                     div()
                         .id(("af-wf-default-overview", oidx))
+                        .min_w_0()
+                        .max_w_full()
                         .px(px(8.0))
                         .py(px(3.5))
                         .rounded(px(radius::MD))

@@ -445,7 +445,7 @@ pub struct AfStartTaskModal {
     title_caret_x: Option<Pixels>,
     task_bounds: Option<Bounds<Pixels>>,
     task_caret_x: Option<Pixels>,
-    body_scroll: ScrollHandle,
+    pub(crate) body_scroll: ScrollHandle,
     callbacks: AfStartModalCallbacks,
 }
 
@@ -876,20 +876,22 @@ impl gpui::Element for AfStartFieldHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(9.0));
-            let _ = line.paint(origin, px(18.0), window, cx);
-            if self.is_active && self.modal_focused {
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    floor_char_boundary(line.text.as_ref(), self.selected.end)
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(9.0));
+                let _ = line.paint(origin, px(18.0), window, cx);
+                if self.is_active && self.modal_focused {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        floor_char_boundary(line.text.as_ref(), self.selected.end)
+                    };
+                    let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
         }
     }
 }
@@ -1073,6 +1075,8 @@ impl Render for AfStartTaskModal {
                         div()
                             .id("af-start-title-box")
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -1119,6 +1123,8 @@ impl Render for AfStartTaskModal {
                         div()
                             .id("af-start-task-box")
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
@@ -1172,6 +1178,8 @@ impl Render for AfStartTaskModal {
                         let sel_id = self.state.selected_flow().map(|f| f.id.clone());
                         div()
                             .id("af-start-open-wf-editor")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(8.0))
                             .py(px(2.5))
                             .rounded(px(radius::SM))
@@ -1503,6 +1511,8 @@ impl Render for AfStartTaskModal {
                         .child(
                             div()
                                 .id("af-start-refresh-models")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(radius::SM))
@@ -1624,8 +1634,10 @@ impl Render for AfStartTaskModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(600.0))
-            .max_h(px(640.0))
+            .w_full()
+            .max_w(px(600.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1641,30 +1653,46 @@ impl Render for AfStartTaskModal {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
                                     .child("새 작업 시작"),
                             )
                             .when(!self.state.project_name.is_empty(), |d| {
-                                d.child(status_pill(
-                                    palette,
-                                    "•",
-                                    self.state.project_name.clone(),
-                                    StatusTone::Idle,
-                                ))
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(260.0))
+                                        .truncate()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(radius::PILL))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg2))
+                                        .child(format!("• {}", self.state.project_name)),
+                                )
                             }),
                     )
                     .child(
                         div()
                             .id("af-start-modal-close")
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(radius::MD))
@@ -1674,6 +1702,7 @@ impl Render for AfStartTaskModal {
                             .border_color(rgba(palette.line))
                             .text_xs()
                             .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_header())
                             .child("✕"),
@@ -1694,12 +1723,14 @@ impl Render for AfStartTaskModal {
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
                     .child(
                         div()
                             .id("af-start-cancel")
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -1709,6 +1740,7 @@ impl Render for AfStartTaskModal {
                             .border_color(rgba(palette.line))
                             .text_xs()
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close_footer())
                             .child("취소"),
@@ -1716,6 +1748,7 @@ impl Render for AfStartTaskModal {
                     .child(
                         div()
                             .id("af-start-submit")
+                            .flex_shrink_0()
                             .px(px(14.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -1723,6 +1756,7 @@ impl Render for AfStartTaskModal {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit(cx);

@@ -325,21 +325,24 @@ pub fn render_gallery_tab(
                 None
             };
 
-            let mut badges = div().flex().items_center().gap_1();
+            let mut badges = div().flex_shrink_0().flex().items_center().gap_1();
             if let Some(src) = source_badge {
                 badges = badges.child(
                     div()
+                        .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
                         .rounded(px(radius::XS))
                         .bg(rgb(palette.s3))
                         .text_size(px(10.0))
                         .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
                         .child(src),
                 );
             }
             badges = badges.child(
                 div()
+                    .flex_shrink_0()
                     .px_1p5()
                     .py_0p5()
                     .rounded(px(radius::XS))
@@ -350,6 +353,7 @@ pub fn render_gallery_tab(
                     } else {
                         rgb(palette.fg3)
                     })
+                    .whitespace_nowrap()
                     .child(setup_badge),
             );
 
@@ -357,6 +361,8 @@ pub fn render_gallery_tab(
                 div()
                     .id(gpui::SharedString::from(format!("tpl-card-{}", tpl.template_id)))
                     .relative()
+                    .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .px_3()
                     .py_2()
@@ -379,12 +385,17 @@ pub fn render_gallery_tab(
                     }))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -394,6 +405,8 @@ pub fn render_gallery_tab(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pt_1()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg3))
@@ -405,6 +418,7 @@ pub fn render_gallery_tab(
     let grid = div()
         .id("gallery-template-list")
         .block()
+        .flex_shrink_0()
         .min_h_0()
         .max_h(px(230.0))
         .w_full()
@@ -412,16 +426,23 @@ pub fn render_gallery_tab(
         .child(grid_body);
 
     let mut body = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_2p5()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
@@ -430,6 +451,7 @@ pub fn render_gallery_tab(
                 .child(
                     div()
                         .id("reload-gallery-templates")
+                        .flex_shrink_0()
                         .px_2()
                         .py_0p5()
                         .rounded(px(radius::XS))
@@ -439,6 +461,7 @@ pub fn render_gallery_tab(
                         .border_color(rgba(palette.line))
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.trigger_load_templates(cx);
@@ -465,7 +488,7 @@ pub fn render_import_tab(
     cx: &mut Context<AddBotModal>,
 ) -> Div {
     let import_state = &modal.state.import_state;
-    let mut mode_row = div().flex().items_center().gap_1p5();
+    let mut mode_row = div().w_full().flex().flex_wrap().items_center().gap_1p5();
     for mode in ImportInputMode::ALL {
         let active = import_state.import_mode == mode;
         mode_row = mode_row.child(
@@ -571,6 +594,7 @@ pub fn render_import_tab(
         div().flex().items_center().justify_end().child(
             div()
                 .id("import-run-preview")
+                .flex_shrink_0()
                 .px_3p5()
                 .py_1p5()
                 .rounded(px(radius::MD))
@@ -578,6 +602,7 @@ pub fn render_import_tab(
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(btn_fg)
+                .whitespace_nowrap()
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.trigger_import_preview(None, cx);
@@ -630,11 +655,17 @@ fn render_preview_inspection(
         .gap_1p5()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
@@ -642,12 +673,14 @@ fn render_preview_inspection(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px_2()
                         .py_0p5()
                         .rounded(px(radius::XS))
                         .bg(rgb(palette.s3))
                         .text_size(px(10.5))
                         .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
                         .child(preview.source_label.clone()),
                 ),
         )

@@ -33,3 +33,7 @@ harness = false
 [[test]]
 name = "chat_scroll_reachability"
 harness = false
+
+[[test]]
+name = "ui_layout_audit"
+harness = false

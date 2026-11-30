@@ -442,6 +442,8 @@ impl DeskApp {
                     .child(
                         div()
                             .id("limit-switch-close")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(space::S4U))
                             .py(px(space::S2U))
                             .rounded(px(radius::MD))
@@ -461,6 +463,8 @@ impl DeskApp {
                     .child(
                         div()
                             .id("limit-switch-confirm")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(space::S4U))
                             .py(px(space::S2U))
                             .rounded(px(radius::MD))
@@ -491,21 +495,29 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let body = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(space::S3U))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_start()
                     .gap(px(space::S2U))
-                    .child(icon_svg(
-                        IconName::Alert,
-                        type_scale::H2,
-                        rgb(palette.ember).into(),
-                    ))
+                    .child(
+                        div().flex_shrink_0().child(icon_svg(
+                            IconName::Alert,
+                            type_scale::H2,
+                            rgb(palette.ember).into(),
+                        )),
+                    )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(type_scale::H2))
                             .line_height(px(type_scale::LH_H2))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -572,6 +584,8 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> Div {
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .gap(px(space::S1U))
@@ -593,6 +607,8 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> Div {
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -605,6 +621,7 @@ impl DeskApp {
                     cx,
                 )
                 .w_full()
+                .min_w_0()
                 .when_some(
                     model.description.as_ref().or(model.resolved_id.as_ref()),
                     |row, description| {

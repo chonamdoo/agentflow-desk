@@ -486,7 +486,7 @@ pub struct ConnectWizardModal {
     cursor_blink: CursorBlink,
     field_bounds: [Option<Bounds<Pixels>>; 6],
     field_caret_x: [Option<Pixels>; 6],
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     callbacks: ConnectWizardCallbacks,
 }
 
@@ -749,6 +749,9 @@ impl ConnectWizardModal {
             .child(
                 div()
                     .id(("wizard-field", field_index(field)))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.bg))
                     .border_1()
@@ -916,11 +919,12 @@ impl ConnectWizardModal {
                         .child("버튼을 누르면 앱 안의 가짜 로그인 창이 아니라 시스템 브라우저가 열립니다. 비밀번호를 우리 화면에 치게 하지 않습니다."),
                 );
         } else {
-            let mut action_row = div().flex().items_center().gap(px(8.0));
+            let mut action_row = div().w_full().flex().flex_wrap().items_center().gap(px(8.0));
             action_row = action_row
                 .child(
                     div()
                         .id("wizard-load-credentials-json")
+                        .flex_shrink_0()
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(radius::MD))
@@ -930,6 +934,7 @@ impl ConnectWizardModal {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
                         .when(!self.state.busy && !self.state.picking_credentials, |d| {
                             d.cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -946,6 +951,7 @@ impl ConnectWizardModal {
                     div()
                         .id("wizard-oauth-start-btn")
                         .flex_1()
+                        .min_w_0()
                         .px(px(14.0))
                         .py(px(9.0))
                         .rounded(px(radius::MD))
@@ -956,6 +962,7 @@ impl ConnectWizardModal {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(oauth_btn_fg)
+                        .whitespace_nowrap()
                         .when(can_submit, |d| {
                             d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                                 this.start_oauth_flow(cx);
@@ -1017,12 +1024,16 @@ impl ConnectWizardModal {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
                                     .id("wizard-oauth-open-browser")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .rounded(px(radius::MD))
@@ -1039,6 +1050,8 @@ impl ConnectWizardModal {
                             .child(
                                 div()
                                     .id("wizard-oauth-copy-url")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .rounded(px(radius::MD))
@@ -1161,12 +1174,16 @@ impl ConnectWizardModal {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .id("wizard-oauth-mode-auto")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(10.0))
                                 .py(px(5.0))
                                 .rounded(px(radius::MD))
@@ -1193,6 +1210,8 @@ impl ConnectWizardModal {
                         .child(
                             div()
                                 .id("wizard-oauth-mode-paste")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(10.0))
                                 .py(px(5.0))
                                 .rounded(px(radius::MD))
@@ -1607,7 +1626,9 @@ impl gpui::Element for WizardFieldInputHook {
             );
         }
         if let Some(shaped) = prepaint.take() {
-            let _ = shaped.paint(bounds.origin, px(18.0), window, cx);
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let _ = shaped.paint(bounds.origin, px(18.0), window, cx);
+            });
         }
     }
 }
@@ -1658,10 +1679,16 @@ impl Render for ConnectWizardModal {
         }
 
         let mut body = div()
+            .id("connect-wizard-modal")
+            .key_context("ConnectWizardModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
-            .w(px(560.0))
+            .w_full()
             .max_w(px(600.0))
-            .max_h(px(680.0))
+            .max_h_full()
+            .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1673,13 +1700,16 @@ impl Render for ConnectWizardModal {
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(header_left)
                     .child(
                         div()
                             .id("wizard-close-btn")
+                            .flex_shrink_0()
                             .size(px(28.0))
                             .rounded_full()
                             .bg(rgb(palette.s2))
@@ -1699,6 +1729,7 @@ impl Render for ConnectWizardModal {
         if self.gate_blocked {
             body = body.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(radius::MD))
@@ -1904,12 +1935,16 @@ impl Render for ConnectWizardModal {
                         ))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .id("wizard-owner-only-toggle")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(10.0))
                                         .py(px(6.0))
                                         .rounded(px(radius::MD))
@@ -1941,6 +1976,8 @@ impl Render for ConnectWizardModal {
                                 .child(
                                     div()
                                         .id("wizard-policy-ack")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(10.0))
                                         .py(px(6.0))
                                         .rounded(px(radius::MD))
@@ -2133,15 +2170,7 @@ impl Render for ConnectWizardModal {
             &self.scroll,
             content,
         );
-        body = body.child(wizard_scroll);
-
-        div()
-            .id("connect-wizard-modal")
-            .key_context("ConnectWizardModal")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_paste))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(body)
+        body.child(wizard_scroll)
     }
 }
 
@@ -2151,6 +2180,8 @@ fn step_chip(
     palette: &'static ThemePalette,
 ) -> gpui::Div {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(8.0))
         .py(px(2.5))
         .rounded_full()
