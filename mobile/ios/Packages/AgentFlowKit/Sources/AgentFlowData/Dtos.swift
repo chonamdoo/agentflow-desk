@@ -429,6 +429,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
 
     public let projects: [ProjectDTO]?
     public let sessions: [SessionDTO]?
+    public let af: AfStateDTO?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
@@ -1374,26 +1375,10 @@ extension DtoMapper {
         return BotChatThread(conversationId: resolvedConv, messages: messages)
     }
 
-    static func mapSessionCardState(_ rawStatus: String?) -> CardState {
-        switch (rawStatus ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "running", "starting", "queued":
-            return .working
-        case "waiting", "needs_you", "waiting_approval":
-            return .needsYou
-        case "failed", "error":
-            return .blocked
-        case "stopped", "interrupted":
-            return .cancelled
-        case "completed", "done":
-            return .readyToMerge
-        default:
-            return .idle
-        }
-    }
-
     static func mapProjectSession(
         _ dto: SnapshotResponseDTO.SessionDTO,
-        projectName: String = ""
+        projectName: String = "",
+        afRunCardStates: [String: CardState] = [:]
     ) -> ProjectSessionSummary {
         let resolvedProjectId = (dto.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackTitle = projectName.isEmpty ? "프로젝트 대화" : "\(projectName) 대화"
@@ -1405,21 +1390,40 @@ extension DtoMapper {
         let afRun = [dto.afRun, dto.afRunSnake]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
+        let linkedCardState = afRun.flatMap { afRunCardStates[$0] }
         return ProjectSessionSummary(
             id: dto.id,
             projectId: resolvedProjectId,
             title: resolvedTitle,
             status: status,
-            cardState: mapSessionCardState(status),
             role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
             provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
             updatedAt: updatedAt,
-            afRun: afRun
+            afRun: afRun,
+            linkedCardState: linkedCardState
         )
     }
 
     static func mapRegisteredProjects(_ snapshot: SnapshotResponseDTO) -> [ProjectSummary] {
+        var afRunCardStates: [String: CardState] = [:]
+        var afProjectCardStates: [String: [CardState]] = [:]
+        for afProject in snapshot.af?.projects ?? [] {
+            for run in afProject.runs ?? [] {
+                if let cardState = CardState(rawValue: run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) {
+                    afRunCardStates[run.run] = cardState
+                    afProjectCardStates[afProject.id, default: []].append(cardState)
+                }
+            }
+        }
+        for run in snapshot.af?.runs ?? [] {
+            if let cardState = CardState(rawValue: run.cardState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) {
+                afRunCardStates[run.run] = cardState
+                if let projectId = run.project, !projectId.isEmpty {
+                    afProjectCardStates[projectId, default: []].append(cardState)
+                }
+            }
+        }
         let activeProjects = (snapshot.projects ?? []).filter {
             ($0.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -1437,20 +1441,21 @@ extension DtoMapper {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? project.id
             let mappedSessions = (sessionsByProject[project.id] ?? [])
-                .map { mapProjectSession($0, projectName: displayName) }
+                .map { mapProjectSession($0, projectName: displayName, afRunCardStates: afRunCardStates) }
                 .sorted { lhs, rhs in
                     let lDate = lhs.updatedAt ?? .distantPast
                     let rDate = rhs.updatedAt ?? .distantPast
                     if lDate != rDate { return lDate > rDate }
                     return lhs.id < rhs.id
                 }
-            let needsYouCount = mappedSessions.filter { $0.cardState == .needsYou }.count
+            let runStates = afProjectCardStates[project.id] ?? mappedSessions.compactMap(\.linkedCardState)
+            let needsYouCount = runStates.filter { $0 == .needsYou }.count
             let projectState: CardState
             if needsYouCount > 0 {
                 projectState = .needsYou
-            } else if mappedSessions.contains(where: { $0.cardState == .working }) {
+            } else if runStates.contains(.working) {
                 projectState = .working
-            } else if mappedSessions.contains(where: { $0.cardState == .blocked }) {
+            } else if runStates.contains(.blocked) {
                 projectState = .blocked
             } else {
                 projectState = .idle
@@ -1492,6 +1497,56 @@ extension DtoMapper {
         return ProjectSessionDetail(session: session, messages: messages)
     }
 
+    private static func extractAttachmentSummary(_ value: JsonValue?) -> String? {
+        guard let attachments = value?.arrayValue, !attachments.isEmpty else { return nil }
+        let labels = attachments.compactMap { entry -> String? in
+            if let obj = entry.objectValue {
+                let direct = [
+                    obj["name"]?.stringValue,
+                    obj["filename"]?.stringValue,
+                    obj["fileName"]?.stringValue,
+                    obj["title"]?.stringValue
+                ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                if let direct { return direct }
+                let pathLabel = obj["path"]?.stringValue?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: "/")
+                    .last
+                    .map(String.init)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return [pathLabel, obj["url"]?.stringValue, obj["kind"]?.stringValue]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+            }
+            let trimmed = (entry.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if labels.isEmpty {
+            return "첨부 파일 \(attachments.count)개"
+        }
+        if labels.count == attachments.count {
+            return "첨부 파일: \(labels.joined(separator: ", "))"
+        }
+        return "첨부 파일 \(attachments.count)개: \(labels.joined(separator: ", "))"
+    }
+
+    private static func formatSessionMessageContent(_ text: String?, attachments: JsonValue?) -> String? {
+        let trimmedText = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentSummary = extractAttachmentSummary(attachments)
+        switch (trimmedText.isEmpty, attachmentSummary) {
+        case (true, nil):
+            return nil
+        case (true, let summary?):
+            return summary
+        case (false, nil):
+            return trimmedText
+        case (false, let summary?):
+            return "\(trimmedText)\n\n\(summary)"
+        }
+    }
+
     private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1507,8 +1562,9 @@ extension DtoMapper {
             ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
-            guard let text else { return nil }
-            return ProjectSessionMessage(id: id, role: .user, content: text, createdAt: createdAt)
+            let attachments = obj["input"]?.objectValue?["attachments"] ?? obj["attachments"]
+            guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
+            return ProjectSessionMessage(id: id, role: .user, content: content, createdAt: createdAt)
         case "assistant_message", "agent_message":
             let text = [
                 obj["text"]?.stringValue,
@@ -1516,8 +1572,9 @@ extension DtoMapper {
             ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
-            guard let text else { return nil }
-            return ProjectSessionMessage(id: id, role: .assistant, content: text, createdAt: createdAt)
+            let attachments = obj["attachments"] ?? obj["output"]?.objectValue?["attachments"]
+            guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
+            return ProjectSessionMessage(id: id, role: .assistant, content: content, createdAt: createdAt)
         case "error":
             let text = [
                 obj["error"]?.objectValue?["message"]?.stringValue,

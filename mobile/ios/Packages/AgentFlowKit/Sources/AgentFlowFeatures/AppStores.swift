@@ -522,10 +522,10 @@ public final class AppStores {
                 case .postMessage(let sessionId, let text):
                     do {
                         _ = try await projectRepo.sendSessionMessage(sessionId: sessionId, text: text)
-                        dispatch(.messageSent)
+                        dispatch(.messageSent(sessionId: sessionId, sentText: text))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(Self.errorMessage(error)))
+                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error)))
                     }
                 }
             }

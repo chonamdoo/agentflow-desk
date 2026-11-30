@@ -8,11 +8,13 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -50,7 +52,6 @@ class ProjectSessionViewModelTest {
                         projectId = "proj-desk",
                         title = "하잉",
                         status = "idle",
-                        cardState = CardState.IDLE,
                     ),
                     messages = storedMessages.toImmutableList(),
                 ),
@@ -64,7 +65,7 @@ class ProjectSessionViewModelTest {
 
         val vm = ProjectSessionViewModel(repo)
         vm.openSession("sess-1", projectName = "agentflow-desk")
-        advanceUntilIdle()
+        runCurrent()
 
         assertFalse(vm.state.value.isLoading)
         assertEquals("agentflow-desk", vm.state.value.projectName)
@@ -73,10 +74,152 @@ class ProjectSessionViewModelTest {
 
         vm.editInput("상태 알려줘")
         vm.sendMessage()
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals("", vm.state.value.inputText)
         assertEquals(3, vm.state.value.messages.size)
         assertEquals("상태 알려줘", vm.state.value.messages.last().content)
+
+        vm.closeSession("sess-1")
+        runCurrent()
+    }
+
+    @Test
+    fun sendMessagePreservesNewDraftTypedWhileWaitingAndIgnoresOtherSessionDraft() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Result<String>>()
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "proj-desk",
+                        title = sessionId,
+                        status = "idle",
+                    ),
+                    messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = gate.await()
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-1", projectName = "agentflow-desk")
+        runCurrent()
+
+        vm.editInput("첫 메시지")
+        vm.sendMessage()
+        runCurrent()
+
+        vm.editInput("기다리며 쓴 다음 초안")
+        gate.complete(Result.success("running"))
+        runCurrent()
+
+        assertFalse(vm.state.value.isSending)
+        assertEquals("기다리며 쓴 다음 초안", vm.state.value.inputText)
+
+        val gateTwo = CompletableDeferred<Result<String>>()
+        val vmSwitch = ProjectSessionViewModel(
+            object : ProjectSessionRepository {
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    repo.loadSession(sessionId)
+
+                override suspend fun sendMessage(sessionId: String, text: String): Result<String> = gateTwo.await()
+            },
+        )
+        vmSwitch.openSession("sess-1")
+        runCurrent()
+        vmSwitch.editInput("세션1 전송")
+        vmSwitch.sendMessage()
+        runCurrent()
+
+        vmSwitch.openSession("sess-2")
+        runCurrent()
+        vmSwitch.editInput("세션2 초안")
+        gateTwo.complete(Result.success("running"))
+        runCurrent()
+
+        assertEquals("sess-2", vmSwitch.state.value.sessionId)
+        assertEquals("세션2 초안", vmSwitch.state.value.inputText)
+        assertFalse(vmSwitch.state.value.isSending)
+
+        vm.closeSession()
+        vmSwitch.closeSession()
+        runCurrent()
+    }
+
+    @Test
+    fun activeTurnPollsEvery2sUpTo620sAndIdlePollsEvery5sUntilClosed() = runTest(testDispatcher) {
+        var currentStatus = "running"
+        val messages = mutableListOf(ProjectSessionMessage("m1", BotChatRole.USER, "시작"))
+        var loadCount = 0
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCount += 1
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "proj-desk",
+                            title = "동기화",
+                            status = currentStatus,
+                            afRun = "run_1",
+                        ),
+                        messages = messages.toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String): Result<String> = Result.success("running")
+        }
+
+        val cached = ProjectSessionSummary(
+            sessionId = "sess-sync",
+            projectId = "proj-desk",
+            title = "동기화",
+            status = "running",
+            afRun = "run_1",
+            linkedCardState = CardState.WORKING,
+        )
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-sync", cachedSession = cached)
+        runCurrent()
+        assertEquals(1, loadCount)
+        assertEquals(CardState.WORKING, vm.state.value.session?.linkedCardState)
+
+        repeat(310) {
+            advanceTimeBy(2_000L)
+            runCurrent()
+        }
+        assertEquals(311, loadCount)
+
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(311, loadCount)
+
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(312, loadCount)
+
+        currentStatus = "idle"
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(313, loadCount)
+
+        messages += ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "PC 새 응답")
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(313, loadCount)
+
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(314, loadCount)
+        assertEquals("PC 새 응답", vm.state.value.messages.last().content)
+
+        vm.closeSession("sess-sync")
+        runCurrent()
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(314, loadCount)
     }
 }

@@ -5,40 +5,87 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let projectId: String
     public let title: String
     public let status: String
-    public let cardState: CardState
     public let role: String
     public let provider: String?
     public let model: String?
     public let updatedAt: Date?
     public let afRun: String?
+    public let linkedCardState: CardState?
 
     public init(
         id: String,
         projectId: String,
         title: String,
         status: String,
-        cardState: CardState,
         role: String = "agent",
         provider: String? = nil,
         model: String? = nil,
         updatedAt: Date? = nil,
-        afRun: String? = nil
+        afRun: String? = nil,
+        linkedCardState: CardState? = nil
     ) {
         self.id = id
         self.projectId = projectId
         self.title = title
         self.status = status
-        self.cardState = cardState
         self.role = role
         self.provider = provider
         self.model = model
         self.updatedAt = updatedAt
         self.afRun = afRun
+        self.linkedCardState = linkedCardState
     }
 
     public var isActiveTurn: Bool {
         let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized == "running" || normalized == "starting" || normalized == "queued"
+    }
+
+    public var statusLabelKo: String {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "starting", "queued":
+            return "실행 중"
+        case "completed", "done":
+            return "완료"
+        case "stopped", "interrupted":
+            return "중단"
+        case "failed", "error":
+            return "오류"
+        default:
+            return "대기"
+        }
+    }
+
+    public var statusTone: StatusTone {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "starting", "queued":
+            return .running
+        case "completed", "done":
+            return .done
+        case "stopped", "interrupted":
+            return .idle
+        case "failed", "error":
+            return .failed
+        case "waiting", "needs_you", "waiting_approval":
+            return .needs
+        default:
+            return .idle
+        }
+    }
+
+    public func withLinkedCardState(_ linkedCardState: CardState?) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            model: model,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState
+        )
     }
 }
 

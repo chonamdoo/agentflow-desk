@@ -1024,13 +1024,38 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case loadFailed(String)
     case updateComposer(String)
     case sendMessage
-    case messageSent
-    case sendFailed(String)
+    case messageSent(sessionId: String, sentText: String)
+    case sendFailed(sessionId: String, message: String)
 }
 
 public enum ProjectSessionEffect: Sendable, Equatable {
     case fetchSession(sessionId: String)
     case postMessage(sessionId: String, text: String)
+}
+
+public struct ProjectSessionPollPolicy: Sendable, Equatable {
+    public let activeIntervalSeconds: TimeInterval
+    public let idleIntervalSeconds: TimeInterval
+    public let maxActivePolls: Int
+
+    public init(
+        activeIntervalSeconds: TimeInterval = 2,
+        idleIntervalSeconds: TimeInterval = 5,
+        maxActivePolls: Int = 310
+    ) {
+        self.activeIntervalSeconds = activeIntervalSeconds
+        self.idleIntervalSeconds = idleIntervalSeconds
+        self.maxActivePolls = maxActivePolls
+    }
+
+    public static let `default` = ProjectSessionPollPolicy()
+
+    public func nextStep(isActiveTurn: Bool, activePolls: Int) -> (delaySeconds: TimeInterval, nextActivePolls: Int) {
+        if isActiveTurn && activePolls < maxActivePolls {
+            return (activeIntervalSeconds, activePolls + 1)
+        }
+        return (idleIntervalSeconds, isActiveTurn ? activePolls : 0)
+    }
 }
 
 public struct ProjectSessionReducer: MviReducer {
@@ -1069,7 +1094,14 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isLoading = false
             next.errorMessage = nil
-            next.session = detail.session
+            let preservedCardState = detail.session.linkedCardState ?? (
+                next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
+                    ? next.session?.linkedCardState
+                    : nil
+            )
+            next.session = preservedCardState == detail.session.linkedCardState
+                ? detail.session
+                : detail.session.withLinkedCardState(preservedCardState)
             next.messages = detail.messages
             return ReduceResult(state: next)
 
@@ -1091,14 +1123,21 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.postMessage(sessionId: next.sessionId, text: trimmed)])
 
-        case .messageSent:
+        case .messageSent(let sentSessionId, let sentText):
+            guard next.sessionId == sentSessionId else {
+                return ReduceResult(state: next)
+            }
             next.isSending = false
-            next.composerText = ""
             next.errorMessage = nil
-            guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
-            return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId)])
+            if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
+                next.composerText = ""
+            }
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId)])
 
-        case .sendFailed(let message):
+        case .sendFailed(let failedSessionId, let message):
+            guard next.sessionId == failedSessionId else {
+                return ReduceResult(state: next)
+            }
             next.isSending = false
             next.errorMessage = message
             return ReduceResult(state: next)

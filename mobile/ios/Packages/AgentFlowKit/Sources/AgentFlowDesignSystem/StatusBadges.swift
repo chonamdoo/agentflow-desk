@@ -36,6 +36,33 @@ public struct CardStateBadge: View {
     }
 }
 
+public struct StatusPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let text: String
+    private let tone: StatusTone
+
+    public init(text: String, tone: StatusTone) {
+        self.text = text
+        self.tone = tone
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
+        let tint = palette.color(for: tone)
+        let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
+        Text(text)
+            .font(AgentFlowFont.xxs.weight(.semibold))
+            .foregroundStyle(textColor)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+    }
+}
+
 /// waiting.kind chip. A provider backoff chip carries the resume time.
 public struct WaitingKindChip: View {
     @Environment(\.colorScheme) private var colorScheme

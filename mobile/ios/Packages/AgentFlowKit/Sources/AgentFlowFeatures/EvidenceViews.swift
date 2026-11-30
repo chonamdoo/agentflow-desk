@@ -150,7 +150,10 @@ public struct EvidenceListView: View {
                                             .foregroundStyle(palette.fg)
                                             .multilineTextAlignment(.leading)
                                         AgentFlowWrapLayout(spacing: 7) {
-                                            CardStateBadge(state: session.cardState)
+                                            StatusPill(text: session.statusLabelKo, tone: session.statusTone)
+                                            if let linkedCardState = session.linkedCardState {
+                                                CardStateBadge(state: linkedCardState)
+                                            }
                                             KindTag("대화")
                                             if let provider = session.provider {
                                                 KindTag(provider)

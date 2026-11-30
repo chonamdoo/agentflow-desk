@@ -614,39 +614,39 @@ object DeskMappers {
         return out
     }
 
-    fun mapSessionCardState(rawStatus: String): CardState = when (rawStatus.trim().lowercase()) {
-        "running", "starting", "queued" -> CardState.WORKING
-        "waiting", "needs_you", "waiting_approval" -> CardState.NEEDS_YOU
-        "failed", "error" -> CardState.BLOCKED
-        "stopped", "interrupted" -> CardState.CANCELLED
-        "completed", "done" -> CardState.READY_TO_MERGE
-        else -> CardState.IDLE
-    }
-
-    fun mapProjectSession(dto: SessionDto, projectName: String = ""): ProjectSessionSummary {
+    fun mapProjectSession(
+        dto: SessionDto,
+        projectName: String = "",
+        afRunCardStates: Map<String, CardState> = emptyMap(),
+    ): ProjectSessionSummary {
         val resolvedProjectId = dto.projectId?.trim().orEmpty()
         val fallbackTitle = if (projectName.isNotBlank()) "$projectName 대화" else "프로젝트 대화"
         val resolvedTitle = firstNonBlank(dto.title, dto.purpose, fallbackTitle)
         val updatedAtEpochMs = parseInstantMs(dto.updatedAt) ?: parseInstantMs(dto.createdAt) ?: 0L
+        val resolvedAfRun = (dto.afRun ?: dto.afRunCamel)?.takeIf { it.isNotBlank() }
         return ProjectSessionSummary(
             sessionId = dto.id,
             projectId = resolvedProjectId,
             title = resolvedTitle,
             status = dto.status,
-            cardState = mapSessionCardState(dto.status),
             role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
             provider = dto.provider?.takeIf { it.isNotBlank() },
             model = dto.model?.takeIf { it.isNotBlank() },
             updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
             updatedAtEpochMs = updatedAtEpochMs,
-            afRun = (dto.afRun ?: dto.afRunCamel)?.takeIf { it.isNotBlank() },
+            afRun = resolvedAfRun,
+            linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
         )
     }
 
     fun mapRegisteredProjects(
         projects: List<ProjectDto>,
         sessions: List<SessionDto>,
+        af: AfStateDto? = null,
     ): List<RegisteredProject> {
+        val afRunCardStates = af?.projects.orEmpty()
+            .flatMap { it.runs }
+            .associate { it.run to mapCardState(it.cardState) }
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter { it.archivedAt.isNullOrBlank() && !it.projectId.isNullOrBlank() }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
@@ -658,7 +658,7 @@ object DeskMappers {
             )
             val mappedSessions = sessionsByProject[project.id]
                 .orEmpty()
-                .map { session -> mapProjectSession(session, displayName) }
+                .map { session -> mapProjectSession(session, displayName, afRunCardStates) }
                 .sortedWith(compareByDescending<ProjectSessionSummary> { it.updatedAtEpochMs }.thenBy { it.sessionId })
                 .toImmutableList()
             RegisteredProject(
@@ -685,6 +685,53 @@ object DeskMappers {
         )
     }
 
+    private fun extractAttachmentSummary(attachmentsElement: JsonElement?): String? {
+        val attachments = attachmentsElement as? JsonArray ?: return null
+        if (attachments.isEmpty()) return null
+        val labels = attachments.mapNotNull { entry ->
+            when (entry) {
+                is JsonObject -> {
+                    val direct = firstNonBlank(
+                        entry["name"]?.jsonPrimitive?.contentOrNull,
+                        entry["filename"]?.jsonPrimitive?.contentOrNull,
+                        entry["fileName"]?.jsonPrimitive?.contentOrNull,
+                        entry["title"]?.jsonPrimitive?.contentOrNull,
+                    ).trim()
+                    if (direct.isNotEmpty()) {
+                        direct
+                    } else {
+                        val pathLabel = entry["path"]?.jsonPrimitive?.contentOrNull?.trim()
+                            ?.trimEnd('/')
+                            ?.substringAfterLast('/')
+                            ?.takeIf { it.isNotEmpty() }
+                        firstNonBlank(
+                            pathLabel,
+                            entry["url"]?.jsonPrimitive?.contentOrNull,
+                            entry["kind"]?.jsonPrimitive?.contentOrNull,
+                        ).trim().takeIf { it.isNotEmpty() }
+                    }
+                }
+                else -> entry.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }
+        return when {
+            labels.isEmpty() -> "첨부 파일 ${attachments.size}개"
+            labels.size == attachments.size -> "첨부 파일: ${labels.joinToString(", ")}"
+            else -> "첨부 파일 ${attachments.size}개: ${labels.joinToString(", ")}"
+        }
+    }
+
+    private fun formatSessionMessageContent(text: String, attachmentsElement: JsonElement?): String? {
+        val trimmedText = text.trim()
+        val attachmentSummary = extractAttachmentSummary(attachmentsElement)
+        return when {
+            trimmedText.isEmpty() && attachmentSummary == null -> null
+            trimmedText.isEmpty() -> attachmentSummary
+            attachmentSummary == null -> trimmedText
+            else -> "$trimmedText\n\n$attachmentSummary"
+        }
+    }
+
     private fun mapSessionItem(entry: SessionItemDto): ProjectSessionMessage? {
         val obj = entry.item as? JsonObject ?: return null
         val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
@@ -697,11 +744,15 @@ object DeskMappers {
                 val text = firstNonBlank(
                     inputObj?.get("text")?.jsonPrimitive?.contentOrNull,
                     obj["text"]?.jsonPrimitive?.contentOrNull,
-                ).trim()
-                if (text.isEmpty()) null else ProjectSessionMessage(
+                )
+                val content = formatSessionMessageContent(
+                    text = text,
+                    attachmentsElement = inputObj?.get("attachments") ?: obj["attachments"],
+                ) ?: return null
+                ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.USER,
-                    content = text,
+                    content = content,
                     createdAtEpochMs = createdAtEpochMs,
                 )
             }
@@ -709,11 +760,16 @@ object DeskMappers {
                 val text = firstNonBlank(
                     obj["text"]?.jsonPrimitive?.contentOrNull,
                     obj["content"]?.jsonPrimitive?.contentOrNull,
-                ).trim()
-                if (text.isEmpty()) null else ProjectSessionMessage(
+                )
+                val outputObj = obj["output"] as? JsonObject
+                val content = formatSessionMessageContent(
+                    text = text,
+                    attachmentsElement = obj["attachments"] ?: outputObj?.get("attachments"),
+                ) ?: return null
+                ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.ASSISTANT,
-                    content = text,
+                    content = content,
                     createdAtEpochMs = createdAtEpochMs,
                 )
             }
