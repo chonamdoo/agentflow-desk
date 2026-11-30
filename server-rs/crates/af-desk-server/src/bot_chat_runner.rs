@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
 use std::future::pending;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use af_desk_db::read_bots::REWRITE_AND_EXECUTE;
+use af_desk_db::read_bots::{
+    BotSubagentSpec, REWRITE_AND_EXECUTE, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO,
+    SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
+};
 use af_desk_db::{
-    DbError, DeskDb, is_provider_disabled, normalize_provider_id, read_disabled_providers,
-    resolve_enabled_provider,
+    DbError, DeskDb, RateLimitWindowRecord, is_provider_disabled, normalize_provider_id,
+    read_disabled_providers, resolve_enabled_provider, truncate_preview_ellipsis,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -14,6 +18,7 @@ use af_redact::{
 };
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinSet;
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::routes_batch1::run_db;
@@ -274,6 +279,7 @@ pub fn resolve_bot_provider(
     Ok((fallback, model, None))
 }
 
+#[derive(Clone)]
 pub(crate) struct BotChatRuntime {
     pub(crate) db: Arc<DeskDb>,
     pub(crate) state: Arc<Batch3State>,
@@ -281,6 +287,7 @@ pub(crate) struct BotChatRuntime {
     pub(crate) data_dir: PathBuf,
 }
 
+#[derive(Clone)]
 pub(crate) enum BotChatOrigin {
     Direct,
     Session {
@@ -294,6 +301,7 @@ pub(crate) enum BotChatOrigin {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct BotChatTurn {
     bot: Value,
     conversation_id: String,
@@ -312,6 +320,13 @@ impl BotChatTurn {
 
     fn bot_id(&self) -> &str {
         self.bot["botId"].as_str().expect("stored bot id")
+    }
+
+    fn base_turn_id(&self) -> &str {
+        match &self.origin {
+            BotChatOrigin::Direct => &self.message_id,
+            BotChatOrigin::Session { turn_id, .. } => turn_id,
+        }
     }
 }
 
@@ -560,6 +575,31 @@ impl BotUsageAttribution {
         }
     }
 
+    fn subagent_for_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+        match origin {
+            BotChatOrigin::Direct => Self {
+                session_id: format!("bot:{bot_id}"),
+                project_id: None,
+                thread_id_override: None,
+                turn_id_override: None,
+                role: format!("bot:{bot_id}:subagent"),
+                source: "bot".to_string(),
+            },
+            BotChatOrigin::Session {
+                session_id,
+                project_id,
+                ..
+            } => Self {
+                session_id: session_id.clone(),
+                project_id: project_id.clone(),
+                thread_id_override: None,
+                turn_id_override: None,
+                role: format!("bot:{bot_id}:subagent"),
+                source: "bot".to_string(),
+            },
+        }
+    }
+
     fn resolve_target_ids(&self, pass_thread_id: &str, pass_turn_id: &str) -> (String, String) {
         let thread_id = self
             .thread_id_override
@@ -567,8 +607,10 @@ impl BotUsageAttribution {
             .unwrap_or_else(|| pass_thread_id.to_string());
         let turn_id = match self.turn_id_override.as_deref() {
             Some(base) => {
-                if let Some(suffix) = pass_turn_id.rsplit_once(':').and_then(|(_, s)| {
-                    matches!(s, "pass1" | "pass2").then_some(s)
+                if pass_turn_id == base || pass_turn_id.starts_with(&format!("{base}:")) {
+                    pass_turn_id.to_string()
+                } else if let Some(suffix) = pass_turn_id.rsplit_once(':').and_then(|(_, s)| {
+                    matches!(s, "pass1" | "pass2" | "synthesis" | "failover").then_some(s)
                 }) {
                     format!("{base}:{suffix}")
                 } else {
@@ -587,7 +629,9 @@ struct BotCliTurn {
     provider: String,
     account_id: Option<String>,
     model: Option<String>,
-    agy_env: Option<std::collections::BTreeMap<String, String>>,
+    effort: Option<String>,
+    extra_env: BTreeMap<String, String>,
+    agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
     skill_events: Vec<Value>,
@@ -597,32 +641,23 @@ struct BotCliTurn {
     pending_usage: std::sync::Mutex<Option<(String, String, UsageSnapshotSink)>>,
 }
 
-/// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
-pub fn build_bot_pass_invocation(
-    provider: &str,
-    prompt: &str,
-    model: Option<&str>,
-    agy_env: Option<&std::collections::BTreeMap<String, String>>,
-    role_prompt: &str,
-    handoff_context: Option<&str>,
-    tool_profile: ToolProfile,
-) -> CliInvocation {
-    let effective_profile = match tool_profile {
+fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
+    let effective_profile = match input.tool_profile {
         ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
         ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
     };
     let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
-        provider,
-        prompt,
-        resume_token: None,
-        model,
-        effort: None,
-        agy_env,
-        role_prompt: Some(role_prompt),
-        handoff_context,
+        provider: input.provider,
+        prompt: input.prompt,
+        resume_token: input.resume_token,
+        model: input.model,
+        effort: input.effort,
+        agy_env: input.agy_env,
+        role_prompt: input.role_prompt,
+        handoff_context: input.handoff_context,
         tool_profile: effective_profile,
     });
-    match provider.trim().to_ascii_lowercase().as_str() {
+    match input.provider.trim().to_ascii_lowercase().as_str() {
         "codex" => {
             invocation.args.splice(
                 invocation.args.len() - 1..invocation.args.len() - 1,
@@ -639,11 +674,116 @@ pub fn build_bot_pass_invocation(
     invocation
 }
 
+/// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
+pub fn build_bot_pass_invocation(
+    provider: &str,
+    prompt: &str,
+    model: Option<&str>,
+    agy_env: Option<&BTreeMap<String, String>>,
+    role_prompt: &str,
+    handoff_context: Option<&str>,
+    tool_profile: ToolProfile,
+) -> CliInvocation {
+    build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+        provider,
+        prompt,
+        resume_token: None,
+        model,
+        effort: None,
+        agy_env,
+        role_prompt: Some(role_prompt),
+        handoff_context,
+        tool_profile,
+    })
+}
+
+fn resolve_account_extra_env(
+    data_dir: &Path,
+    provider: &str,
+    profile_dir: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return env;
+    };
+    let p = PathBuf::from(raw);
+    let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
+    let val = resolved.display().to_string();
+    match normalize_provider_id(&provider.to_ascii_lowercase()) {
+        "codex" => {
+            env.insert("CODEX_HOME".to_string(), val);
+        }
+        "claude" => {
+            env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
+        }
+        _ => {}
+    }
+    env
+}
+
+struct BotCliSpec<'a> {
+    bot: &'a Value,
+    cwd: &'a Path,
+    provider: String,
+    model: Option<String>,
+    account_id: Option<String>,
+    effort: Option<String>,
+    profile_dir: Option<String>,
+    context: Option<String>,
+    instructions: Option<String>,
+    skill_events: Vec<Value>,
+    trace: InvocationTrace,
+    usage_attribution: BotUsageAttribution,
+}
+
 impl BotCliTurn {
+    async fn resolve_with_spec(
+        runtime: &BotChatRuntime,
+        spec: BotCliSpec<'_>,
+    ) -> Result<Self, CliTurnError> {
+        let cli = ProviderCli::resolve(&runtime.state, &spec.provider, &runtime.data_dir, spec.cwd)?;
+        let agy_env = if spec.provider == "agy" {
+            let home = resolve_user_home_dir(&runtime.data_dir);
+            Some(
+                resolve_agy_env_for_session(
+                    &runtime.db,
+                    &runtime.data_dir,
+                    &home,
+                    spec.account_id.as_deref(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let extra_env = resolve_account_extra_env(
+            &runtime.data_dir,
+            &spec.provider,
+            spec.profile_dir.as_deref(),
+        );
+        Ok(Self {
+            db: Arc::clone(&runtime.db),
+            cli,
+            provider: spec.provider,
+            account_id: spec.account_id,
+            model: spec.model,
+            effort: spec.effort,
+            extra_env,
+            agy_env,
+            context: spec.context,
+            instructions: spec.instructions,
+            skill_events: spec.skill_events,
+            tool_profile: tool_profile_for_bot(spec.bot),
+            trace: spec.trace,
+            usage_attribution: spec.usage_attribution,
+            pending_usage: std::sync::Mutex::new(None),
+        })
+    }
+
     async fn resolve_for_bot(
         runtime: &BotChatRuntime,
         bot: &Value,
-        cwd: &std::path::Path,
+        cwd: &Path,
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
@@ -665,37 +805,25 @@ impl BotCliTurn {
             })
             .await
             .map_err(bot_db_error)?;
-        let cli = ProviderCli::resolve(&runtime.state, &provider, &runtime.data_dir, cwd)?;
-        let agy_env = if provider == "agy" {
-            let home = resolve_user_home_dir(&runtime.data_dir);
-            Some(
-                resolve_agy_env_for_session(
-                    &runtime.db,
-                    &runtime.data_dir,
-                    &home,
-                    account_id.as_deref(),
-                )
-                .await,
-            )
-        } else {
-            None
-        };
         let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
-        Ok(Self {
-            db: Arc::clone(&runtime.db),
-            cli,
-            provider,
-            account_id,
-            model,
-            agy_env,
-            context,
-            instructions,
-            skill_events,
-            tool_profile: tool_profile_for_bot(bot),
-            trace,
-            usage_attribution,
-            pending_usage: std::sync::Mutex::new(None),
-        })
+        Self::resolve_with_spec(
+            runtime,
+            BotCliSpec {
+                bot,
+                cwd,
+                provider,
+                model,
+                account_id,
+                effort: None,
+                profile_dir: None,
+                context,
+                instructions,
+                skill_events,
+                trace,
+                usage_attribution,
+            },
+        )
+        .await
     }
 
     async fn resolve(
@@ -779,16 +907,21 @@ impl BotCliTurn {
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<(String, Vec<Value>), CliTurnError> {
         let (thread_id, turn_id) = usage_target;
-        let invocation = build_bot_pass_invocation(
-            &self.provider,
+        let mut invocation = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+            provider: &self.provider,
             prompt,
-            self.model.as_deref(),
-            self.agy_env.as_ref(),
-            role_prompt,
-            self.context.as_deref(),
+            resume_token: None,
+            model: self.model.as_deref(),
+            effort: self.effort.as_deref(),
+            agy_env: self.agy_env.as_ref(),
+            role_prompt: Some(role_prompt),
+            handoff_context: self.context.as_deref(),
             tool_profile,
-        )
+        })
         .with_trace(&self.trace);
+        for (k, v) in &self.extra_env {
+            invocation.env.insert(k.clone(), v.clone());
+        }
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = Some((
@@ -867,6 +1000,7 @@ pub(crate) fn bot_progress_label(display_name: &str, phase: &str) -> String {
     match phase {
         "pass1" => format!("{display_name} · 1단계: 4항목 분석 및 프롬프트 심화 중…"),
         "pass2" => format!("{display_name} · 2단계: 재작성된 프롬프트 자동 실행 중…"),
+        "synthesis" => format!("{display_name} · 하위 에이전트 결과 종합 중…"),
         _ => format!("{display_name} 응답 생성 중…"),
     }
 }
@@ -1226,6 +1360,1368 @@ async fn resolve_direct_delegation_context(
     ))
 }
 
+const SUBAGENT_EXECUTION_BOUNDARY: &str = "Execution boundary: you are a read-only sub-agent at depth 1 (max_depth=1). Never spawn further sub-agents or emit <subagent_plan>. Never execute destructive, external-write, or approval-gated actions directly. If an action requires user confirmation, approval, or write/send side effects, stop and return `<subagent_handback>{\"reason\":\"...\",\"proposedAction\":\"...\"}</subagent_handback>` so the parent bot can request approval in the main conversation.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedSubagentSlot {
+    slot: usize,
+    harness: String,
+    model: Option<String>,
+    account_id: Option<String>,
+    role: Option<String>,
+    effort: Option<String>,
+    profile_dir: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SubagentPoolResolution {
+    slots: Vec<ResolvedSubagentSlot>,
+    failover_candidates: Vec<ResolvedSubagentSlot>,
+    max_concurrency: u8,
+    failover_on_limit: bool,
+    primary_limited: bool,
+    effective_primary_account_id: Option<String>,
+    default_account_by_provider: BTreeMap<String, String>,
+}
+
+impl SubagentPoolResolution {
+    fn effective_account_id<'a>(
+        &'a self,
+        provider: &str,
+        explicit_account_id: Option<&'a str>,
+    ) -> Option<&'a str> {
+        explicit_account_id.or_else(|| {
+            self.default_account_by_provider
+                .get(provider)
+                .map(String::as_str)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubagentTaskCall {
+    slot: ResolvedSubagentSlot,
+    task: String,
+}
+
+fn is_bot_cli_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "claude" | "codex" | "agy" | "opencode" | "cursor" | "gemini"
+    )
+}
+
+fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
+    let file = data_dir.join("secrets.json");
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, Value>>(&raw).unwrap_or_default()
+}
+
+fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
+    let norm = raw?.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh").then_some(norm)
+}
+
+fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) -> bool {
+    if !window.status.eq_ignore_ascii_case("limited") {
+        return false;
+    }
+    window
+        .resets_at
+        .as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .is_some_and(|dt| dt.timestamp_millis() > now_ms)
+}
+
+fn is_account_rate_limited(
+    windows: &[RateLimitWindowRecord],
+    harness: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+) -> bool {
+    let norm_h = normalize_provider_id(&harness.to_ascii_lowercase()).to_string();
+    let target_account = account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("default:{norm_h}"));
+    windows.iter().any(|w| {
+        normalize_provider_id(&w.provider.to_ascii_lowercase()) == norm_h
+            && w.account_id == target_account
+            && is_window_unexpired_limited(w, now_ms)
+    })
+}
+
+fn account_is_auth_ready(acc: &Value, secret_keys: &BTreeMap<String, Value>) -> bool {
+    if acc.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if acc.get("archivedAt").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if acc.get("authMode").and_then(Value::as_str) == Some("api_key") {
+        let key = acc
+            .get("vaultSecretRef")
+            .and_then(Value::as_str)
+            .map(|s| s.strip_prefix("vault:").unwrap_or(s));
+        return key.is_some_and(|k| secret_keys.contains_key(k));
+    }
+    true
+}
+
+fn account_profile_dir_if_isolated(acc: &Value) -> Option<String> {
+    if acc.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+        return None;
+    }
+    acc.get("profileDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[derive(Clone, Debug)]
+struct EligibleAccount {
+    id: String,
+    harness: String,
+    label: Option<String>,
+    default_model: Option<String>,
+    default_effort: Option<String>,
+    profile_dir: Option<String>,
+}
+
+fn collect_eligible_accounts(
+    accounts: &[Value],
+    disabled: &[String],
+    windows: &[RateLimitWindowRecord],
+    secret_keys: &BTreeMap<String, Value>,
+    now_ms: i64,
+) -> Vec<EligibleAccount> {
+    let mut out = Vec::new();
+    for acc in accounts {
+        if !account_is_auth_ready(acc, secret_keys) {
+            continue;
+        }
+        let Some(id) = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let raw_kind = acc
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let harness = normalize_provider_id(&raw_kind).to_string();
+        if !is_bot_cli_provider(&harness) || is_provider_disabled(&harness, disabled) {
+            continue;
+        }
+        if is_account_rate_limited(windows, &harness, Some(id), now_ms) {
+            continue;
+        }
+        let default_model = acc
+            .get("defaultModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let default_effort =
+            normalize_valid_effort(acc.get("defaultEffort").and_then(Value::as_str));
+        let label = acc
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(EligibleAccount {
+            id: id.to_string(),
+            harness,
+            label,
+            default_model,
+            default_effort,
+            profile_dir: account_profile_dir_if_isolated(acc),
+        });
+    }
+    out
+}
+
+fn resolve_explicit_subagent_slots(
+    specs: &[BotSubagentSpec],
+    accounts: &[Value],
+    eligible_accounts: &[EligibleAccount],
+    disabled: &[String],
+    windows: &[RateLimitWindowRecord],
+    now_ms: i64,
+) -> Vec<ResolvedSubagentSlot> {
+    let mut resolved = Vec::new();
+    for spec in specs.iter().take(SUBAGENT_MAX_SLOTS) {
+        let harness = normalize_provider_id(&spec.harness.trim().to_ascii_lowercase()).to_string();
+        if !is_bot_cli_provider(&harness) || is_provider_disabled(&harness, disabled) {
+            continue;
+        }
+        let mut account_id = spec
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut model = spec.model.clone();
+        let mut effort = spec.effort.clone();
+        let mut profile_dir = None;
+
+        if let Some(ref req_aid) = account_id {
+            let exists_in_accounts = accounts
+                .iter()
+                .any(|a| a.get("id").and_then(Value::as_str) == Some(req_aid.as_str()));
+            if let Some(eligible) = eligible_accounts
+                .iter()
+                .find(|a| a.id == *req_aid && a.harness == harness)
+            {
+                model = model.or_else(|| eligible.default_model.clone());
+                effort = effort.or_else(|| eligible.default_effort.clone());
+                profile_dir = eligible.profile_dir.clone();
+            } else if exists_in_accounts
+                || is_account_rate_limited(windows, &harness, Some(req_aid), now_ms)
+            {
+                continue;
+            }
+        } else {
+            let any_account_for_harness = accounts.iter().any(|a| {
+                a.get("providerKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| {
+                        normalize_provider_id(&k.trim().to_ascii_lowercase()) == harness
+                    })
+            });
+            if any_account_for_harness {
+                let Some(eligible) = eligible_accounts.iter().find(|a| a.harness == harness) else {
+                    continue;
+                };
+                account_id = Some(eligible.id.clone());
+                model = model.or_else(|| eligible.default_model.clone());
+                effort = effort.or_else(|| eligible.default_effort.clone());
+                profile_dir = eligible.profile_dir.clone();
+            } else if is_account_rate_limited(windows, &harness, None, now_ms) {
+                continue;
+            }
+        }
+
+        resolved.push(ResolvedSubagentSlot {
+            slot: resolved.len(),
+            harness,
+            model,
+            account_id,
+            role: spec.role.clone(),
+            effort,
+            profile_dir,
+        });
+    }
+    resolved
+}
+
+fn is_same_subscription(
+    slot: &ResolvedSubagentSlot,
+    provider: &str,
+    account_id: Option<&str>,
+    effective_primary_account_id: Option<&str>,
+) -> bool {
+    if slot.harness != provider {
+        return false;
+    }
+    match (slot.account_id.as_deref(), account_id) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        (Some(a), None) => effective_primary_account_id == Some(a),
+        (None, Some(b)) => effective_primary_account_id == Some(b),
+    }
+}
+
+fn build_auto_account_slots(
+    eligible_accounts: &[EligibleAccount],
+    primary_provider: &str,
+    primary_account_id: Option<&str>,
+) -> Vec<ResolvedSubagentSlot> {
+    let effective_primary = primary_account_id.or_else(|| {
+        eligible_accounts
+            .iter()
+            .find(|a| a.harness == primary_provider)
+            .map(|a| a.id.as_str())
+    });
+    let mut non_primary = Vec::new();
+    let mut matching_primary = Vec::new();
+    for acc in eligible_accounts {
+        let slot = ResolvedSubagentSlot {
+            slot: 0,
+            harness: acc.harness.clone(),
+            model: acc.default_model.clone(),
+            account_id: Some(acc.id.clone()),
+            role: acc.label.clone(),
+            effort: acc.default_effort.clone(),
+            profile_dir: acc.profile_dir.clone(),
+        };
+        if acc.harness != primary_provider || effective_primary != Some(acc.id.as_str()) {
+            non_primary.push(slot);
+        } else {
+            matching_primary.push(slot);
+        }
+    }
+    let mut combined = non_primary;
+    combined.extend(matching_primary);
+    combined.truncate(SUBAGENT_MAX_SLOTS);
+    for (idx, item) in combined.iter_mut().enumerate() {
+        item.slot = idx;
+    }
+    combined
+}
+
+fn resolve_subagent_pool_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    bot_id: &str,
+    primary_provider: &str,
+    primary_account_id: Option<&str>,
+    depth: u8,
+) -> Result<SubagentPoolResolution, DbError> {
+    if depth > 0 {
+        return Ok(SubagentPoolResolution {
+            slots: Vec::new(),
+            failover_candidates: Vec::new(),
+            max_concurrency: 1,
+            failover_on_limit: false,
+            primary_limited: false,
+            effective_primary_account_id: None,
+            default_account_by_provider: BTreeMap::new(),
+        });
+    }
+    let config = db.get_bot_subagent_config(bot_id)?.unwrap_or_default();
+    if config.mode == SUBAGENT_MODE_OFF {
+        return Ok(SubagentPoolResolution {
+            slots: Vec::new(),
+            failover_candidates: Vec::new(),
+            max_concurrency: 1,
+            failover_on_limit: false,
+            primary_limited: false,
+            effective_primary_account_id: None,
+            default_account_by_provider: BTreeMap::new(),
+        });
+    }
+
+    let disabled = read_disabled_providers(data_dir);
+    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+    let secret_keys = read_vault_secret_keys(data_dir);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
+    for acc in &accounts {
+        if acc.get("enabled").and_then(Value::as_bool) != Some(true)
+            || acc.get("archivedAt").is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
+        let Some(id) = acc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
+            continue;
+        };
+        let norm = normalize_provider_id(&kind.trim().to_ascii_lowercase()).to_string();
+        if !norm.is_empty() {
+            default_account_by_provider
+                .entry(norm)
+                .or_insert_with(|| id.to_string());
+        }
+    }
+
+    let eligible_accounts =
+        collect_eligible_accounts(&accounts, &disabled, &windows, &secret_keys, now_ms);
+    let explicit_slots = resolve_explicit_subagent_slots(
+        &config.sub_agents,
+        &accounts,
+        &eligible_accounts,
+        &disabled,
+        &windows,
+        now_ms,
+    );
+    let auto_slots =
+        build_auto_account_slots(&eligible_accounts, primary_provider, primary_account_id);
+
+    let slots = match config.mode.as_str() {
+        SUBAGENT_MODE_MANUAL => explicit_slots.clone(),
+        SUBAGENT_MODE_AUTO => {
+            if !config.sub_agents.is_empty() {
+                if !explicit_slots.is_empty() {
+                    explicit_slots.clone()
+                } else if eligible_accounts.len() >= 2 {
+                    auto_slots.clone()
+                } else {
+                    Vec::new()
+                }
+            } else if eligible_accounts.len() >= 2 {
+                auto_slots.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let mut failover_candidates = Vec::new();
+    for candidate in explicit_slots.into_iter().chain(auto_slots) {
+        let already = failover_candidates.iter().any(|existing: &ResolvedSubagentSlot| {
+            existing.harness == candidate.harness
+                && existing.account_id == candidate.account_id
+                && existing.model == candidate.model
+        });
+        if !already {
+            failover_candidates.push(candidate);
+        }
+    }
+
+    let effective_primary_account = primary_account_id
+        .map(ToString::to_string)
+        .or_else(|| default_account_by_provider.get(primary_provider).cloned());
+    let primary_limited = is_account_rate_limited(
+        &windows,
+        primary_provider,
+        effective_primary_account.as_deref(),
+        now_ms,
+    );
+
+    Ok(SubagentPoolResolution {
+        slots,
+        failover_candidates,
+        max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
+        failover_on_limit: config.failover_on_limit,
+        primary_limited,
+        effective_primary_account_id: effective_primary_account,
+        default_account_by_provider,
+    })
+}
+
+fn contains_standalone_429(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, _) in lower.match_indices("429") {
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after_idx = idx + 3;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
+    if err.code == "usage_limit_reached" {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("usage_limit_reached")
+        || lower.contains("usage limit")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("weekly limit")
+        || lower.contains("daily limit")
+        || lower.contains("session limit")
+        || lower.contains("hit your limit")
+        || lower.contains("out of extra usage")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || contains_standalone_429(&lower)
+}
+
+fn build_subagent_roster_prompt(slots: &[ResolvedSubagentSlot]) -> String {
+    let mut lines = vec![
+        "Available Sub-Agents (max 3 tasks, depth=1 only; sub-agents cannot delegate further):"
+            .to_string(),
+    ];
+    for slot in slots {
+        let model = slot.model.as_deref().unwrap_or("default");
+        let role = slot.role.as_deref().unwrap_or("general assistant");
+        let effort = slot.effort.as_deref().unwrap_or("default");
+        lines.push(format!(
+            "- slot {}: harness={}, model={}, effort={}, role={}",
+            slot.slot, slot.harness, model, effort, role
+        ));
+    }
+    lines.push(
+        "If parallel sub-agent delegation helps, reply ONLY with a `<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"...\"}]}</subagent_plan>` block (1 to 3 tasks, matching by slot, harness, model, or role). Otherwise answer the user directly without `<subagent_plan>`."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn unwrap_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let body = match rest.find('\n') {
+        Some(idx) if !rest[..idx].trim().contains(char::is_whitespace) => &rest[idx + 1..],
+        _ => rest,
+    };
+    body.strip_suffix("```").unwrap_or(body).trim()
+}
+
+fn match_subagent_slot<'a>(
+    item: &Value,
+    task_index: usize,
+    slots: &'a [ResolvedSubagentSlot],
+) -> Option<&'a ResolvedSubagentSlot> {
+    if slots.is_empty() {
+        return None;
+    }
+    if let Some(slot_idx) = item
+        .get("slot")
+        .or_else(|| item.get("index"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        && let Some(found) = slots.get(slot_idx)
+    {
+        return Some(found);
+    }
+    let req_harness = item
+        .get("harness")
+        .or_else(|| item.get("provider"))
+        .and_then(Value::as_str)
+        .map(|s| normalize_provider_id(&s.trim().to_ascii_lowercase()).to_string())
+        .filter(|s| !s.is_empty());
+    let req_model = item
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let req_role = item
+        .get("role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if req_harness.is_some() || req_model.is_some() || req_role.is_some() {
+        let mut best: Option<(i32, &ResolvedSubagentSlot)> = None;
+        for candidate in slots {
+            let mut score = 0i32;
+            if let Some(ref h) = req_harness
+                && candidate.harness == *h
+            {
+                score += 4;
+            }
+            if let Some(ref m) = req_model
+                && let Some(cand_m) = candidate.model.as_deref()
+            {
+                let cand_lower = cand_m.to_ascii_lowercase();
+                if cand_lower == *m {
+                    score += 3;
+                } else if cand_lower.contains(m.as_str()) {
+                    score += 2;
+                }
+            }
+            if let Some(ref r) = req_role
+                && let Some(cand_r) = candidate.role.as_deref()
+            {
+                let cand_lower = cand_r.to_ascii_lowercase();
+                if cand_lower == *r {
+                    score += 3;
+                } else if cand_lower.contains(r.as_str()) || r.contains(cand_lower.as_str()) {
+                    score += 2;
+                }
+            }
+            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, candidate));
+            }
+        }
+        if let Some((_, matched)) = best {
+            return Some(matched);
+        }
+    }
+    Some(&slots[task_index % slots.len()])
+}
+
+fn parse_subagent_plan(
+    output: &str,
+    slots: &[ResolvedSubagentSlot],
+) -> Option<Vec<SubagentTaskCall>> {
+    const OPEN: &str = "<subagent_plan>";
+    const CLOSE: &str = "</subagent_plan>";
+    if slots.is_empty() {
+        return None;
+    }
+    let (_, after_open) = output.split_once(OPEN)?;
+    let (raw_inner, _) = after_open.split_once(CLOSE)?;
+    let json_text = unwrap_code_fence(raw_inner);
+    let parsed: Value = serde_json::from_str(json_text).ok()?;
+    let items = parsed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.as_array())?;
+    let mut tasks = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if tasks.len() >= SUBAGENT_MAX_SLOTS {
+            break;
+        }
+        let Some(task_text) = item
+            .get("task")
+            .or_else(|| item.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(slot) = match_subagent_slot(item, idx, slots) else {
+            continue;
+        };
+        tasks.push(SubagentTaskCall {
+            slot: slot.clone(),
+            task: task_text.to_string(),
+        });
+    }
+    (!tasks.is_empty()).then_some(tasks)
+}
+
+fn strip_subagent_plan_tags(text: &str) -> String {
+    const OPEN: &str = "<subagent_plan>";
+    const CLOSE: &str = "</subagent_plan>";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after_open)) = rest.split_once(OPEN) {
+        out.push_str(before);
+        if let Some((_, after_close)) = after_open.split_once(CLOSE) {
+            rest = after_close;
+        } else {
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out.replace(OPEN, "")
+        .replace(CLOSE, "")
+        .replace("```xml\n\n```", "")
+        .replace("```json\n\n```", "")
+        .replace("```\n\n```", "")
+        .trim()
+        .to_string()
+}
+
+fn detect_subagent_handback(text: &str) -> Option<String> {
+    const OPEN: &str = "<subagent_handback>";
+    const CLOSE: &str = "</subagent_handback>";
+    if let Some((_, after_open)) = text.split_once(OPEN) {
+        let inner = after_open
+            .split_once(CLOSE)
+            .map_or(after_open, |(body, _)| body);
+        let unwrapped = unwrap_code_fence(inner);
+        if let Ok(val) = serde_json::from_str::<Value>(unwrapped) {
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let action = val
+                .get("proposedAction")
+                .or_else(|| val.get("proposed_action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = match (reason, action) {
+                (Some(r), Some(a)) => format!("{r} · 요청 작업: {a}"),
+                (Some(r), None) => r.to_string(),
+                (None, Some(a)) => format!("확인 필요: {a}"),
+                (None, None) => "사용자 확인 필요".to_string(),
+            };
+            return Some(summary);
+        }
+        let cleaned = unwrapped.trim();
+        return Some(if cleaned.is_empty() {
+            "사용자 확인 필요".to_string()
+        } else {
+            cleaned.to_string()
+        });
+    }
+    let trimmed = unwrap_code_fence(text);
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && (val.get("status").and_then(Value::as_str) == Some("handed_back")
+            || val.get("handed_back").and_then(Value::as_bool) == Some(true))
+    {
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("사용자 확인 필요");
+        return Some(reason.to_string());
+    }
+    None
+}
+
+fn concise_subagent_summary(raw: &str, fallback: &str) -> String {
+    let redacted = redact_sensitive_text_untruncated(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = collapsed.trim();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        truncate_preview_ellipsis(clean, 100)
+    }
+}
+
+fn provider_model_detail(provider: &str, model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => format!("{provider} · {m}"),
+        None => provider.to_string(),
+    }
+}
+
+fn build_subagent_tool_event(
+    slot: &ResolvedSubagentSlot,
+    used_provider: &str,
+    used_model: Option<&str>,
+    used_account_id: Option<&str>,
+    status: &str,
+    summary: &str,
+    failover_from: Option<(&str, Option<&str>, Option<&str>)>,
+) -> Value {
+    let provider_model = provider_model_detail(used_provider, used_model);
+    let label = slot
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| provider_model.clone());
+    let clean_label = truncate_preview_ellipsis(&redact_sensitive_text_untruncated(&label), 80);
+    let clean_summary = concise_subagent_summary(summary, "완료");
+    let detail = match failover_from {
+        Some((from_provider, _, _)) => format!("{from_provider} → {provider_model}"),
+        None => provider_model,
+    };
+    let mut entry = json!({
+        "kind": "subagent",
+        "tool": clean_label,
+        "name": clean_label,
+        "label": clean_label,
+        "slot": slot.slot,
+        "role": slot.role,
+        "provider": used_provider,
+        "model": used_model,
+        "accountId": used_account_id,
+        "status": status,
+        "detail": detail,
+        "summary": clean_summary,
+    });
+    if let Some((from_provider, from_model, from_account)) = failover_from
+        && let Some(obj) = entry.as_object_mut()
+    {
+        obj.insert(
+            "failover".to_string(),
+            json!({
+                "fromProvider": from_provider,
+                "fromModel": from_model,
+                "fromAccountId": from_account,
+                "reason": "usage_limit_reached",
+            }),
+        );
+    }
+    entry
+}
+
+fn build_failover_tool_event(
+    from_provider: &str,
+    from_model: Option<&str>,
+    from_account_id: Option<&str>,
+    to_provider: &str,
+    to_model: Option<&str>,
+    to_account_id: Option<&str>,
+) -> Value {
+    let summary = format!("{from_provider} 한도 도달로 {to_provider} 전환");
+    let detail = format!(
+        "{from_provider} → {}",
+        provider_model_detail(to_provider, to_model)
+    );
+    let label = format!("자동 전환 ({to_provider})");
+    json!({
+        "kind": "failover",
+        "tool": label,
+        "name": label,
+        "label": label,
+        "provider": to_provider,
+        "model": to_model,
+        "accountId": to_account_id,
+        "fromProvider": from_provider,
+        "fromModel": from_model,
+        "fromAccountId": from_account_id,
+        "reason": "usage_limit_reached",
+        "status": "done",
+        "detail": detail,
+        "summary": summary,
+    })
+}
+
+fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> PathBuf {
+    match &turn.origin {
+        BotChatOrigin::Direct => runtime.data_dir.clone(),
+        BotChatOrigin::Session { cwd, .. } => cwd.clone(),
+    }
+}
+
+struct SlotCliContext {
+    context: Option<String>,
+    instructions: Option<String>,
+    skill_events: Vec<Value>,
+}
+
+async fn resolve_cli_for_slot(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    slot: &ResolvedSubagentSlot,
+    shared: SlotCliContext,
+    trace: InvocationTrace,
+    usage_attribution: BotUsageAttribution,
+) -> Result<BotCliTurn, CliTurnError> {
+    let cwd = turn_cwd(runtime, turn);
+    BotCliTurn::resolve_with_spec(
+        runtime,
+        BotCliSpec {
+            bot: &turn.bot,
+            cwd: &cwd,
+            provider: slot.harness.clone(),
+            model: slot.model.clone(),
+            account_id: slot.account_id.clone(),
+            effort: slot.effort.clone(),
+            profile_dir: slot.profile_dir.clone(),
+            context: shared.context,
+            instructions: shared.instructions,
+            skill_events: shared.skill_events,
+            trace,
+            usage_attribution,
+        },
+    )
+    .await
+}
+
+struct PassOutputWithFailover {
+    text: String,
+    cli_events: Vec<Value>,
+    used_provider: String,
+    used_model: Option<String>,
+    used_account_id: Option<String>,
+    failover_event: Option<Value>,
+    failover_cli: Option<BotCliTurn>,
+}
+
+struct PassExecRequest<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    prompt: &'a str,
+    role_prompt: &'a str,
+    tool_profile: ToolProfile,
+    phase: &'static str,
+    label: &'a str,
+}
+
+async fn run_pass_with_failover(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    primary_cli: &BotCliTurn,
+    pool: &SubagentPoolResolution,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    req: PassExecRequest<'_>,
+) -> Result<PassOutputWithFailover, CliTurnError> {
+    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
+    let first_attempt = run_pass(
+        runtime,
+        turn,
+        cancel.as_deref_mut(),
+        primary_cli.run_pass_with_profile(
+            (req.thread_id, req.turn_id),
+            req.prompt,
+            req.role_prompt,
+            req.tool_profile,
+            heartbeat_interval,
+            |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
+        ),
+    )
+    .await;
+
+    let first_err = match first_attempt {
+        Ok((text, cli_events)) => {
+            return Ok(PassOutputWithFailover {
+                text,
+                cli_events,
+                used_provider: primary_cli.provider.clone(),
+                used_model: primary_cli.model.clone(),
+                used_account_id: primary_cli.account_id.clone(),
+                failover_event: None,
+                failover_cli: None,
+            });
+        }
+        Err(err) => {
+            primary_cli.persist_pending_usage_on_interrupt().await;
+            err
+        }
+    };
+
+    if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
+        return Err(first_err);
+    }
+
+    let effective_failed_account =
+        pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
+    for candidate in &pool.failover_candidates {
+        if is_same_subscription(
+            candidate,
+            &primary_cli.provider,
+            primary_cli.account_id.as_deref(),
+            effective_failed_account,
+        ) {
+            continue;
+        }
+        let Ok(backup_cli) = resolve_cli_for_slot(
+            runtime,
+            turn,
+            candidate,
+            SlotCliContext {
+                context: primary_cli.context.clone(),
+                instructions: primary_cli.instructions.clone(),
+                skill_events: primary_cli.skill_events.clone(),
+            },
+            primary_cli.trace.clone(),
+            primary_cli.usage_attribution.clone(),
+        )
+        .await
+        else {
+            continue;
+        };
+        let failover_turn_id = format!("{}:failover", req.turn_id);
+        let backup_attempt = run_pass(
+            runtime,
+            turn,
+            cancel,
+            backup_cli.run_pass_with_profile(
+                (req.thread_id, &failover_turn_id),
+                req.prompt,
+                req.role_prompt,
+                req.tool_profile,
+                heartbeat_interval,
+                |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
+            ),
+        )
+        .await;
+        match backup_attempt {
+            Ok((text, cli_events)) => {
+                let failover_event = build_failover_tool_event(
+                    &primary_cli.provider,
+                    primary_cli.model.as_deref(),
+                    primary_cli.account_id.as_deref(),
+                    &backup_cli.provider,
+                    backup_cli.model.as_deref(),
+                    backup_cli.account_id.as_deref(),
+                );
+                return Ok(PassOutputWithFailover {
+                    text,
+                    cli_events,
+                    used_provider: backup_cli.provider.clone(),
+                    used_model: backup_cli.model.clone(),
+                    used_account_id: backup_cli.account_id.clone(),
+                    failover_event: Some(failover_event),
+                    failover_cli: Some(backup_cli),
+                });
+            }
+            Err(backup_err) => {
+                backup_cli.persist_pending_usage_on_interrupt().await;
+                return Err(backup_err);
+            }
+        }
+    }
+    Err(first_err)
+}
+
+struct SubagentTaskOutcome {
+    slot: ResolvedSubagentSlot,
+    status: &'static str,
+    finding_text: String,
+    tool_event: Value,
+}
+
+async fn run_single_subagent_task(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    pool: &SubagentPoolResolution,
+    task_call: SubagentTaskCall,
+    task_seq: usize,
+    base_instructions: Option<String>,
+    skill_events: Vec<Value>,
+) -> Result<SubagentTaskOutcome, CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
+    let sub_attr = BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin);
+    let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
+    let role_name = task_call
+        .slot
+        .role
+        .as_deref()
+        .or_else(|| turn.bot["role"].as_str())
+        .unwrap_or("assistant");
+    let identity = build_bot_identity_prompt(&display_name, role_name);
+    let instructions = base_instructions.as_deref().unwrap_or_default();
+    let role_prompt = format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}");
+    let sub_thread_id = format!("{}:subagent:{task_seq}:{}", turn.conversation_id, sub_trace.invocation_id);
+    let sub_turn_id = format!("{}:subagent:{task_seq}:{}", turn.base_turn_id(), sub_trace.invocation_id);
+    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
+
+    let primary_slot = &task_call.slot;
+    let sub_cli = resolve_cli_for_slot(
+        runtime,
+        turn,
+        primary_slot,
+        SlotCliContext {
+            context: None,
+            instructions: base_instructions.clone(),
+            skill_events: skill_events.clone(),
+        },
+        sub_trace.clone(),
+        sub_attr.clone(),
+    )
+    .await;
+
+    let (attempt_res, mut used_provider, mut used_model, mut used_account, mut failover_from) =
+        match sub_cli {
+            Ok(cli) => {
+                let res = cli
+                    .run_pass(
+                        &sub_thread_id,
+                        &sub_turn_id,
+                        &task_call.task,
+                        &role_prompt,
+                        heartbeat_interval,
+                        |signal| {
+                            emit_bot_progress(
+                                runtime,
+                                turn,
+                                &sub_trace,
+                                "subagent",
+                                &format!("하위 에이전트 {} 실행 중…", task_call.slot.harness),
+                                signal,
+                            );
+                        },
+                    )
+                    .await;
+                if res.is_err() {
+                    cli.persist_pending_usage_on_interrupt().await;
+                }
+                (
+                    res,
+                    cli.provider,
+                    cli.model,
+                    cli.account_id,
+                    None,
+                )
+            }
+            Err(err) => (
+                Err(err),
+                primary_slot.harness.clone(),
+                primary_slot.model.clone(),
+                primary_slot.account_id.clone(),
+                None,
+            ),
+        };
+
+    let final_res = match attempt_res {
+        Ok(ok) => Ok(ok),
+        Err(err) => {
+            if matches!(err.code, "estop_active" | "turn_cancelled" | "bot_not_active") {
+                return Err(err);
+            }
+            if pool.failover_on_limit && is_rate_limit_turn_error(&err) {
+                let mut retried = Err(err);
+                let effective_failed_account =
+                    pool.effective_account_id(&used_provider, used_account.as_deref());
+                for candidate in &pool.failover_candidates {
+                    if is_same_subscription(
+                        candidate,
+                        &used_provider,
+                        used_account.as_deref(),
+                        effective_failed_account,
+                    ) {
+                        continue;
+                    }
+                    let Ok(backup_cli) = resolve_cli_for_slot(
+                        runtime,
+                        turn,
+                        candidate,
+                        SlotCliContext {
+                            context: None,
+                            instructions: base_instructions.clone(),
+                            skill_events: skill_events.clone(),
+                        },
+                        sub_trace.clone(),
+                        sub_attr.clone(),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let failover_turn_id = format!("{sub_turn_id}:failover");
+                    let backup_res = backup_cli
+                        .run_pass(
+                            &sub_thread_id,
+                            &failover_turn_id,
+                            &task_call.task,
+                            &role_prompt,
+                            heartbeat_interval,
+                            |signal| {
+                                emit_bot_progress(
+                                    runtime,
+                                    turn,
+                                    &sub_trace,
+                                    "subagent",
+                                    &format!("하위 에이전트 {} 전환 실행 중…", backup_cli.provider),
+                                    signal,
+                                );
+                            },
+                        )
+                        .await;
+                    if backup_res.is_err() {
+                        backup_cli.persist_pending_usage_on_interrupt().await;
+                    }
+                    failover_from = Some((
+                        used_provider.clone(),
+                        used_model.clone(),
+                        used_account.clone(),
+                    ));
+                    used_provider = backup_cli.provider;
+                    used_model = backup_cli.model;
+                    used_account = backup_cli.account_id;
+                    retried = backup_res;
+                    break;
+                }
+                retried
+            } else {
+                Err(err)
+            }
+        }
+    };
+
+    match final_res {
+        Ok((raw_text, _)) => {
+            let clean = redact_bot_response(&strip_subagent_plan_tags(&strip_rewritten_prompt_tags(
+                &raw_text,
+            )));
+            if let Some(handback_note) = detect_subagent_handback(&clean) {
+                let event = build_subagent_tool_event(
+                    &task_call.slot,
+                    &used_provider,
+                    used_model.as_deref(),
+                    used_account.as_deref(),
+                    "handed_back",
+                    &handback_note,
+                    failover_from
+                        .as_ref()
+                        .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+                );
+                Ok(SubagentTaskOutcome {
+                    slot: task_call.slot,
+                    status: "handed_back",
+                    finding_text: format!("[승인/확인 필요 반환] {handback_note}"),
+                    tool_event: event,
+                })
+            } else {
+                let event = build_subagent_tool_event(
+                    &task_call.slot,
+                    &used_provider,
+                    used_model.as_deref(),
+                    used_account.as_deref(),
+                    "done",
+                    &clean,
+                    failover_from
+                        .as_ref()
+                        .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+                );
+                Ok(SubagentTaskOutcome {
+                    slot: task_call.slot,
+                    status: "done",
+                    finding_text: clean,
+                    tool_event: event,
+                })
+            }
+        }
+        Err(err) => {
+            if matches!(err.code, "estop_active" | "turn_cancelled" | "bot_not_active") {
+                return Err(err);
+            }
+            let sanitized = sanitize_cli_failure(&err.message);
+            let event = build_subagent_tool_event(
+                &task_call.slot,
+                &used_provider,
+                used_model.as_deref(),
+                used_account.as_deref(),
+                "error",
+                &sanitized,
+                failover_from
+                    .as_ref()
+                    .map(|(p, m, a)| (p.as_str(), m.as_deref(), a.as_deref())),
+            );
+            Ok(SubagentTaskOutcome {
+                slot: task_call.slot,
+                status: "error",
+                finding_text: format!("[실행 오류] {sanitized}"),
+                tool_event: event,
+            })
+        }
+    }
+}
+
+struct SubagentFanoutRequest<'a> {
+    tasks: Vec<SubagentTaskCall>,
+    original_prompt: &'a str,
+    base_role_prompt: &'a str,
+}
+
+async fn run_subagent_fanout_and_synthesis(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    primary_cli: &BotCliTurn,
+    pool: &SubagentPoolResolution,
+    req: SubagentFanoutRequest<'_>,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    tool_events: &mut Vec<Value>,
+) -> Result<String, CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let max_conc = usize::from(pool.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8));
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let total_tasks = req.tasks.len();
+    let mut join_set = JoinSet::new();
+    for (idx, task_call) in req.tasks.into_iter().enumerate() {
+        let sem = Arc::clone(&sem);
+        let rt = runtime.clone();
+        let turn_owned = turn.clone();
+        let pool_owned = pool.clone();
+        let base_instructions = primary_cli.instructions.clone();
+        let skill_events = primary_cli.skill_events.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.map_err(|_| {
+                CliTurnError::new(
+                    "bot_concurrency_closed",
+                    "하위 에이전트 실행 대기열이 닫혔습니다.",
+                )
+            })?;
+            let outcome = run_single_subagent_task(
+                &rt,
+                &turn_owned,
+                &pool_owned,
+                task_call,
+                idx,
+                base_instructions,
+                skill_events,
+            )
+            .await?;
+            Ok::<_, CliTurnError>((idx, outcome))
+        });
+    }
+
+    let results = run_pass(runtime, turn, cancel.as_deref_mut(), async move {
+        let mut collected: Vec<Option<SubagentTaskOutcome>> =
+            (0..total_tasks).map(|_| None).collect();
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, outcome) = joined.map_err(|err| {
+                CliTurnError::new(
+                    "subagent_join_failed",
+                    format!("하위 에이전트 작업이 비정상 종료되었습니다: {err}"),
+                )
+            })??;
+            if let Some(slot_entry) = collected.get_mut(idx) {
+                *slot_entry = Some(outcome);
+            }
+        }
+        Ok(collected.into_iter().flatten().collect::<Vec<_>>())
+    })
+    .await?;
+
+    let mut finding_sections = Vec::with_capacity(results.len());
+    for outcome in results {
+        let role_label = outcome
+            .slot
+            .role
+            .as_deref()
+            .unwrap_or(outcome.slot.harness.as_str());
+        finding_sections.push(format!(
+            "### 하위 에이전트 #{} ({}, {}, status={})\n{}",
+            outcome.slot.slot,
+            role_label,
+            outcome.slot.harness,
+            outcome.status,
+            outcome.finding_text
+        ));
+        tool_events.push(outcome.tool_event);
+    }
+
+    check_bot_active(runtime, turn).await?;
+    let synthesis_prompt = format!(
+        "[원본 요청]\n{}\n\n[하위 에이전트 분석 결과]\n{}\n\n위 하위 에이전트 결과를 종합해 사용자에게 최종 답변을 직접 작성하세요. 하위 에이전트가 `handed_back`으로 승인/확인을 반환한 항목이 있으면 사용자 확인 요청으로 명확히 안내하고, `<subagent_plan>` 태그는 출력하지 마세요.",
+        req.original_prompt,
+        finding_sections.join("\n\n")
+    );
+    let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
+    let synthesis_label = bot_progress_label(&display_name, "synthesis");
+    let synthesis_turn_id = format!("{}:synthesis", turn.base_turn_id());
+    let synth_out = run_pass_with_failover(
+        runtime,
+        turn,
+        primary_cli,
+        pool,
+        cancel,
+        PassExecRequest {
+            thread_id: &turn.conversation_id,
+            turn_id: &synthesis_turn_id,
+            prompt: &synthesis_prompt,
+            role_prompt: req.base_role_prompt,
+            tool_profile: primary_cli.tool_profile,
+            phase: "synthesis",
+            label: &synthesis_label,
+        },
+    )
+    .await?;
+    merge_activity_events(tool_events, &synth_out.cli_events);
+    if let Some(failover_ev) = synth_out.failover_event {
+        tool_events.push(failover_ev);
+    }
+    Ok(redact_bot_response(&strip_subagent_plan_tags(
+        &strip_rewritten_prompt_tags(&synth_out.text),
+    )))
+}
+
+fn record_direct_pool_response_event(
+    tool_events: &mut Vec<Value>,
+    display_name: &str,
+    out: &PassOutputWithFailover,
+) {
+    let detail = provider_model_detail(&out.used_provider, out.used_model.as_deref());
+    tool_events.push(json!({
+        "kind": "subagent",
+        "tool": display_name,
+        "name": display_name,
+        "label": display_name,
+        "provider": out.used_provider,
+        "model": out.used_model,
+        "accountId": out.used_account_id,
+        "status": "done",
+        "detail": detail,
+        "summary": "직접 응답",
+    }));
+}
+
 async fn run_bot_passes(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -1238,15 +2734,83 @@ async fn run_bot_passes(
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
     merge_activity_events(tool_events, &delegation_events);
     check_bot_active(runtime, turn).await?;
-    let cli = BotCliTurn::resolve(runtime, turn, delegation_context).await?;
+    let mut cli = BotCliTurn::resolve(runtime, turn, delegation_context).await?;
     merge_activity_events(tool_events, &cli.skill_events);
+
+    let bot_id_for_pool = turn.bot_id().to_owned();
+    let primary_provider_for_pool = cli.provider.clone();
+    let primary_account_for_pool = cli.account_id.clone();
+    let data_dir_for_pool = runtime.data_dir.clone();
+    let pool = run_db(&runtime.db, move |db| {
+        resolve_subagent_pool_on_db(
+            db,
+            &data_dir_for_pool,
+            &bot_id_for_pool,
+            &primary_provider_for_pool,
+            primary_account_for_pool.as_deref(),
+            0,
+        )
+    })
+    .await
+    .map_err(bot_db_error)?;
+
+    if pool.primary_limited && pool.failover_on_limit {
+        let effective_primary = pool
+            .effective_primary_account_id
+            .as_deref()
+            .or(cli.account_id.as_deref());
+        for candidate in &pool.failover_candidates {
+            if is_same_subscription(
+                candidate,
+                &cli.provider,
+                cli.account_id.as_deref(),
+                effective_primary,
+            ) {
+                continue;
+            }
+            let Ok(backup_cli) = resolve_cli_for_slot(
+                runtime,
+                turn,
+                candidate,
+                SlotCliContext {
+                    context: cli.context.clone(),
+                    instructions: cli.instructions.clone(),
+                    skill_events: cli.skill_events.clone(),
+                },
+                cli.trace.clone(),
+                cli.usage_attribution.clone(),
+            )
+            .await
+            else {
+                continue;
+            };
+            tool_events.push(build_failover_tool_event(
+                &cli.provider,
+                cli.model.as_deref(),
+                cli.account_id.as_deref(),
+                &backup_cli.provider,
+                backup_cli.model.as_deref(),
+                backup_cli.account_id.as_deref(),
+            ));
+            cli = backup_cli;
+            break;
+        }
+    }
+
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role);
-    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let role_prompt = format!("{identity}\n\n{instructions}");
+        let base_role_prompt = format!("{identity}\n\n{instructions}");
+        let role_prompt = if pool.slots.is_empty() {
+            base_role_prompt.clone()
+        } else {
+            format!(
+                "{base_role_prompt}\n\n{}",
+                build_subagent_roster_prompt(&pool.slots)
+            )
+        };
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -1256,38 +2820,53 @@ async fn run_bot_passes(
             &single_label,
             CliProgressSignal::PHASE_START,
         );
-        let (text, single_events) = match run_pass(
+        let first_out = run_pass_with_failover(
             runtime,
             turn,
-            cancel,
-            cli.run_pass(
-                &turn.conversation_id,
-                &turn.message_id,
-                &turn.prompt,
-                &role_prompt,
-                heartbeat_interval,
-                |signal| {
-                    emit_bot_progress(
-                        runtime,
-                        turn,
-                        &turn.trace,
-                        "single",
-                        &single_label,
-                        signal,
-                    );
-                },
-            ),
+            &cli,
+            &pool,
+            cancel.as_deref_mut(),
+            PassExecRequest {
+                thread_id: &turn.conversation_id,
+                turn_id: turn.base_turn_id(),
+                prompt: &turn.prompt,
+                role_prompt: &role_prompt,
+                tool_profile: cli.tool_profile,
+                phase: "single",
+                label: &single_label,
+            },
         )
-        .await
+        .await?;
+        merge_activity_events(tool_events, &first_out.cli_events);
+        if let Some(failover_ev) = &first_out.failover_event {
+            tool_events.push(failover_ev.clone());
+        }
+        let active_cli = first_out.failover_cli.as_ref().unwrap_or(&cli);
+        if !pool.slots.is_empty()
+            && let Some(tasks) = parse_subagent_plan(&first_out.text, &pool.slots)
         {
-            Ok(res) => res,
-            Err(err) => {
-                cli.persist_pending_usage_on_interrupt().await;
-                return Err(err);
-            }
+            return Box::pin(run_subagent_fanout_and_synthesis(
+                runtime,
+                turn,
+                active_cli,
+                &pool,
+                SubagentFanoutRequest {
+                    tasks,
+                    original_prompt: &turn.prompt,
+                    base_role_prompt: &base_role_prompt,
+                },
+                cancel,
+                tool_events,
+            ))
+            .await;
+        }
+        let clean_text = if pool.slots.is_empty() {
+            first_out.text
+        } else {
+            record_direct_pool_response_event(tool_events, &display_name, &first_out);
+            strip_subagent_plan_tags(&first_out.text)
         };
-        merge_activity_events(tool_events, &single_events);
-        return Ok(redact_bot_response(&text));
+        return Ok(redact_bot_response(&clean_text));
     }
 
     publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
@@ -1302,32 +2881,32 @@ async fn run_bot_passes(
     );
     let rewrite_prompt =
         build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
-    let pass1_turn_id = format!("{}:pass1", turn.message_id);
-    let (analysis, pass1_events) = match run_pass(
+    let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
+    let pass1_out = run_pass_with_failover(
         runtime,
         turn,
+        &cli,
+        &pool,
         cancel.as_deref_mut(),
-        cli.run_pass(
-            &turn.conversation_id,
-            &pass1_turn_id,
-            &turn.prompt,
-            &rewrite_prompt,
-            heartbeat_interval,
-            |signal| {
-                emit_bot_progress(runtime, turn, &turn.trace, "pass1", &pass1_label, signal);
-            },
-        ),
+        PassExecRequest {
+            thread_id: &turn.conversation_id,
+            turn_id: &pass1_turn_id,
+            prompt: &turn.prompt,
+            role_prompt: &rewrite_prompt,
+            tool_profile: ToolProfile::NoTools,
+            phase: "pass1",
+            label: &pass1_label,
+        },
     )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            cli.persist_pending_usage_on_interrupt().await;
-            return Err(err);
-        }
-    };
-    merge_activity_events(tool_events, &pass1_events);
-    let (rewritten, analysis) = prepare_rewrite(&analysis);
+    .await?;
+    merge_activity_events(tool_events, &pass1_out.cli_events);
+    if let Some(failover_ev) = pass1_out.failover_event {
+        tool_events.push(failover_ev);
+    }
+    if let Some(next_cli) = pass1_out.failover_cli {
+        cli = next_cli;
+    }
+    let (rewritten, analysis) = prepare_rewrite(&pass1_out.text);
     *pass1 = Some(analysis);
     let analysis = pass1.as_deref().expect("completed rewrite");
     publish_phase(runtime, turn, "pass2", combine_passes(analysis, "실행 중…")).await?;
@@ -1340,33 +2919,64 @@ async fn run_bot_passes(
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
-    let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
-    let pass2_turn_id = format!("{}:pass2", turn.message_id);
-    let (result, pass2_events) = match run_pass(
+    let base_pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let pass2_role_prompt = if pool.slots.is_empty() {
+        base_pass2_role_prompt.clone()
+    } else {
+        format!(
+            "{base_pass2_role_prompt}\n\n{}",
+            build_subagent_roster_prompt(&pool.slots)
+        )
+    };
+    let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
+    let pass2_out = run_pass_with_failover(
         runtime,
         turn,
-        cancel,
-        cli.run_pass(
-            &turn.conversation_id,
-            &pass2_turn_id,
-            &rewritten,
-            &pass2_role_prompt,
-            heartbeat_interval,
-            |signal| {
-                emit_bot_progress(runtime, turn, &turn.trace, "pass2", &pass2_label, signal);
-            },
-        ),
+        &cli,
+        &pool,
+        cancel.as_deref_mut(),
+        PassExecRequest {
+            thread_id: &turn.conversation_id,
+            turn_id: &pass2_turn_id,
+            prompt: &rewritten,
+            role_prompt: &pass2_role_prompt,
+            tool_profile: cli.tool_profile,
+            phase: "pass2",
+            label: &pass2_label,
+        },
     )
-    .await
+    .await?;
+    merge_activity_events(tool_events, &pass2_out.cli_events);
+    if let Some(failover_ev) = &pass2_out.failover_event {
+        tool_events.push(failover_ev.clone());
+    }
+    let active_cli = pass2_out.failover_cli.as_ref().unwrap_or(&cli);
+    if !pool.slots.is_empty()
+        && let Some(tasks) = parse_subagent_plan(&pass2_out.text, &pool.slots)
     {
-        Ok(res) => res,
-        Err(err) => {
-            cli.persist_pending_usage_on_interrupt().await;
-            return Err(err);
-        }
+        let synthesized = Box::pin(run_subagent_fanout_and_synthesis(
+            runtime,
+            turn,
+            active_cli,
+            &pool,
+            SubagentFanoutRequest {
+                tasks,
+                original_prompt: &rewritten,
+                base_role_prompt: &base_pass2_role_prompt,
+            },
+            cancel,
+            tool_events,
+        ))
+        .await?;
+        return Ok(combine_passes(analysis, &synthesized));
+    }
+    let clean_pass2 = if pool.slots.is_empty() {
+        pass2_out.text
+    } else {
+        record_direct_pool_response_event(tool_events, &display_name, &pass2_out);
+        strip_subagent_plan_tags(&pass2_out.text)
     };
-    merge_activity_events(tool_events, &pass2_events);
-    Ok(combine_passes(analysis, &redact_bot_response(&result)))
+    Ok(combine_passes(analysis, &redact_bot_response(&clean_pass2)))
 }
 
 fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
@@ -1429,9 +3039,10 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     let mut result: Result<_, CliTurnError> = async {
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
-        let text = run_bot_passes(runtime, turn, cancel, &mut pass1, &mut tool_events).await?;
+        let text = Box::pin(run_bot_passes(runtime, turn, cancel, &mut pass1, &mut tool_events)).await?;
         check_bot_active(runtime, turn).await?;
-        publish_phase_with_tool_events(runtime, turn, "done", text.clone(), tool_events).await?;
+        publish_phase_with_tool_events(runtime, turn, "done", text.clone(), tool_events.clone())
+            .await?;
         Ok(text)
     }
     .await;
@@ -1442,18 +3053,27 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             || format!("실행 실패 · {message}"),
             |analysis| combine_passes(analysis, &format!("실행 실패 · {message}")),
         );
-        let persisted = match publish_phase(runtime, turn, "failed", content).await {
+        let persisted = match publish_phase_with_tool_events(
+            runtime,
+            turn,
+            "failed",
+            content,
+            tool_events.clone(),
+        )
+        .await
+        {
             Err(error)
                 if matches!(
                     error.code,
                     "secret_detected" | "secret_inspection_indeterminate"
                 ) =>
             {
-                publish_phase(
+                publish_phase_with_tool_events(
                     runtime,
                     turn,
                     "failed",
                     "실행 실패 · 결과를 안전하게 저장할 수 없습니다.".to_string(),
+                    tool_events,
                 )
                 .await
             }
@@ -2234,5 +3854,290 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             .expect("role mention resolved");
         assert_eq!(role_target.0["botId"], "drill-id");
         assert_eq!(role_target.1, "B2B SaaS 온보딩 시장 조사");
+    }
+
+    #[test]
+    fn subagent_plan_parsing_tag_stripping_and_handback_detection_work() {
+        let slots = vec![
+            ResolvedSubagentSlot {
+                slot: 0,
+                harness: "codex".to_string(),
+                model: Some("gpt-6.2-sol".to_string()),
+                account_id: Some("acc-codex".to_string()),
+                role: Some("코드 조사".to_string()),
+                effort: Some("medium".to_string()),
+                profile_dir: None,
+            },
+            ResolvedSubagentSlot {
+                slot: 1,
+                harness: "claude".to_string(),
+                model: Some("claude-sonnet-5-5".to_string()),
+                account_id: Some("acc-claude".to_string()),
+                role: Some("보조 검증".to_string()),
+                effort: Some("high".to_string()),
+                profile_dir: None,
+            },
+        ];
+
+        let fenced = "Plan:\n```xml\n<subagent_plan>\n```json\n{\"tasks\":[{\"slot\":0,\"task\":\"Check A\"},{\"harness\":\"claude\",\"role\":\"검증\",\"task\":\"Verify B\"},{\"slot\":1,\"task\":\"Extra C\"},{\"slot\":0,\"task\":\"Ignored 4th\"}]}\n```\n</subagent_plan>\n```";
+        let tasks = parse_subagent_plan(fenced, &slots).expect("parsed plan");
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].slot.harness, "codex");
+        assert_eq!(tasks[0].task, "Check A");
+        assert_eq!(tasks[1].slot.harness, "claude");
+        assert_eq!(tasks[1].task, "Verify B");
+        assert_eq!(tasks[2].task, "Extra C");
+
+        let stripped = strip_subagent_plan_tags(
+            "Direct answer.\n<subagent_plan>{\"tasks\":[]}</subagent_plan>\nMore notes.",
+        );
+        assert!(!stripped.contains("subagent_plan"));
+        assert!(stripped.contains("Direct answer."));
+        assert!(stripped.contains("More notes."));
+
+        let handback = detect_subagent_handback(
+            "Stopped.\n<subagent_handback>{\"reason\":\"파일 삭제 확인 필요\",\"proposedAction\":\"rm old.log\"}</subagent_handback>",
+        )
+        .expect("handback detected");
+        assert!(handback.contains("파일 삭제 확인 필요"));
+        assert!(handback.contains("rm old.log"));
+        assert!(detect_subagent_handback("Normal analysis completed.").is_none());
+    }
+
+    #[test]
+    fn rate_limit_detector_catches_claude_codex_and_http_429_phrases() {
+        for msg in [
+            "You've hit your limit · resets 3am",
+            "Weekly limit reached for your plan",
+            "API rate limit exceeded",
+            "Error: 429 Too Many Requests",
+            "status 429 from upstream",
+            "Monthly quota exhausted",
+        ] {
+            let err = CliTurnError::new("cli_error", msg);
+            assert!(is_rate_limit_turn_error(&err), "expected match for: {msg}");
+        }
+        assert!(is_rate_limit_turn_error(&CliTurnError::new(
+            "usage_limit_reached",
+            "limit"
+        )));
+        for non_limit in [
+            "Connection refused on port 14290",
+            "Syntax error near token",
+            "Authentication required",
+        ] {
+            let err = CliTurnError::new("cli_error", non_limit);
+            assert!(
+                !is_rate_limit_turn_error(&err),
+                "unexpected match for: {non_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_pool_resolution_respects_mode_eligibility_rate_limits_and_depth() {
+        use af_desk_db::RecordRateLimitWindowInput;
+
+        let dir = std::env::temp_dir().join(format!("bot-subpool-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
+
+        db.create_bot(&json!({
+            "botId": "pool-bot",
+            "slug": "pool-bot",
+            "agentHarness": "codex"
+        }))
+        .expect("bot");
+
+        let empty_pool = resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
+            .expect("empty pool");
+        assert!(empty_pool.slots.is_empty());
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-1",
+            "providerKind": "codex",
+            "label": "Codex Main",
+            "authMode": "subscription_cli",
+            "defaultModel": "gpt-6.2"
+        }))
+        .expect("acc codex");
+        let single_acc_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("single acc pool");
+        assert!(single_acc_pool.slots.is_empty());
+
+        db.create_provider_account(&json!({
+            "id": "acc-claude-1",
+            "providerKind": "claude",
+            "label": "Claude Peer",
+            "authMode": "subscription_cli",
+            "defaultModel": "claude-sonnet-5-5",
+            "defaultEffort": "high"
+        }))
+        .expect("acc claude");
+        let two_acc_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("two acc pool");
+        assert_eq!(two_acc_pool.slots.len(), 2);
+        assert_eq!(two_acc_pool.slots[0].harness, "claude");
+        assert_eq!(two_acc_pool.slots[0].effort.as_deref(), Some("high"));
+
+        let implicit_primary_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
+                .expect("implicit primary pool");
+        assert_eq!(
+            implicit_primary_pool.effective_primary_account_id.as_deref(),
+            Some("acc-codex-1")
+        );
+        let eff_codex = implicit_primary_pool.effective_account_id("codex", None);
+        assert_eq!(eff_codex, Some("acc-codex-1"));
+        assert!(is_same_subscription(
+            &implicit_primary_pool.failover_candidates[1],
+            "codex",
+            None,
+            eff_codex,
+        ));
+        assert!(!is_same_subscription(
+            &implicit_primary_pool.failover_candidates[0],
+            "codex",
+            None,
+            eff_codex,
+        ));
+
+        let depth1_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 1)
+                .expect("depth 1 pool");
+        assert!(depth1_pool.slots.is_empty());
+        assert!(!depth1_pool.failover_on_limit);
+
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+            account_id: "acc-claude-1".to_string(),
+            provider: "claude".to_string(),
+            window_id: "5h".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some(future),
+            observed_at: None,
+            session_id: None,
+        })
+        .expect("rate limit claude");
+        let limited_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("limited pool");
+        assert!(limited_pool.slots.is_empty());
+
+        let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+            account_id: "acc-claude-1".to_string(),
+            provider: "claude".to_string(),
+            window_id: "5h".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some(past),
+            observed_at: None,
+            session_id: None,
+        })
+        .expect("expired limit");
+        let recovered_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("recovered pool");
+        assert_eq!(recovered_pool.slots.len(), 2);
+
+        db.update_bot(
+            "pool-bot",
+            &json!({
+                "subagentConfig": {
+                    "mode": "off",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            }),
+        )
+        .expect("mode off");
+        let off_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("off pool");
+        assert!(off_pool.slots.is_empty());
+        assert!(!off_pool.failover_on_limit);
+
+        db.update_bot(
+            "pool-bot",
+            &json!({
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 1,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        {
+                            "harness": "codex",
+                            "model": "gpt-6.2-sol",
+                            "accountId": "acc-codex-1",
+                            "role": "경량 검증",
+                            "effort": "low"
+                        }
+                    ]
+                }
+            }),
+        )
+        .expect("mode manual");
+        let manual_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("manual pool");
+        assert_eq!(manual_pool.slots.len(), 1);
+        assert_eq!(manual_pool.slots[0].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(manual_pool.slots[0].effort.as_deref(), Some("low"));
+        assert_eq!(manual_pool.max_concurrency, 1);
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn bot_invocation_forwards_effort_per_provider() {
+        let codex = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "analyze",
+            resume_token: None,
+            model: Some("gpt-6.2-sol"),
+            effort: Some("low"),
+            agy_env: None,
+            role_prompt: Some("role"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert!(
+            codex
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=low"])
+        );
+        let claude = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "analyze",
+            resume_token: None,
+            model: Some("claude-sonnet-5-5"),
+            effort: Some("high"),
+            agy_env: None,
+            role_prompt: Some("role"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert!(claude.args.windows(2).any(|w| w == ["--effort", "high"]));
+        let agy = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "analyze",
+            resume_token: None,
+            model: Some("gemini-4-neon"),
+            effort: Some("medium"),
+            agy_env: None,
+            role_prompt: Some("role"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+        });
+        assert!(agy.args.windows(2).any(|w| w == ["--effort", "medium"]));
     }
 }

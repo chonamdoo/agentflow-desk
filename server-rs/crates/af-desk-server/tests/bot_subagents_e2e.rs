@@ -1,0 +1,806 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "bot-subagents-e2e-token-0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(12);
+
+struct ChildServerFixture {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+    bin_dir: PathBuf,
+}
+
+impl Drop for ChildServerFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).expect("write executable script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+impl ChildServerFixture {
+    async fn start(tag: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("bot-subagents-{tag}-{}", uuid::Uuid::new_v4()));
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        fs::create_dir_all(&lock_home).expect("lock dir");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+        let stderr_file = fs::File::create(root.join("server.stderr")).expect("stderr log");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+            .env("HOME", &home_dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .env_remove("AFDESK_TEST_PROVIDER_BIN")
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token-file",
+                token_path.to_str().expect("token path"),
+                "--lock-home",
+                lock_home.to_str().expect("lock path"),
+                "--data-dir",
+                data_dir.to_str().expect("data path"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn af-desk-server");
+
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read ready line");
+        assert!(n > 0, "af-desk-server exited before ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("parse ready line");
+        let port = ready["port"].as_u64().expect("ready port") as u16;
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
+        });
+
+        let fixture = Self {
+            child,
+            port,
+            root,
+            bin_dir,
+        };
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            if let Ok((StatusCode::OK, _)) =
+                fixture.request(Method::GET, "/api/health", None).await
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for health on port {port}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        fixture
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        let (status, raw) = self.request_text(method, path, body).await?;
+        let val = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+        Ok((status, val))
+    }
+
+    async fn request_text(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, String), String> {
+        let socket = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(conn);
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        if !bytes.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(bytes)))
+            .expect("build request");
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.request(method, path, body)
+            .await
+            .expect("HTTP request failed")
+    }
+
+    async fn wait_bot_messages_terminal(
+        &self,
+        bot_id: &str,
+        expected_content_substr: Option<&str>,
+    ) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, chat) = self
+                    .api(Method::GET, &format!("/api/bots/{bot_id}/messages"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK);
+                if let Some(msgs) = chat["messages"].as_array()
+                    && let Some(last) = msgs.iter().rev().find(|m| m["role"] == "assistant")
+                {
+                    let content = last["content"].as_str().unwrap_or("");
+                    let still_pending = content == "생각 중…"
+                        || content.contains("실행 중…")
+                        || content == "1단계 심화 프롬프트 재작성 중…";
+                    let matched = expected_content_substr
+                        .is_none_or(|needle| content.contains(needle));
+                    if !still_pending && (matched || content.starts_with("실행 실패")) {
+                        return chat;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for bot message")
+    }
+
+    async fn wait_session_idle(&self, session_id: &str, min_turns: usize) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, snap) = self
+                    .api(
+                        Method::GET,
+                        &format!("/api/sessions/{session_id}/snapshot"),
+                        None,
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK);
+                let done_turns = snap["turns"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|t| {
+                                !matches!(
+                                    t["status"].as_str(),
+                                    Some("running" | "starting" | "queued")
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if snap["session"]["status"] == "idle" && done_turns >= min_turns {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for session idle")
+    }
+
+    fn finish(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn single_subscription_auto_runs_single_pass_without_extra_overhead() {
+    let fx = ChildServerFixture::start("single-auto").await;
+    let call_log = fx.root.join("codex-calls.log");
+    let prompt_log = fx.root.join("codex-prompt.log");
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'call\\n' >> \"{}\"\n\
+             for arg do last=$arg; done\n\
+             printf '%s' \"$last\" > \"{}\"\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"single-auto-1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"단일 구독 즉시 응답\"}}}}'\n",
+            call_log.display(),
+            prompt_log.display()
+        ),
+    );
+
+    let (st, acc) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-codex-only",
+                "providerKind": "codex",
+                "label": "Codex Primary",
+                "authMode": "subscription_cli",
+                "defaultModel": "gpt-6.2"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{acc}");
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "single-auto-bot",
+                "slug": "single-auto-bot",
+                "displayName": "Single Auto Bot",
+                "agentHarness": "codex",
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    assert_eq!(bot["bot"]["subagentConfig"]["mode"], "auto");
+
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            "/api/bots/single-auto-bot/messages",
+            Some(json!({ "content": "간단한 요약 요청" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+
+    let chat = fx
+        .wait_bot_messages_terminal("single-auto-bot", Some("단일 구독 즉시 응답"))
+        .await;
+    let assistant = &chat["messages"][1];
+    assert_eq!(assistant["content"], "단일 구독 즉시 응답");
+    assert_eq!(assistant["toolEvents"], json!([]));
+
+    let calls = fs::read_to_string(&call_log).expect("call log");
+    assert_eq!(calls.lines().count(), 1);
+    let captured_prompt = fs::read_to_string(&prompt_log).expect("prompt log");
+    assert!(
+        !captured_prompt.contains("Available Sub-Agents"),
+        "single subscription must not inject subagent roster: {captured_prompt}"
+    );
+    assert!(
+        !captured_prompt.contains("<subagent_plan>"),
+        "single subscription must not inject subagent_plan tag: {captured_prompt}"
+    );
+
+    fx.finish();
+}
+
+#[tokio::test]
+async fn manual_subagents_run_in_parallel_persist_tool_events_and_attribute_parent_usage() {
+    let fx = ChildServerFixture::start("manual-parallel").await;
+    let active_dir = fx.root.join("active");
+    let peak_file = fx.root.join("peak.txt");
+    let sub_prompts_dir = fx.root.join("sub_prompts");
+    let argv_log = fx.root.join("argv.log");
+    fs::create_dir_all(&active_dir).expect("active dir");
+    fs::create_dir_all(&sub_prompts_dir).expect("sub prompts dir");
+
+    let barrier_done = fx.root.join("barrier.done");
+    let barrier_block = |tag: &str| {
+        format!(
+            "slot=\"{}/{tag}-$$\"\n\
+             touch \"$slot\"\n\
+             i=0\n\
+             cnt=1\n\
+             while [ \"$i\" -lt 80 ]; do\n\
+               cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+               if [ \"$cnt\" -ge 2 ]; then\n\
+                 touch \"{}\"\n\
+                 break\n\
+               fi\n\
+               if [ -f \"{}\" ]; then\n\
+                 break\n\
+               fi\n\
+               /bin/sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             cnt=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+             printf '%s\\n' \"$cnt\" >> \"{}\"\n\
+             /bin/sleep 0.10\n\
+             rm -f \"$slot\"",
+            active_dir.display(),
+            active_dir.display(),
+            barrier_done.display(),
+            barrier_done.display(),
+            active_dir.display(),
+            peak_file.display()
+        )
+    };
+
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'codex:%s\\n' \"$*\" >> \"{}\"\n\
+             for arg do last=$arg; done\n\
+             case \"$last\" in\n\
+               *\"[하위 에이전트 분석 결과]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"synth-1\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"ms\",\"type\":\"agent_message\",\"text\":\"최종 종합 보고: 조사와 검증을 마쳤으며 삭제 작업은 사용자 확인이 필요합니다.<subagent_plan>ignored</subagent_plan>\"}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":120,\"output_tokens\":40}}}}'\n\
+                 ;;\n\
+               *\"max_depth=1\"*)\n\
+                 printf '%s' \"$last\" > \"{}/codex-$$.txt\"\n\
+                 {}\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"sub-codex-1\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"sc\",\"type\":\"agent_message\",\"text\":\"<subagent_handback>{{\\\"reason\\\":\\\"캐시 삭제 승인 필요\\\",\\\"proposedAction\\\":\\\"rm cache\\\"}}</subagent_handback>\"}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":20}}}}'\n\
+                 ;;\n\
+               *)\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"plan-1\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"mp\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{{\\\"tasks\\\":[{{\\\"slot\\\":0,\\\"task\\\":\\\"로그 조사\\\"}},{{\\\"harness\\\":\\\"agy\\\",\\\"role\\\":\\\"교차 검증\\\",\\\"task\\\":\\\"수치 검증\\\"}},{{\\\"slot\\\":2,\\\"task\\\":\\\"정리 점검\\\"}}]}}</subagent_plan>\"}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":80,\"output_tokens\":30}}}}'\n\
+                 ;;\n\
+             esac\n",
+            argv_log.display(),
+            sub_prompts_dir.display(),
+            barrier_block("codex")
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'claude:%s\\n' \"$*\" >> \"{}\"\n\
+             printf '%s' \"$*\" > \"{}/claude-$$.txt\"\n\
+             {}\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"Claude 보조 조사 완료\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":65}}}}'\n",
+            argv_log.display(),
+            sub_prompts_dir.display(),
+            barrier_block("claude")
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("agy"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'agy:%s\\n' \"$*\" >> \"{}\"\n\
+             printf '%s' \"$*\" > \"{}/agy-$$.txt\"\n\
+             {}\n\
+             printf '%s\\n' '{{\"response\":\"AGY 교차 검증 완료\",\"usage\":{{\"input_tokens\":140,\"output_tokens\":45}}}}'\n",
+            argv_log.display(),
+            sub_prompts_dir.display(),
+            barrier_block("agy")
+        ),
+    );
+
+    let repo_dir = fx.root.join("project-repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let (st, project) = fx
+        .api(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Subagent Project",
+                "path": repo_dir
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "manual-orch",
+                "slug": "manual-orch",
+                "displayName": "병렬 총괄",
+                "agentHarness": "codex",
+                "model": "gpt-6.2",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        {
+                            "harness": "claude",
+                            "model": "claude-sonnet-5-5",
+                            "role": "보조 조사",
+                            "effort": "high"
+                        },
+                        {
+                            "harness": "agy",
+                            "model": "gemini-4-neon",
+                            "role": "교차 검증",
+                            "effort": "medium"
+                        },
+                        {
+                            "harness": "codex",
+                            "model": "gpt-6.2-sol",
+                            "role": "정리 점검",
+                            "effort": "low"
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    assert_eq!(bot["bot"]["subagentConfig"]["mode"], "manual");
+    assert_eq!(bot["bot"]["subagentConfig"]["maxConcurrency"], 2);
+
+    let (st, list_resp) = fx.api(Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_resp["bots"][0]["subagentConfig"]["subAgents"].as_array().map(Vec::len), Some(3));
+
+    let (st, detail_resp) = fx.api(Method::GET, "/api/bots/manual-orch", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_resp["subagentConfig"]["subAgents"][0]["effort"], "high");
+
+    let (st, sess) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "codex",
+                "cwd": repo_dir
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let session_id = sess["sessionId"].as_str().expect("sessionId").to_string();
+
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": "@manual-orch 전체 로그와 지표를 병렬 분석해 줘" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+
+    let snap = fx.wait_session_idle(&session_id, 1).await;
+    let assistant_text = snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .find_map(|rec| rec["item"]["text"].as_str())
+        .expect("session assistant reply");
+    assert!(assistant_text.contains("최종 종합 보고"), "{assistant_text}");
+    assert!(!assistant_text.contains("<subagent_plan>"), "{assistant_text}");
+    assert!(!assistant_text.contains("<subagent_handback>"), "{assistant_text}");
+
+    let (st, bot_msgs) = fx
+        .api(Method::GET, "/api/bots/manual-orch/messages", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let bot_reply = &bot_msgs["messages"][1];
+    assert!(!bot_reply["content"].as_str().unwrap_or("").contains("<subagent_plan>"));
+    let tool_events = bot_reply["toolEvents"].as_array().expect("toolEvents");
+    assert_eq!(tool_events.len(), 3, "{tool_events:?}");
+
+    assert_eq!(tool_events[0]["kind"], "subagent");
+    assert_eq!(tool_events[0]["provider"], "claude");
+    assert_eq!(tool_events[0]["model"], "claude-sonnet-5-5");
+    assert_eq!(tool_events[0]["detail"], "claude · claude-sonnet-5-5");
+    assert_eq!(tool_events[0]["status"], "done");
+
+    assert_eq!(tool_events[1]["kind"], "subagent");
+    assert_eq!(tool_events[1]["provider"], "agy");
+    assert_eq!(tool_events[1]["model"], "gemini-4-neon");
+    assert_eq!(tool_events[1]["detail"], "agy · gemini-4-neon");
+    assert_eq!(tool_events[1]["status"], "done");
+
+    assert_eq!(tool_events[2]["kind"], "subagent");
+    assert_eq!(tool_events[2]["provider"], "codex");
+    assert_eq!(tool_events[2]["model"], "gpt-6.2-sol");
+    assert_eq!(tool_events[2]["detail"], "codex · gpt-6.2-sol");
+    assert_eq!(tool_events[2]["status"], "handed_back");
+    assert!(
+        tool_events[2]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("캐시 삭제 승인 필요"),
+        "{:?}",
+        tool_events[2]
+    );
+    for ev in tool_events {
+        assert!(!ev["summary"].as_str().unwrap_or("").contains("0단계"));
+    }
+
+    let peaks: Vec<usize> = fs::read_to_string(&peak_file)
+        .expect("peak file")
+        .lines()
+        .filter_map(|l| l.trim().parse::<usize>().ok())
+        .collect();
+    assert_eq!(peaks.len(), 3, "3 subagents ran: {peaks:?}");
+    let max_peak = peaks.into_iter().max().unwrap_or(0);
+    assert_eq!(max_peak, 2, "expected parallel concurrency bounded to 2");
+
+    for entry in fs::read_dir(&sub_prompts_dir).expect("read sub prompts") {
+        let content = fs::read_to_string(entry.expect("entry").path()).expect("read sub prompt");
+        assert!(
+            !content.contains("Available Sub-Agents"),
+            "depth=1 subagent must not receive subagent roster: {content}"
+        );
+    }
+
+    let argv_all = fs::read_to_string(&argv_log).expect("argv log");
+    assert!(argv_all.contains("claude:") && argv_all.contains("--model claude-sonnet-5-5") && argv_all.contains("--effort high"), "{argv_all}");
+    assert!(argv_all.contains("agy:") && argv_all.contains("--model gemini-4-neon") && argv_all.contains("--effort medium"), "{argv_all}");
+    assert!(argv_all.contains("codex:") && argv_all.contains("-m gpt-6.2-sol") && argv_all.contains("model_reasoning_effort=low"), "{argv_all}");
+
+    let (st, csv_body) = fx
+        .request_text(Method::GET, "/api/usage/export.csv", None)
+        .await
+        .expect("csv export");
+    assert_eq!(st, StatusCode::OK);
+    let subagent_rows: Vec<&str> = csv_body
+        .lines()
+        .filter(|line| line.contains(&session_id) && line.contains("bot:manual-orch:subagent"))
+        .collect();
+    assert_eq!(
+        subagent_rows.len(),
+        3,
+        "expected 3 subagent ledger rows under parent session {session_id}: {csv_body}"
+    );
+    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",claude,claude-sonnet-5-5,")));
+    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",agy,gemini-4-neon,")));
+    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",codex,gpt-6.2-sol,")));
+
+    let (st, sess_usage) = fx
+        .api(Method::GET, &format!("/api/usage/sessions/{session_id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sess_usage["turns"], 5, "plan + 3 subagents + synthesis: {sess_usage}");
+
+    fx.finish();
+}
+
+#[tokio::test]
+async fn failover_on_limit_switches_to_backup_on_claude_limit_and_handles_direct_and_estop() {
+    let fx = ChildServerFixture::start("failover-limit").await;
+    let backup_log = fx.root.join("backup.log");
+    let slow_marker = fx.root.join("slow-subagent");
+
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"result","is_error":true,"result":"You'\''ve hit your limit · resets 3am"}'
+exit 0
+"#,
+    );
+
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             for arg do last=$arg; done\n\
+             if [ -f \"{}\" ]; then\n\
+               if printf '%s' \"$last\" | grep -q 'max_depth=1'; then\n\
+                 while true; do /bin/sleep 0.05; done\n\
+               fi\n\
+               printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"slow-plan\"}}'\n\
+               printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"sp\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{{\\\"tasks\\\":[{{\\\"slot\\\":0,\\\"task\\\":\\\"slow task\\\"}}]}}</subagent_plan>\"}}}}'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"backup-codex-1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"mb\",\"type\":\"agent_message\",\"text\":\"백업 구독으로 정상 응답\"}}}}'\n",
+            slow_marker.display(),
+            backup_log.display()
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("agy"),
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' '{\"response\":\"AGY 백업 응답\"}'\n",
+    );
+
+    for acc in [
+        json!({
+            "id": "acc-claude-main",
+            "providerKind": "claude",
+            "label": "Claude Main",
+            "authMode": "subscription_cli",
+            "defaultModel": "claude-sonnet-5-5"
+        }),
+        json!({
+            "id": "acc-codex-backup",
+            "providerKind": "codex",
+            "label": "Codex Backup",
+            "authMode": "subscription_cli",
+            "defaultModel": "gpt-6.2"
+        }),
+    ] {
+        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "failover-bot",
+                "slug": "failover-bot",
+                "displayName": "전환 봇",
+                "agentHarness": "claude",
+                "model": "claude-sonnet-5-5",
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            "/api/bots/failover-bot/messages",
+            Some(json!({ "content": "쿼터 초과 시 백업으로 이어서 답해 줘" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let chat = fx
+        .wait_bot_messages_terminal("failover-bot", Some("백업 구독으로 정상 응답"))
+        .await;
+    let assistant = &chat["messages"][1];
+    assert_eq!(assistant["content"], "백업 구독으로 정상 응답");
+    let tool_events = assistant["toolEvents"].as_array().expect("toolEvents");
+    assert!(
+        tool_events.iter().any(|ev| {
+            ev["kind"] == "failover"
+                && ev["fromProvider"] == "claude"
+                && ev["provider"] == "codex"
+                && ev["model"] == "gpt-6.2"
+                && ev["detail"] == "claude → codex · gpt-6.2"
+                && ev["status"] == "done"
+        }),
+        "expected failover annotation in toolEvents: {tool_events:?}"
+    );
+    assert!(
+        tool_events.iter().any(|ev| {
+            ev["kind"] == "subagent"
+                && ev["detail"] == "codex · gpt-6.2"
+                && ev["summary"] == "직접 응답"
+                && ev["status"] == "done"
+        }),
+        "expected direct response card in toolEvents: {tool_events:?}"
+    );
+    for ev in tool_events {
+        assert!(!ev["summary"].as_str().unwrap_or("").contains("0단계"));
+    }
+    assert!(backup_log.exists(), "backup codex binary must have been invoked");
+
+    let (st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/bots/failover-bot",
+            Some(json!({
+                "agentHarness": "codex",
+                "model": "gpt-6.2",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        { "harness": "codex", "model": "gpt-6.2-sol", "role": "느린 작업" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    fs::write(&slow_marker, "1").expect("enable slow subagent");
+
+    let (st, sent_estop) = fx
+        .api(
+            Method::POST,
+            "/api/bots/failover-bot/messages",
+            Some(json!({ "content": "긴 작업 실행" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent_estop}");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (st, estop_resp) = fx
+        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop_resp}");
+
+    let estop_chat = fx
+        .wait_bot_messages_terminal("failover-bot", Some("실행 실패"))
+        .await;
+    let last_msg = estop_chat["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("last message");
+    assert!(
+        last_msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("실행 실패"),
+        "{last_msg}"
+    );
+
+    fx.finish();
+}

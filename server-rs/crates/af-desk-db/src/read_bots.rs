@@ -185,6 +185,11 @@ fn projection_runs_list(proj_conn: &Connection) -> Vec<Value> {
 
 pub const SINGLE_PASS: &str = "single_pass";
 pub const REWRITE_AND_EXECUTE: &str = "rewrite_and_execute";
+pub const SUBAGENT_MODE_OFF: &str = "off";
+pub const SUBAGENT_MODE_AUTO: &str = "auto";
+pub const SUBAGENT_MODE_MANUAL: &str = "manual";
+pub const SUBAGENT_DEFAULT_MAX_CONCURRENCY: u8 = 2;
+pub const SUBAGENT_MAX_SLOTS: usize = 3;
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,10 +199,63 @@ pub struct BotProviderPreference {
     pub account_id: Option<String>,
 }
 
+/// Configured sub-agent slot specification persisted in `bot_subagent_config:{bot_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSubagentSpec {
+    pub harness: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// Per-bot sub-agent delegation and quota failover configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSubagentConfig {
+    #[serde(default = "default_subagent_mode")]
+    pub mode: String,
+    #[serde(default = "default_subagent_max_concurrency")]
+    pub max_concurrency: u8,
+    #[serde(default = "default_subagent_failover")]
+    pub failover_on_limit: bool,
+    #[serde(default)]
+    pub sub_agents: Vec<BotSubagentSpec>,
+}
+
+fn default_subagent_mode() -> String {
+    SUBAGENT_MODE_AUTO.to_string()
+}
+
+fn default_subagent_max_concurrency() -> u8 {
+    SUBAGENT_DEFAULT_MAX_CONCURRENCY
+}
+
+fn default_subagent_failover() -> bool {
+    true
+}
+
+impl Default for BotSubagentConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_subagent_mode(),
+            max_concurrency: default_subagent_max_concurrency(),
+            failover_on_limit: default_subagent_failover(),
+            sub_agents: Vec::new(),
+        }
+    }
+}
+
 const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level,
     exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at,
     exec_host_id, origin_template_id, avatar_seed, binding_generation, memory_generation, memory_token_cap,
-    (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || bot_id) FROM bots";
+    (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || bot_id),
+    (SELECT value FROM desk_flags WHERE key = 'bot_subagent_config:' || bot_id) FROM bots";
 
 fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
@@ -206,7 +264,18 @@ fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     }
 }
 
+fn parse_bot_subagent_config_str(raw: Option<&str>) -> Option<BotSubagentConfig> {
+    raw.and_then(|s| serde_json::from_str::<BotSubagentConfig>(s).ok())
+        .map(|mut cfg| {
+            cfg.max_concurrency = cfg.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8);
+            cfg.sub_agents.truncate(SUBAGENT_MAX_SLOTS);
+            cfg
+        })
+}
+
 fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let subagent_raw: Option<String> = r.get(22)?;
+    let subagent_config = parse_bot_subagent_config_str(subagent_raw.as_deref());
     Ok(json!({
         "botId": r.get::<_, String>(0)?,
         "slug": r.get::<_, String>(1)?,
@@ -229,7 +298,8 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "bindingGeneration": r.get::<_, i64>(18)?,
         "memoryGeneration": r.get::<_, i64>(19)?,
         "memoryTokenCap": r.get::<_, Option<i64>>(20)?,
-        "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref())
+        "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
+        "subagentConfig": subagent_config
     }))
 }
 
@@ -271,6 +341,15 @@ pub(crate) fn bot_provider_preference_on_conn(
         .and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
+pub(crate) fn bot_subagent_config_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<Option<BotSubagentConfig>, DbError> {
+    Ok(parse_bot_subagent_config_str(
+        bot_flag_on_conn(conn, "bot_subagent_config", bot_id)?.as_deref(),
+    ))
+}
+
 impl DeskDb {
     pub fn list_bots(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
@@ -304,6 +383,24 @@ impl DeskDb {
         self.with_conn(|conn| bot_provider_preference_on_conn(conn, bot_id))
     }
 
+    /// Reads the persisted sub-agent configuration for a bot by ID or slug.
+    pub fn get_bot_subagent_config(
+        &self,
+        bot_id: &str,
+    ) -> Result<Option<BotSubagentConfig>, DbError> {
+        self.with_conn(|conn| {
+            if let Some(cfg) = bot_subagent_config_on_conn(conn, bot_id)? {
+                return Ok(Some(cfg));
+            }
+            let bot = get_bot_on_conn(conn, bot_id)?;
+            let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+            if canonical_id == bot_id {
+                return Ok(None);
+            }
+            bot_subagent_config_on_conn(conn, canonical_id)
+        })
+    }
+
     pub fn get_bot_detail_payload(&self, bot_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             let bot = get_bot_on_conn(conn, bot_id)?;
@@ -313,6 +410,7 @@ impl DeskDb {
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
                 "executionMode": bot["executionMode"],
                 "providerPreference": bot_provider_preference_on_conn(conn, id)?,
+                "subagentConfig": bot["subagentConfig"].clone(),
             }))
         })
     }
