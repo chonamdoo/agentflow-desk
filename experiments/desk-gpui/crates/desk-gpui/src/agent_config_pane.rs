@@ -497,6 +497,8 @@ impl AgentConfigPane {
         self.file_diff = None;
         self.error_message = None;
         let project_id = self.selected_project_id.clone();
+        let req_root = root.clone();
+        let req_path = path.clone();
         cx.notify();
 
         self.spawn_backend_task(
@@ -507,7 +509,10 @@ impl AgentConfigPane {
                     .await
                     .map_err(|e| e.to_string())
             },
-            |view, result, cx| {
+            move |view, result, cx| {
+                if view.selected_file.as_ref() != Some(&(req_root, req_path)) {
+                    return;
+                }
                 match result {
                     Ok(content) => {
                         view.file_draft = seeded_buf(&content.content);
@@ -1972,11 +1977,7 @@ impl AgentConfigPane {
                                 .gap(px(6.0))
                                 .flex_shrink_0()
                                 .child(render_action_chip(
-                                    if ix == 0 {
-                                        "mcp-edit-0"
-                                    } else {
-                                        "mcp-edit-n"
-                                    },
+                                    ("mcp-edit", ix),
                                     "수정",
                                     !self.busy,
                                     palette,
@@ -2741,7 +2742,7 @@ impl Render for AgentConfigPane {
 }
 
 fn render_action_chip(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &str,
     enabled: bool,
     palette: &'static ThemePalette,

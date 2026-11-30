@@ -798,7 +798,6 @@ impl DeskApp {
         cx: &mut Context<Self>,
         args: &Args,
         backend: Arc<BackendController>,
-        client_slot: Arc<Mutex<Option<desk_protocol::DeskClient>>>,
         bench: Arc<Mutex<BenchTracker>>,
         ui_rx: async_channel::Receiver<BackendMsg>,
         initial_server_error: Option<String>,
@@ -806,6 +805,7 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
             initial_connection_mode,
             ConnectionMode::Local {
@@ -3063,6 +3063,19 @@ impl DeskApp {
                     .refresh_mcp_preview(self.active_project_id.clone(), None);
                 self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
+                if self.center_mode == CenterMode::Connections
+                    && self.connections_pane.read(cx).active_tab
+                        != crate::connections_pane::ConnectionsTab::Connectors
+                {
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.reload_ops(cx);
+                    });
+                }
+                if self.center_mode == CenterMode::AgentConfig {
+                    self.agent_config_pane.update(cx, |pane, cx| {
+                        pane.reload_all(cx);
+                    });
+                }
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -10712,7 +10725,6 @@ fn main() -> Result<()> {
     )));
 
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
-    let client_slot: Arc<Mutex<Option<desk_protocol::DeskClient>>> = Arc::new(Mutex::new(None));
 
     let backend_for_signal = backend.clone();
     let bench_for_signal = bench.clone();
@@ -10735,7 +10747,6 @@ fn main() -> Result<()> {
                 .mark_auto_discovered(conn.auto_discovered);
             backend.set_managed_server(conn.managed_server);
             backend.set_remote_tunnel(conn.remote_tunnel);
-            *client_slot.lock().expect("client slot") = Some(conn.client.clone());
             backend.connect_client(conn.client);
             (None, conn.connection_mode, conn.initial_host_mode, None)
         }
@@ -10806,7 +10817,6 @@ fn main() -> Result<()> {
 
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
             let backend_win = backend.clone();
-            let client_slot_win = client_slot.clone();
             let bench_win = bench.clone();
             cx.open_window(
                 WindowOptions {
@@ -10826,7 +10836,6 @@ fn main() -> Result<()> {
                             cx,
                             &args_clone,
                             backend_win,
-                            client_slot_win,
                             bench_win,
                             ui_rx,
                             initial_server_error,

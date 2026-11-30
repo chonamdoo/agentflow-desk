@@ -712,6 +712,10 @@ impl BackendController {
         )
     }
 
+    pub(crate) fn shared_client_slot(&self) -> Arc<Mutex<Option<DeskClient>>> {
+        self.client_slot.clone()
+    }
+
     pub fn connect_client(&self, client: DeskClient) {
         *self.client_slot.lock().expect("client slot") = Some(client.clone());
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();

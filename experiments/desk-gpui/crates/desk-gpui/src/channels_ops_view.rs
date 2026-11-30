@@ -161,7 +161,7 @@ pub struct TicketCreateInput<'a> {
 }
 
 struct ChannelFieldSpec {
-    id: &'static str,
+    id: ElementId,
     key: ChannelsFieldKey,
     label: &'static str,
     placeholder: &'static str,
@@ -1406,7 +1406,7 @@ impl ChannelsOpsView {
                     .gap(px(10.0))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "pair-sender-input",
+                            id: "pair-sender-input".into(),
                             key: ChannelsFieldKey::PairSender,
                             label: "발신자 ID",
                             placeholder: "tg_user_42 / U012345",
@@ -1417,7 +1417,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "pair-display-name-input",
+                            id: "pair-display-name-input".into(),
                             key: ChannelsFieldKey::PairDisplayName,
                             label: "표시 이름",
                             placeholder: "운영자 휴대전화",
@@ -1428,7 +1428,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "pair-projects-input",
+                            id: "pair-projects-input".into(),
                             key: ChannelsFieldKey::PairProjects,
                             label: "허용 프로젝트 (쉼표 구분, 선택)",
                             placeholder: "proj-core, proj-web",
@@ -1531,11 +1531,7 @@ impl ChannelsOpsView {
                                 .child(
                                     div().w(px(170.0)).child(self.render_input_field(
                                         ChannelFieldSpec {
-                                            id: match ix {
-                                                0 => "pair-confirm-code-0",
-                                                1 => "pair-confirm-code-1",
-                                                _ => "pair-confirm-code-n",
-                                            },
+                                            id: ("pair-confirm-code", ix).into(),
                                             key: ChannelsFieldKey::ConfirmCode(pid.clone()),
                                             label: "확인 코드",
                                             placeholder: "8자리 코드",
@@ -1970,7 +1966,7 @@ impl ChannelsOpsView {
                     .gap(px(10.0))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "ticket-record-input",
+                            id: "ticket-record-input".into(),
                             key: ChannelsFieldKey::TicketRecordId,
                             label: "페어링 레코드 ID",
                             placeholder: "pair-...",
@@ -1981,7 +1977,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "ticket-channel-input",
+                            id: "ticket-channel-input".into(),
                             key: ChannelsFieldKey::TicketChannelId,
                             label: "채널 / 채팅 ID",
                             placeholder: "chat-1 / C01234",
@@ -1992,7 +1988,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "ticket-project-input",
+                            id: "ticket-project-input".into(),
                             key: ChannelsFieldKey::TicketProject,
                             label: "프로젝트 ID",
                             placeholder: "proj-core",
@@ -2003,7 +1999,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "ticket-run-input",
+                            id: "ticket-run-input".into(),
                             key: ChannelsFieldKey::TicketRun,
                             label: "실행 ID",
                             placeholder: "run-101",
@@ -2014,7 +2010,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "ticket-action-key-input",
+                            id: "ticket-action-key-input".into(),
                             key: ChannelsFieldKey::TicketActionKey,
                             label: "액션 키",
                             placeholder: "ak-approve-1",
@@ -2026,7 +2022,7 @@ impl ChannelsOpsView {
                     .when(self.ticket_op_decide, |row| {
                         row.child(self.render_input_field(
                             ChannelFieldSpec {
-                                id: "ticket-choice-input",
+                                id: "ticket-choice-input".into(),
                                 key: ChannelsFieldKey::TicketChoiceIndex,
                                 label: "선택지 인덱스",
                                 placeholder: "0",
@@ -2192,7 +2188,7 @@ impl ChannelsOpsView {
                     .gap(px(10.0))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "email-msg-id-input",
+                            id: "email-msg-id-input".into(),
                             key: ChannelsFieldKey::EmailMessageId,
                             label: "메시지 ID",
                             placeholder: "msg-preview-1",
@@ -2203,7 +2199,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "email-from-input",
+                            id: "email-from-input".into(),
                             key: ChannelsFieldKey::EmailFrom,
                             label: "보낸 사람 (From)",
                             placeholder: "operator@example.com",
@@ -2214,7 +2210,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "email-to-input",
+                            id: "email-to-input".into(),
                             key: ChannelsFieldKey::EmailTo,
                             label: "받는 사람 (To)",
                             placeholder: "desk@localhost",
@@ -2225,7 +2221,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "email-subject-input",
+                            id: "email-subject-input".into(),
                             key: ChannelsFieldKey::EmailSubject,
                             label: "제목 (Subject)",
                             placeholder: "실행 상태 확인",
@@ -2237,7 +2233,7 @@ impl ChannelsOpsView {
             )
             .child(self.render_input_field(
                 ChannelFieldSpec {
-                    id: "email-body-input",
+                    id: "email-body-input".into(),
                     key: ChannelsFieldKey::EmailBody,
                     label: "이메일 본문",
                     placeholder: "본문을 입력하세요",
@@ -2362,7 +2358,7 @@ impl ChannelsOpsView {
                     .gap(px(10.0))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "inbound-sender-input",
+                            id: "inbound-sender-input".into(),
                             key: ChannelsFieldKey::InboundSender,
                             label: "발신자 ID",
                             placeholder: "tg_operator",
@@ -2373,7 +2369,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "inbound-channel-input",
+                            id: "inbound-channel-input".into(),
                             key: ChannelsFieldKey::InboundChannel,
                             label: "채널 ID",
                             placeholder: "chat-1",
@@ -2384,7 +2380,7 @@ impl ChannelsOpsView {
                     ))
                     .child(self.render_input_field(
                         ChannelFieldSpec {
-                            id: "inbound-text-input",
+                            id: "inbound-text-input".into(),
                             key: ChannelsFieldKey::InboundText,
                             label: "메시지 텍스트",
                             placeholder: "/board, /start proj Check, /approve act_1",
