@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
-const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(18);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const RECOVERY_TERM_GRACE: Duration = Duration::from_secs(3);

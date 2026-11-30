@@ -472,10 +472,25 @@ pub enum BackendMsg {
     },
     OpenMobilePairing,
     CloseMobilePairing,
-    NetworkStatusLoaded(Result<NetworkStateBundle, String>),
-    MobilePairIssued(Result<MobilePairResponse, String>),
-    TailscaleToggled(Result<TailscaleStatus, String>),
-    TailscalePairIssued(Result<TailscalePairResponse, String>),
+    ConnectionGenerationChanged,
+    NetworkStatusLoaded {
+        request_gen: u64,
+        result: Result<NetworkStateBundle, String>,
+    },
+    MobilePairIssued {
+        request_gen: u64,
+        scope: MobileScope,
+        result: Result<MobilePairResponse, String>,
+    },
+    TailscaleToggled {
+        request_gen: u64,
+        keep_busy: bool,
+        result: Result<TailscaleStatus, String>,
+    },
+    TailscalePairIssued {
+        request_gen: u64,
+        result: Result<TailscalePairResponse, String>,
+    },
     NetworkDeviceRevoked(Result<(String, NetworkStateBundle), String>),
     SettingsDocumentLoaded(Result<Box<SettingsDocument>, String>),
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
@@ -513,7 +528,10 @@ pub enum BackendMsg {
         saved: bool,
         result: Result<UsageSettingsResponse, String>,
     },
-    UsageSessionLoaded(Result<UsageSessionSummary, String>),
+    UsageSessionLoaded {
+        session_id: String,
+        result: Result<UsageSessionSummary, String>,
+    },
     UsageProjectLoaded(Result<UsageProjectSummary, String>),
     UsageCsvExported(Result<String, String>),
     CloseGlobalSearchModal,
@@ -531,6 +549,8 @@ pub struct BackendController {
     client_slot: Arc<Mutex<Option<DeskClient>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     realtime_gen: Arc<AtomicU64>,
+    tailscale_op_gen: Arc<AtomicU64>,
+    network_status_gen: Arc<AtomicU64>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
@@ -704,6 +724,8 @@ impl BackendController {
         let client_slot = Arc::new(Mutex::new(None));
         let realtime_slot = Arc::new(Mutex::new(None));
         let realtime_gen = Arc::new(AtomicU64::new(0));
+        let tailscale_op_gen = Arc::new(AtomicU64::new(0));
+        let network_status_gen = Arc::new(AtomicU64::new(0));
         let managed_server_slot = Arc::new(Mutex::new(None));
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
@@ -714,6 +736,8 @@ impl BackendController {
             client_slot,
             realtime_slot,
             realtime_gen,
+            tailscale_op_gen,
+            network_status_gen,
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
@@ -795,7 +819,10 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tailscale_op_gen.fetch_add(1, Ordering::AcqRel);
+        self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let tx = self.ui_tx.clone();
+        let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
         self.runtime.spawn(async move {
             if let Some(prev) = old_rt {
@@ -3215,6 +3242,9 @@ impl BackendController {
     /// Queries `GET /api/usage/limits` and posts [`BackendMsg::UsageServerLimitsLoaded`].
     pub fn load_usage_server_limits(&self) {
         let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageServerLimitsLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -3228,14 +3258,17 @@ impl BackendController {
     }
 
     /// Queries `GET /api/usage/budgets` and posts [`BackendMsg::UsageBudgetsLoaded`].
-    pub fn load_usage_budgets(&self) {
+    pub fn load_usage_budgets(&self, tz_offset_minutes: i32) {
         let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageBudgetsLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_usage_budgets()
+                .get_usage_budgets_with_tz(Some(tz_offset_minutes))
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(BackendMsg::UsageBudgetsLoaded(res)).await;
@@ -3287,17 +3320,26 @@ impl BackendController {
     }
 
     /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
-    pub fn load_usage_session(&self, session_id: String) {
+    pub fn load_usage_session(&self, session_id: String, query: UsageReportQuery) {
         let Some(client) = self.current_desk_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageSessionLoaded {
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_usage_session(&session_id)
+                .get_usage_session_with_query(&session_id, &query)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::UsageSessionLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::UsageSessionLoaded {
+                    session_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -4336,46 +4378,86 @@ impl BackendController {
 
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
+        let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::NetworkStatusLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::NetworkStatusLoaded {
+                request_gen: net_gen,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let net_slot = self.network_status_gen.clone();
         self.runtime.spawn(async move {
             let res = fetch_network_bundle(&client).await;
-            let _ = tx.send(BackendMsg::NetworkStatusLoaded(res)).await;
+            if net_slot.load(Ordering::Acquire) == net_gen {
+                let _ = tx
+                    .send(BackendMsg::NetworkStatusLoaded {
+                        request_gen: net_gen,
+                        result: res,
+                    })
+                    .await;
+            }
         });
     }
 
     /// Issues a single-use mobile pairing QR payload for the requested scope.
     pub fn issue_mobile_pair(&self, scope: Option<MobileScope>) {
+        self.issue_mobile_pair_with_gen(scope, 0);
+    }
+
+    /// Issues a single-use mobile pairing QR payload tagged with a UI request generation.
+    pub fn issue_mobile_pair_with_gen(&self, scope: Option<MobileScope>, request_gen: u64) {
+        let effective_scope = scope.unwrap_or(MobileScope::MobileStandard);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::MobilePairIssued(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::MobilePairIssued {
+                request_gen,
+                scope: effective_scope,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .issue_mobile_pair(scope)
+                .issue_mobile_pair(Some(effective_scope))
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::MobilePairIssued(res)).await;
+            let _ = tx
+                .send(BackendMsg::MobilePairIssued {
+                    request_gen,
+                    scope: effective_scope,
+                    result: res,
+                })
+                .await;
         });
     }
 
-    /// Enables or disables Tailscale mobile ingress on the Desk server.
-    pub fn set_tailscale_enabled(&self, enabled: bool) {
+    /// Enables or disables Tailscale mobile ingress on the Desk server, issuing a single scoped QR on enable.
+    pub fn set_tailscale_enabled(&self, enabled: bool, scope: MobileScope) {
+        self.set_tailscale_enabled_with_gen(enabled, scope, 0);
+    }
+
+    /// Enables or disables Tailscale mobile ingress tagged with a monotonic request generation.
+    pub fn set_tailscale_enabled_with_gen(
+        &self,
+        enabled: bool,
+        scope: MobileScope,
+        request_gen: u64,
+    ) {
+        let op_gen = self.tailscale_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::TailscaleToggled(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::TailscaleToggled {
+                request_gen,
+                keep_busy: false,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let op_slot = self.tailscale_op_gen.clone();
+        let net_slot = self.network_status_gen.clone();
         self.runtime.spawn(async move {
             let res = if enabled {
                 client.enable_tailscale(None).await
@@ -4383,50 +4465,92 @@ impl BackendController {
                 client.disable_tailscale().await
             }
             .map_err(|e| e.to_string());
-            let should_issue_pair = enabled && res.as_ref().is_ok_and(|status| status.enabled);
-            let _ = tx.send(BackendMsg::TailscaleToggled(res)).await;
-            if should_issue_pair {
-                let pair_res = client
-                    .issue_mobile_pair(Some(MobileScope::MobileStandard))
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BackendMsg::MobilePairIssued(pair_res)).await;
-                let ts_pair_res = client
-                    .pair_tailscale(&TailscalePairRequest {
-                        label: None,
-                        scope: MobileScope::MobileStandard,
-                    })
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BackendMsg::TailscalePairIssued(ts_pair_res)).await;
+            if op_slot.load(Ordering::Acquire) != op_gen {
+                return;
             }
-            if let Ok(bundle) = fetch_network_bundle(&client).await {
-                let _ = tx.send(BackendMsg::NetworkStatusLoaded(Ok(bundle))).await;
+            let should_issue_pair = enabled && res.as_ref().is_ok_and(|status| status.enabled);
+            let _ = tx
+                .send(BackendMsg::TailscaleToggled {
+                    request_gen,
+                    keep_busy: should_issue_pair,
+                    result: res,
+                })
+                .await;
+            if should_issue_pair {
+                let ts_pair_res = client
+                    .pair_tailscale(&TailscalePairRequest { label: None, scope })
+                    .await
+                    .map_err(|e| e.to_string());
+                if op_slot.load(Ordering::Acquire) != op_gen {
+                    return;
+                }
+                let _ = tx
+                    .send(BackendMsg::TailscalePairIssued {
+                        request_gen,
+                        result: ts_pair_res,
+                    })
+                    .await;
+            }
+            if let Ok(bundle) = fetch_network_bundle(&client).await
+                && net_slot.load(Ordering::Acquire) == net_gen
+            {
+                let _ = tx
+                    .send(BackendMsg::NetworkStatusLoaded {
+                        request_gen: net_gen,
+                        result: Ok(bundle),
+                    })
+                    .await;
             }
         });
     }
 
     /// Issues a Tailscale mobile pairing QR code and deep link.
     pub fn issue_tailscale_pair(&self, scope: MobileScope) {
+        self.issue_tailscale_pair_with_gen(scope, 0);
+    }
+
+    /// Issues a Tailscale mobile pairing QR code and deep link tagged with a monotonic request generation.
+    pub fn issue_tailscale_pair_with_gen(&self, scope: MobileScope, request_gen: u64) {
+        let op_gen = self.tailscale_op_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::TailscalePairIssued(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::TailscalePairIssued {
+                request_gen,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let op_slot = self.tailscale_op_gen.clone();
+        let net_slot = self.network_status_gen.clone();
         self.runtime.spawn(async move {
             let req = TailscalePairRequest { label: None, scope };
             let res = client.pair_tailscale(&req).await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::TailscalePairIssued(res)).await;
-            if let Ok(bundle) = fetch_network_bundle(&client).await {
-                let _ = tx.send(BackendMsg::NetworkStatusLoaded(Ok(bundle))).await;
+            if op_slot.load(Ordering::Acquire) != op_gen {
+                return;
+            }
+            let _ = tx
+                .send(BackendMsg::TailscalePairIssued {
+                    request_gen,
+                    result: res,
+                })
+                .await;
+            if let Ok(bundle) = fetch_network_bundle(&client).await
+                && net_slot.load(Ordering::Acquire) == net_gen
+            {
+                let _ = tx
+                    .send(BackendMsg::NetworkStatusLoaded {
+                        request_gen: net_gen,
+                        result: Ok(bundle),
+                    })
+                    .await;
             }
         });
     }
 
     /// Revokes a single paired mobile or remote device and refreshes device list.
     pub fn revoke_network_device(&self, device_id: String) {
+        self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -4447,6 +4571,7 @@ impl BackendController {
 
     /// Revokes all paired mobile and remote devices and refreshes device list.
     pub fn revoke_all_network_devices(&self) {
+        self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::NetworkDeviceRevoked(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),

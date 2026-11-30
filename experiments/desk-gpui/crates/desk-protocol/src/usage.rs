@@ -367,6 +367,7 @@ pub struct UsageReportQuery {
     pub from: Option<String>,
     pub to: Option<String>,
     pub project_id: Option<String>,
+    pub tz_offset_minutes: Option<i32>,
 }
 
 impl UsageReportQuery {
@@ -378,7 +379,8 @@ impl UsageReportQuery {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if from.is_none() && to.is_none() && project_id.is_none() {
+        let tz_offset = self.tz_offset_minutes.map(|tz| tz.clamp(-840, 840));
+        if from.is_none() && to.is_none() && project_id.is_none() && tz_offset.is_none() {
             return;
         }
         let mut pairs = url.query_pairs_mut();
@@ -390,6 +392,9 @@ impl UsageReportQuery {
         }
         if let Some(project_id) = project_id {
             pairs.append_pair("projectId", project_id);
+        }
+        if let Some(tz) = tz_offset {
+            pairs.append_pair("tzOffsetMinutes", &tz.to_string());
         }
     }
 }
@@ -531,10 +536,25 @@ struct WrappedUsageBudgetWire {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectUsageBudgetWire {
+    #[serde(flatten)]
+    budget: UsageBudget,
+    #[serde(default)]
+    period_start: Option<String>,
+    #[serde(default)]
+    spent_usd: Option<f64>,
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum UsageBudgetEntryWire {
     Wrapped(WrappedUsageBudgetWire),
-    Direct(UsageBudget),
+    Direct(DirectUsageBudgetWire),
 }
 
 impl<'de> Deserialize<'de> for UsageBudgetEntry {
@@ -550,12 +570,12 @@ impl<'de> Deserialize<'de> for UsageBudgetEntry {
                 percent: w.percent,
                 state: w.state,
             }),
-            UsageBudgetEntryWire::Direct(budget) => Ok(Self {
-                budget,
-                period_start: None,
-                spent_usd: None,
-                percent: None,
-                state: None,
+            UsageBudgetEntryWire::Direct(d) => Ok(Self {
+                budget: d.budget,
+                period_start: d.period_start,
+                spent_usd: d.spent_usd,
+                percent: d.percent,
+                state: d.state,
             }),
         }
     }
@@ -675,6 +695,8 @@ pub struct UsageBreakdownRequest {
     pub to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tz_offset_minutes: Option<i32>,
 }
 
 /// Response payload from `POST /api/usage/breakdown`.
@@ -747,11 +769,22 @@ impl DeskClient {
         &self,
         session_id: &str,
     ) -> Result<UsageSessionSummary, DeskError> {
+        self.get_usage_session_with_query(session_id, &UsageReportQuery::default())
+            .await
+    }
+
+    /// Calls `GET /api/usage/sessions/{id}` with optional date range and timezone offset.
+    pub async fn get_usage_session_with_query(
+        &self,
+        session_id: &str,
+        query: &UsageReportQuery,
+    ) -> Result<UsageSessionSummary, DeskError> {
         let clean_id = validate_path_id(session_id, "session_id")?;
         let mut url = self.config().http_url("api/usage/sessions")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_id);
+        query.write_query_pairs(&mut url);
         self.get_url_json(url).await
     }
 
@@ -775,7 +808,20 @@ impl DeskClient {
 
     /// Calls `GET /api/usage/budgets` returning configured budgets.
     pub async fn get_usage_budgets(&self) -> Result<UsageBudgetsResponse, DeskError> {
-        self.get_json("api/usage/budgets").await
+        self.get_usage_budgets_with_tz(None).await
+    }
+
+    /// Calls `GET /api/usage/budgets` with optional local timezone offset in minutes.
+    pub async fn get_usage_budgets_with_tz(
+        &self,
+        tz_offset_minutes: Option<i32>,
+    ) -> Result<UsageBudgetsResponse, DeskError> {
+        let mut url = self.config().http_url("api/usage/budgets")?;
+        if let Some(tz) = tz_offset_minutes {
+            url.query_pairs_mut()
+                .append_pair("tzOffsetMinutes", &tz.clamp(-840, 840).to_string());
+        }
+        self.get_url_json(url).await
     }
 
     /// Calls `GET /api/usage/settings` returning current usage settings and bundled model prices.
@@ -788,7 +834,11 @@ impl DeskClient {
         &self,
         req: &UsageBreakdownRequest,
     ) -> Result<UsageBreakdownResponse, DeskError> {
-        let url = self.config().http_url("api/usage/breakdown")?;
+        let mut url = self.config().http_url("api/usage/breakdown")?;
+        if let Some(tz) = req.tz_offset_minutes {
+            url.query_pairs_mut()
+                .append_pair("tzOffsetMinutes", &tz.clamp(-840, 840).to_string());
+        }
         let response = self
             .authorized_request(Method::POST, url)?
             .json(req)
@@ -892,7 +942,8 @@ mod tests {
                     "period": "daily",
                     "limitUsd": 25.0,
                     "warnAtPercent": 80,
-                    "enabled": true
+                    "enabled": true,
+                    "spentUsd": 12.25
                 },
                 {
                     "budget": {
@@ -913,7 +964,7 @@ mod tests {
         .unwrap();
         assert_eq!(resp.budgets.len(), 2);
         assert_eq!(resp.budgets[0].budget.id, "b-raw");
-        assert_eq!(resp.budgets[0].spent_usd, None);
+        assert_eq!(resp.budgets[0].spent_usd, Some(12.25));
         assert_eq!(resp.budgets[1].budget.id, "b-wrapped");
         assert_eq!(resp.budgets[1].spent_usd, Some(60.0));
         assert_eq!(resp.budgets[1].state.as_deref(), Some("ok"));
@@ -985,13 +1036,14 @@ mod tests {
                 from: Some("2026-11-01".to_string()),
                 to: Some("2026-11-30".to_string()),
                 project_id: Some("p-1".to_string()),
+                tz_offset_minutes: Some(540),
             })
             .await
             .unwrap();
         assert_eq!(report.totals.turns, 4);
         assert_eq!(report.by_project[0].label, "Alpha");
         let req = req_rx.await.unwrap();
-        assert!(req.starts_with("GET /api/usage/report?from=2026-11-01&to=2026-11-30&projectId=p-1 "));
+        assert!(req.starts_with("GET /api/usage/report?from=2026-11-01&to=2026-11-30&projectId=p-1&tzOffsetMinutes=540 "));
 
         let (csv_url, csv_rx) = spawn_one_shot_server(
             "text/csv; charset=utf-8",
@@ -1131,5 +1183,88 @@ mod tests {
         assert_eq!(found.hits.len(), 1);
         assert!(found.hits[0].snippet_parts[1].is_match);
         assert!(search_rx.await.unwrap().starts_with("GET /api/search/transcripts?q=panic&projectId=p-1&limit=25 "));
+
+        let (tz_sess_url, tz_sess_rx) = spawn_one_shot_server(
+            "application/json",
+            json!({ "sessionId": "s-10", "totals": { "costUsd": 1.0, "turns": 1 }, "turns": 1 })
+                .to_string(),
+        )
+        .await;
+        let tz_sess_client =
+            DeskClient::new(DeskConfig::new(&tz_sess_url, "tok-123456").unwrap()).unwrap();
+        let tz_sess = tz_sess_client
+            .get_usage_session_with_query(
+                "s-10",
+                &UsageReportQuery {
+                    from: Some("2026-11-24".to_string()),
+                    to: Some("2026-11-30".to_string()),
+                    project_id: None,
+                    tz_offset_minutes: Some(-300),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(tz_sess.session_id, "s-10");
+        assert!(
+            tz_sess_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/usage/sessions/s-10?from=2026-11-24&to=2026-11-30&tzOffsetMinutes=-300 ")
+        );
+
+        let (tz_bud_url, tz_bud_rx) = spawn_one_shot_server(
+            "application/json",
+            json!({
+                "budgets": [{
+                    "id": "b-1",
+                    "projectId": null,
+                    "period": "daily",
+                    "limitUsd": 10.0,
+                    "warnAtPercent": 80,
+                    "enabled": true,
+                    "spentUsd": 2.5
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        let tz_bud_client =
+            DeskClient::new(DeskConfig::new(&tz_bud_url, "tok-123456").unwrap()).unwrap();
+        let tz_bud = tz_bud_client.get_usage_budgets_with_tz(Some(540)).await.unwrap();
+        assert_eq!(tz_bud.budgets[0].spent_usd, Some(2.5));
+        assert!(
+            tz_bud_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/usage/budgets?tzOffsetMinutes=540 ")
+        );
+
+        let (tz_bd_url, tz_bd_rx) = spawn_one_shot_server(
+            "application/json",
+            json!({
+                "groupBy": "day",
+                "from": "2026-11-24",
+                "to": "2026-11-30",
+                "totals": { "costUsd": 1.0, "turns": 1 },
+                "buckets": []
+            })
+            .to_string(),
+        )
+        .await;
+        let tz_bd_client =
+            DeskClient::new(DeskConfig::new(&tz_bd_url, "tok-123456").unwrap()).unwrap();
+        let _ = tz_bd_client
+            .post_usage_breakdown(&UsageBreakdownRequest {
+                group_by: Some("day".to_string()),
+                from: Some("2026-11-24".to_string()),
+                to: Some("2026-11-30".to_string()),
+                project_id: None,
+                tz_offset_minutes: Some(540),
+            })
+            .await
+            .unwrap();
+        let tz_bd_req = tz_bd_rx.await.unwrap();
+        assert!(tz_bd_req.starts_with("POST /api/usage/breakdown?tzOffsetMinutes=540 "));
+        assert!(tz_bd_req.contains("\"tzOffsetMinutes\":540"));
     }
 }

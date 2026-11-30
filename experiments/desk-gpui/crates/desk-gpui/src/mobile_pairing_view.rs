@@ -892,6 +892,45 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
+fn should_accept_request_gen(active_gen: u64, response_gen: u64) -> bool {
+    response_gen == 0 || response_gen == active_gen
+}
+
+fn tailscale_probe_badge_spec(
+    ts_serve_ready: bool,
+    probe: &TailscaleVpnProbe,
+) -> (&'static str, StatusTone) {
+    if ts_serve_ready {
+        ("원격 연결 준비됨", StatusTone::Done)
+    } else if probe.connected && probe.https_serve_enabled {
+        ("HTTPS 사용 가능", StatusTone::Idle)
+    } else if probe.connected {
+        ("VPN 연결됨", StatusTone::Idle)
+    } else {
+        ("연결 안 됨", StatusTone::Idle)
+    }
+}
+
+fn parse_scope_from_pair_uri(raw: &str) -> Option<MobileScope> {
+    let (_, query) = raw.split_once('?')?;
+    for pair in query.split('&') {
+        let (key, val) = pair.split_once('=')?;
+        if key == "scope" {
+            if val.eq_ignore_ascii_case("mobile:readonly")
+                || val.eq_ignore_ascii_case("mobile%3areadonly")
+            {
+                return Some(MobileScope::MobileReadonly);
+            }
+            if val.eq_ignore_ascii_case("mobile:standard")
+                || val.eq_ignore_ascii_case("mobile%3astandard")
+            {
+                return Some(MobileScope::MobileStandard);
+            }
+        }
+    }
+    None
+}
+
 /// Maps a [`TailscaleServeState`] to its design-system [`StatusTone`].
 pub fn tailscale_state_tone(state: TailscaleServeState) -> StatusTone {
     match state {
@@ -1002,6 +1041,9 @@ pub struct MobilePairingCallbacks {
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
+pub type ScopedTailscaleToggleCallback = Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>;
+pub type ScopedPairCallback = Arc<dyn Fn(MobileScope, u64) + Send + Sync>;
+
 /// Standalone GPUI modal view for mobile QR pairing, Tailscale ingress, and paired-device management.
 pub struct MobilePairingView {
     pub focus_handle: FocusHandle,
@@ -1012,6 +1054,7 @@ pub struct MobilePairingView {
     pub vpn_probe: Option<TailscaleVpnProbe>,
     pub selected_scope: MobileScope,
     pub mobile_pair: Option<MobilePairResponse>,
+    pub mobile_pair_scope: Option<MobileScope>,
     pub mobile_qr: Option<QrMatrix>,
     pub tailscale_pair: Option<TailscalePairResponse>,
     pub tailscale_qr: Option<QrMatrix>,
@@ -1020,11 +1063,17 @@ pub struct MobilePairingView {
     pub pair_busy: bool,
     pub tailscale_busy: bool,
     pub devices_busy: bool,
+    pub tailscale_request_gen: u64,
+    pub mobile_pair_request_gen: u64,
+    pub network_status_gen: u64,
     pub error_message: Option<String>,
     pub status_banner: Option<String>,
     pub setup_guide_expanded_when_enabled: bool,
     scroll: ScrollHandle,
     callbacks: MobilePairingCallbacks,
+    on_toggle_tailscale_scoped: Option<ScopedTailscaleToggleCallback>,
+    on_issue_mobile_pair_gen: Option<ScopedPairCallback>,
+    on_issue_tailscale_pair_gen: Option<ScopedPairCallback>,
     pub layout_observer: Option<MobilePairingBoundsObserver>,
 }
 
@@ -1055,6 +1104,7 @@ impl MobilePairingView {
             vpn_probe: None,
             selected_scope: MobileScope::MobileStandard,
             mobile_pair: None,
+            mobile_pair_scope: None,
             mobile_qr: None,
             tailscale_pair: None,
             tailscale_qr: None,
@@ -1063,16 +1113,63 @@ impl MobilePairingView {
             pair_busy: false,
             tailscale_busy: false,
             devices_busy: false,
+            tailscale_request_gen: 0,
+            mobile_pair_request_gen: 0,
+            network_status_gen: 0,
             error_message: None,
             status_banner: None,
             setup_guide_expanded_when_enabled: false,
             scroll: ScrollHandle::new(),
             callbacks,
+            on_toggle_tailscale_scoped: None,
+            on_issue_mobile_pair_gen: None,
+            on_issue_tailscale_pair_gen: None,
             layout_observer: None,
         }
     }
 
+    /// Attaches scope- and generation-aware callbacks for live desktop pairing orchestration.
+    pub fn set_scoped_callbacks(
+        &mut self,
+        on_toggle_tailscale_scoped: Arc<dyn Fn(bool, MobileScope, u64) + Send + Sync>,
+        on_issue_mobile_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
+        on_issue_tailscale_pair_gen: Arc<dyn Fn(MobileScope, u64) + Send + Sync>,
+    ) {
+        self.on_toggle_tailscale_scoped = Some(on_toggle_tailscale_scoped);
+        self.on_issue_mobile_pair_gen = Some(on_issue_mobile_pair_gen);
+        self.on_issue_tailscale_pair_gen = Some(on_issue_tailscale_pair_gen);
+    }
+
+    fn next_tailscale_request_gen(&mut self) -> u64 {
+        self.tailscale_request_gen = self.tailscale_request_gen.wrapping_add(1).max(1);
+        self.tailscale_request_gen
+    }
+
+    fn next_mobile_pair_request_gen(&mut self) -> u64 {
+        self.mobile_pair_request_gen = self.mobile_pair_request_gen.wrapping_add(1).max(1);
+        self.mobile_pair_request_gen
+    }
+
+    fn invalidate_pairing_qrs_inner(&mut self) {
+        self.mobile_pair = None;
+        self.mobile_pair_scope = None;
+        self.mobile_qr = None;
+        self.tailscale_pair = None;
+        self.tailscale_qr = None;
+    }
+
+    /// Clears issued pairing QR codes and advances request generations on connection change.
+    pub fn on_connection_generation_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_pairing_qrs_inner();
+        self.tailscale_busy = false;
+        self.pair_busy = false;
+        self.next_tailscale_request_gen();
+        self.next_mobile_pair_request_gen();
+        cx.notify();
+    }
+
     /// Updates network, Tailscale, and VPN probe snapshots from the backend.
+    #[allow(dead_code)]
     pub fn apply_network_state(
         &mut self,
         network: NetworkStatus,
@@ -1081,58 +1178,109 @@ impl MobilePairingView {
         vpn_probe: Option<TailscaleVpnProbe>,
         cx: &mut Context<Self>,
     ) {
-        let was_loading = self.loading;
+        self.apply_network_state_with_gen(0, network, tailscale, tailscale_error, vpn_probe, cx);
+    }
+
+    /// Updates network, Tailscale, and VPN probe snapshots while rejecting stale generations.
+    pub fn apply_network_state_with_gen(
+        &mut self,
+        request_gen: u64,
+        network: NetworkStatus,
+        tailscale: Option<TailscaleStatus>,
+        tailscale_error: Option<String>,
+        vpn_probe: Option<TailscaleVpnProbe>,
+        cx: &mut Context<Self>,
+    ) {
+        if request_gen != 0 && request_gen < self.network_status_gen {
+            return;
+        }
+        if request_gen != 0 {
+            self.network_status_gen = request_gen;
+        }
+        let prev_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
+        let next_enabled = tailscale.as_ref().is_some_and(|s| s.enabled);
+        let prev_base = self
+            .tailscale
+            .as_ref()
+            .and_then(|s| s.base_url.as_deref());
+        let next_base = tailscale.as_ref().and_then(|s| s.base_url.as_deref());
+        let prev_ingress = self.tailscale.as_ref().and_then(|s| s.ts_ingress_port);
+        let next_ingress = tailscale.as_ref().and_then(|s| s.ts_ingress_port);
+        let port_changed = self.network.port != 0 && self.network.port != network.port;
+        if (prev_enabled && (!next_enabled || prev_base != next_base || prev_ingress != next_ingress))
+            || port_changed
+        {
+            self.invalidate_pairing_qrs_inner();
+        }
         self.network = network;
         self.tailscale = tailscale;
-        self.tailscale_error = tailscale_error;
+        self.tailscale_error = tailscale_error.map(|e| format_tailscale_raw_error_ko(&e));
         self.vpn_probe = vpn_probe;
         self.loading = false;
         self.devices_busy = false;
-        if was_loading {
-            self.error_message = None;
-        }
+        self.error_message = None;
         cx.notify();
     }
 
     /// Applies the result of issuing a local mobile pairing QR payload.
+    #[allow(dead_code)]
     pub fn apply_mobile_pair(
         &mut self,
         res: Result<MobilePairResponse, String>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_mobile_pair_with_gen(0, MobileScope::MobileStandard, res, cx);
+    }
+
+    /// Applies the result of issuing a local mobile pairing QR payload with generation and scope tracking.
+    pub fn apply_mobile_pair_with_gen(
+        &mut self,
+        request_gen: u64,
+        scope: MobileScope,
+        res: Result<MobilePairResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_accept_request_gen(self.mobile_pair_request_gen, request_gen) {
+            return;
+        }
         self.pair_busy = false;
         match res {
             Ok(pair) => {
+                let issued_scope = parse_scope_from_pair_uri(&pair.pair_uri).unwrap_or(scope);
                 let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
                 let is_loopback = pair
                     .loopback_only
                     .unwrap_or_else(|| is_loopback_base_url(&pair.recommended_base_url));
                 if is_loopback && !ts_enabled {
                     self.mobile_qr = None;
+                    self.mobile_pair_scope = Some(issued_scope);
                     self.error_message = None;
                     self.status_banner = Some(
                         "현재 로컬 전용(127.0.0.1) 주소입니다. 위 '휴대폰 연결 켜고 QR 만들기'를 눌러 휴대폰 연결을 켜 주세요."
                             .to_string(),
                     );
+                    self.mobile_pair = Some(pair);
                 } else {
                     match encode_byte_qr(pair.pair_uri.as_bytes()) {
                         Ok(qr) => {
                             self.mobile_qr = Some(qr);
+                            self.mobile_pair_scope = Some(issued_scope);
                             self.error_message = None;
                             self.status_banner = Some(
                                 "모바일 페어링 QR 코드를 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하세요."
                                     .to_string(),
                             );
+                            self.mobile_pair = Some(pair);
                         }
                         Err(err) => {
-                            self.mobile_qr = None;
+                            self.invalidate_pairing_qrs_inner();
                             self.error_message = Some(format!("QR 코드 생성 실패: {err}"));
                         }
                     }
                 }
-                self.mobile_pair = Some(pair);
             }
             Err(err) => {
+                self.invalidate_pairing_qrs_inner();
                 self.error_message = Some(err);
             }
         }
@@ -1140,27 +1288,35 @@ impl MobilePairingView {
     }
 
     /// Applies the result of enabling or disabling Tailscale ingress.
+    #[allow(dead_code)]
     pub fn apply_tailscale_status(
         &mut self,
         res: Result<TailscaleStatus, String>,
         cx: &mut Context<Self>,
     ) {
-        self.tailscale_busy = false;
+        self.apply_tailscale_status_with_gen(0, false, res, cx);
+    }
+
+    /// Applies the result of enabling or disabling Tailscale ingress with generation and busy-lock state.
+    pub fn apply_tailscale_status_with_gen(
+        &mut self,
+        request_gen: u64,
+        keep_busy: bool,
+        res: Result<TailscaleStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_accept_request_gen(self.tailscale_request_gen, request_gen) {
+            return;
+        }
         match res {
             Ok(status) => {
+                self.tailscale_busy = keep_busy && status.enabled;
                 if !status.enabled {
-                    self.tailscale_pair = None;
-                    self.tailscale_qr = None;
+                    self.tailscale_busy = false;
+                    self.invalidate_pairing_qrs_inner();
                 }
-                let error_message = if !status.enabled {
-                    status
-                        .last_error
-                        .as_ref()
-                        .map(|err| format_tailscale_error_ko(&err.code, &err.message))
-                } else {
-                    None
-                };
-                let banner = if error_message.is_some() {
+                let has_last_error = status.last_error.is_some();
+                let banner = if has_last_error {
                     None
                 } else if status.enabled {
                     Some("Tailscale 모바일 페어링이 켜졌습니다.".to_string())
@@ -1174,22 +1330,40 @@ impl MobilePairingView {
                 };
                 self.tailscale = Some(status);
                 self.tailscale_error = None;
-                self.error_message = error_message;
+                self.error_message = None;
                 self.status_banner = banner;
             }
             Err(err) => {
-                self.error_message = Some(format_tailscale_raw_error_ko(&err));
+                self.tailscale_busy = false;
+                self.invalidate_pairing_qrs_inner();
+                self.error_message = None;
+                self.tailscale_error = Some(format_tailscale_raw_error_ko(&err));
+                self.status_banner = None;
             }
         }
         cx.notify();
     }
 
     /// Applies the result of issuing a Tailscale mobile pairing QR payload.
+    #[allow(dead_code)]
     pub fn apply_tailscale_pair(
         &mut self,
         res: Result<TailscalePairResponse, String>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_tailscale_pair_with_gen(0, res, cx);
+    }
+
+    /// Applies the result of issuing a Tailscale mobile pairing QR payload with generation tracking.
+    pub fn apply_tailscale_pair_with_gen(
+        &mut self,
+        request_gen: u64,
+        res: Result<TailscalePairResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_accept_request_gen(self.tailscale_request_gen, request_gen) {
+            return;
+        }
         self.tailscale_busy = false;
         match res {
             Ok(pair) => {
@@ -1205,8 +1379,9 @@ impl MobilePairingView {
                     .or_else(|| build_mobile_pair_deeplink(&pair, base_url, &self.server_version))
                     .unwrap_or_else(|| pair.qr_uri.clone());
                 if qr_payload.trim().is_empty() {
-                    self.tailscale_pair = None;
-                    self.tailscale_qr = None;
+                    self.invalidate_pairing_qrs_inner();
+                    self.error_message = None;
+                    self.tailscale_error = None;
                     self.status_banner = Some(
                         "Tailscale 연결이 꺼져 있습니다. 먼저 'Tailscale 켜기'를 눌러 주세요."
                             .to_string(),
@@ -1214,22 +1389,28 @@ impl MobilePairingView {
                 } else {
                     match encode_byte_qr(qr_payload.as_bytes()) {
                         Ok(qr) => {
+                            let ttl_text = format_expiry_ttl_ko(&pair.expires_at, now_unix_secs());
                             self.tailscale_qr = Some(qr);
                             self.error_message = None;
-                            self.status_banner = Some(
-                                "Tailscale 페어링 QR이 생성되었습니다 (2분간 유효).".to_string(),
-                            );
+                            self.tailscale_error = None;
+                            self.status_banner = Some(format!(
+                                "Tailscale 페어링 QR이 생성되었습니다 ({ttl_text})."
+                            ));
+                            self.tailscale_pair = Some(pair);
                         }
                         Err(err) => {
-                            self.tailscale_qr = None;
-                            self.error_message = Some(format!("Tailscale QR 생성 실패: {err}"));
+                            self.invalidate_pairing_qrs_inner();
+                            self.error_message = None;
+                            self.tailscale_error = Some(format!("Tailscale QR 생성 실패: {err}"));
                         }
                     }
-                    self.tailscale_pair = Some(pair);
                 }
             }
             Err(err) => {
-                self.error_message = Some(err);
+                self.invalidate_pairing_qrs_inner();
+                self.error_message = None;
+                self.tailscale_error = Some(format_tailscale_raw_error_ko(&err));
+                self.status_banner = None;
             }
         }
         cx.notify();
@@ -1383,6 +1564,10 @@ impl MobilePairingView {
             );
         }
 
+        let issued_scope = parse_scope_from_pair_uri(&pair.pair_uri)
+            .or(self.mobile_pair_scope)
+            .unwrap_or(MobileScope::MobileStandard);
+
         div()
             .flex_1()
             .min_w(px(220.0))
@@ -1401,7 +1586,7 @@ impl MobilePairingView {
                     .child(status_pill(
                         palette,
                         "●",
-                        self.selected_scope.label_ko(),
+                        issued_scope.label_ko(),
                         StatusTone::Running,
                     ))
                     .child(status_pill(
@@ -1506,6 +1691,169 @@ impl MobilePairingView {
             )
     }
 
+    fn render_tailscale_qr_card(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        pair: &TailscalePairResponse,
+        qr: &QrMatrix,
+        is_top_card: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (id_prefix, qr_size_px) = if is_top_card {
+            ("ts-top", 168.0)
+        } else {
+            ("ts", 152.0)
+        };
+        let base_url = self.tailscale.as_ref().and_then(|s| s.base_url.as_deref());
+        let deeplink = build_mobile_pair_deeplink(pair, base_url, &self.server_version);
+        let uri_copy = pair
+            .pair_uri
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&pair.qr_uri)
+            .to_string();
+        let deeplink_copy = deeplink.clone();
+        let code_copy = pair.code.clone();
+        let ttl_text = format_expiry_ttl_ko(&pair.expires_at, now_secs);
+        let is_expired = parse_rfc3339_unix_secs(&pair.expires_at).is_some_and(|e| e <= now_secs);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(14.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(palette.tint_border(palette.running))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap(px(14.0))
+            .child(render_qr_canvas(qr, qr_size_px, palette))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                pair.scope.label_ko(),
+                                StatusTone::Running,
+                            ))
+                            .child(status_pill(
+                                palette,
+                                "⏱",
+                                ttl_text,
+                                if is_expired {
+                                    StatusTone::Failed
+                                } else {
+                                    StatusTone::Done
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!("호스트: {}", pair.host)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_color(rgb(palette.fg2))
+                            .child(pair.qr_uri.clone()),
+                    )
+                    .when_some(deeplink, |col, link| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_color(rgb(palette.fg3))
+                                .child(link),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Self::render_pill_button(
+                                SharedString::from(format!("{id_prefix}-copy-uri")),
+                                "URI 복사",
+                                true,
+                                palette,
+                                move |this, cx| {
+                                    this.copy_text(uri_copy.clone(), "Tailscale URI를", cx);
+                                },
+                                cx,
+                            ))
+                            .child(Self::render_pill_button(
+                                SharedString::from(format!("{id_prefix}-copy-code")),
+                                "코드 복사",
+                                true,
+                                palette,
+                                move |this, cx| {
+                                    this.copy_text(code_copy.clone(), "페어링 코드를", cx);
+                                },
+                                cx,
+                            ))
+                            .when_some(deeplink_copy, |row, link| {
+                                row.child(Self::render_pill_button(
+                                    SharedString::from(format!("{id_prefix}-copy-deeplink")),
+                                    "모바일 링크 복사",
+                                    true,
+                                    palette,
+                                    move |this, cx| {
+                                        this.copy_text(link.clone(), "모바일 딥링크를", cx);
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .child(Self::render_pill_button(
+                                SharedString::from(format!("{id_prefix}-hide-qr")),
+                                "숨기기",
+                                true,
+                                palette,
+                                |this, cx| {
+                                    this.tailscale_pair = None;
+                                    this.tailscale_qr = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
     fn render_local_pairing_section(
         &self,
         palette: &'static ThemePalette,
@@ -1514,7 +1862,7 @@ impl MobilePairingView {
     ) -> gpui::Div {
         let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
         let is_busy = if ts_enabled {
-            self.pair_busy
+            self.pair_busy || self.tailscale_busy
         } else {
             self.tailscale_busy || self.pair_busy
         };
@@ -1522,15 +1870,17 @@ impl MobilePairingView {
         let selected_scope = self.selected_scope;
         let on_issue = self.callbacks.on_issue_mobile_pair.clone();
         let on_toggle_ts = self.callbacks.on_toggle_tailscale.clone();
+        let on_issue_gen = self.on_issue_mobile_pair_gen.clone();
+        let on_toggle_ts_scoped = self.on_toggle_tailscale_scoped.clone();
         let button_label = if !ts_enabled {
             if is_busy {
                 "연결 중…"
             } else {
                 "휴대폰 연결 켜고 QR 만들기"
             }
-        } else if self.pair_busy {
+        } else if is_busy {
             "발급 중…"
-        } else if self.mobile_pair.is_some() {
+        } else if self.mobile_pair.is_some() || self.tailscale_pair.is_some() {
             "QR 다시 발급"
         } else {
             "페어링 QR 발급"
@@ -1595,15 +1945,26 @@ impl MobilePairingView {
                             .when(!is_busy, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                     if ts_enabled {
+                                        let req_gen = this.next_mobile_pair_request_gen();
                                         this.pair_busy = true;
                                         this.error_message = None;
                                         cx.notify();
-                                        on_issue(selected_scope);
+                                        if let Some(cb) = on_issue_gen.as_ref() {
+                                            cb(selected_scope, req_gen);
+                                        } else {
+                                            on_issue(selected_scope);
+                                        }
                                     } else {
+                                        let req_gen = this.next_tailscale_request_gen();
                                         this.tailscale_busy = true;
                                         this.error_message = None;
+                                        this.tailscale_error = None;
                                         cx.notify();
-                                        on_toggle_ts(true);
+                                        if let Some(cb) = on_toggle_ts_scoped.as_ref() {
+                                            cb(true, selected_scope, req_gen);
+                                        } else {
+                                            on_toggle_ts(true);
+                                        }
                                     }
                                 }))
                             })
@@ -1749,9 +2110,18 @@ impl MobilePairingView {
                         .child(self.render_qr_card_details(palette, now_secs, pair, cx)),
                 );
             }
+        } else if let (Some(pair), Some(qr)) = (self.tailscale_pair.as_ref(), self.tailscale_qr.as_ref()) {
+            section = section.child(self.render_tailscale_qr_card(
+                palette,
+                now_secs,
+                pair,
+                qr,
+                true,
+                cx,
+            ));
         } else {
             let empty_hint = if ts_enabled {
-                "상단 '페어링 QR 발급'을 누르면 5분간 유효한 일회용 QR 코드와 URI가 생성됩니다."
+                "상단 '페어링 QR 발급'을 누르면 일회용 QR 코드와 URI가 생성됩니다."
             } else {
                 "위 '휴대폰 연결 켜고 QR 만들기' 버튼을 누르면 보안 연결을 켠 뒤 바로 스캔할 수 있는 QR 코드가 만들어집니다."
             };
@@ -1813,12 +2183,16 @@ impl MobilePairingView {
 
         let ts_status = self.tailscale.as_ref();
         let ts_enabled = ts_status.is_some_and(|s| s.enabled);
+        let ts_serve_ready = ts_enabled
+            && ts_status.is_some_and(|s| s.ok != Some(false) && s.last_error.is_none());
         let ts_available = ts_status.is_some_and(TailscaleStatus::is_available);
         let ts_state = ts_status
             .map(|s| s.state)
             .unwrap_or(TailscaleServeState::Disabled);
         let on_toggle = self.callbacks.on_toggle_tailscale.clone();
         let on_ts_pair = self.callbacks.on_issue_tailscale_pair.clone();
+        let on_toggle_scoped = self.on_toggle_tailscale_scoped.clone();
+        let on_ts_pair_gen = self.on_issue_tailscale_pair_gen.clone();
         let selected_scope = self.selected_scope;
 
         let help_text = match ts_status {
@@ -1832,10 +2206,10 @@ impl MobilePairingView {
                     .to_string()
             }
             Some(_) => "기본값은 꺼짐입니다. 본인 tailnet에서만 안전하게 연결합니다.".to_string(),
-            None => self
-                .tailscale_error
-                .clone()
-                .unwrap_or_else(|| "Tailscale 상태를 확인하는 중입니다.".to_string()),
+            None if self.tailscale_error.is_some() => {
+                "Tailscale 상태를 확인하지 못했습니다.".to_string()
+            }
+            None => "Tailscale 상태를 확인하는 중입니다.".to_string(),
         };
 
         let toggle_enabled = !self.tailscale_busy && ts_state != TailscaleServeState::Checking && ts_available;
@@ -1900,9 +2274,16 @@ impl MobilePairingView {
                             toggle_enabled,
                             palette,
                             move |this, cx| {
+                                let req_gen = this.next_tailscale_request_gen();
                                 this.tailscale_busy = true;
+                                this.error_message = None;
+                                this.tailscale_error = None;
                                 cx.notify();
-                                on_toggle(!ts_enabled);
+                                if let Some(cb) = on_toggle_scoped.as_ref() {
+                                    cb(!ts_enabled, selected_scope, req_gen);
+                                } else {
+                                    on_toggle(!ts_enabled);
+                                }
                             },
                             cx,
                         ))
@@ -1913,9 +2294,16 @@ impl MobilePairingView {
                                 !self.tailscale_busy,
                                 palette,
                                 move |this, cx| {
+                                    let req_gen = this.next_tailscale_request_gen();
                                     this.tailscale_busy = true;
+                                    this.error_message = None;
+                                    this.tailscale_error = None;
                                     cx.notify();
-                                    on_ts_pair(selected_scope);
+                                    if let Some(cb) = on_ts_pair_gen.as_ref() {
+                                        cb(selected_scope, req_gen);
+                                    } else {
+                                        on_ts_pair(selected_scope);
+                                    }
                                 },
                                 cx,
                             ))
@@ -1944,6 +2332,9 @@ impl MobilePairingView {
             } else {
                 "이 Mac에서 Tailscale 앱이 아직 확인되지 않았습니다.".to_string()
             };
+
+            let (probe_pill_label, probe_pill_tone) =
+                tailscale_probe_badge_spec(ts_serve_ready, probe);
 
             section = section.child(
                 div()
@@ -1993,26 +2384,18 @@ impl MobilePairingView {
                             .child(status_pill(
                                 palette,
                                 "●",
-                                if probe.connected {
-                                    if probe.https_serve_enabled {
-                                        "Serve HTTPS"
-                                    } else {
-                                        "VPN 연결됨"
-                                    }
-                                } else {
-                                    "연결 안 됨"
-                                },
-                                if probe.connected {
-                                    StatusTone::Done
-                                } else {
-                                    StatusTone::Idle
-                                },
+                                probe_pill_label,
+                                probe_pill_tone,
                             )),
                     ),
             );
         }
 
-        if let Some(err) = ts_status.and_then(|s| s.last_error.as_ref()) {
+        let single_ts_error = ts_status
+            .and_then(|s| s.last_error.as_ref())
+            .map(|err| format_tailscale_error_ko(&err.code, &err.message))
+            .or_else(|| self.tailscale_error.clone());
+        if let Some(err_msg) = single_ts_error {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             section = section.child(
                 div()
@@ -2026,142 +2409,21 @@ impl MobilePairingView {
                     .border_color(danger_border)
                     .text_size(px(11.5))
                     .text_color(danger_fg)
-                    .child(format_tailscale_error_ko(&err.code, &err.message)),
+                    .child(err_msg),
             );
         }
 
-        if let (Some(pair), Some(qr)) = (self.tailscale_pair.as_ref(), self.tailscale_qr.as_ref()) {
-            let base_url = ts_status.and_then(|s| s.base_url.as_deref());
-            let deeplink = build_mobile_pair_deeplink(pair, base_url, &self.server_version);
-            let uri_copy = pair.qr_uri.clone();
-            let deeplink_copy = deeplink.clone();
-            let ttl_text = format_expiry_ttl_ko(&pair.expires_at, now_secs);
-
-            section = section.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(14.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.running))
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(14.0))
-                    .child(render_qr_canvas(qr, 152.0, palette))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(220.0))
-                            .max_w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(status_pill(
-                                        palette,
-                                        "●",
-                                        pair.scope.label_ko(),
-                                        StatusTone::Running,
-                                    ))
-                                    .child(status_pill(palette, "⏱", ttl_text, StatusTone::Done)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(format!("호스트: {}", pair.host)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.sunk))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(10.5))
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_color(rgb(palette.fg2))
-                                    .child(pair.qr_uri.clone()),
-                            )
-                            .when_some(deeplink, |col, link| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .rounded(px(radius::MD))
-                                        .bg(rgb(palette.sunk))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .text_size(px(10.5))
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_color(rgb(palette.fg3))
-                                        .child(link),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(Self::render_pill_button(
-                                        SharedString::from("ts-copy-uri"),
-                                        "URI 복사",
-                                        true,
-                                        palette,
-                                        move |this, cx| {
-                                            this.copy_text(
-                                                uri_copy.clone(),
-                                                "Tailscale URI를",
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .when_some(deeplink_copy, |row, link| {
-                                        row.child(Self::render_pill_button(
-                                            SharedString::from("ts-copy-deeplink"),
-                                            "모바일 링크 복사",
-                                            true,
-                                            palette,
-                                            move |this, cx| {
-                                                this.copy_text(
-                                                    link.clone(),
-                                                    "모바일 딥링크를",
-                                                    cx,
-                                                );
-                                            },
-                                            cx,
-                                        ))
-                                    })
-                                    .child(Self::render_pill_button(
-                                        SharedString::from("ts-hide-qr"),
-                                        "숨기기",
-                                        true,
-                                        palette,
-                                        |this, cx| {
-                                            this.tailscale_pair = None;
-                                            this.tailscale_qr = None;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            ),
-                    ),
-            );
+        if self.mobile_pair.is_some()
+            && let (Some(pair), Some(qr)) = (self.tailscale_pair.as_ref(), self.tailscale_qr.as_ref())
+        {
+            section = section.child(self.render_tailscale_qr_card(
+                palette,
+                now_secs,
+                pair,
+                qr,
+                false,
+                cx,
+            ));
         }
 
         section
@@ -3224,6 +3486,71 @@ mod tests {
         assert_eq!(
             raw_json_err,
             format_tailscale_error_ko("tailscale_needs_login", "Tailscale requires sign-in.")
+        );
+    }
+
+    #[test]
+    fn parse_scope_from_pair_uri_extracts_issued_scope_and_no_hardcoded_two_minute_ttl() {
+        assert_eq!(
+            parse_scope_from_pair_uri(
+                "agentflow://pair?host=https%3A%2F%2Fdesk.ts.net&code=abc&scope=mobile%3Areadonly"
+            ),
+            Some(MobileScope::MobileReadonly)
+        );
+        assert_eq!(
+            parse_scope_from_pair_uri(
+                "agentflow://pair?host=https%3A%2F%2Fdesk.ts.net&code=abc&scope=mobile:standard"
+            ),
+            Some(MobileScope::MobileStandard)
+        );
+        assert_eq!(
+            parse_scope_from_pair_uri("agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A4317&code=abc"),
+            None
+        );
+
+        let prod_source = include_str!("mobile_pairing_view.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(!prod_source.contains("2분간"));
+        assert!(!prod_source.contains("\"Serve HTTPS\""));
+        assert!(prod_source.contains("\"HTTPS 사용 가능\""));
+        assert!(prod_source.contains("\"원격 연결 준비됨\""));
+    }
+
+    #[test]
+    fn request_gen_guard_and_probe_badge_distinguish_probe_vs_active_serve() {
+        assert!(should_accept_request_gen(3, 3));
+        assert!(should_accept_request_gen(3, 0));
+        assert!(!should_accept_request_gen(3, 2));
+
+        let probe_https = TailscaleVpnProbe {
+            installed: true,
+            connected: true,
+            https_serve_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tailscale_probe_badge_spec(false, &probe_https),
+            ("HTTPS 사용 가능", StatusTone::Idle)
+        );
+        assert_eq!(
+            tailscale_probe_badge_spec(true, &probe_https),
+            ("원격 연결 준비됨", StatusTone::Done)
+        );
+        let probe_vpn_only = TailscaleVpnProbe {
+            installed: true,
+            connected: true,
+            https_serve_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            tailscale_probe_badge_spec(false, &probe_vpn_only),
+            ("VPN 연결됨", StatusTone::Idle)
+        );
+        assert_eq!(
+            tailscale_probe_badge_spec(false, &TailscaleVpnProbe::default()),
+            ("연결 안 됨", StatusTone::Idle)
         );
     }
 }

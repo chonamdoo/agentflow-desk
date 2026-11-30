@@ -1547,13 +1547,16 @@ impl DeskApp {
 
         let mobile_refresh_backend = backend.clone();
         let mobile_pair_backend = backend.clone();
+        let mobile_pair_gen_backend = backend.clone();
         let mobile_ts_toggle_backend = backend.clone();
+        let mobile_ts_toggle_scoped_backend = backend.clone();
         let mobile_ts_pair_backend = backend.clone();
+        let mobile_ts_pair_gen_backend = backend.clone();
         let mobile_revoke_backend = backend.clone();
         let mobile_revoke_all_backend = backend.clone();
         let mobile_close_tx = backend.ui_tx.clone();
         let mobile_pairing_view = cx.new(|cx| {
-            MobilePairingView::new(
+            let mut view = MobilePairingView::new(
                 cx,
                 MobilePairingCallbacks {
                     on_refresh: Arc::new(move || {
@@ -1563,7 +1566,8 @@ impl DeskApp {
                         mobile_pair_backend.issue_mobile_pair(Some(scope));
                     }),
                     on_toggle_tailscale: Arc::new(move |enabled| {
-                        mobile_ts_toggle_backend.set_tailscale_enabled(enabled);
+                        mobile_ts_toggle_backend
+                            .set_tailscale_enabled(enabled, desk_protocol::MobileScope::MobileStandard);
                     }),
                     on_issue_tailscale_pair: Arc::new(move |scope| {
                         mobile_ts_pair_backend.issue_tailscale_pair(scope);
@@ -1578,7 +1582,20 @@ impl DeskApp {
                         let _ = mobile_close_tx.try_send(BackendMsg::CloseMobilePairing);
                     }),
                 },
-            )
+            );
+            view.set_scoped_callbacks(
+                Arc::new(move |enabled, scope, req_gen| {
+                    mobile_ts_toggle_scoped_backend
+                        .set_tailscale_enabled_with_gen(enabled, scope, req_gen);
+                }),
+                Arc::new(move |scope, req_gen| {
+                    mobile_pair_gen_backend.issue_mobile_pair_with_gen(Some(scope), req_gen);
+                }),
+                Arc::new(move |scope, req_gen| {
+                    mobile_ts_pair_gen_backend.issue_tailscale_pair_with_gen(scope, req_gen);
+                }),
+            );
+            view
         });
 
         let diff_backend_reload = backend.clone();
@@ -2263,8 +2280,8 @@ impl DeskApp {
                     on_load_limits: Arc::new(move || {
                         backend_rep_lim.load_usage_server_limits();
                     }),
-                    on_load_budgets: Arc::new(move || {
-                        backend_rep_bud.load_usage_budgets();
+                    on_load_budgets: Arc::new(move |tz_offset_minutes| {
+                        backend_rep_bud.load_usage_budgets(tz_offset_minutes);
                     }),
                     on_load_settings: Arc::new(move || {
                         backend_rep_set.load_usage_settings();
@@ -2272,8 +2289,8 @@ impl DeskApp {
                     on_save_settings: Arc::new(move |settings| {
                         backend_rep_save.save_usage_settings(settings);
                     }),
-                    on_load_session: Arc::new(move |sid| {
-                        backend_rep_sess.load_usage_session(sid);
+                    on_load_session: Arc::new(move |sid, query| {
+                        backend_rep_sess.load_usage_session(sid, query);
                     }),
                     on_load_project: Arc::new(move |pid| {
                         backend_rep_proj.load_usage_project(pid);
@@ -3477,6 +3494,9 @@ impl DeskApp {
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
                         self.bots_pane.update(cx, |pane, _| pane.reset_chat_streams());
+                        self.mobile_pairing_view.update(cx, |view, cx| {
+                            view.on_connection_generation_changed(cx);
+                        });
                     }
                     ConnectionState::Connecting => {}
                 }
@@ -4219,10 +4239,19 @@ impl DeskApp {
                 self.schedule_workspace_focus();
                 cx.notify();
             }
-            BackendMsg::NetworkStatusLoaded(res) => match res {
+            BackendMsg::ConnectionGenerationChanged => {
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.on_connection_generation_changed(cx);
+                });
+            }
+            BackendMsg::NetworkStatusLoaded {
+                request_gen,
+                result,
+            } => match result {
                 Ok(bundle) => {
                     self.mobile_pairing_view.update(cx, |view, cx| {
-                        view.apply_network_state(
+                        view.apply_network_state_with_gen(
+                            request_gen,
                             bundle.network,
                             bundle.tailscale,
                             bundle.tailscale_error,
@@ -4234,25 +4263,38 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.mobile_pairing_view.update(cx, |view, cx| {
-                        view.loading = false;
-                        view.error_message = Some(err);
-                        cx.notify();
+                        if request_gen == 0 || request_gen >= view.network_status_gen {
+                            view.loading = false;
+                            view.error_message = Some(err);
+                            cx.notify();
+                        }
                     });
                 }
             },
-            BackendMsg::MobilePairIssued(res) => {
+            BackendMsg::MobilePairIssued {
+                request_gen,
+                scope,
+                result,
+            } => {
                 self.mobile_pairing_view.update(cx, |view, cx| {
-                    view.apply_mobile_pair(res, cx);
+                    view.apply_mobile_pair_with_gen(request_gen, scope, result, cx);
                 });
             }
-            BackendMsg::TailscaleToggled(res) => {
+            BackendMsg::TailscaleToggled {
+                request_gen,
+                keep_busy,
+                result,
+            } => {
                 self.mobile_pairing_view.update(cx, |view, cx| {
-                    view.apply_tailscale_status(res, cx);
+                    view.apply_tailscale_status_with_gen(request_gen, keep_busy, result, cx);
                 });
             }
-            BackendMsg::TailscalePairIssued(res) => {
+            BackendMsg::TailscalePairIssued {
+                request_gen,
+                result,
+            } => {
                 self.mobile_pairing_view.update(cx, |view, cx| {
-                    view.apply_tailscale_pair(res, cx);
+                    view.apply_tailscale_pair_with_gen(request_gen, result, cx);
                 });
             }
             BackendMsg::NetworkDeviceRevoked(res) => {
@@ -6641,9 +6683,9 @@ impl DeskApp {
                     pane.apply_settings_result(result, saved, cx);
                 });
             }
-            BackendMsg::UsageSessionLoaded(result) => {
+            BackendMsg::UsageSessionLoaded { session_id, result } => {
                 self.reports_pane.update(cx, |pane, cx| {
-                    pane.apply_session_usage_result(result, cx);
+                    pane.apply_session_usage_result(&session_id, result, cx);
                 });
             }
             BackendMsg::UsageProjectLoaded(result) => {
