@@ -1,12 +1,15 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -23,6 +26,11 @@ const TAILSCALE_SERVE_TIMEOUT: Duration = Duration::from_millis(15000);
 const TAILSCALE_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_CLI_OUTPUT_BYTES: usize = 512 * 1024;
 const TAILSCALE_BIN_ENV: &str = "AFDESK_TAILSCALE_BIN";
+const TAILSCALE_OWNER_FILE: &str = "tailscale-serve-owner.json";
+const DEFAULT_SERVE_PATH: &str = "/";
+const MAX_FOREGROUND_DEPTH: usize = 8;
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,7 +146,38 @@ impl TailscaleServeError {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TailscaleServeOwner {
+    host: String,
+    serve_port: u16,
+    path: String,
+    ingress_port: u16,
+    pid: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveServeSnapshot {
+    pub host: String,
+    pub magic_dns_host: String,
+    pub base_url: String,
+    pub serve_port: u16,
+    pub ingress_port: u16,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeActiveSnapshot {
+    generation: u64,
+    magic_dns_host: String,
+    expected_host: String,
+    base_url: String,
+    serve_port: u16,
+    ingress_port: u16,
+    tailscale_ips: Vec<String>,
+    task_finished: bool,
+}
+
 struct ActiveServeHandle {
+    generation: u64,
     magic_dns_host: String,
     expected_host: String,
     base_url: String,
@@ -160,9 +199,11 @@ impl Drop for ActiveServeHandle {
 struct ServeRuntime {
     active: Option<ActiveServeHandle>,
     last_error: Option<TailscaleLastError>,
+    last_error_serve_port: Option<u16>,
 }
 
 pub struct TailscaleServeManager {
+    data_dir: Option<PathBuf>,
     transition_lock: AsyncMutex<()>,
     runtime: StdMutex<ServeRuntime>,
     test_bin: StdMutex<Option<PathBuf>>,
@@ -176,7 +217,12 @@ impl Default for TailscaleServeManager {
 
 impl TailscaleServeManager {
     pub fn new() -> Self {
+        Self::with_data_dir(None)
+    }
+
+    pub fn with_data_dir(data_dir: Option<PathBuf>) -> Self {
         Self {
+            data_dir,
             transition_lock: AsyncMutex::new(()),
             runtime: StdMutex::new(ServeRuntime::default()),
             test_bin: StdMutex::new(None),
@@ -196,6 +242,81 @@ impl TailscaleServeManager {
             return is_executable_file(path).then(|| path.clone());
         }
         discover_tailscale_bin()
+    }
+
+    fn owner_file_path(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join(TAILSCALE_OWNER_FILE))
+    }
+
+    fn read_owner_file(&self) -> Option<TailscaleServeOwner> {
+        let path = self.owner_file_path()?;
+        let raw = fs::read_to_string(path).ok()?;
+        let mut owner = serde_json::from_str::<TailscaleServeOwner>(&raw).ok()?;
+        owner.host = normalize_magic_dns_host(&owner.host);
+        owner.path = normalize_serve_path(&owner.path);
+        if owner.host.is_empty() || owner.serve_port == 0 || owner.ingress_port == 0 {
+            return None;
+        }
+        Some(owner)
+    }
+
+    fn write_owner_file(&self, owner: &TailscaleServeOwner) -> std::io::Result<()> {
+        let Some(path) = self.owner_file_path() else {
+            return Ok(());
+        };
+        write_json_atomic_durable(&path, owner, true)
+    }
+
+    fn remove_owner_file_if_matches(&self, serve_port: u16, ingress_port: u16) {
+        let Some(path) = self.owner_file_path() else {
+            return;
+        };
+        if let Some(existing) = self.read_owner_file()
+            && (existing.serve_port != serve_port || existing.ingress_port != ingress_port)
+        {
+            return;
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    fn is_owner_active(&self, owner: &TailscaleServeOwner) -> bool {
+        self.runtime.lock().ok().is_some_and(|guard| {
+            guard.active.as_ref().is_some_and(|a| {
+                !a.task.is_finished()
+                    && a.serve_port == owner.serve_port
+                    && a.ingress_port == owner.ingress_port
+                    && owner.pid == std::process::id()
+            })
+        })
+    }
+
+    fn snapshot_active(&self) -> Option<RuntimeActiveSnapshot> {
+        self.runtime.lock().ok().and_then(|guard| {
+            guard.active.as_ref().map(|a| RuntimeActiveSnapshot {
+                generation: a.generation,
+                magic_dns_host: a.magic_dns_host.clone(),
+                expected_host: a.expected_host.clone(),
+                base_url: a.base_url.clone(),
+                serve_port: a.serve_port,
+                ingress_port: a.ingress_port,
+                tailscale_ips: a.tailscale_ips.clone(),
+                task_finished: a.task.is_finished(),
+            })
+        })
+    }
+
+    fn drop_stale_active_if_generation(&self, generation: u64) -> Option<ActiveServeHandle> {
+        self.runtime.lock().ok().and_then(|mut guard| {
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(|a| a.generation == generation)
+            {
+                guard.active.take()
+            } else {
+                None
+            }
+        })
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -224,6 +345,130 @@ impl TailscaleServeManager {
             .lock()
             .ok()
             .and_then(|g| g.active.as_ref().map(|a| a.magic_dns_host.clone()))
+    }
+
+    pub async fn reconcile_stale_route(&self) {
+        let _guard = self.transition_lock.lock().await;
+        let Some(owner) = self.read_owner_file() else {
+            return;
+        };
+        if self.is_owner_active(&owner) {
+            return;
+        }
+        let Some(bin) = self.resolve_bin() else {
+            return;
+        };
+        let _ = self.reconcile_stale_owner(&bin, &owner).await;
+    }
+
+    async fn reconcile_stale_owner(&self, bin: &Path, owner: &TailscaleServeOwner) -> bool {
+        let holder = check_serve_root_holder_raw(
+            bin,
+            &owner.host,
+            owner.serve_port,
+            &owner.path,
+            Some(owner.ingress_port),
+        )
+        .await;
+        match holder {
+            ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead => {
+                self.remove_owner_file_if_matches(owner.serve_port, owner.ingress_port);
+                true
+            }
+            ServeRootHolder::Unreadable => false,
+            ServeRootHolder::Ours => {
+                if remove_serve_route_at_path(bin, owner.serve_port, &owner.path)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                let after = check_serve_root_holder_raw(
+                    bin,
+                    &owner.host,
+                    owner.serve_port,
+                    &owner.path,
+                    Some(owner.ingress_port),
+                )
+                .await;
+                if matches!(after, ServeRootHolder::Ours | ServeRootHolder::Unreadable) {
+                    false
+                } else {
+                    self.remove_owner_file_if_matches(owner.serve_port, owner.ingress_port);
+                    true
+                }
+            }
+        }
+    }
+
+    async fn check_serve_root_holder(
+        &self,
+        bin: &Path,
+        magic_dns_host: &str,
+        serve_port: u16,
+        our_ingress_port: Option<u16>,
+    ) -> ServeRootHolder {
+        if let Some(owner) = self.read_owner_file()
+            && !self.is_owner_active(&owner)
+        {
+            let _ = self.reconcile_stale_owner(bin, &owner).await;
+        }
+        check_serve_root_holder_raw(
+            bin,
+            magic_dns_host,
+            serve_port,
+            DEFAULT_SERVE_PATH,
+            our_ingress_port,
+        )
+        .await
+    }
+
+    pub async fn verified_active_snapshot(&self) -> Option<ActiveServeSnapshot> {
+        let snap = self.snapshot_active()?;
+        if snap.task_finished {
+            let _ = self.drop_stale_active_if_generation(snap.generation);
+            return None;
+        }
+        let bin = self.resolve_bin()?;
+        let probe = self.probe().await;
+        if !probe.running {
+            let _ = self.drop_stale_active_if_generation(snap.generation);
+            return None;
+        }
+        let holder = check_serve_root_holder_raw(
+            &bin,
+            &snap.magic_dns_host,
+            snap.serve_port,
+            DEFAULT_SERVE_PATH,
+            Some(snap.ingress_port),
+        )
+        .await;
+        if holder != ServeRootHolder::Ours {
+            let _ = self.drop_stale_active_if_generation(snap.generation);
+            if matches!(
+                holder,
+                ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead
+            ) {
+                self.remove_owner_file_if_matches(snap.serve_port, snap.ingress_port);
+            }
+            return None;
+        }
+        let still_same = self.runtime.lock().ok().is_some_and(|guard| {
+            guard
+                .active
+                .as_ref()
+                .is_some_and(|a| a.generation == snap.generation && !a.task.is_finished())
+        });
+        if !still_same {
+            return None;
+        }
+        Some(ActiveServeSnapshot {
+            host: snap.expected_host,
+            magic_dns_host: snap.magic_dns_host,
+            base_url: snap.base_url,
+            serve_port: snap.serve_port,
+            ingress_port: snap.ingress_port,
+        })
     }
 
     pub async fn probe(&self) -> TailscaleProbeResult {
@@ -316,44 +561,160 @@ impl TailscaleServeManager {
         paired_device_count: u32,
         has_active_pairing: bool,
     ) -> TailscaleStatus {
-        if let Ok(guard) = self.runtime.lock()
-            && let Some(ref active) = guard.active
-        {
-            let state = if has_active_pairing {
-                "pairing_open"
-            } else if paired_device_count > 0 {
-                "paired_active"
+        let mut cached_probe: Option<TailscaleProbeResult> = None;
+
+        if let Some(snap) = self.snapshot_active() {
+            let probe = self.probe().await;
+            let bin_opt = self.resolve_bin();
+            let holder = if !snap.task_finished && probe.running {
+                match bin_opt.as_deref() {
+                    Some(bin) => {
+                        check_serve_root_holder_raw(
+                            bin,
+                            &snap.magic_dns_host,
+                            snap.serve_port,
+                            DEFAULT_SERVE_PATH,
+                            Some(snap.ingress_port),
+                        )
+                        .await
+                    }
+                    None => ServeRootHolder::Unreadable,
+                }
             } else {
-                "serve_ready"
+                ServeRootHolder::Unreadable
             };
-            return TailscaleStatus {
-                feature_enabled: true,
-                enabled: true,
-                available: true,
-                ok: true,
-                state,
-                host: Some(active.expected_host.clone()),
-                magic_dns_name: Some(active.magic_dns_host.clone()),
-                dns_name: Some(active.magic_dns_host.clone()),
-                base_url: Some(active.base_url.clone()),
-                serve_port: active.serve_port,
-                ts_ingress_port: Some(active.ingress_port),
-                tailscale_ips: active.tailscale_ips.clone(),
-                https_serve_enabled: true,
-                paired_device_count,
-                last_error: guard.last_error.clone(),
-            };
+
+            if !snap.task_finished && probe.running && holder == ServeRootHolder::Ours {
+                let (still_active, last_error) = self
+                    .runtime
+                    .lock()
+                    .ok()
+                    .map(|mut guard| {
+                        let same = guard
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.generation == snap.generation);
+                        if same {
+                            guard.last_error = None;
+                            guard.last_error_serve_port = None;
+                        }
+                        (same, guard.last_error.clone())
+                    })
+                    .unwrap_or((false, None));
+                if still_active {
+                    let state = if has_active_pairing {
+                        "pairing_open"
+                    } else if paired_device_count > 0 {
+                        "paired_active"
+                    } else {
+                        "serve_ready"
+                    };
+                    return TailscaleStatus {
+                        feature_enabled: true,
+                        enabled: true,
+                        available: true,
+                        ok: true,
+                        state,
+                        host: Some(snap.expected_host),
+                        magic_dns_name: Some(snap.magic_dns_host.clone()),
+                        dns_name: Some(snap.magic_dns_host),
+                        base_url: Some(snap.base_url),
+                        serve_port: snap.serve_port,
+                        ts_ingress_port: Some(snap.ingress_port),
+                        tailscale_ips: snap.tailscale_ips,
+                        https_serve_enabled: true,
+                        paired_device_count,
+                        last_error,
+                    };
+                }
+            } else {
+                let _ = self.drop_stale_active_if_generation(snap.generation);
+                if matches!(
+                    holder,
+                    ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead
+                ) {
+                    self.remove_owner_file_if_matches(snap.serve_port, snap.ingress_port);
+                }
+                cached_probe = Some(probe);
+            }
         }
 
-        let probe = self.probe().await;
+        let reconciled_stale = if let Ok(_tlock) = self.transition_lock.try_lock() {
+            if !self.is_enabled()
+                && let Some(owner) = self.read_owner_file()
+                && !self.is_owner_active(&owner)
+                && let Some(bin) = self.resolve_bin()
+            {
+                self.reconcile_stale_owner(&bin, &owner).await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let probe = match cached_probe {
+            Some(p) => p,
+            None => self.probe().await,
+        };
+
+        let (err_code_opt, err_serve_port) = self
+            .runtime
+            .lock()
+            .ok()
+            .map(|g| {
+                (
+                    g.last_error.as_ref().map(|e| e.code.clone()),
+                    g.last_error_serve_port,
+                )
+            })
+            .unwrap_or((None, None));
+
+        let mut clear_error = false;
+        if let Some(ref code) = err_code_opt {
+            if is_error_resolved_by_probe(code, &probe) {
+                clear_error = true;
+            } else if matches!(
+                code.as_str(),
+                "tailscale_route_in_use" | "tailscale_status_unreadable"
+            ) {
+                if probe.running
+                    && let (Some(bin), Some(magic_dns_host)) =
+                        (self.resolve_bin(), probe.dns_name.as_deref())
+                {
+                    let check_port = err_serve_port.unwrap_or(DEFAULT_TAILSCALE_SERVE_PORT);
+                    let holder = check_serve_root_holder_raw(
+                        &bin,
+                        magic_dns_host,
+                        check_port,
+                        DEFAULT_SERVE_PATH,
+                        None,
+                    )
+                    .await;
+                    if matches!(
+                        holder,
+                        ServeRootHolder::None | ServeRootHolder::Dead | ServeRootHolder::Ours
+                    ) {
+                        clear_error = true;
+                    }
+                }
+            } else if code == "tailscale_disable_serve_failed"
+                && (reconciled_stale || (probe.running && self.read_owner_file().is_none()))
+            {
+                clear_error = true;
+            }
+        }
+
         let last_error = self.runtime.lock().ok().and_then(|mut g| {
-            if let Some(ref err) = g.last_error
-                && is_error_resolved_by_probe(&err.code, &probe)
+            if clear_error
+                && g.last_error.as_ref().map(|e| &e.code) == err_code_opt.as_ref()
             {
                 g.last_error = None;
+                g.last_error_serve_port = None;
             }
             g.last_error.clone()
         });
+
         TailscaleStatus {
             feature_enabled: true,
             enabled: false,
@@ -388,17 +749,64 @@ impl TailscaleServeManager {
             ));
         }
 
-        let already_active = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|guard| guard.active.as_ref().map(|a| a.serve_port == serve_port && !a.task.is_finished()))
-            .unwrap_or(false);
-        if already_active {
-            return Ok(self.status(paired_device_count, false).await);
+        if let Some(snap) = self.snapshot_active()
+            && snap.serve_port == serve_port
+            && !snap.task_finished
+            && let Some(bin) = self.resolve_bin()
+        {
+            let probe = self.probe().await;
+            if probe.running
+                && check_serve_root_holder_raw(
+                    &bin,
+                    &snap.magic_dns_host,
+                    snap.serve_port,
+                    DEFAULT_SERVE_PATH,
+                    Some(snap.ingress_port),
+                )
+                .await
+                    == ServeRootHolder::Ours
+            {
+                if let Ok(mut guard) = self.runtime.lock() {
+                    guard.last_error = None;
+                    guard.last_error_serve_port = None;
+                }
+                let state = if paired_device_count > 0 {
+                    "paired_active"
+                } else {
+                    "serve_ready"
+                };
+                return Ok(TailscaleStatus {
+                    feature_enabled: true,
+                    enabled: true,
+                    available: true,
+                    ok: true,
+                    state,
+                    host: Some(snap.expected_host),
+                    magic_dns_name: Some(snap.magic_dns_host.clone()),
+                    dns_name: Some(snap.magic_dns_host),
+                    base_url: Some(snap.base_url),
+                    serve_port: snap.serve_port,
+                    ts_ingress_port: Some(snap.ingress_port),
+                    tailscale_ips: snap.tailscale_ips,
+                    https_serve_enabled: true,
+                    paired_device_count,
+                    last_error: None,
+                });
+            }
         }
 
-        self.teardown_active().await;
+        if self.is_enabled()
+            && let Some(err) = self.teardown_active().await
+        {
+            if let Ok(mut guard) = self.runtime.lock() {
+                guard.last_error = Some(TailscaleLastError {
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+                guard.last_error_serve_port = Some(serve_port);
+            }
+            return Err(err);
+        }
 
         let res = self
             .enable_inner(server_state, serve_port, paired_device_count)
@@ -410,6 +818,7 @@ impl TailscaleServeManager {
                 code: err.code.to_string(),
                 message: err.message.clone(),
             });
+            guard.last_error_serve_port = Some(serve_port);
         }
         res
     }
@@ -473,13 +882,30 @@ impl TailscaleServeManager {
             })?
             .port();
 
-        let holder = check_serve_root_holder(&bin, &magic_dns_host, serve_port, Some(ingress_port)).await;
+        let holder = self
+            .check_serve_root_holder(&bin, &magic_dns_host, serve_port, Some(ingress_port))
+            .await;
         match holder {
             ServeRootHolder::Other => return Err(TailscaleServeError::route_in_use(serve_port)),
             ServeRootHolder::Unreadable => {
                 return Err(TailscaleServeError::status_unreadable(serve_port));
             }
             ServeRootHolder::None | ServeRootHolder::Ours | ServeRootHolder::Dead => {}
+        }
+
+        let owner = TailscaleServeOwner {
+            host: normalize_magic_dns_host(&magic_dns_host),
+            serve_port,
+            path: DEFAULT_SERVE_PATH.to_string(),
+            ingress_port,
+            pid: std::process::id(),
+        };
+        if let Err(err) = self.write_owner_file(&owner) {
+            return Err(TailscaleServeError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tailscale_owner_persist_failed",
+                format!("Failed to persist Tailscale Serve owner metadata: {err}"),
+            ));
         }
 
         let expected_host = format_tailscale_host(&magic_dns_host, serve_port);
@@ -507,12 +933,7 @@ impl TailscaleServeManager {
 
         let failed_msg = match cmd_res {
             Ok(cmd) if cmd.timed_out => {
-                let _ = run_tailscale_command(
-                    &bin,
-                    &["serve", &serve_port_arg, "off"],
-                    TAILSCALE_SERVE_TIMEOUT,
-                )
-                .await;
+                let _ = remove_serve_route_at_path(&bin, serve_port, DEFAULT_SERVE_PATH).await;
                 Some("Tailscale serve configuration timed out.".to_string())
             }
             Ok(cmd) if cmd.exit_code != Some(0) => {
@@ -530,6 +951,20 @@ impl TailscaleServeManager {
         if let Some(msg) = failed_msg {
             let _ = stop_tx.send(true);
             task.abort();
+            let post_fail_holder = check_serve_root_holder_raw(
+                &bin,
+                &magic_dns_host,
+                serve_port,
+                DEFAULT_SERVE_PATH,
+                Some(ingress_port),
+            )
+            .await;
+            if !matches!(
+                post_fail_holder,
+                ServeRootHolder::Ours | ServeRootHolder::Unreadable
+            ) {
+                self.remove_owner_file_if_matches(serve_port, ingress_port);
+            }
             return Err(TailscaleServeError::new(
                 StatusCode::BAD_GATEWAY,
                 "tailscale_serve_failed",
@@ -537,21 +972,72 @@ impl TailscaleServeManager {
             ));
         }
 
+        let verified_holder = check_serve_root_holder_raw(
+            &bin,
+            &magic_dns_host,
+            serve_port,
+            DEFAULT_SERVE_PATH,
+            Some(ingress_port),
+        )
+        .await;
+        if verified_holder != ServeRootHolder::Ours {
+            let _ = stop_tx.send(true);
+            task.abort();
+            if verified_holder != ServeRootHolder::Unreadable {
+                self.remove_owner_file_if_matches(serve_port, ingress_port);
+            }
+            return Err(match verified_holder {
+                ServeRootHolder::Other => TailscaleServeError::route_in_use(serve_port),
+                ServeRootHolder::Unreadable => TailscaleServeError::status_unreadable(serve_port),
+                ServeRootHolder::None | ServeRootHolder::Dead | ServeRootHolder::Ours => {
+                    TailscaleServeError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "tailscale_serve_failed",
+                        "Tailscale Serve status did not confirm the active route.",
+                    )
+                }
+            });
+        }
+
+        let generation = ACTIVE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.runtime.lock() {
             guard.last_error = None;
+            guard.last_error_serve_port = None;
             guard.active = Some(ActiveServeHandle {
-                magic_dns_host,
-                expected_host,
-                base_url,
+                generation,
+                magic_dns_host: magic_dns_host.clone(),
+                expected_host: expected_host.clone(),
+                base_url: base_url.clone(),
                 serve_port,
                 ingress_port,
-                tailscale_ips: probe.tailscale_ips,
+                tailscale_ips: probe.tailscale_ips.clone(),
                 stop_tx,
                 task,
             });
         }
 
-        Ok(self.status(paired_device_count, false).await)
+        let state = if paired_device_count > 0 {
+            "paired_active"
+        } else {
+            "serve_ready"
+        };
+        Ok(TailscaleStatus {
+            feature_enabled: true,
+            enabled: true,
+            available: true,
+            ok: true,
+            state,
+            host: Some(expected_host),
+            magic_dns_name: Some(magic_dns_host.clone()),
+            dns_name: Some(magic_dns_host),
+            base_url: Some(base_url),
+            serve_port,
+            ts_ingress_port: Some(ingress_port),
+            tailscale_ips: probe.tailscale_ips,
+            https_serve_enabled: true,
+            paired_device_count,
+            last_error: None,
+        })
     }
 
     pub async fn disable(&self, paired_device_count: u32) -> Result<TailscaleStatus, TailscaleServeError> {
@@ -563,11 +1049,13 @@ impl TailscaleServeManager {
                     code: err.code.to_string(),
                     message: err.message.clone(),
                 });
+                guard.last_error_serve_port = None;
             }
             return Err(err);
         }
         if let Ok(mut guard) = self.runtime.lock() {
             guard.last_error = None;
+            guard.last_error_serve_port = None;
         }
         Ok(self.status(paired_device_count, false).await)
     }
@@ -583,43 +1071,171 @@ impl TailscaleServeManager {
             .lock()
             .ok()
             .and_then(|mut guard| guard.active.take());
-        let mut handle = taken?;
 
-        let _ = handle.stop_tx.send(true);
-        handle.task.abort();
+        let (host, serve_port, path, ingress_port) = if let Some(mut handle) = taken {
+            let _ = handle.stop_tx.send(true);
+            handle.task.abort();
+            let owner = TailscaleServeOwner {
+                host: normalize_magic_dns_host(&handle.magic_dns_host),
+                serve_port: handle.serve_port,
+                path: DEFAULT_SERVE_PATH.to_string(),
+                ingress_port: handle.ingress_port,
+                pid: std::process::id(),
+            };
+            let _ = self.write_owner_file(&owner);
+            let _ = &mut handle;
+            (
+                owner.host,
+                owner.serve_port,
+                owner.path,
+                owner.ingress_port,
+            )
+        } else if let Some(owner) = self.read_owner_file() {
+            (owner.host, owner.serve_port, owner.path, owner.ingress_port)
+        } else {
+            return None;
+        };
 
-        let bin = self.resolve_bin()?;
-        let serve_port_arg = format!("--https={}", handle.serve_port);
-        let cmd_res = run_tailscale_command(
-            &bin,
-            &["serve", &serve_port_arg, "off"],
-            TAILSCALE_SERVE_TIMEOUT,
-        )
-        .await;
-        let _ = &mut handle;
-
-        match cmd_res {
-            Ok(cmd) if !cmd.timed_out && cmd.exit_code == Some(0) => None,
-            Ok(cmd) if classify_stderr(&cmd.stderr) == StderrDiag::NoExistingHandler => None,
-            Ok(cmd) if cmd.timed_out => Some(TailscaleServeError::new(
+        let Some(bin) = self.resolve_bin() else {
+            return Some(TailscaleServeError::new(
                 StatusCode::BAD_GATEWAY,
                 "tailscale_disable_serve_failed",
-                "Timed out while turning off Tailscale Serve.",
-            )),
-            Ok(cmd) => Some(TailscaleServeError::new(
-                StatusCode::BAD_GATEWAY,
-                "tailscale_disable_serve_failed",
-                format!(
-                    "Failed to remove Tailscale Serve route: {}",
-                    cmd.stderr.trim()
-                ),
-            )),
-            Err(err) => Some(TailscaleServeError::new(
-                StatusCode::BAD_GATEWAY,
-                "tailscale_disable_serve_failed",
-                format!("Failed to invoke tailscale serve off: {err}"),
-            )),
+                "Tailscale CLI is not installed on this machine.",
+            ));
+        };
+
+        let holder =
+            check_serve_root_holder_raw(&bin, &host, serve_port, &path, Some(ingress_port)).await;
+        match holder {
+            ServeRootHolder::None | ServeRootHolder::Other | ServeRootHolder::Dead => {
+                self.remove_owner_file_if_matches(serve_port, ingress_port);
+                return None;
+            }
+            ServeRootHolder::Unreadable => {
+                return Some(TailscaleServeError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "tailscale_disable_serve_failed",
+                    "Failed to verify Tailscale Serve route ownership before teardown.",
+                ));
+            }
+            ServeRootHolder::Ours => {}
         }
+
+        if let Err(err) = remove_serve_route_at_path(&bin, serve_port, &path).await {
+            return Some(err);
+        }
+
+        let after =
+            check_serve_root_holder_raw(&bin, &host, serve_port, &path, Some(ingress_port)).await;
+        if matches!(after, ServeRootHolder::Ours | ServeRootHolder::Unreadable) {
+            return Some(TailscaleServeError::new(
+                StatusCode::BAD_GATEWAY,
+                "tailscale_disable_serve_failed",
+                "Tailscale Serve route remained active or unreadable after teardown.",
+            ));
+        }
+
+        self.remove_owner_file_if_matches(serve_port, ingress_port);
+        None
+    }
+}
+
+pub(crate) fn write_json_atomic_durable<T: Serialize>(
+    path: &Path,
+    val: &T,
+    private_mode: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_vec_pretty(val)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::other("invalid target file name"))?;
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp-{pid}-{seq}"));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if private_mode { 0o600 } else { 0o644 });
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = options.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn remove_serve_route_at_path(
+    bin: &Path,
+    serve_port: u16,
+    serve_path: &str,
+) -> Result<(), TailscaleServeError> {
+    let serve_port_arg = format!("--https={serve_port}");
+    let set_path_arg = format!("--set-path={}", normalize_serve_path(serve_path));
+    let cmd_res = run_tailscale_command(
+        bin,
+        &["serve", &serve_port_arg, &set_path_arg, "off"],
+        TAILSCALE_SERVE_TIMEOUT,
+    )
+    .await;
+    match cmd_res {
+        Ok(cmd) if !cmd.timed_out && cmd.exit_code == Some(0) => Ok(()),
+        Ok(cmd) if classify_stderr(&cmd.stderr) == StderrDiag::NoExistingHandler => Ok(()),
+        Ok(cmd) if cmd.timed_out => Err(TailscaleServeError::new(
+            StatusCode::BAD_GATEWAY,
+            "tailscale_disable_serve_failed",
+            "Timed out while turning off Tailscale Serve.",
+        )),
+        Ok(cmd) => Err(TailscaleServeError::new(
+            StatusCode::BAD_GATEWAY,
+            "tailscale_disable_serve_failed",
+            format!(
+                "Failed to remove Tailscale Serve route: {}",
+                cmd.stderr.trim()
+            ),
+        )),
+        Err(err) => Err(TailscaleServeError::new(
+            StatusCode::BAD_GATEWAY,
+            "tailscale_disable_serve_failed",
+            format!("Failed to invoke tailscale serve off: {err}"),
+        )),
+    }
+}
+
+fn normalize_magic_dns_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_serve_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        DEFAULT_SERVE_PATH.to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
     }
 }
 
@@ -673,9 +1289,10 @@ fn is_error_resolved_by_probe(code: &str, probe: &TailscaleProbeResult) -> bool 
         | "tailscale_not_installed"
         | "tailscale_needs_login"
         | "tailscale_timeout"
-        | "tailscale_status_failed" => probe.running,
-        "tailscale_magicdns_missing" => probe.dns_name.is_some(),
-        "tailscale_https_disabled" => probe.https_serve_enabled,
+        | "tailscale_status_failed"
+        | "tailscale_status_invalid" => probe.running,
+        "tailscale_magicdns_missing" => probe.running && probe.dns_name.is_some(),
+        "tailscale_https_disabled" => probe.running && probe.https_serve_enabled,
         _ => false,
     }
 }
@@ -1041,10 +1658,11 @@ enum ServeRootHolder {
     Unreadable,
 }
 
-async fn check_serve_root_holder(
+async fn check_serve_root_holder_raw(
     bin: &Path,
     magic_dns_host: &str,
     serve_port: u16,
+    serve_path: &str,
     our_ingress_port: Option<u16>,
 ) -> ServeRootHolder {
     let Ok(cmd) = run_tailscale_command(bin, &["serve", "status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await
@@ -1057,13 +1675,15 @@ async fn check_serve_root_holder(
         }
         return ServeRootHolder::Unreadable;
     }
-    parse_serve_root_holder(&cmd.stdout, magic_dns_host, serve_port, our_ingress_port).await
+    parse_serve_path_holder(&cmd.stdout, magic_dns_host, serve_port, serve_path, our_ingress_port)
+        .await
 }
 
-async fn parse_serve_root_holder(
+async fn parse_serve_path_holder(
     json_text: &str,
     magic_dns_host: &str,
     serve_port: u16,
+    serve_path: &str,
     our_ingress_port: Option<u16>,
 ) -> ServeRootHolder {
     let trimmed = json_text.trim();
@@ -1077,36 +1697,129 @@ async fn parse_serve_root_holder(
         return ServeRootHolder::Unreadable;
     };
 
-    let web = rec.get("Web").and_then(Value::as_object);
-    let tcp = rec.get("TCP").and_then(Value::as_object);
+    let mut blocks = Vec::new();
+    if collect_serve_blocks(rec, &mut blocks).is_err() {
+        return ServeRootHolder::Unreadable;
+    }
+
+    let normalized_path = normalize_serve_path(serve_path);
+    let mut combined = ServeRootHolder::None;
+    for block in blocks {
+        let holder = inspect_serve_block(
+            block,
+            magic_dns_host,
+            serve_port,
+            &normalized_path,
+            our_ingress_port,
+        )
+        .await;
+        combined = merge_serve_holders(combined, holder);
+        if combined == ServeRootHolder::Other {
+            return ServeRootHolder::Other;
+        }
+    }
+    combined
+}
+
+fn collect_serve_blocks<'a>(
+    root: &'a serde_json::Map<String, Value>,
+    out: &mut Vec<&'a serde_json::Map<String, Value>>,
+) -> Result<(), ()> {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((block, depth)) = stack.pop() {
+        out.push(block);
+        if let Some(fg_val) = block.get("Foreground")
+            && !fg_val.is_null()
+        {
+            if depth >= MAX_FOREGROUND_DEPTH {
+                return Err(());
+            }
+            let fg_map = fg_val.as_object().ok_or(())?;
+            for child in fg_map.values() {
+                if child.is_null() {
+                    continue;
+                }
+                let child_obj = child.as_object().ok_or(())?;
+                stack.push((child_obj, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_serve_holders(a: ServeRootHolder, b: ServeRootHolder) -> ServeRootHolder {
+    let rank = |h: ServeRootHolder| match h {
+        ServeRootHolder::None => 0u8,
+        ServeRootHolder::Dead => 1,
+        ServeRootHolder::Ours => 2,
+        ServeRootHolder::Unreadable => 3,
+        ServeRootHolder::Other => 4,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
+fn normalize_web_key(key: &str) -> String {
+    if let Some((host, port)) = key.rsplit_once(':') {
+        format!("{}:{}", normalize_magic_dns_host(host), port.trim())
+    } else {
+        key.trim().to_ascii_lowercase()
+    }
+}
+
+async fn inspect_serve_block(
+    rec: &serde_json::Map<String, Value>,
+    magic_dns_host: &str,
+    serve_port: u16,
+    serve_path: &str,
+    our_ingress_port: Option<u16>,
+) -> ServeRootHolder {
+    let tcp_val = rec.get("TCP");
+    let tcp = match tcp_val {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_object() {
+            Some(obj) => Some(obj),
+            None => return ServeRootHolder::Unreadable,
+        },
+    };
+    let web_val = rec.get("Web");
+    let web = match web_val {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_object() {
+            Some(obj) => Some(obj),
+            None => return ServeRootHolder::Unreadable,
+        },
+    };
     if web.is_none() && tcp.is_none() {
         return ServeRootHolder::None;
     }
 
     let port_key = serve_port.to_string();
-    if let Some(tcp_entry) = tcp.and_then(|t| t.get(&port_key)).and_then(Value::as_object)
-        && (tcp_entry.contains_key("TCPForward") || tcp_entry.contains_key("TerminateTLS"))
+    if let Some(tcp_map) = tcp
+        && let Some(tcp_raw) = tcp_map.get(&port_key)
+        && !tcp_raw.is_null()
     {
-        return ServeRootHolder::Other;
+        let Some(tcp_entry) = tcp_raw.as_object() else {
+            return ServeRootHolder::Unreadable;
+        };
+        if tcp_entry.contains_key("TCPForward") || tcp_entry.contains_key("TerminateTLS") {
+            return ServeRootHolder::Other;
+        }
     }
 
     let Some(web_map) = web else {
         return ServeRootHolder::None;
     };
-    let expected_key = format!(
-        "{}:{serve_port}",
-        magic_dns_host.trim().trim_end_matches('.').to_ascii_lowercase()
-    );
+    let expected_key = format!("{}:{serve_port}", normalize_magic_dns_host(magic_dns_host));
     let Some((_, entry)) = web_map
         .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == expected_key)
+        .find(|(k, _)| normalize_web_key(k) == expected_key)
     else {
         return ServeRootHolder::None;
     };
     let Some(handlers) = entry.get("Handlers").and_then(Value::as_object) else {
         return ServeRootHolder::Unreadable;
     };
-    let Some(root_handler) = handlers.get("/") else {
+    let Some(root_handler) = handlers.get(serve_path) else {
         return ServeRootHolder::None;
     };
     let Some(root_obj) = root_handler.as_object() else {
@@ -1119,35 +1832,84 @@ async fn parse_serve_root_holder(
     else {
         return ServeRootHolder::Other;
     };
-    let Some(proxy_port) = parse_loopback_proxy_port(proxy) else {
+    let Some(target) = parse_loopback_proxy_target(proxy) else {
         return ServeRootHolder::Other;
     };
-    if our_ingress_port == Some(proxy_port) {
+    if our_ingress_port == Some(target.port) && target.family != LoopbackFamily::Ipv6 {
         return ServeRootHolder::Ours;
     }
-    if is_loopback_port_alive(proxy_port).await {
+    if is_loopback_port_alive(target).await {
         ServeRootHolder::Other
     } else {
         ServeRootHolder::Dead
     }
 }
 
-fn parse_loopback_proxy_port(proxy_target: &str) -> Option<u16> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackFamily {
+    Ipv4,
+    Ipv6,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopbackProxyTarget {
+    family: LoopbackFamily,
+    port: u16,
+}
+
+fn parse_loopback_proxy_target(proxy_target: &str) -> Option<LoopbackProxyTarget> {
     let parsed = Url::parse(proxy_target).ok()?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
     let host = parsed.host_str()?;
-    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        return None;
-    }
-    parsed.port()
+    let family = match host {
+        "127.0.0.1" => LoopbackFamily::Ipv4,
+        "[::1]" => LoopbackFamily::Ipv6,
+        "localhost" => LoopbackFamily::Both,
+        _ => return None,
+    };
+    let port = parsed.port_or_known_default()?;
+    Some(LoopbackProxyTarget { family, port })
 }
 
-async fn is_loopback_port_alive(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+async fn probe_tcp_addr(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(TAILSCALE_PORT_PROBE_TIMEOUT, TcpStream::connect(addr)).await,
         Ok(Ok(_))
     )
+}
+
+async fn is_loopback_port_alive(target: LoopbackProxyTarget) -> bool {
+    match target.family {
+        LoopbackFamily::Ipv4 => probe_tcp_addr(SocketAddr::from(([127, 0, 0, 1], target.port))).await,
+        LoopbackFamily::Ipv6 => {
+            probe_tcp_addr(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], target.port))).await
+        }
+        LoopbackFamily::Both => {
+            let mut v4 =
+                std::pin::pin!(probe_tcp_addr(SocketAddr::from(([127, 0, 0, 1], target.port))));
+            let mut v6 = std::pin::pin!(probe_tcp_addr(SocketAddr::from((
+                [0, 0, 0, 0, 0, 0, 0, 1],
+                target.port
+            ))));
+            tokio::select! {
+                ok4 = &mut v4 => {
+                    if ok4 {
+                        true
+                    } else {
+                        v6.await
+                    }
+                }
+                ok6 = &mut v6 => {
+                    if ok6 {
+                        true
+                    } else {
+                        v4.await
+                    }
+                }
+            }
+        }
+    }
 }

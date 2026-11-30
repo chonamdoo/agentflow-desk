@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
@@ -12,12 +13,13 @@ use url::Url;
 
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, PairExchangeError, PairExchangeInput, SCOPE_MOBILE_STANDARD, hosts_match,
-    is_valid_mobile_scope, parse_json_body, parse_json_body_or_empty_obj,
+    Batch2Context, PairExchangeError, PairExchangeInput, PairExchangeTxError,
+    SCOPE_MOBILE_STANDARD, hosts_match, is_valid_mobile_scope, parse_json_body,
+    parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::static_web::resolve_environment_id;
-use crate::tailscale_serve::DEFAULT_TAILSCALE_SERVE_PORT;
+use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
 
 pub async fn handle(
     method: &Method,
@@ -62,13 +64,28 @@ pub async fn handle(
                         ));
                     }
                 }
-                let mut net = read_network_json(ctx.data_dir, ctx.port);
-                if let Some(dst) = net.as_object_mut() {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
+                let update_res = ctx.state.with_remote_access_lock(|| -> Result<Value, String> {
+                    let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+                    if let Some(dst) = net.as_object_mut() {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
                     }
-                }
-                persist_network_json(ctx.data_dir, &net);
+                    persist_network_json(ctx.data_dir, &net)?;
+                    Ok(net)
+                });
+                let net = match update_res {
+                    Ok(net) => net,
+                    Err(err) => {
+                        return Some(json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_write_failed",
+                            &err,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
                 let safe_net = sanitize_network_response(net);
                 Some(json_response_opts(
                     StatusCode::OK,
@@ -96,15 +113,24 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let mut net = read_network_json(ctx.data_dir, ctx.port);
-        if let Some(obj) = net.as_object_mut() {
-            obj.insert("hasPassword".to_string(), json!(true));
-            obj.insert(
-                "passwordHash".to_string(),
-                json!(sha256_lower_hex(pw.as_bytes())),
-            );
+        let pw_hash = sha256_lower_hex(pw.as_bytes());
+        let update_res = ctx.state.with_remote_access_lock(|| -> Result<(), String> {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            if let Some(obj) = net.as_object_mut() {
+                obj.insert("hasPassword".to_string(), json!(true));
+                obj.insert("passwordHash".to_string(), json!(pw_hash));
+            }
+            persist_network_json(ctx.data_dir, &net)
+        });
+        if let Err(err) = update_res {
+            return Some(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
-        persist_network_json(ctx.data_dir, &net);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "hasPassword": true }),
@@ -130,16 +156,26 @@ pub async fn handle(
         return Some(handle_tailscale_disable(ctx).await);
     }
     if path == "/network/tailscale/pair" && *method == Method::POST {
-        return Some(handle_tailscale_pair(ctx));
+        return Some(handle_tailscale_pair(ctx).await);
     }
 
     if path == "/network/devices" && *method == Method::DELETE {
-        ctx.state.revoke_all_devices();
-        let mut net = read_network_json(ctx.data_dir, ctx.port);
-        if let Some(obj) = net.as_object_mut() {
-            obj.insert("devices".to_string(), json!([]));
+        let revoke_res = ctx.state.revoke_all_devices_with_persist(|| {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            if let Some(obj) = net.as_object_mut() {
+                obj.insert("devices".to_string(), json!([]));
+            }
+            persist_network_json(ctx.data_dir, &net)
+        });
+        if let Err(err) = revoke_res {
+            return Some(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
-        persist_network_json(ctx.data_dir, &net);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -844,7 +880,7 @@ async fn handle_tailscale_disable(ctx: &Batch2Context<'_>) -> Response<Full<Byte
     }
 }
 
-fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let Some(manager) = ctx.tailscale_serve else {
         return json_error_opts(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -869,8 +905,7 @@ fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(resp) => return *resp,
     };
 
-    let (Some(magic_dns_host), Some(base_url)) = (manager.active_host(), manager.active_base_url())
-    else {
+    let Some(snap) = manager.verified_active_snapshot().await else {
         return json_error_opts(
             StatusCode::CONFLICT,
             "tailscale_not_enabled",
@@ -884,10 +919,10 @@ fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let server_version = env!("CARGO_PKG_VERSION");
     let issued = ctx
         .state
-        .issue_pair_code(magic_dns_host.clone(), env_id.clone(), scope.clone());
+        .issue_pair_code(snap.host.clone(), env_id.clone(), scope.clone());
     let pair_id = af_desk_db::write::new_uuid();
 
-    let Ok(qr_uri) = build_afdesk_qr_uri(&base_url, &issued.code, &env_id, &scope) else {
+    let Ok(qr_uri) = build_afdesk_qr_uri(&snap.base_url, &issued.code, &env_id, &scope) else {
         return json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -896,7 +931,7 @@ fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             ctx.skip_csp,
         );
     };
-    let Ok(pair_uri) = build_pair_uri(&base_url, &issued.code, &env_id, server_version, &scope) else {
+    let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope) else {
         return json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -911,8 +946,8 @@ fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         &json!({
             "pairId": pair_id,
             "code": issued.code,
-            "host": magic_dns_host,
-            "baseUrl": base_url,
+            "host": snap.host,
+            "baseUrl": snap.base_url,
             "scope": scope,
             "expiresAt": issued.expires_at,
             "qrUri": qr_uri,
@@ -955,13 +990,12 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
     let local_base_url = format!("http://127.0.0.1:{}", ctx.port);
 
     if let Some(manager) = ctx.tailscale_serve
-        && let (Some(ts_host), Some(ts_base_url)) = (manager.active_host(), manager.active_base_url())
+        && let Some(snap) = manager.verified_active_snapshot().await
     {
-        let ts_dns = manager.active_dns_name();
         let issued = ctx
             .state
-            .issue_pair_code(ts_host, env_id.clone(), scope.clone());
-        let Ok(pair_uri) = build_pair_uri(&ts_base_url, &issued.code, &env_id, server_version, &scope)
+            .issue_pair_code(snap.host, env_id.clone(), scope.clone());
+        let Ok(pair_uri) = build_pair_uri(&snap.base_url, &issued.code, &env_id, server_version, &scope)
         else {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -974,16 +1008,17 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({
-                "recommendedBaseUrl": ts_base_url,
+                "recommendedBaseUrl": snap.base_url,
                 "pairUri": pair_uri,
                 "code": issued.code,
+                "scope": issued.scope,
                 "expiresAt": issued.expires_at,
                 "environmentId": env_id,
                 "loopbackOnly": false,
                 "tailscaleHttpsEnabled": true,
-                "tailscaleDnsName": ts_dns,
+                "tailscaleDnsName": snap.magic_dns_host,
                 "candidates": [
-                    { "kind": "tailscale_serve", "baseUrl": ts_base_url },
+                    { "kind": "tailscale_serve", "baseUrl": snap.base_url },
                     { "kind": "local", "baseUrl": local_base_url },
                 ],
             }),
@@ -1018,6 +1053,7 @@ async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<
             "recommendedBaseUrl": local_base_url,
             "pairUri": pair_uri,
             "code": issued.code,
+            "scope": issued.scope,
             "expiresAt": issued.expires_at,
             "environmentId": env_id,
             "loopbackOnly": true,
@@ -1118,17 +1154,31 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let output = match ctx.state.exchange_pair_code(PairExchangeInput {
-        code,
-        device_name,
-        platform,
-        requested_scope,
-        env,
-        host,
-        biometric_public_key,
-    }) {
+    let output = match ctx.state.exchange_pair_code_with_persist(
+        PairExchangeInput {
+            code,
+            device_name,
+            platform,
+            requested_scope,
+            env,
+            host,
+            biometric_public_key,
+        },
+        |device_record| {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            if !net.get("devices").is_some_and(Value::is_array)
+                && let Some(obj) = net.as_object_mut()
+            {
+                obj.insert("devices".to_string(), json!([]));
+            }
+            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                arr.push(device_record.clone());
+            }
+            persist_network_json(ctx.data_dir, &net)
+        },
+    ) {
         Ok(out) => out,
-        Err(PairExchangeError::InvalidCode) => {
+        Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode)) => {
             return json_error_opts(
                 StatusCode::UNAUTHORIZED,
                 "invalid_pair_code",
@@ -1137,7 +1187,7 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 ctx.skip_csp,
             );
         }
-        Err(PairExchangeError::ScopeDenied) => {
+        Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied)) => {
             return json_error_opts(
                 StatusCode::FORBIDDEN,
                 "mobile_scope_denied",
@@ -1146,18 +1196,16 @@ fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 ctx.skip_csp,
             );
         }
+        Err(PairExchangeTxError::Persist(err)) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
     };
-
-    let mut net = read_network_json(ctx.data_dir, ctx.port);
-    if !net.get("devices").is_some_and(Value::is_array)
-        && let Some(obj) = net.as_object_mut()
-    {
-        obj.insert("devices".to_string(), json!([]));
-    }
-    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-        arr.push(output.device_record);
-    }
-    persist_network_json(ctx.data_dir, &net);
 
     json_response_opts(
         StatusCode::OK,
@@ -1185,12 +1233,25 @@ fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Byt
             ctx.skip_csp,
         );
     }
-    let revoked = ctx.state.revoke_device(did);
-    let mut net = read_network_json(ctx.data_dir, ctx.port);
-    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-        arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
-    }
-    persist_network_json(ctx.data_dir, &net);
+    let revoke_res = ctx.state.revoke_device_with_persist(did, || {
+        let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+        if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+            arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
+        }
+        persist_network_json(ctx.data_dir, &net)
+    });
+    let revoked = match revoke_res {
+        Ok(revoked) => revoked,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
     json_response_opts(
         StatusCode::OK,
         &json!({ "ok": true, "revoked": revoked, "id": did }),
@@ -1228,14 +1289,35 @@ fn sanitize_network_response(mut net: Value) -> Value {
     net
 }
 
-fn persist_network_json(data_dir: &Path, net: &Value) {
+fn persist_network_json(data_dir: &Path, net: &Value) -> Result<(), String> {
     let file = data_dir.join("remote-access.json");
-    if write_json_atomic(&file, net).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+    write_json_atomic_durable(&file, net, true)
+        .map_err(|err| format!("Failed to persist remote access settings: {err}"))
+}
+
+fn default_network_json(port: u16) -> Value {
+    json!({
+        "enabled": false,
+        "port": port,
+        "hasPassword": false,
+        "devices": [],
+    })
+}
+
+fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, String> {
+    let file = data_dir.join("remote-access.json");
+    match fs::read_to_string(&file) {
+        Ok(raw) => {
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|err| format!("Failed to parse existing remote access state: {err}"))?;
+            if val.is_object() {
+                Ok(val)
+            } else {
+                Err("Existing remote access state is not a JSON object.".to_string())
+            }
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(default_network_json(port)),
+        Err(err) => Err(format!("Failed to read existing remote access state: {err}")),
     }
 }
 
@@ -1247,12 +1329,7 @@ fn read_network_json(data_dir: &Path, port: u16) -> Value {
     {
         return val;
     }
-    json!({
-        "enabled": false,
-        "port": port,
-        "hasPassword": false,
-        "devices": [],
-    })
+    default_network_json(port)
 }
 
 fn detect_mcp_marketplace_host_kind() -> &'static str {

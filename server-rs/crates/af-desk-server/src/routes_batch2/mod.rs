@@ -91,6 +91,12 @@ pub enum PairExchangeError {
     ScopeDenied,
 }
 
+#[derive(Debug)]
+pub enum PairExchangeTxError<E> {
+    Exchange(PairExchangeError),
+    Persist(E),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMobileSession {
     pub session_id: String,
@@ -105,6 +111,7 @@ pub struct Batch2State {
     pub diagnostics: Mutex<DiagnosticsState>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
+    remote_access_lock: Mutex<()>,
 }
 
 impl Batch2State {
@@ -191,24 +198,49 @@ impl Batch2State {
         }
     }
 
+    pub fn with_remote_access_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self
+            .remote_access_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+
     pub fn exchange_pair_code(
         &self,
         input: PairExchangeInput,
     ) -> Result<PairExchangeOutput, PairExchangeError> {
+        self.exchange_pair_code_with_persist(input, |_| Ok::<(), std::convert::Infallible>(()))
+            .map_err(|err| match err {
+                PairExchangeTxError::Exchange(e) => e,
+                PairExchangeTxError::Persist(infallible) => match infallible {},
+            })
+    }
+
+    pub fn exchange_pair_code_with_persist<E>(
+        &self,
+        input: PairExchangeInput,
+        persist: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<PairExchangeOutput, PairExchangeTxError<E>> {
+        let _tx_guard = self
+            .remote_access_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let trimmed_code = input.code.trim();
         if !trimmed_code.starts_with("afp_") || trimmed_code.len() <= 4 {
-            return Err(PairExchangeError::InvalidCode);
+            return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
         }
         if let Some(ref req_scope) = input.requested_scope
             && !is_valid_mobile_scope(req_scope)
         {
-            return Err(PairExchangeError::ScopeDenied);
+            return Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied));
         }
         let candidate_digest = sha256_digest(trimmed_code.as_bytes());
         let now = Instant::now();
-        let (grant, effective_scope) = {
+        let (key, bound_host, environment_id, effective_scope) = {
             let Ok(mut map) = self.pair_codes.lock() else {
-                return Err(PairExchangeError::InvalidCode);
+                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             };
             map.retain(|_, g| g.expires_at > now);
             let matched_key = map
@@ -216,32 +248,36 @@ impl Batch2State {
                 .find(|(_, g)| bool::from(g.code_digest.ct_eq(&candidate_digest)))
                 .map(|(k, _)| k.clone());
             let Some(key) = matched_key else {
-                return Err(PairExchangeError::InvalidCode);
+                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             };
             let Some(grant) = map.get(&key) else {
-                return Err(PairExchangeError::InvalidCode);
+                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             };
             if let Some(ref env) = input.env
                 && env != &grant.environment_id
             {
-                return Err(PairExchangeError::InvalidCode);
+                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             }
             if let Some(ref host) = input.host
                 && !hosts_match(&grant.bound_host, host)
             {
-                return Err(PairExchangeError::InvalidCode);
+                return Err(PairExchangeTxError::Exchange(PairExchangeError::InvalidCode));
             }
             let effective_scope = match input.requested_scope {
                 Some(ref req_scope) => {
                     if grant.scope == SCOPE_MOBILE_READONLY && req_scope != SCOPE_MOBILE_READONLY {
-                        return Err(PairExchangeError::ScopeDenied);
+                        return Err(PairExchangeTxError::Exchange(PairExchangeError::ScopeDenied));
                     }
                     req_scope.clone()
                 }
                 None => grant.scope.clone(),
             };
-            let grant = map.remove(&key).ok_or(PairExchangeError::InvalidCode)?;
-            (grant, effective_scope)
+            (
+                key,
+                grant.bound_host.clone(),
+                grant.environment_id.clone(),
+                effective_scope,
+            )
         };
 
         let session_id = new_uuid();
@@ -264,7 +300,7 @@ impl Batch2State {
             "label": input.device_name,
             "platform": input.platform,
             "scope": effective_scope,
-            "boundHost": grant.bound_host,
+            "boundHost": bound_host,
             "createdAt": created_at,
             "last_seen_at": now_iso(),
             "expiresAt": expires_at,
@@ -272,6 +308,11 @@ impl Batch2State {
             "biometricPublicKey": bounded_biometric_key,
         });
 
+        persist(&device_record).map_err(PairExchangeTxError::Persist)?;
+
+        if let Ok(mut map) = self.pair_codes.lock() {
+            map.remove(&key);
+        }
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
             sessions.retain(|_, s| s.expires_at > now);
             sessions.insert(
@@ -279,7 +320,7 @@ impl Batch2State {
                 MobileSessionRecord {
                     token_digest,
                     scope: effective_scope.clone(),
-                    bound_host: grant.bound_host.clone(),
+                    bound_host: bound_host.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -289,9 +330,9 @@ impl Batch2State {
             session_id,
             session_token,
             scope: effective_scope,
-            bound_host: grant.bound_host,
+            bound_host,
             expires_at,
-            host_id: grant.environment_id,
+            host_id: environment_id,
             server_version: env!("CARGO_PKG_VERSION"),
             device_record,
         })
@@ -329,16 +370,43 @@ impl Batch2State {
     }
 
     pub fn revoke_device(&self, device_id: &str) -> bool {
+        self.revoke_device_with_persist(device_id, || Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or(false)
+    }
+
+    pub fn revoke_device_with_persist<E>(
+        &self,
+        device_id: &str,
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let _tx_guard = self
+            .remote_access_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        persist()?;
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
-            return false;
+            return Ok(false);
         };
-        sessions.remove(device_id).is_some()
+        Ok(sessions.remove(device_id).is_some())
     }
 
     pub fn revoke_all_devices(&self) {
+        let _ = self.revoke_all_devices_with_persist(|| Ok::<(), std::convert::Infallible>(()));
+    }
+
+    pub fn revoke_all_devices_with_persist<E>(
+        &self,
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let _tx_guard = self
+            .remote_access_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        persist()?;
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
             sessions.clear();
         }
+        Ok(())
     }
 
     pub fn mobile_session_count(&self) -> u32 {

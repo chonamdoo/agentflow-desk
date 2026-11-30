@@ -144,7 +144,13 @@ impl ServerState {
         let batch3_state = Arc::new(Batch3State::default());
         let batch4_state = Arc::new(Batch4State::default());
         let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
-        let tailscale_serve = Arc::new(TailscaleServeManager::new());
+        let tailscale_serve = Arc::new(TailscaleServeManager::with_data_dir(
+            if config.legacy_upstream.is_none() {
+                data_dir.clone()
+            } else {
+                None
+            },
+        ));
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
@@ -158,6 +164,7 @@ impl ServerState {
         {
             write_server_json_atomic(dir, bound_port, &config.version)?;
             batch2_state.load_mobile_sessions(dir);
+            tailscale_serve.reconcile_stale_route().await;
             if std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("1") {
                 let cache = Arc::clone(&model_discovery);
                 let warmup_dir = dir.clone();
