@@ -428,6 +428,7 @@ pub struct TaskListPane {
     scroll_handle: UniformListScrollHandle,
     sidebar_scroll: ScrollHandle,
     callbacks: SidebarCallbacks,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl TaskListPane {
@@ -459,6 +460,7 @@ impl TaskListPane {
             scroll_handle: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
         }
     }
 
@@ -1184,9 +1186,26 @@ impl Render for TaskListPane {
             .pb(px(6.0))
             .child(
                 div()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("tasks-filter-icon", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("tasks-filter-input", b);
+                                }
+                                if let Some(b) = children.get(2).copied() {
+                                    map.insert("tasks-filter-trail", b);
+                                }
+                            }
+                        })
+                    })
                     .id("tasks-filter-box")
                     .relative()
                     .h(px(33.0))
+                    .min_w_0()
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
@@ -1208,23 +1227,32 @@ impl Render for TaskListPane {
                             this.focus_filter(window, cx);
                         }),
                     )
-                    .child(icon_svg(
-                        IconName::Search,
-                        13.5,
-                        Hsla::from(rgb(palette.fg4)),
-                    ))
-                    .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
-                        pane: cx.entity().clone(),
-                        palette,
-                        text: self.filter_composer.text().to_string(),
-                        selected: self.filter_composer.selected_range(),
-                        marked: self.filter_composer.marked_range(),
-                        focused: filter_active,
-                        caret_visible: filter_caret_visible,
-                    }))
+                    .child(
+                        div().flex_shrink_0().child(icon_svg(
+                            IconName::Search,
+                            13.5,
+                            Hsla::from(rgb(palette.fg4)),
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(SidebarFilterHook {
+                                pane: cx.entity().clone(),
+                                palette,
+                                text: self.filter_composer.text().to_string(),
+                                selected: self.filter_composer.selected_range(),
+                                marked: self.filter_composer.marked_range(),
+                                focused: filter_active,
+                                caret_visible: filter_caret_visible,
+                            }),
+                    )
                     .child(if has_query {
                         div()
                             .id("tasks-filter-clear")
+                            .flex_shrink_0()
                             .size(px(18.0))
                             .rounded_sm()
                             .flex()
@@ -1351,7 +1379,8 @@ impl Render for TaskListPane {
                     uniform_list(
                         "task-list-items",
                         count,
-                        cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                        cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
+                            let probe = this.layout_probe.clone();
                             let mut out = Vec::with_capacity(range.len());
                             for ix in range {
                                 let Some(entry) = entries.get(ix) else {
@@ -1364,6 +1393,7 @@ impl Render for TaskListPane {
                                     is_selected,
                                     active_sid.as_deref(),
                                     palette,
+                                    if ix == 0 { probe.clone() } else { None },
                                     cx,
                                 ));
                             }
@@ -1826,13 +1856,21 @@ fn render_primary_sidebar_row(
         .on_click(move |_, _, _| on_click())
         .child(
             div()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap(px(9.0))
                 .min_w_0()
-                .child(icon_svg(icon, 15.0, Hsla::from(icon_color)))
+                .child(div().flex_shrink_0().child(icon_svg(
+                    icon,
+                    15.0,
+                    Hsla::from(icon_color),
+                )))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(13.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -1852,6 +1890,8 @@ fn render_primary_sidebar_row(
         let count_color = rgb(palette.tone_hex(tone));
         row = row.child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px(px(4.0))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(11.5))
@@ -2089,8 +2129,7 @@ fn render_sidebar_bot_row(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .text_size(px(13.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -2107,6 +2146,7 @@ fn render_sidebar_bot_row(
         );
 
     let mut trailing = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -2251,13 +2291,16 @@ fn render_flat_entity_row(
                         .on_click(on_toggle_collapse)
                         .child(icon_svg(chevron_icon, 11.0, Hsla::from(chevron_color))),
                 )
-                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
+                .child(div().flex_shrink_0().child(icon_svg(
+                    icon,
+                    14.5,
+                    Hsla::from(icon_color),
+                )))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .text_size(px(13.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -2427,8 +2470,7 @@ fn render_sidebar_project_task_row(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .text_size(px(12.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -2633,6 +2675,7 @@ fn render_task_row(
     is_selected: bool,
     active_sid: Option<&str>,
     palette: &'static ThemePalette,
+    probe: Option<crate::bots_pane::LayoutProbe>,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let (title, subtitle, spec, qa_verdict, is_active, is_run) = match entry {
@@ -2680,6 +2723,7 @@ fn render_task_row(
 
     let mut content = div()
         .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
         .justify_center()
@@ -2687,6 +2731,8 @@ fn render_task_row(
         .overflow_hidden()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -2694,6 +2740,8 @@ fn render_task_row(
                 .when(is_run, |d| {
                     d.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_1()
                             .rounded_sm()
                             .bg(rgba(palette.line2))
@@ -2712,6 +2760,8 @@ fn render_task_row(
                     let (qfg, qbg, qborder) = palette.badge_colors(tone);
                     d.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded_full()
@@ -2727,8 +2777,8 @@ fn render_task_row(
                 .child(
                     div()
                         .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .font_weight(if highlighted {
                             FontWeight::SEMIBOLD
@@ -2744,8 +2794,8 @@ fn render_task_row(
         content = content.child(
             div()
                 .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(rgb(palette.fg4))
@@ -2753,13 +2803,37 @@ fn render_task_row(
         );
     }
 
+    let probe_for_row = probe.clone();
+    let probe_for_inner = probe;
+
     div()
+        .when_some(probe_for_row, |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock()
+                    && let Some(b) = children.first().copied()
+                {
+                    map.insert("task-row-0-card", b);
+                }
+            })
+        })
         .id(("task-row-wrap", ix))
         .h(px(48.0))
         .w_full()
         .pb(px(3.0))
         .child(
             div()
+                .when_some(probe_for_inner, |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert("task-row-0-left", b);
+                            }
+                            if let Some(b) = children.get(1).copied() {
+                                map.insert("task-row-0-badge", b);
+                            }
+                        }
+                    })
+                })
                 .id(("task-row", ix))
                 .h_full()
                 .w_full()
@@ -2781,15 +2855,23 @@ fn render_task_row(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
                         .overflow_hidden()
-                        .child(div().size(px(7.0)).rounded_full().bg(rgb(status_hex)))
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(status_hex)),
+                        )
                         .child(content),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
                         .rounded_full()

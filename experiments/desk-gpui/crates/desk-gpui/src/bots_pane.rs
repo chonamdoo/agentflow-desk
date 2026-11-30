@@ -75,7 +75,7 @@ use crate::ui_components::{
     BotMentionCandidate, MentionSegment, UserMessageBubbleStyle, apply_at_mention,
     extract_at_mention_query, filter_mention_candidates, format_bot_model_badge,
     parse_bot_call_events, parse_mention_segments, render_bot_call_row,
-    render_bot_execution_selector, render_bot_mention_popup, render_bot_model_badge,
+    render_bot_mention_popup, render_bot_model_badge,
     render_mcp_preview_tray, render_user_message_bubble, render_user_message_with_mentions,
     truncate_utf8_chars,
 };
@@ -344,6 +344,7 @@ pub struct BotsPaneCallbacks {
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    #[allow(dead_code)]
     pub on_update_execution_mode: Arc<dyn Fn(String, BotExecutionMode) + Send + Sync>,
     pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -1250,8 +1251,8 @@ pub struct BotsPane {
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
-    inspector_open: bool,
-    inspector_tab: BotsInspectorTab,
+    pub inspector_open: bool,
+    pub inspector_tab: BotsInspectorTab,
     diagnostics_open: bool,
     estop_active: bool,
     busy: bool,
@@ -1296,7 +1297,7 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
-    model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
     optimistic_bot_models: HashMap<String, ModelSelection>,
     mention_candidates: Vec<BotMentionCandidate>,
@@ -1310,7 +1311,11 @@ pub struct BotsPane {
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub layout_probe: Option<LayoutProbe>,
 }
+
+pub type LayoutProbe =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>>;
 
 impl BotsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: BotsPaneCallbacks) -> Self {
@@ -1429,6 +1434,7 @@ impl BotsPane {
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
             on_refresh_models: None,
+            layout_probe: None,
         }
     }
 
@@ -4662,7 +4668,19 @@ impl Render for BotsPane {
             .w_full()
             .flex()
             .flex_row()
-            .overflow_hidden();
+            .overflow_hidden()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("bots-body-first", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("bots-body-second", b);
+                        }
+                    }
+                })
+            });
 
         if let Some((ref room, ref room_msgs)) = active_room_pair {
             body = body.child(self.render_room_workspace(
@@ -4693,10 +4711,18 @@ impl Render for BotsPane {
             if self.inspector_open
                 && let Some(bot) = active_bot.as_ref()
             {
+                let viewport_width: f32 = window.viewport_size().width.into();
+                let pane_w = (viewport_width - 260.0).max(320.0);
+                let inspector_w = if pane_w < 780.0 {
+                    (pane_w * 0.36).clamp(220.0, INSPECTOR_WIDTH_PX)
+                } else {
+                    INSPECTOR_WIDTH_PX
+                };
                 body = body.child(self.render_inspector_column(
                     bot,
                     &active_runs,
                     active_walkthrough.as_ref(),
+                    inspector_w,
                     palette,
                     cx,
                 ));
@@ -5150,7 +5176,6 @@ impl BotsPane {
         let busy = self.busy;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
-        let deep_execution = self.bot_execution_mode(bot) == BotExecutionMode::RewriteAndExecute;
 
         let bot_id_for_avatar = bot_id.clone();
         let avatar_picker_trigger = div()
@@ -5187,11 +5212,22 @@ impl BotsPane {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .flex_1()
-            .min_w_0()
+            .min_w(px(180.0))
+            .max_w_full()
+            .flex_grow()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.get(1).copied()
+                    {
+                        map.insert("bots-hero-text", b);
+                    }
+                })
+            })
             .child(avatar_picker_trigger)
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -5261,14 +5297,6 @@ impl BotsPane {
                 approval_mode.label(),
                 approval_mode.tone(),
             ))
-            .when(deep_execution, |bar| {
-                bar.child(status_pill(
-                    palette,
-                    "↳",
-                    BotExecutionMode::RewriteAndExecute.label(),
-                    StatusTone::Running,
-                ))
-            })
             .child(
                 div()
                     .id("bots-toggle-state-btn")
@@ -5360,6 +5388,18 @@ impl BotsPane {
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("bots-hero-identity", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("bots-hero-actions", b);
+                        }
+                    }
+                })
+            })
             .child(identity)
             .child(actions_bar)
     }
@@ -5911,33 +5951,43 @@ impl BotsPane {
                     .gap(px(10.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(icon_svg(
-                                        IconName::Shield,
-                                        13.0,
-                                        Hsla::from(rgb(palette.fg2)),
-                                    ))
+                                    .child(
+                                        div().flex_shrink_0().child(icon_svg(
+                                            IconName::Shield,
+                                            13.0,
+                                            Hsla::from(rgb(palette.fg2)),
+                                        )),
+                                    )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child("외부 전송 미리보기 (내용 보고 승인하기)"),
                                     ),
                             )
-                            .child(status_pill(
+                            .child(div().flex_shrink_0().child(status_pill(
                                 palette,
                                 "#",
                                 SharedString::from(sha_short),
                                 StatusTone::Refusal,
-                            )),
+                            ))),
                     )
                     .child(
                         div()
@@ -6710,6 +6760,9 @@ impl BotsPane {
         };
 
         let mut header_badges = div()
+            .min_w(px(180.0))
+            .max_w_full()
+            .flex_grow()
             .flex()
             .items_center()
             .flex_wrap()
@@ -6723,6 +6776,9 @@ impl BotsPane {
             ))
             .child(
                 div()
+                    .min_w_0()
+                    .max_w_full()
+                    .truncate()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
@@ -6781,7 +6837,13 @@ impl BotsPane {
 
         let editor_open = self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str());
-        let mut controls = div().flex().items_center().flex_wrap().gap(px(6.0));
+        let mut controls = div()
+            .flex_shrink_0()
+            .max_w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0));
         if !terminal && !is_completed && !is_running {
             let on_advance = self.callbacks.on_advance_room.clone();
             let room_id = room.room_id.clone();
@@ -6791,6 +6853,8 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-advance-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(11.0))
                     .py(px(5.5))
                     .rounded(px(radius::MD))
@@ -6814,6 +6878,8 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-halt-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(10.0))
                     .py(px(5.5))
                     .rounded(px(radius::MD))
@@ -6837,6 +6903,8 @@ impl BotsPane {
             controls = controls.child(
                 div()
                     .id("room-edit-members-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(10.0))
                     .py(px(5.5))
                     .rounded(px(radius::MD))
@@ -6868,6 +6936,8 @@ impl BotsPane {
         controls = controls.child(
             div()
                 .id("room-archive-btn")
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px(px(10.0))
                 .py(px(5.5))
                 .rounded(px(radius::MD))
@@ -6905,6 +6975,8 @@ impl BotsPane {
             let model_badge = self.bot_model_badge(bot_id);
             let pill_ground = palette.s1;
             let mut pill = div()
+                .min_w_0()
+                .max_w_full()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
@@ -6931,6 +7003,8 @@ impl BotsPane {
                 ))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(11.5))
                         .font_weight(if is_turn_owner {
                             FontWeight::SEMIBOLD
@@ -6981,6 +7055,18 @@ impl BotsPane {
                     .justify_between()
                     .flex_wrap()
                     .gap(px(10.0))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("bots-room-badges", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("bots-room-controls", b);
+                                }
+                            }
+                        })
+                    })
                     .child(header_badges)
                     .child(controls),
             )
@@ -7004,6 +7090,8 @@ impl BotsPane {
                 };
                 let mut chip = div()
                     .id(("room-member-edit-toggle", ix))
+                    .min_w_0()
+                    .max_w_full()
                     .px(px(9.0))
                     .py(px(4.5))
                     .rounded(px(radius::PILL))
@@ -7032,6 +7120,8 @@ impl BotsPane {
                     ))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.5))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -7456,14 +7546,33 @@ impl BotsPane {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .px(px(14.0))
                     .pt(px(6.0))
                     .pb(px(12.0))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("bots-room-hint", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("bots-room-submit", b);
+                                }
+                            }
+                        })
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg3))
                             .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
@@ -7472,6 +7581,7 @@ impl BotsPane {
                         div()
                             .id("room-submit-btn")
                             .size(px(32.0))
+                            .flex_shrink_0()
                             .rounded(px(radius::MD))
                             .flex()
                             .items_center()
@@ -7623,7 +7733,11 @@ impl BotsPane {
 
         let pane_for_attach = cx.entity().clone();
         let mut left_hints = div()
+            .flex_1()
+            .min_w(px(160.0))
+            .max_w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .child(render_attach_button(
@@ -7798,17 +7912,35 @@ impl BotsPane {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .px(px(14.0))
                     .pt(px(6.0))
                     .pb(px(12.0))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("bots-composer-hints", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("bots-composer-actions", b);
+                                }
+                            }
+                        })
+                    })
                     .child(left_hints)
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .max_w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .when(!self.picker_providers.is_empty(), |d| {
@@ -7908,32 +8040,23 @@ impl BotsPane {
             .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
             .flex()
             .justify_center()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(b) = children.first().copied()
+                    {
+                        map.insert("bots-composer-card", b);
+                    }
+                })
+            })
             .child(wrapper.child(card))
-    }
-
-    fn bot_execution_mode(&self, bot: &BotListItemView) -> BotExecutionMode {
-        let mode = self
-            .settings_by_bot
-            .get(&bot.bot_id)
-            .and_then(|(_, settings)| settings.execution_mode.as_deref())
-            .or(bot.execution_mode.as_deref());
-        BotExecutionMode::from_wire(mode)
-    }
-
-    fn set_execution_mode(&mut self, bot_id: &str, mode: BotExecutionMode, cx: &mut Context<Self>) {
-        if self.settings_by_bot.contains_key(bot_id)
-            && self.updating_execution_modes.insert(bot_id.to_string())
-        {
-            (self.callbacks.on_update_execution_mode)(bot_id.to_string(), mode);
-            cx.notify();
-        }
     }
 
     fn render_bot_instructions_card(
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> gpui::Div {
         let settings = self
             .settings_by_bot
@@ -7976,18 +8099,6 @@ impl BotsPane {
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
-            .child(title("실행 모드"))
-            .child(render_bot_execution_selector(
-                self.bot_execution_mode(bot),
-                settings.is_some() && !self.updating_execution_modes.contains(&bot.bot_id),
-                palette,
-                cx.listener({
-                    let bot_id = bot.bot_id.clone();
-                    move |this, mode: &BotExecutionMode, _, cx| {
-                        this.set_execution_mode(&bot_id, *mode, cx)
-                    }
-                }),
-            ))
             .child(title("상세 지침 · 프롬프트"))
             .child(
                 div()
@@ -8046,6 +8157,7 @@ impl BotsPane {
         bot: &BotListItemView,
         runs: &[BotRunItemView],
         walkthrough: Option<&BotWalkthroughView>,
+        inspector_w: f32,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -8104,8 +8216,11 @@ impl BotsPane {
                 div()
                     .id(("bots-inspector-tab", idx))
                     .flex_1()
+                    .min_w_0()
                     .py(px(5.0))
-                    .px(px(6.0))
+                    .px(px(4.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .rounded(px(7.0))
                     .bg(if active {
                         rgb(palette.s2)
@@ -8143,7 +8258,10 @@ impl BotsPane {
         let on_open_mcp = self.callbacks.on_open_mcp_settings.clone();
         let mcp_link_card = div()
             .flex_shrink_0()
+            .w_full()
+            .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -8154,6 +8272,8 @@ impl BotsPane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(130.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -8174,6 +8294,8 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-open-mcp-marketplace")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(8.0))
@@ -8246,8 +8368,8 @@ impl BotsPane {
             .with_animation(
                 "bots-inspector-slide",
                 Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
-                |this, delta| {
-                    this.w(px(INSPECTOR_WIDTH_PX * (0.72 + 0.28 * delta)))
+                move |this, delta| {
+                    this.w(px(inspector_w * (0.72 + 0.28 * delta)))
                         .opacity(0.35 + 0.65 * delta)
                 },
             )
@@ -8461,11 +8583,16 @@ impl BotsPane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -8474,6 +8601,8 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-open-connections-link")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(radius::SM))
@@ -9098,12 +9227,16 @@ impl BotsPane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -9112,6 +9245,8 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-routine-create")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
@@ -9469,12 +9604,16 @@ impl BotsPane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
@@ -9483,6 +9622,8 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-workflow-create")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
@@ -10654,6 +10795,55 @@ fn render_bot_assistant_markdown_blocks(
     container
 }
 
+pub fn render_bot_activity_pill_strip(
+    items: &[(&str, &str, Option<&str>)],
+    palette: &'static ThemePalette,
+) -> Option<gpui::Div> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut strip = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5();
+    for (kind, name, _detail) in items {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let label = match *kind {
+            "skill" => format!("스킬 · {trimmed}"),
+            "bot" => {
+                if trimmed.starts_with('@') {
+                    format!("협업 · {trimmed}")
+                } else {
+                    format!("협업 · @{trimmed}")
+                }
+            }
+            _ => format!("도구 · {trimmed}"),
+        };
+        strip = strip.child(
+            div()
+                .max_w_full()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded_full()
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .child(div().min_w_0().truncate().child(label)),
+        );
+    }
+    Some(strip)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_chat_message_bubble(
     ix: usize,
@@ -10936,6 +11126,26 @@ fn render_chat_message_bubble(
             ));
         }
         body = body.child(call_list);
+    }
+
+    let activity_items: Vec<(&str, &str, Option<&str>)> = msg
+        .tool_events
+        .iter()
+        .filter(|ev| {
+            parse_bot_call_events(std::slice::from_ref(ev)).is_empty() && !ev.tool.trim().is_empty()
+        })
+        .map(|ev| {
+            let kind = match ev.action_class.as_deref().map(str::trim) {
+                Some("skill") => "skill",
+                Some("bot" | "collaboration") => "bot",
+                _ if ev.tool.trim_start().starts_with('@') => "bot",
+                _ => "tool",
+            };
+            (kind, ev.tool.as_str(), ev.summary.as_deref())
+        })
+        .collect();
+    if let Some(strip) = render_bot_activity_pill_strip(&activity_items, palette) {
+        body = body.child(strip);
     }
 
     for title in &msg.work_titles {

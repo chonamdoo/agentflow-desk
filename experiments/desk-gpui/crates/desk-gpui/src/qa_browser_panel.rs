@@ -36,7 +36,7 @@ const PRESETS: [(QaBrowserPreset, &str); 4] = [
 pub type BrowserRequestHandler = Arc<dyn Fn(u64, BrowserCommand) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiagnosticsTab {
+pub enum DiagnosticsTab {
     Console,
     Network,
     Assert,
@@ -63,20 +63,22 @@ pub struct QaBrowserPanel {
     pending_frame: Option<(u64, u64)>,
     preview_generation: u64,
     available: Option<bool>,
-    sessions: Vec<QaBrowserSessionSummary>,
-    devices: Vec<QaMobileDevice>,
+    pub sessions: Vec<QaBrowserSessionSummary>,
+    pub devices: Vec<QaMobileDevice>,
     device: Option<QaMobileDevice>,
     preset: QaBrowserPreset,
-    session: Option<QaBrowserSessionSummary>,
+    pub session: Option<QaBrowserSessionSummary>,
     frame: Option<BrowserFrame>,
     canvas_focus: FocusHandle,
     address: Entity<BrowserField>,
     text: Entity<BrowserField>,
     expected_text: Entity<BrowserField>,
-    diagnostics_tab: Option<DiagnosticsTab>,
-    diagnostics: Option<QaBrowserDiagnostics>,
+    pub diagnostics_tab: Option<DiagnosticsTab>,
+    pub diagnostics: Option<QaBrowserDiagnostics>,
     assertion: Option<QaBrowserAssertResponse>,
-    drawer_scroll: ScrollHandle,
+    device_scroll: ScrollHandle,
+    session_scroll: ScrollHandle,
+    pub drawer_scroll: ScrollHandle,
     error_details_open: bool,
     error_scroll: ScrollHandle,
     action_error: Option<String>,
@@ -84,6 +86,7 @@ pub struct QaBrowserPanel {
     devices_error: Option<String>,
     frame_error: Option<String>,
     diagnostics_error: Option<String>,
+    pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
 impl QaBrowserPanel {
@@ -131,6 +134,8 @@ impl QaBrowserPanel {
             diagnostics_tab: None,
             diagnostics: None,
             assertion: None,
+            device_scroll: ScrollHandle::new(),
+            session_scroll: ScrollHandle::new(),
             drawer_scroll: ScrollHandle::new(),
             error_details_open: false,
             error_scroll: ScrollHandle::new(),
@@ -139,6 +144,7 @@ impl QaBrowserPanel {
             devices_error: None,
             frame_error: None,
             diagnostics_error: None,
+            layout_probe: None,
         }
     }
 
@@ -688,11 +694,13 @@ impl QaBrowserPanel {
         let ready = self.pending_action.is_none();
         if let Some(device) = &self.device {
             return div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().min_w_0().truncate().child(device.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(device.name.clone()))
                 .child(
                     control(
                         "qa-browser-web-mode",
@@ -701,6 +709,7 @@ impl QaBrowserPanel {
                         false,
                         palette,
                     )
+                    .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.pending_action.is_none() {
                             this.select_device(None, cx);
@@ -709,28 +718,34 @@ impl QaBrowserPanel {
                     })),
                 );
         }
-        let mut toolbar = div().flex().flex_col().gap_1p5();
+        let mut toolbar = div().w_full().min_w_0().flex().flex_col().gap_1p5();
         if self.session.is_none() {
             return toolbar.child(self.address.clone()).child(
-                control(
-                    "qa-browser-start",
-                    "브라우저 시작",
-                    ready && self.available != Some(false),
-                    true,
-                    palette,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.start_browser(cx))),
+                div().flex().items_center().child(
+                    control(
+                        "qa-browser-start",
+                        "브라우저 시작",
+                        ready && self.available != Some(false),
+                        true,
+                        palette,
+                    )
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| this.start_browser(cx))),
+                ),
             );
         }
 
         toolbar = toolbar.child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(self.address.clone())
+                .child(div().flex_1().min_w_0().child(self.address.clone()))
                 .child(
                     control("qa-browser-go", "이동", ready, true, palette)
+                        .flex_shrink_0()
                         .on_click(cx.listener(|this, _, _, cx| this.submit_address(cx))),
                 ),
         );
@@ -825,13 +840,35 @@ impl QaBrowserPanel {
             .flex()
             .flex_col()
             .gap_1()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && let Some(box_bounds) = children.get(1).copied()
+                    {
+                        map.insert("qa-device-list-box", box_bounds);
+                    }
+                })
+            })
             .child(section_label("헤드리스 기기", palette))
             .child(
                 div()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(inner) = children.first().copied()
+                            {
+                                map.insert("qa-device-list-inner", inner);
+                            }
+                        })
+                    })
                     .id("qa-browser-device-list")
+                    .block()
+                    .w_full()
+                    .min_h_0()
                     .max_h(px(60.0))
                     .overflow_y_scroll()
-                    .child(div().flex().flex_wrap().gap_1().children(devices)),
+                    .track_scroll(&self.device_scroll)
+                    .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().children(devices)),
             )
             .when(empty && self.devices_error.is_none(), |element| {
                 element.child(section_label("감지된 기기가 없어요.", palette))
@@ -872,9 +909,13 @@ impl QaBrowserPanel {
                 .child(
                     div()
                         .id("qa-browser-session-list")
+                        .block()
+                        .w_full()
+                        .min_h_0()
                         .max_h(px(56.0))
                         .overflow_y_scroll()
-                        .child(div().flex().flex_wrap().gap_1().children(sessions)),
+                        .track_scroll(&self.session_scroll)
+                        .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().children(sessions)),
                 ),
         )
     }
@@ -888,7 +929,7 @@ impl QaBrowserPanel {
             .id("qa-browser-canvas")
             .relative()
             .flex_1()
-            .min_h_0()
+            .min_h(px(88.0))
             .min_w_0()
             .overflow_hidden()
             .bg(rgb(palette.sunk))
@@ -1041,6 +1082,7 @@ impl QaBrowserPanel {
         ]
         .map(|(tab, id, label)| {
             control(id, label, true, self.diagnostics_tab == Some(tab), palette)
+                .flex_shrink_0()
                 .when(
                     tab == DiagnosticsTab::Console && console_errors > 0,
                     |button| {
@@ -1061,20 +1103,25 @@ impl QaBrowserPanel {
         let mut drawer = div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .min_h_0()
+            .min_w_0()
+            .w_full()
             .gap_1p5()
             .border_t_1()
             .border_color(rgba(palette.line))
             .pt_1p5()
             .child(div().flex().flex_wrap().gap_1().children(tabs));
         if let Some(tab) = self.diagnostics_tab {
-            drawer = drawer.h(gpui::relative(0.35)).max_h(px(205.0)).child(
-                render_block_scroll_viewport(
+            drawer = drawer
+                .h(gpui::relative(0.20))
+                .min_h(px(84.0))
+                .max_h(px(160.0))
+                .child(render_block_scroll_viewport(
                     "qa-browser-diagnostics-scroll",
                     &self.drawer_scroll,
                     self.render_diagnostic_body(tab, palette, cx),
-                ),
-            );
+                ));
         }
         drawer
     }
@@ -1169,20 +1216,41 @@ impl Render for QaBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme);
         let top = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
-            .flex_shrink_0()
+            .flex_shrink()
             .child(self.render_toolbar(palette, cx))
             .child(self.render_presets(palette, cx))
             .child(self.render_devices(palette, cx))
             .children(self.render_sessions(palette, cx))
             .children(self.render_request_status(palette, cx));
         div()
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("qa-browser-top", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("qa-browser-canvas", b);
+                        }
+                        if let Some(b) = children.get(2).copied() {
+                            map.insert("qa-browser-input-row", b);
+                        }
+                        if let Some(b) = children.get(3).copied() {
+                            map.insert("qa-browser-drawer", b);
+                        }
+                    }
+                })
+            })
             .id("qa-browser-panel")
-            .size_full()
+            .flex_1()
             .min_h_0()
             .min_w_0()
+            .w_full()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1200,13 +1268,16 @@ impl Render for QaBrowserPanel {
                     let enabled = self.can_input();
                     panel.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
-                            .child(self.text.clone())
+                            .child(div().flex_1().min_w_0().child(self.text.clone()))
                             .child(
                                 control("qa-browser-send-text", "입력", enabled, false, palette)
+                                    .flex_shrink_0()
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_text(cx))),
                             ),
                     )

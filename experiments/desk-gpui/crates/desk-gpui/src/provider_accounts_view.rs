@@ -497,6 +497,15 @@ pub fn render_provider_accounts_settings(
     palette: &'static ThemePalette,
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
+    render_provider_accounts_settings_observed(state, palette, on_action, None)
+}
+
+pub fn render_provider_accounts_settings_observed(
+    state: &ProviderAccountsViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -516,12 +525,18 @@ pub fn render_provider_accounts_settings(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
+                        .min_w(px(160.0))
+                        .max_w_full()
+                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
@@ -546,7 +561,10 @@ pub fn render_provider_accounts_settings(
                 .child({
                     let cb = on_action.clone();
                     div()
+                        .flex_shrink_0()
+                        .max_w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .when(state.busy, |row| {
@@ -613,20 +631,37 @@ pub fn render_provider_accounts_settings(
                     .unwrap_or_else(|| "한도 미수집".to_string())
             };
             let mut row = div()
+                .when(idx == 0, |el| {
+                    el.when_some(probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("acct-row-0-info", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("acct-row-0-actions", b);
+                                }
+                            }
+                        })
+                    })
+                })
                 .id(("provider-acct-row", idx))
                 .w_full()
+                .min_w_0()
                 .p(px(10.0))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(180.0))
+                        .max_w_full()
                         .flex_1()
                         .flex()
                         .flex_col()
@@ -641,6 +676,9 @@ pub fn render_provider_accounts_settings(
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .truncate()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
@@ -648,6 +686,8 @@ pub fn render_provider_accounts_settings(
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(6.0))
                                         .py(px(1.5))
                                         .rounded(px(radius::SM))
@@ -664,6 +704,8 @@ pub fn render_provider_accounts_settings(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(match &status.account_email {
@@ -673,7 +715,13 @@ pub fn render_provider_accounts_settings(
                         ),
                 );
 
-            let mut actions_row = div().flex().items_center().gap(px(6.0));
+            let mut actions_row = div()
+                .flex_shrink_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
             if let Some(reordered) = state.reorder_accounts_ids(idx, -1) {
                 let cb = on_action.clone();
                 actions_row = actions_row.child(small_btn(
@@ -804,12 +852,18 @@ pub fn render_provider_accounts_settings(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
+                        .min_w(px(160.0))
+                        .max_w_full()
+                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
@@ -833,7 +887,10 @@ pub fn render_provider_accounts_settings(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .max_w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child({
@@ -950,6 +1007,7 @@ pub fn render_provider_accounts_settings(
             let mut row = div()
                 .id(("failover-chain-row", idx))
                 .w_full()
+                .min_w_0()
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(radius::MD))
@@ -957,17 +1015,22 @@ pub fn render_provider_accounts_settings(
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(11.5))
                         .text_color(rgb(palette.text_primary))
                         .child(format!("#{}  {}", idx + 1, label)),
                 );
 
-            let mut btns = div().flex().items_center().gap(px(4.0));
+            let mut btns = div().flex_shrink_0().flex().items_center().gap(px(4.0));
             if let Some(next_chain) = state.reorder_chain(idx, -1) {
                 let cb = on_action.clone();
                 btns = btns.child(small_btn(palette, ("chain-up", idx), "↑", move || {
@@ -1069,18 +1132,21 @@ pub fn render_provider_accounts_settings(
         let mut row = div()
             .id(("provider-toggle-row", idx))
             .w_full()
+            .min_w_0()
             .p(px(10.0))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(px(160.0))
+                    .max_w_full()
                     .flex_1()
                     .flex()
                     .items_center()
@@ -1157,6 +1223,8 @@ fn small_btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(radius::SM))
@@ -1194,6 +1262,8 @@ fn toggle_chip(
     };
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(9.0))
         .py(px(4.0))
         .rounded(px(radius::PILL))
