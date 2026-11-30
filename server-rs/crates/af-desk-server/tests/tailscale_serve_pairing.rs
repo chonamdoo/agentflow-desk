@@ -1347,10 +1347,20 @@ async fn tailscale_ipv6_localhost_and_foreground_collision_detection() {
         .expect("spawn server");
     let main_port = srv.port();
 
-    let v4_only_listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind v4 listener");
-    let v4_only_port = v4_only_listener.local_addr().expect("addr").port();
+    let mut v4_only_listener = None;
+    let mut v4_only_port = 0u16;
+    for _ in 0..16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind v4 listener");
+        let port = listener.local_addr().expect("addr").port();
+        if TcpStream::connect(("::1", port)).await.is_err() {
+            v4_only_port = port;
+            v4_only_listener = Some(listener);
+            break;
+        }
+    }
+    let v4_only_listener = v4_only_listener.expect("bind IPv4-only port unused on ::1");
     let fg_serve_json = format!(
         r#"{{"Foreground":{{"sess-fg-1":{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{v4_only_port}"}}}}}}}}}}}}}}"#
     );
@@ -1376,122 +1386,145 @@ async fn tailscale_ipv6_localhost_and_foreground_collision_detection() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(fg_res["error"]["code"], "tailscale_route_in_use");
 
-    if TcpStream::connect(("::1", v4_only_port)).await.is_err() {
-        let dead_v6_serve_json = format!(
-            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v4_only_port}"}}}}}}}}}}"#
-        );
-        let serve_state = root.join("serve-state-dead-v6.txt");
-        let dead_v6_stub = bin_dir.join("tailscale-dead-v6");
-        let dead_v6_script = format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
-               printf '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"],\"CapMap\":{{\"https\":[]}}}}}}\\n'\n\
-               exit 0\n\
-             fi\n\
-             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
-               if [ -s \"{state}\" ]; then\n\
-                 IFS='|' read -r sp tgt < \"{state}\"\n\
-                 printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
-               else\n\
-                 printf '%s\\n' '{dead_json}'\n\
-               fi\n\
-               exit 0\n\
-             fi\n\
-             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
-               sp=\"${{4#--https=}}\"\n\
-               printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
-               exit 0\n\
-             fi\n\
-             if [ \"$1\" = \"serve\" ]; then\n\
-               rm -f \"{state}\"\n\
-               exit 0\n\
-             fi\n\
-             exit 1\n",
-            state = serve_state.display(),
-            dead_json = dead_v6_serve_json,
-        );
-        write_executable_script(&dead_v6_stub, &dead_v6_script);
-        srv.set_test_tailscale_bin(Some(dead_v6_stub));
+    let lh_v4_serve_json = format!(
+        r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v4_only_port}"}}}}}}}}}}"#
+    );
+    let lh_v4_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-localhost-v4-collision",
+        r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+        &lh_v4_serve_json,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(lh_v4_stub));
+    let (st, lh_v4_res) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(lh_v4_res["error"]["code"], "tailscale_route_in_use");
 
-        let (st, ok_dead_v6) = send_http_with_headers(
-            main_port,
-            "POST",
-            "/api/network/tailscale/enable",
-            None,
-            Some(TEST_TOKEN),
-            &[],
-            Some(&json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(ok_dead_v6["enabled"], true);
+    let dead_v6_serve_json = format!(
+        r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v4_only_port}"}}}}}}}}}}"#
+    );
+    let serve_state = root.join("serve-state-dead-v6.txt");
+    let dead_v6_stub = bin_dir.join("tailscale-dead-v6");
+    let dead_v6_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"],\"CapMap\":{{\"https\":[]}}}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '%s\\n' '{dead_json}'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        state = serve_state.display(),
+        dead_json = dead_v6_serve_json,
+    );
+    write_executable_script(&dead_v6_stub, &dead_v6_script);
+    srv.set_test_tailscale_bin(Some(dead_v6_stub));
 
-        let (st, _) = send_http_with_headers(
-            main_port,
-            "POST",
-            "/api/network/tailscale/disable",
-            None,
-            Some(TEST_TOKEN),
-            &[],
-            Some(&json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-    }
+    let (st, ok_dead_v6) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_dead_v6["enabled"], true);
+
+    let (st, _) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     drop(v4_only_listener);
 
-    if let Ok(v6_listener) = TcpListener::bind(("::1", 0)).await {
-        let v6_port = v6_listener.local_addr().expect("v6 addr").port();
+    let v6_listener = TcpListener::bind(("::1", 0))
+        .await
+        .expect("bind IPv6 loopback listener for [::1] and localhost collision checks");
+    let v6_port = v6_listener.local_addr().expect("v6 addr").port();
 
-        let v6_serve_json = format!(
-            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v6_port}"}}}}}}}}}}"#
-        );
-        let v6_stub = write_stub_tailscale(
-            &bin_dir,
-            "tailscale-v6-collision",
-            r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
-            &v6_serve_json,
-            &args_log,
-        );
-        srv.set_test_tailscale_bin(Some(v6_stub));
-        let (st, v6_res) = send_http_with_headers(
-            main_port,
-            "POST",
-            "/api/network/tailscale/enable",
-            None,
-            Some(TEST_TOKEN),
-            &[],
-            Some(&json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(v6_res["error"]["code"], "tailscale_route_in_use");
+    let v6_serve_json = format!(
+        r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v6_port}"}}}}}}}}}}"#
+    );
+    let v6_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-v6-collision",
+        r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+        &v6_serve_json,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(v6_stub));
+    let (st, v6_res) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v6_res["error"]["code"], "tailscale_route_in_use");
 
-        let localhost_serve_json = format!(
-            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v6_port}"}}}}}}}}}}"#
-        );
-        let localhost_stub = write_stub_tailscale(
-            &bin_dir,
-            "tailscale-localhost-collision",
-            r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
-            &localhost_serve_json,
-            &args_log,
-        );
-        srv.set_test_tailscale_bin(Some(localhost_stub));
-        let (st, lh_res) = send_http_with_headers(
-            main_port,
-            "POST",
-            "/api/network/tailscale/enable",
-            None,
-            Some(TEST_TOKEN),
-            &[],
-            Some(&json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(lh_res["error"]["code"], "tailscale_route_in_use");
-        drop(v6_listener);
-    }
+    let localhost_serve_json = format!(
+        r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v6_port}"}}}}}}}}}}"#
+    );
+    let localhost_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-localhost-collision",
+        r#"{"BackendState":"Running","Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"CapMap":{"https":[]}}}"#,
+        &localhost_serve_json,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(localhost_stub));
+    let (st, lh_res) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(lh_res["error"]["code"], "tailscale_route_in_use");
+    drop(v6_listener);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1988,6 +2021,428 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(snap_after_revoke["error"]["code"], "unauthorized");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_allow_funnel_blocks_enable_and_pairing_and_stops_active_serve() {
+    let root = temp_dir("allow-funnel-guard");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+    let funnel_flag = root.join("funnel-active");
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+
+    let top_funnel_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-top-funnel",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        r#"{"AllowFunnel":{"desk-mac.tailnet.ts.net:443":true}}"#,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(top_funnel_stub));
+
+    let (st, top_err) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(top_err["error"]["code"], "tailscale_funnel_enabled");
+
+    let fg_funnel_stub = write_stub_tailscale(
+        &bin_dir,
+        "tailscale-fg-funnel",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        r#"{"Foreground":{"fg-funnel":{"AllowFunnel":{"443":true}}}}"#,
+        &args_log,
+    );
+    srv.set_test_tailscale_bin(Some(fg_funnel_stub));
+
+    let (st, fg_err) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(fg_err["error"]["code"], "tailscale_funnel_enabled");
+
+    let dynamic_stub = bin_dir.join("tailscale-dynamic-funnel");
+    let dynamic_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             if [ -f \"{flag}\" ]; then\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}},\"AllowFunnel\":{{\"desk-mac.tailnet.ts.net:%s\":true}}}}\\n' \"$sp\" \"$tgt\" \"$sp\"\n\
+             else\n\
+               printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+             fi\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        state = serve_state.display(),
+        flag = funnel_flag.display(),
+    );
+    write_executable_script(&dynamic_stub, &dynamic_script);
+    srv.set_test_tailscale_bin(Some(dynamic_stub));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled["enabled"], true);
+    let ingress_port = u16::try_from(enabled["tsIngressPort"].as_u64().expect("ingress port"))
+        .expect("u16 ingress port");
+
+    fs::write(&funnel_flag, "1").expect("enable funnel flag");
+
+    let (st, pair_err) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(pair_err["error"]["code"], "tailscale_not_enabled");
+
+    let (st, mobile_pair) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mobile_pair["loopbackOnly"], true);
+
+    let (st, status_after_funnel) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_after_funnel["enabled"], false);
+    assert_eq!(
+        status_after_funnel["lastError"]["code"],
+        "tailscale_funnel_enabled"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", ingress_port)).await.is_err(),
+        "active ingress listener must be torn down when Funnel is enabled"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_enable_preserves_owner_metadata_when_prior_teardown_fails() {
+    let root = temp_dir("preserve-owner-on-fail");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+    let owner_path = data_dir.join("tailscale-serve-owner.json");
+
+    let ok_stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-ok",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        false,
+    );
+    let fail_off_stub = write_stateful_stub_tailscale(
+        &bin_dir,
+        "tailscale-fail-off",
+        "desk-mac.tailnet.ts.net",
+        r#"{"BackendState":"Running","CertDomains":["desk-mac.tailnet.ts.net"],"Self":{"DNSName":"desk-mac.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]}}"#,
+        &serve_state,
+        &args_log,
+        true,
+    );
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(ok_stub.clone()));
+
+    let (st, enabled_8443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 8443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_8443["servePort"], 8443);
+
+    srv.set_test_tailscale_bin(Some(fail_off_stub));
+    let (st, reenable_err_active) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        reenable_err_active["error"]["code"],
+        "tailscale_disable_serve_failed"
+    );
+    let owner_after_first_fail: Value =
+        serde_json::from_str(&fs::read_to_string(&owner_path).expect("read owner 1"))
+            .expect("parse owner 1");
+    assert_eq!(owner_after_first_fail["serve_port"], 8443);
+
+    let (st, reenable_err_stale) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        reenable_err_stale["error"]["code"],
+        "tailscale_disable_serve_failed"
+    );
+    let owner_after_second_fail: Value =
+        serde_json::from_str(&fs::read_to_string(&owner_path).expect("read owner 2"))
+            .expect("parse owner 2");
+    assert_eq!(owner_after_second_fail["serve_port"], 8443);
+
+    srv.set_test_tailscale_bin(Some(ok_stub));
+    let (st, enabled_443) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "servePort": 443 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enabled_443["servePort"], 443);
+    let owner_after_ok: Value =
+        serde_json::from_str(&fs::read_to_string(&owner_path).expect("read owner ok"))
+            .expect("parse owner ok");
+    assert_eq!(owner_after_ok["serve_port"], 443);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tailscale_status_preserves_live_ingress_on_transient_unreadable_status() {
+    let root = temp_dir("transient-unreadable-status");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let args_log = root.join("tailscale-args.log");
+    let serve_state = root.join("serve-state.txt");
+    let unreadable_flag = root.join("serve-unreadable");
+    let owner_path = data_dir.join("tailscale-serve-owner.json");
+
+    let stub = bin_dir.join("tailscale-transient-serve");
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '{{\"BackendState\":\"Running\",\"CertDomains\":[\"desk-mac.tailnet.ts.net\"],\"Self\":{{\"DNSName\":\"desk-mac.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -f \"{flag}\" ]; then\n\
+             printf 'transient ipc error\\n' >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"desk-mac.tailnet.ts.net:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        log = args_log.display(),
+        flag = unreadable_flag.display(),
+        state = serve_state.display(),
+    );
+    write_executable_script(&stub, &script);
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let main_port = srv.port();
+    srv.set_test_tailscale_bin(Some(stub));
+
+    let (st, enabled) = send_http_with_headers(
+        main_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ingress_port = u16::try_from(enabled["tsIngressPort"].as_u64().expect("ingress port"))
+        .expect("u16 ingress port");
+
+    fs::write(&unreadable_flag, "1").expect("set unreadable flag");
+
+    let (st, degraded_status) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(degraded_status["enabled"], true);
+    assert_eq!(degraded_status["state"], "degraded");
+    assert_eq!(
+        degraded_status["tsIngressPort"],
+        json!(u64::from(ingress_port))
+    );
+    assert_eq!(
+        degraded_status["lastError"]["code"],
+        "tailscale_status_unreadable"
+    );
+    assert!(owner_path.is_file());
+    assert!(
+        TcpStream::connect(("127.0.0.1", ingress_port))
+            .await
+            .is_ok(),
+        "live ingress listener must remain intact during transient Unreadable status"
+    );
+
+    let (st, degraded_status_2) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(degraded_status_2["enabled"], true);
+    assert!(
+        TcpStream::connect(("127.0.0.1", ingress_port))
+            .await
+            .is_ok(),
+        "subsequent status checks must not tear down the live route"
+    );
+
+    fs::remove_file(&unreadable_flag).expect("clear unreadable flag");
+
+    let (st, recovered_status) = send_http_with_headers(
+        main_port,
+        "GET",
+        "/api/network/tailscale",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(recovered_status["enabled"], true);
+    assert_eq!(recovered_status["state"], "serve_ready");
+    assert!(recovered_status["lastError"].is_null());
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
