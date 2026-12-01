@@ -35,6 +35,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    #[cfg(feature = "sep2640-beta")]
+    if let Some(addr) = opts.listen_local {
+        return match af_skills_mcp::http::run_local(&wire, addr) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     if let Err(err) = serve_stdio(&wire, stdin.lock(), stdout.lock()) {

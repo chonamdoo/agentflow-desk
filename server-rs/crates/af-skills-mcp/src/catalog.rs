@@ -10,6 +10,7 @@ use crate::publish::load_embedded_publish_config;
 #[derive(Debug, Clone)]
 pub struct PublishedSkillEntry {
     pub uri: String,
+    pub native_uri: String,
     pub id: String,
     pub version: String,
     pub name: String,
@@ -37,6 +38,11 @@ pub type RpcErr = (i64, String);
 /// Builds the canonical immutable URI for a reviewed desk skill release.
 pub fn canonical_skill_uri(id: &str, version: &str) -> String {
     format!("skill://desk/{id}/{version}/SKILL.md")
+}
+
+/// Builds the SEP-2640 native `SKILL.md` URI whose last skill-path segment equals the skill name.
+pub fn native_skill_uri(version: &str, name: &str) -> String {
+    format!("skill://desk/releases/{version}/{name}/SKILL.md")
 }
 
 impl SkillCatalog {
@@ -83,8 +89,10 @@ impl SkillCatalog {
                 .to_string();
             let uri = canonical_skill_uri(&found.id, &found.release.version);
             let digest = format!("sha256:{}", found.release.files[0].sha256);
+            let native_uri = native_skill_uri(&found.release.version, &parsed.name);
             let entry = PublishedSkillEntry {
                 uri: uri.clone(),
+                native_uri,
                 id: found.id.clone(),
                 version: found.release.version.clone(),
                 name: parsed.name.clone(),
@@ -146,6 +154,13 @@ impl SkillCatalog {
     /// Looks up a skill strictly by its exact canonical URI.
     pub fn get_by_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
         self.allowlist_by_uri.get(uri)
+    }
+
+    /// Looks up a skill strictly by its exact native SEP-2640 URI.
+    pub fn get_by_native_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
+        self.allowlist_by_uri
+            .values()
+            .find(|entry| entry.native_uri == uri)
     }
 
     /// Looks up a skill by ID and optional version, failing closed on missing or ambiguous matches.

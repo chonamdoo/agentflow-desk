@@ -177,6 +177,30 @@ impl SkillsWireState {
     }
 
     fn dispatch_method(&self, method: &str, params: &Value) -> Result<Value, RpcErr> {
+        let result = self.dispatch_core(method, params)?;
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
+            return Ok(beta_sep2640::finalize_native_result(method, result));
+        }
+        Ok(result)
+    }
+
+    #[cfg(feature = "sep2640-beta")]
+    fn native_enabled(&self) -> bool {
+        self.mode != ProtocolMode::StandardOnly
+    }
+
+    fn resources_read(&self, params: &Value) -> Result<Value, RpcErr> {
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled()
+            && let Some(native) = beta_sep2640::try_resources_read(&self.catalog, params)
+        {
+            return native;
+        }
+        mcp_standard::handle_resources_read(&self.catalog, params)
+    }
+
+    fn dispatch_core(&self, method: &str, params: &Value) -> Result<Value, RpcErr> {
         let expose_tools_and_prompts = self.mode != ProtocolMode::Sep2640Only;
 
         match method {
@@ -184,7 +208,7 @@ impl SkillsWireState {
             "initialize" => Ok(self.build_initialize_payload(params, expose_tools_and_prompts)),
             "resources/list" => mcp_standard::handle_resources_list(&self.catalog, params),
             "resources/templates/list" => Ok(mcp_standard::handle_resources_templates_list()),
-            "resources/read" => mcp_standard::handle_resources_read(&self.catalog, params),
+            "resources/read" => self.resources_read(params),
             "tools/list" if expose_tools_and_prompts => Ok(mcp_standard::handle_tools_list()),
             "tools/call" if expose_tools_and_prompts => {
                 mcp_standard::handle_tools_call(&self.catalog, params)
@@ -197,7 +221,7 @@ impl SkillsWireState {
             }
             _ => {
                 #[cfg(feature = "sep2640-beta")]
-                if self.mode != ProtocolMode::StandardOnly
+                if self.native_enabled()
                     && let Some(beta_result) = beta_sep2640::try_dispatch(
                         &self.catalog,
                         method,

@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use serde::Deserialize;
 use serde_json::json;
 
@@ -25,6 +27,7 @@ pub struct CliOptions {
     pub only_id: Option<String>,
     pub mode: ProtocolMode,
     pub print_config: Option<ClientConfigTarget>,
+    pub listen_local: Option<SocketAddr>,
 }
 
 /// Parses and validates embedded `publish.config.json` release entries (`id@version`).
@@ -55,6 +58,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut explicit_mode: Option<ProtocolMode> = None;
     let mut no_beta = false;
     let mut print_config: Option<ClientConfigTarget> = None;
+    let mut listen_local: Option<SocketAddr> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -114,9 +118,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                 };
                 print_config = Some(target);
             }
+            "--listen-local" => {
+                if listen_local.is_some() {
+                    return Err("Duplicate '--listen-local' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--listen-local")?;
+                listen_local = Some(parse_listen_local(&val)?);
+            }
             other => {
                 return Err(format!(
-                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>"
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>"
                 ));
             }
         }
@@ -131,10 +142,23 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
         ProtocolMode::compile_default()
     };
 
+    if listen_local.is_some() {
+        if print_config.is_some() {
+            return Err("Cannot combine '--listen-local' with '--print-config'".to_string());
+        }
+        if mode == ProtocolMode::StandardOnly {
+            return Err(
+                "'--listen-local' serves protocol 2026-07-28 and cannot run in standard-only mode"
+                    .to_string(),
+            );
+        }
+    }
+
     Ok(CliOptions {
         only_id,
         mode,
         print_config,
+        listen_local,
     })
 }
 
@@ -192,6 +216,16 @@ pub fn render_client_config(
             format!("[mcp_servers.{SERVER_NAME}]\ncommand = {cmd_escaped}\nargs = {args_escaped}")
         }
     }
+}
+
+#[cfg(feature = "sep2640-beta")]
+fn parse_listen_local(raw: &str) -> Result<SocketAddr, String> {
+    crate::http::parse_loopback_addr(raw)
+}
+
+#[cfg(not(feature = "sep2640-beta"))]
+fn parse_listen_local(_raw: &str) -> Result<SocketAddr, String> {
+    Err("'--listen-local' requires feature 'sep2640-beta'".to_string())
 }
 
 fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
