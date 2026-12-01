@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::ProviderAccountWithStatus;
+use desk_protocol::{ProviderAccountWithStatus, ProviderRegistry};
 
 use gpui::{
     AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
@@ -43,6 +43,7 @@ pub struct NewSessionSubmit {
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSessionState {
+    pub registry: ProviderRegistry,
     pub projects: Vec<ProjectOption>,
     pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
@@ -62,10 +63,16 @@ pub struct NewSessionState {
 }
 
 impl NewSessionState {
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+        self.rebuild_providers();
+        self.rebuild_picker_providers();
+    }
+
     fn rebuild_providers(&mut self) {
         let mut all_providers = vec!["auto".to_string()];
         for p in &self.available_providers {
-            if !is_provider_in_disabled_list(p, &self.disabled_providers)
+            if !is_provider_in_disabled_list(&self.registry, p, &self.disabled_providers)
                 && !all_providers.contains(p)
             {
                 all_providers.push(p.clone());
@@ -90,11 +97,13 @@ impl NewSessionState {
         self.picker_providers = self
             .available_picker_providers
             .iter()
-            .filter(|p| !is_provider_in_disabled_list(&p.id, &self.disabled_providers))
+            .filter(|p| {
+                !is_provider_in_disabled_list(&self.registry, &p.id, &self.disabled_providers)
+            })
             .cloned()
             .collect();
         if let Some(pid) = self.selected_provider_id.clone() {
-            if is_provider_in_disabled_list(&pid, &self.disabled_providers) {
+            if is_provider_in_disabled_list(&self.registry, &pid, &self.disabled_providers) {
                 self.selected_provider_id = None;
                 self.selected_model_id = None;
                 self.selected_effort = None;
@@ -151,7 +160,7 @@ impl NewSessionState {
             self.selected_account_id = None;
             return;
         }
-        if is_provider_in_disabled_list(trimmed, &self.disabled_providers) {
+        if is_provider_in_disabled_list(&self.registry, trimmed, &self.disabled_providers) {
             return;
         }
         let normalized = if self.picker_providers.is_empty() {
@@ -245,6 +254,7 @@ impl NewSessionState {
                 item.account.enabled
                     && item.account.archived_at.is_none()
                     && !is_provider_in_disabled_list(
+                        &self.registry,
                         &item.account.provider_kind,
                         &self.disabled_providers,
                     )

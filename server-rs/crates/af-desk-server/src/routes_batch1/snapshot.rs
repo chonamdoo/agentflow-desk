@@ -1,4 +1,7 @@
-use af_desk_db::{ProjectionReader, settings::try_read_settings_json};
+use af_desk_db::{
+    ProjectionReader,
+    settings::{read_disabled_providers, try_read_settings_json},
+};
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
@@ -6,6 +9,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::providers::all_provider_dtos;
 use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -43,7 +47,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let providers = match discovery {
                     Some(cache) => {
                         let items = cache.snapshot_providers(&data_dir, &accounts);
-                        if std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("1")
+                        if !cache.is_live_discovery_disabled()
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
                             cache.trigger_background_refresh_if_needed(&data_dir, &accounts);
@@ -83,6 +87,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     None
                 };
 
+                let disabled = read_disabled_providers(&data_dir);
+                let provider_descriptors = all_provider_dtos(&disabled);
+
                 let mut body = json!({
                     "seq": seq,
                     "serverVersion": version,
@@ -102,6 +109,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "features": {
                         "automations": automations_enabled,
                     },
+                    "providers": provider_descriptors,
                     "runner": runner_status,
                     "runners": runners,
                 });

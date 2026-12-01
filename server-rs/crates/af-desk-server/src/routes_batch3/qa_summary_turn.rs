@@ -12,6 +12,8 @@ use af_skill_bundle::tree::compute_desk_body_v1;
 use http::StatusCode;
 use serde_json::{Value, json};
 
+use crate::providers::SupportedProvider;
+
 /// Provider capabilities required by text-only QA turn execution (`D15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderTextOnlyCapabilities {
@@ -131,14 +133,9 @@ pub fn is_non_chat_mode(is_runs_route: bool, body: &Value, content: &str) -> boo
 
 /// Resolves whether a provider harness supports text-only one-shot execution (`D15`).
 pub fn provider_capabilities_for_harness(harness: &str) -> ProviderTextOnlyCapabilities {
-    match harness {
-        "claude-code" => ProviderTextOnlyCapabilities {
-            text_only_one_shot: true,
-        },
-        _ => ProviderTextOnlyCapabilities {
-            text_only_one_shot: false,
-        },
-    }
+    let text_only_one_shot = SupportedProvider::from_id(harness)
+        .is_ok_and(|provider| provider.descriptor().capabilities.text_only_one_shot);
+    ProviderTextOnlyCapabilities { text_only_one_shot }
 }
 
 /// Loads primary/failover provider targets from the bot's configured binding using read-only SQL.

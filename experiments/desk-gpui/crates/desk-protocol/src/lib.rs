@@ -124,7 +124,7 @@ pub use bots::{
     PatchBotRoutineRequest, RoutineQuietHours, SplitAgentPreview, WalkthroughEdge,
     WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
 };
-pub use client::{DeskClient, FactorySettings, KNOWN_PROVIDER_IDS};
+pub use client::{DeskClient, FactorySettings};
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
@@ -264,9 +264,9 @@ pub use settings_ext::{
     validate_network_password, validate_secret_key,
 };
 pub use setup::{
-    BrokenExecutable, PRIMARY_SETUP_PROVIDER_IDS, SetupCheck, SetupCheckState, SetupCommand,
-    SetupCompleteResponse, SetupLoginCommandResponse, SetupSettings, SetupStatusResponse,
-    SetupWarning, is_setup_completed_in_settings,
+    BrokenExecutable, SetupCheck, SetupCheckState, SetupCommand, SetupCompleteResponse,
+    SetupLoginCommandResponse, SetupSettings, SetupStatusResponse, SetupWarning,
+    is_setup_completed_in_settings,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{
@@ -290,7 +290,8 @@ pub use types::{
     AfAttempt, AfCard, AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock,
     AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn,
     GitHubRepo, HealthResponse, HostMode, HostResumeResponse, HostStatusResponse, IngressKind,
-    Project, ProviderInfo, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
+    ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo,
+    ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
     RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot,
     SnapshotFeatures, WsClientMessage, WsServerMessage,
 };

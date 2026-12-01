@@ -3,7 +3,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -11,26 +11,29 @@ use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
-use crate::session_runner::{
-    build_enriched_path, isolated_subscription_env_removals, probe_installed_provider_binary,
-    resolve_isolated_profile_env,
+use crate::providers::drivers::{
+    build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
 };
+use crate::providers::{
+    DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
+};
+use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
+
+pub use crate::providers::agy::parse_agy_models_output;
+pub use crate::providers::claude::parse_claude_control_models;
+pub use crate::providers::codex::parse_codex_model_list_page;
 
 const CACHE_FILE_NAME: &str = "provider-models-cache.json";
 const CACHE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
-const LIVE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-pub const BACKGROUND_STALE_REFRESH_PROVIDERS: &[&str] = &["claude", "codex"];
-const ALL_DISCOVERY_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-const CODEX_MAX_PAGES: usize = 10;
+pub(crate) const CODEX_MAX_PAGES: usize = 10;
 
 /// Binary and environment fingerprint used to invalidate cached live model discovery results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,11 +149,10 @@ pub struct ModelDiscoveryCache {
     account_models: Mutex<HashMap<String, CachedProviderModels>>,
     in_flight: Mutex<HashSet<String>>,
     failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
-    claude_lock: tokio::sync::Mutex<()>,
-    codex_lock: tokio::sync::Mutex<()>,
-    agy_lock: tokio::sync::Mutex<()>,
+    provider_locks: [tokio::sync::Mutex<()>; SupportedProvider::ALL.len()],
     home_override: Option<PathBuf>,
     path_override: Option<String>,
+    live_discovery_disabled: AtomicBool,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
 
@@ -166,6 +168,17 @@ impl ModelDiscoveryCache {
         home_override: Option<PathBuf>,
         path_override: Option<String>,
     ) -> Self {
+        let disabled = std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1");
+        Self::new_with_isolation(data_dir, home_override, path_override, disabled)
+    }
+
+    /// Creates a cache with explicit `HOME`, `PATH`, and live-discovery disable flag for isolated tests.
+    pub fn new_with_isolation(
+        data_dir: Option<&Path>,
+        home_override: Option<PathBuf>,
+        path_override: Option<String>,
+        live_discovery_disabled: bool,
+    ) -> Self {
         let initial = data_dir
             .map(load_persisted_cache)
             .unwrap_or_default();
@@ -174,13 +187,18 @@ impl ModelDiscoveryCache {
             account_models: Mutex::default(),
             in_flight: Mutex::new(HashSet::new()),
             failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
-            claude_lock: tokio::sync::Mutex::new(()),
-            codex_lock: tokio::sync::Mutex::new(()),
-            agy_lock: tokio::sync::Mutex::new(()),
+            provider_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             home_override,
             path_override,
+            live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
             on_updated: Mutex::new(None),
         }
+    }
+
+    /// Returns `true` when live model discovery has been disabled by environment or test isolation.
+    pub fn is_live_discovery_disabled(&self) -> bool {
+        self.live_discovery_disabled.load(Ordering::Relaxed)
+            || std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
     }
 
     /// Registers an async callback invoked whenever live discovery updates a cached provider entry.
@@ -202,13 +220,8 @@ impl ModelDiscoveryCache {
         (home_dir, env_path)
     }
 
-    fn provider_lock(&self, provider: &str) -> Option<&tokio::sync::Mutex<()>> {
-        match provider {
-            "claude" => Some(&self.claude_lock),
-            "codex" => Some(&self.codex_lock),
-            "agy" => Some(&self.agy_lock),
-            _ => None,
-        }
+    fn provider_lock(&self, provider: SupportedProvider) -> &tokio::sync::Mutex<()> {
+        &self.provider_locks[provider.ordinal()]
     }
 
     fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
@@ -281,21 +294,25 @@ impl ModelDiscoveryCache {
 
     /// Revalidates installed and enabled periodic-refresh providers whose cache entry is missing, mismatched, or stale.
     pub async fn refresh_stale_providers(&self, data_dir: &Path, accounts: &[Value]) {
-        let futures = BACKGROUND_STALE_REFRESH_PROVIDERS
-            .iter()
+        let futures = SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().models.refresh == ModelRefreshPolicy::BackgroundStale)
             .map(|provider| self.refresh_stale_single(data_dir, provider, accounts));
         let _ = join_all(futures).await;
     }
 
-    async fn refresh_stale_single(&self, data_dir: &Path, provider: &str, accounts: &[Value]) {
+    async fn refresh_stale_single(
+        &self,
+        data_dir: &Path,
+        provider: SupportedProvider,
+        accounts: &[Value],
+    ) {
+        let provider_id = provider.id();
         let disabled = read_disabled_providers(data_dir);
-        if is_provider_disabled(provider, &disabled) {
+        if is_provider_disabled(provider_id, &disabled) {
             return;
         }
-        let Some(lock) = self.provider_lock(provider) else {
-            return;
-        };
-        let _guard = lock.lock().await;
+        let _guard = self.provider_lock(provider).lock().await;
         let (home_dir, env_path) = self.effective_env(data_dir);
         let Some(bin_path) =
             resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
@@ -307,7 +324,7 @@ impl ModelDiscoveryCache {
         let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
             return;
         };
-        let existing = self.get_cached(provider);
+        let existing = self.get_cached(provider_id);
         if let Some(ref cached) = existing
             && cached.fingerprint == fingerprint
             && !is_entry_stale(
@@ -335,11 +352,11 @@ impl ModelDiscoveryCache {
                 && prev.fingerprint == entry.fingerprint
                 && !prev.models.is_empty()
             {
-                self.record_failed_revalidation(provider);
+                self.record_failed_revalidation(provider_id);
                 return;
             }
         } else {
-            self.clear_failed_revalidation(provider);
+            self.clear_failed_revalidation(provider_id);
         }
         self.upsert_persist_and_notify(data_dir, entry, "discovery")
             .await;
@@ -359,11 +376,15 @@ impl ModelDiscoveryCache {
         let now_utc = chrono::Utc::now();
         let now_instant = Instant::now();
 
-        for &provider in BACKGROUND_STALE_REFRESH_PROVIDERS {
-            if is_provider_disabled(provider, &disabled) {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().models.refresh == ModelRefreshPolicy::BackgroundStale)
+        {
+            let provider_id = provider.id();
+            if is_provider_disabled(provider_id, &disabled) {
                 continue;
             }
-            if self.is_in_revalidation_cooldown(provider, now_instant) {
+            if self.is_in_revalidation_cooldown(provider_id, now_instant) {
                 continue;
             }
             let Some(bin_path) =
@@ -376,7 +397,7 @@ impl ModelDiscoveryCache {
             let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
                 continue;
             };
-            let needs_refresh = match self.get_cached(provider) {
+            let needs_refresh = match self.get_cached(provider_id) {
                 Some(cached) => {
                     cached.fingerprint != fingerprint
                         || is_entry_stale(
@@ -394,7 +415,7 @@ impl ModelDiscoveryCache {
             let acquired = self
                 .in_flight
                 .lock()
-                .map(|mut set| set.insert(provider.to_string()))
+                .map(|mut set| set.insert(provider_id.to_string()))
                 .unwrap_or(false);
             if !acquired {
                 continue;
@@ -405,7 +426,7 @@ impl ModelDiscoveryCache {
             handle.spawn(async move {
                 let _guard = InFlightGuard {
                     cache: Arc::clone(&cache),
-                    provider: provider.to_string(),
+                    provider: provider_id.to_string(),
                 };
                 cache.refresh_stale_single(&dir, provider, &accs).await;
             });
@@ -419,45 +440,36 @@ impl ModelDiscoveryCache {
         provider_id: &str,
         accounts: &[Value],
     ) -> RefreshProviderModelsResult {
-        let norm = normalize_discovery_provider(provider_id);
-        if !LIVE_PROVIDERS.contains(&norm.as_str()) {
+        let Ok(provider) = SupportedProvider::from_id(provider_id) else {
             return RefreshProviderModelsResult {
-                id: norm,
-                models: Vec::new(),
-                status: "failed".to_string(),
-                error: Some("Unsupported provider".to_string()),
-                fetched_at: Some(now_iso()),
-            };
-        }
-        let Some(lock) = self.provider_lock(&norm) else {
-            return RefreshProviderModelsResult {
-                id: norm,
+                id: provider_id.trim().to_ascii_lowercase(),
                 models: Vec::new(),
                 status: "failed".to_string(),
                 error: Some("Unsupported provider".to_string()),
                 fetched_at: Some(now_iso()),
             };
         };
-        let _guard = lock.lock().await;
+        let norm = provider.id();
+        let _guard = self.provider_lock(provider).lock().await;
         let (home_dir, env_path) = self.effective_env(data_dir);
         let Some(bin_path) =
-            resolve_discovery_binary(&norm, Some(&home_dir), env_path.as_deref())
+            resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
         else {
             let fetched_at = now_iso();
             return RefreshProviderModelsResult {
-                id: norm.clone(),
+                id: norm.to_string(),
                 models: Vec::new(),
                 status: "failed".to_string(),
                 error: Some(format!("Provider CLI '{norm}' is not installed")),
                 fetched_at: Some(fetched_at),
             };
         };
-        let agy_env = resolve_agy_env_if_needed(&norm, data_dir, &home_dir, accounts);
+        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
         let active_agy_home = agy_env.as_ref().map(|(home, _)| home.clone());
         let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
             let fetched_at = now_iso();
             return RefreshProviderModelsResult {
-                id: norm.clone(),
+                id: norm.to_string(),
                 models: Vec::new(),
                 status: "failed".to_string(),
                 error: Some(format!(
@@ -470,16 +482,16 @@ impl ModelDiscoveryCache {
         let extra_env = agy_env.map(|(_, env)| env);
         let child_env = build_child_discovery_env(&home_dir, env_path.as_deref());
         let entry = run_discovery_and_build_entry(
-            &norm,
+            provider,
             &bin_path,
             fingerprint,
             &child_env,
             extra_env.as_ref(),
         )
         .await;
-        self.clear_failed_revalidation(&norm);
+        self.clear_failed_revalidation(norm);
         let result = RefreshProviderModelsResult {
-            id: norm,
+            id: norm.to_string(),
             models: entry.models.clone(),
             status: entry.status.clone(),
             error: entry.error.clone(),
@@ -498,8 +510,12 @@ impl ModelDiscoveryCache {
     ) -> Vec<SubscriptionModel> {
         let disabled = read_disabled_providers(data_dir);
         let mut profiles = Vec::new();
-        for provider in ["claude", "codex"] {
-            if is_provider_disabled(provider, &disabled) {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().account_env.isolated_subscription_profiles)
+        {
+            let provider_id = provider.id();
+            if is_provider_disabled(provider_id, &disabled) {
                 continue;
             }
             let configured: Vec<_> = accounts
@@ -507,14 +523,15 @@ impl ModelDiscoveryCache {
                 .filter(|account| {
                     account["providerKind"]
                         .as_str()
-                        .is_some_and(|p| normalize_discovery_provider(p) == provider)
+                        .and_then(|p| SupportedProvider::from_id(p).ok())
+                        == Some(provider)
                 })
                 .collect();
             let has_host_subscription = configured.iter().any(|account| {
                 account["authMode"] == "subscription_cli" && account["profileIsolation"] == "host_default"
             });
             if !has_host_subscription {
-                let id = format!("host:{provider}");
+                let id = format!("host:{provider_id}");
                 if accounts.iter().all(|a| a["id"] != id) {
                     profiles.push((provider, id, None));
                 }
@@ -539,30 +556,31 @@ impl ModelDiscoveryCache {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
-    pub(crate) fn has_verified_host_codex(&self) -> bool {
-        self.account_models.lock().is_ok_and(|entries| entries.get("host:codex").is_some_and(|e|
-            e.provider == "codex" && e.status == "live" && !e.models.is_empty()))
+    pub(crate) fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
+        if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
+            return false;
+        }
+        let key = format!("host:{}", provider.id());
+        self.account_models.lock().is_ok_and(|entries| {
+            entries.get(&key).is_some_and(|e| {
+                e.provider == provider.id() && e.status == "live" && !e.models.is_empty()
+            })
+        })
     }
 
-    pub(crate) async fn codex_account_quota(
-        &self, data_dir: &Path, account: Option<&Value>,
+    pub(crate) async fn probe_account_quota(
+        &self,
+        provider: SupportedProvider,
+        data_dir: &Path,
+        account: Option<&Value>,
     ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+        if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
+            return None;
+        }
         let (home, path) = self.effective_env(data_dir);
-        let bin = resolve_discovery_binary("codex", Some(&home), path.as_deref())?;
-        let env = subscription_child_env(data_dir, &home, path.as_deref(), "codex", account)?;
-        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let mut cmd = Command::new(bin);
-            cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-            apply_child_discovery_env(&mut cmd, &env);
-            let mut child = cmd.spawn().ok()?;
-            let mut stdin = child.stdin.take()?;
-            let mut lines = BufReader::new(child.stdout.take()?).lines();
-            initialize_codex_metadata(&mut stdin, &mut lines, true).await.ok()?;
-            stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n").await.ok()?;
-            stdin.flush().await.ok()?;
-            let reply = read_json_line_matching(&mut lines, |v| v["id"] == 43).await.ok()?;
-            crate::session_runner::codex_account_quota_response(reply.get("result")?)
-        }).await.ok().flatten()
+        provider
+            .probe_quota(data_dir, &home, path.as_deref(), account)
+            .await
     }
 
     async fn account_model_options(
@@ -570,18 +588,16 @@ impl ModelDiscoveryCache {
         data_dir: &Path,
         account: Option<&Value>,
         account_id: &str,
-        provider: &str,
+        provider: SupportedProvider,
         revalidate: bool,
     ) -> Vec<SubscriptionModel> {
-        let Some(lock) = self.provider_lock(provider) else {
-            return Vec::new();
-        };
-        let _guard = lock.lock().await;
+        let provider_id = provider.id();
+        let _guard = self.provider_lock(provider).lock().await;
         let (home, path) = self.effective_env(data_dir);
         let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
             return Vec::new();
         };
-        let Some(child_env) = subscription_child_env(data_dir, &home, path.as_deref(), provider, account) else {
+        let Some(child_env) = subscription_child_env(data_dir, &home, path.as_deref(), provider_id, account) else {
             return Vec::new();
         };
         let Some(fingerprint) =
@@ -596,7 +612,7 @@ impl ModelDiscoveryCache {
             .and_then(|entries| entries.get(account_id).cloned())
             .filter(|entry| {
                 !revalidate
-                    && entry.provider == provider
+                    && entry.provider == provider_id
                     && entry.fingerprint == fingerprint
                     && !is_entry_stale(
                         entry,
@@ -616,7 +632,7 @@ impl ModelDiscoveryCache {
             }
             entry
         };
-        let account_label = account.and_then(|a| a["label"].as_str()).unwrap_or(provider);
+        let account_label = account.and_then(|a| a["label"].as_str()).unwrap_or(provider_id);
         let mut seen = HashSet::new();
         entry
             .models
@@ -630,7 +646,7 @@ impl ModelDiscoveryCache {
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     account_id: account_id.to_owned(),
-                    provider: provider.to_owned(),
+                    provider: provider_id.to_owned(),
                     model: model.to_owned(),
                     label: format!("{account_label} · {name}"),
                 })
@@ -643,33 +659,18 @@ impl ModelDiscoveryCache {
         let disabled = read_disabled_providers(data_dir);
         let (home_dir, env_path) = self.effective_env(data_dir);
         let mut out = Vec::new();
-        for &id in ALL_DISCOVERY_PROVIDERS {
+        for provider in SupportedProvider::ALL {
+            let desc = provider.descriptor();
+            let id = desc.id;
             if is_provider_disabled(id, &disabled) {
                 continue;
             }
             let Some(bin_path) =
-                resolve_discovery_binary(id, Some(&home_dir), env_path.as_deref())
+                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
             else {
                 continue;
             };
-            let Some((display_name, reasoning_effort)) = provider_metadata(id) else {
-                continue;
-            };
-            if !LIVE_PROVIDERS.contains(&id) {
-                out.push(json!({
-                    "id": id,
-                    "displayName": display_name,
-                    "capabilities": {
-                        "reasoningEffort": reasoning_effort,
-                        "discoveryStatus": "live",
-                        "discoveryError": Value::Null,
-                        "fetchedAt": Value::Null,
-                    },
-                    "models": [],
-                }));
-                continue;
-            }
-            let agy_env = resolve_agy_env_if_needed(id, data_dir, &home_dir, accounts);
+            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
             let active_agy_home = agy_env.map(|(home, _)| home);
             let current_fp = compute_fingerprint(&bin_path, active_agy_home);
             let cached = self.get_cached(id);
@@ -695,9 +696,9 @@ impl ModelDiscoveryCache {
             };
             out.push(json!({
                 "id": id,
-                "displayName": display_name,
+                "displayName": desc.display_name,
                 "capabilities": {
-                    "reasoningEffort": reasoning_effort,
+                    "reasoningEffort": desc.models.reasoning_effort,
                     "discoveryStatus": status,
                     "discoveryError": error,
                     "fetchedAt": fetched_at,
@@ -723,31 +724,14 @@ fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels
     parsed.providers
 }
 
-fn normalize_discovery_provider(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "claude-code" => "claude".to_string(),
-        "antigravity" => "agy".to_string(),
-        _ => lower,
-    }
-}
-
-fn provider_metadata(id: &str) -> Option<(&'static str, bool)> {
-    match id {
-        "claude" => Some(("Claude", true)),
-        "codex" => Some(("Codex", true)),
-        "agy" => Some(("Antigravity", false)),
-        _ => None,
-    }
-}
-
-struct ChildDiscoveryEnv {
-    path: String,
-    home: PathBuf,
-    user: Option<String>,
-    extra: BTreeMap<String, String>,
-    remove: Vec<String>,
-    subscription_only: bool,
+/// Isolated environment and binary discovery settings passed to `ModelDiscoverer`.
+pub struct ChildDiscoveryEnv {
+    pub(crate) path: String,
+    pub(crate) home: PathBuf,
+    pub(crate) user: Option<String>,
+    pub(crate) extra: BTreeMap<String, String>,
+    pub(crate) remove: Vec<String>,
+    pub(crate) subscription_only: bool,
 }
 
 fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
@@ -774,27 +758,27 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
     }
 }
 
-fn subscription_child_env(data: &Path, home: &Path, path: Option<&str>, provider: &str, account: Option<&Value>) -> Option<ChildDiscoveryEnv> {
+pub(crate) fn subscription_child_env(data: &Path, home: &Path, path: Option<&str>, provider: &str, account: Option<&Value>) -> Option<ChildDiscoveryEnv> {
+    let official = SupportedProvider::from_id(provider).ok()?;
     let isolated = account.is_some_and(|a| a["profileIsolation"] == "isolated_dir");
     let profile = account.and_then(|a| a["profileDir"].as_str()).filter(|_| isolated);
     if isolated && profile.is_none_or(|p| p.trim().is_empty()) {
         return None;
     }
     let mut env = build_child_discovery_env(home, path);
-    env.extra = resolve_isolated_profile_env(data, provider, profile);
+    env.extra = resolve_account_env_for_spec(official.descriptor().account_env, data, profile);
     env.subscription_only = true;
-    env.remove = subscription_env_removals(provider, isolated);
+    env.remove = subscription_env_removals(official.id(), isolated);
     Some(env)
 }
 
 pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<String> {
-    isolated_subscription_env_removals(provider)
-        .into_iter()
-        .filter(|key| isolated || key != "CLAUDE_CODE_OAUTH_TOKEN")
-        .collect()
+    SupportedProvider::from_id(provider)
+        .map(|official| official.descriptor().account_env.subscription_removals(isolated))
+        .unwrap_or_default()
 }
 
-fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
+pub(crate) fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
     cmd.envs(&env.extra);
     for key in &env.remove {
         cmd.env_remove(key);
@@ -805,12 +789,12 @@ fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
     }
 }
 
-fn resolve_discovery_binary(
-    provider: &str,
+pub(crate) fn resolve_discovery_binary(
+    provider: SupportedProvider,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
-    let env_key = format!("AFDESK_TEST_DISCOVERY_BIN_{}", provider.to_ascii_uppercase());
+    let env_key = format!("AFDESK_TEST_DISCOVERY_BIN_{}", provider.id().to_ascii_uppercase());
     if let Ok(raw) = std::env::var(&env_key) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -822,15 +806,15 @@ fn resolve_discovery_binary(
 }
 
 fn resolve_agy_env_if_needed(
-    provider: &str,
+    provider: SupportedProvider,
     data_dir: &Path,
     home_dir: &Path,
     accounts: &[Value],
 ) -> Option<(String, std::collections::BTreeMap<String, String>)> {
-    if provider != "agy" {
+    if provider.descriptor().account_env.profile_dir != ProfileDirEnv::AgyHome {
         return None;
     }
-    let matched = select_active_account_for_provider(accounts, "agy", None);
+    let matched = select_active_account_for_provider(accounts, provider.id(), None);
     let env_agy_home = std::env::var("AGY_HOME").ok();
     let resolved =
         resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref());
@@ -857,22 +841,24 @@ fn compute_fingerprint(
 }
 
 async fn run_discovery_and_build_entry(
-    provider: &str,
+    provider: SupportedProvider,
     bin_path: &Path,
     fingerprint: BinaryFingerprint,
     child_env: &ChildDiscoveryEnv,
     extra_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> CachedProviderModels {
     let fetched_at = now_iso();
-    let res = match provider {
-        "claude" => discover_claude_models(bin_path, child_env).await,
-        "codex" => discover_codex_models(bin_path, child_env).await,
-        "agy" => discover_agy_models(bin_path, child_env, extra_env).await,
-        _ => Ok(Vec::new()),
-    };
+    let res = provider
+        .discover_models(&DiscoveryContext {
+            bin_path,
+            child_env,
+            extra_env,
+        })
+        .await;
+    let provider_id = provider.id().to_string();
     match res {
         Ok(models) => CachedProviderModels {
-            provider: provider.to_string(),
+            provider: provider_id,
             fingerprint,
             status: "live".to_string(),
             error: None,
@@ -880,7 +866,7 @@ async fn run_discovery_and_build_entry(
             models,
         },
         Err(err) => CachedProviderModels {
-            provider: provider.to_string(),
+            provider: provider_id,
             fingerprint,
             status: "failed".to_string(),
             error: Some(err),
@@ -890,7 +876,7 @@ async fn run_discovery_and_build_entry(
     }
 }
 
-async fn read_stderr_string(stderr: Option<tokio::process::ChildStderr>) -> String {
+pub(crate) async fn read_stderr_string(stderr: Option<tokio::process::ChildStderr>) -> String {
     let Some(mut pipe) = stderr else {
         return String::new();
     };
@@ -899,12 +885,12 @@ async fn read_stderr_string(stderr: Option<tokio::process::ChildStderr>) -> Stri
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-async fn terminate_child(child: &mut tokio::process::Child) {
+pub(crate) async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
-async fn read_json_line_matching<F>(
+pub(crate) async fn read_json_line_matching<F>(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     mut predicate: F,
 ) -> Result<Value, String>
@@ -930,424 +916,10 @@ where
     }
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+pub(crate) fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-/// Parses Claude `control_response` initialize payload into picker model JSON objects.
-pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String> {
-    let response_outer = payload
-        .get("response")
-        .ok_or_else(|| "Missing response object in claude control_response".to_string())?;
-    if response_outer.get("subtype").and_then(Value::as_str) == Some("error") {
-        let msg = non_empty_str(response_outer.get("error"))
-            .unwrap_or("Claude initialize control request returned an error");
-        return Err(msg.to_string());
-    }
-    let models_arr = response_outer
-        .get("response")
-        .and_then(|r| r.get("models"))
-        .or_else(|| response_outer.get("models"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Missing models array in claude control_response".to_string())?;
-
-    let mut out = Vec::new();
-    for (idx, raw) in models_arr.iter().enumerate() {
-        let Some(id) = non_empty_str(raw.get("value")) else {
-            continue;
-        };
-        let label = non_empty_str(raw.get("displayName")).unwrap_or(id);
-        let efforts: Vec<String> = raw
-            .get("supportedEffortLevels")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| non_empty_str(Some(v)).map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let default_effort = if efforts.iter().any(|e| e == "medium") {
-            Some("medium".to_string())
-        } else {
-            efforts.first().cloned()
-        };
-        let is_default = idx == 0 || id == "default";
-
-        let mut obj = Map::new();
-        obj.insert("id".to_string(), Value::String(id.to_string()));
-        if let Some(resolved) = non_empty_str(raw.get("resolvedModel"))
-            && resolved != id
-        {
-            obj.insert("resolvedId".to_string(), Value::String(resolved.to_string()));
-        }
-        obj.insert("label".to_string(), Value::String(label.to_string()));
-        if let Some(desc) = non_empty_str(raw.get("description")) {
-            obj.insert("description".to_string(), Value::String(desc.to_string()));
-        }
-        obj.insert(
-            "efforts".to_string(),
-            Value::Array(efforts.into_iter().map(Value::String).collect()),
-        );
-        obj.insert(
-            "defaultEffort".to_string(),
-            default_effort.map(Value::String).unwrap_or(Value::Null),
-        );
-        obj.insert("isDefault".to_string(), Value::Bool(is_default));
-        out.push(Value::Object(obj));
-    }
-
-    if out.is_empty() {
-        return Err("Claude initialize returned zero usable models".to_string());
-    }
-    Ok(out)
-}
-
-async fn discover_claude_models(
-    bin_path: &Path,
-    child_env: &ChildDiscoveryEnv,
-) -> Result<Vec<Value>, String> {
-    if child_env.subscription_only {
-        let mut status = Command::new(bin_path);
-        status
-            .args(["auth", "status"])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        apply_child_discovery_env(&mut status, child_env);
-        let output = tokio::time::timeout(DISCOVERY_TIMEOUT, status.output())
-            .await
-            .map_err(|_| "Subscription status timed out".to_string())?
-            .map_err(|error| error.to_string())?;
-        let auth: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        if !output.status.success()
-            || auth["loggedIn"] != true
-            || auth["authMethod"] != "claude.ai"
-            || !matches!(
-                auth["subscriptionType"].as_str(),
-                Some("pro" | "max" | "team" | "enterprise")
-            )
-        {
-            return Err("No active Claude subscription login".to_string());
-        }
-    }
-    let mut cmd = Command::new(bin_path);
-    cmd.args([
-        "--print",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--setting-sources",
-        "",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-    apply_child_discovery_env(&mut cmd, child_env);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open stdin for claude discovery".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open stdout for claude discovery".to_string())?;
-    let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
-
-    let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let init_req = r#"{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize"}}"#;
-        stdin
-            .write_all(format!("{init_req}\n").as_bytes())
-            .await
-            .map_err(|err| format!("Failed writing claude initialize request: {err}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|err| format!("Failed flushing claude initialize request: {err}"))?;
-
-        let mut lines = BufReader::new(stdout).lines();
-        let response = read_json_line_matching(&mut lines, |val| {
-            val.get("type").and_then(Value::as_str) == Some("control_response")
-        })
-        .await?;
-        parse_claude_control_models(&response)
-    })
-    .await;
-
-    drop(stdin);
-    terminate_child(&mut child).await;
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    match outcome {
-        Ok(Ok(models)) => Ok(models),
-        Ok(Err(err)) => Err(if stderr.is_empty() {
-            err
-        } else {
-            format!("{err}: {stderr}")
-        }),
-        Err(_) => Err("Timed out discovering claude models".to_string()),
-    }
-}
-
-/// Parses one Codex `model/list` JSON-RPC result page into picker model JSON objects and optional `nextCursor`.
-pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option<String>), String> {
-    let items = result
-        .get("data")
-        .or_else(|| result.get("models"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Missing data array in codex model/list response".to_string())?;
-
-    let mut out = Vec::new();
-    for raw in items {
-        if raw.get("hidden").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(model_id) = non_empty_str(raw.get("model")) else {
-            continue;
-        };
-        let label = non_empty_str(raw.get("displayName")).unwrap_or(model_id);
-        let efforts: Vec<String> = raw
-            .get("supportedReasoningEfforts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|entry| {
-                        non_empty_str(entry.get("reasoningEffort"))
-                            .or_else(|| non_empty_str(Some(entry)))
-                            .map(ToString::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let default_effort = non_empty_str(raw.get("defaultReasoningEffort"))
-            .map(ToString::to_string)
-            .or_else(|| efforts.first().cloned());
-        let is_default = raw
-            .get("isDefault")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let mut obj = Map::new();
-        obj.insert("id".to_string(), Value::String(model_id.to_string()));
-        obj.insert("label".to_string(), Value::String(label.to_string()));
-        if let Some(desc) = non_empty_str(raw.get("description")) {
-            obj.insert("description".to_string(), Value::String(desc.to_string()));
-        }
-        obj.insert(
-            "efforts".to_string(),
-            Value::Array(efforts.into_iter().map(Value::String).collect()),
-        );
-        obj.insert(
-            "defaultEffort".to_string(),
-            default_effort.map(Value::String).unwrap_or(Value::Null),
-        );
-        obj.insert("isDefault".to_string(), Value::Bool(is_default));
-        out.push(Value::Object(obj));
-    }
-
-    let next_cursor = non_empty_str(result.get("nextCursor")).map(ToString::to_string);
-    Ok((out, next_cursor))
-}
-
-async fn initialize_codex_metadata(
-    stdin: &mut tokio::process::ChildStdin,
-    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
-    subscription_only: bool,
-) -> Result<(), String> {
-    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"af-desk\",\"version\":\"0.1\"}}}\n")
-        .await.map_err(|e| e.to_string())?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
-    let init = read_json_line_matching(lines, |v| v["id"] == 1).await?;
-    if let Some(error) = init.get("error") {
-        return Err(non_empty_str(error.get("message")).unwrap_or("Codex initialize failed").to_owned());
-    }
-    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n").await.map_err(|e| e.to_string())?;
-    if subscription_only {
-        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n").await.map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-        let response = read_json_line_matching(lines, |v| v["id"] == 42).await?;
-        let a = &response["result"]["account"];
-        if a["type"] != "chatgpt" || !non_empty_str(a.get("planType")).is_some_and(|p| !matches!(p, "free" | "unknown")) {
-            return Err("No active ChatGPT subscription login".to_owned());
-        }
-    }
-    Ok(())
-}
-
-async fn discover_codex_models(
-    bin_path: &Path,
-    child_env: &ChildDiscoveryEnv,
-) -> Result<Vec<Value>, String> {
-    let mut cmd = Command::new(bin_path);
-    cmd.arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_child_discovery_env(&mut cmd, child_env);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open stdin for codex discovery".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open stdout for codex discovery".to_string())?;
-    let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
-
-    let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let mut lines = BufReader::new(stdout).lines();
-        initialize_codex_metadata(&mut stdin, &mut lines, child_env.subscription_only).await?;
-        let mut all_models = Vec::new();
-        let mut cursor: Option<String> = None;
-        for page in 0..CODEX_MAX_PAGES {
-            let req_id = (page as i64) + 2;
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let list_req = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "model/list",
-                "params": params,
-            });
-            stdin
-                .write_all(format!("{list_req}\n").as_bytes())
-                .await
-                .map_err(|err| format!("Failed writing codex model/list request: {err}"))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|err| format!("Failed flushing codex model/list request: {err}"))?;
-
-            let resp = read_json_line_matching(&mut lines, |val| {
-                val.get("id").and_then(Value::as_i64) == Some(req_id)
-            })
-            .await?;
-            if let Some(err_obj) = resp.get("error") {
-                let msg = non_empty_str(err_obj.get("message"))
-                    .unwrap_or("Codex model/list failed");
-                return Err(msg.to_string());
-            }
-            let result = resp
-                .get("result")
-                .ok_or_else(|| "Missing result in codex model/list response".to_string())?;
-            let (page_models, next_cursor) = parse_codex_model_list_page(result)?;
-            all_models.extend(page_models);
-            match next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-
-        if all_models.is_empty() {
-            return Err("Codex model/list returned zero usable models".to_string());
-        }
-        Ok(all_models)
-    })
-    .await;
-
-    drop(stdin);
-    terminate_child(&mut child).await;
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    match outcome {
-        Ok(Ok(models)) => Ok(models),
-        Ok(Err(err)) => Err(if stderr.is_empty() {
-            err
-        } else {
-            format!("{err}: {stderr}")
-        }),
-        Err(_) => Err("Timed out discovering codex models".to_string()),
-    }
-}
-
-/// Parses `agy models` stdout tab-separated lines into picker model JSON objects.
-pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
-    let mut out = Vec::new();
-    for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((raw_id, raw_label)) = trimmed.split_once('\t') else {
-            continue;
-        };
-        let id = raw_id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        let label = {
-            let candidate = raw_label.trim();
-            if candidate.is_empty() { id } else { candidate }
-        };
-        let is_default = out.is_empty();
-        out.push(json!({
-            "id": id,
-            "label": label,
-            "efforts": [],
-            "defaultEffort": Value::Null,
-            "isDefault": is_default,
-        }));
-    }
-    if out.is_empty() {
-        return Err("agy models returned zero usable models".to_string());
-    }
-    Ok(out)
-}
-
-async fn discover_agy_models(
-    bin_path: &Path,
-    child_env: &ChildDiscoveryEnv,
-    extra_env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<Vec<Value>, String> {
-    let mut cmd = Command::new(bin_path);
-    cmd.arg("models")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_child_discovery_env(&mut cmd, child_env);
-    if let Some(env_map) = extra_env {
-        for (k, v) in env_map {
-            cmd.env(k, v);
-        }
-    }
-
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
-    let output = tokio::time::timeout(DISCOVERY_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| "Timed out discovering agy models".to_string())?
-        .map_err(|err| format!("Failed waiting for agy models: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            format!("agy models exited with status {:?}", output.status.code())
-        } else {
-            detail.to_string()
-        });
-    }
-    parse_agy_models_output(&stdout)
 }
 
 #[cfg(test)]
@@ -1816,9 +1388,18 @@ mod tests {
 
     #[tokio::test]
     async fn background_stale_refresh_excludes_agy_while_on_demand_refresh_keeps_agy() {
-        assert!(super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"claude"));
-        assert!(super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"codex"));
-        assert!(!super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"agy"));
+        assert_eq!(
+            crate::providers::SupportedProvider::Claude.descriptor().models.refresh,
+            crate::providers::ModelRefreshPolicy::BackgroundStale
+        );
+        assert_eq!(
+            crate::providers::SupportedProvider::Codex.descriptor().models.refresh,
+            crate::providers::ModelRefreshPolicy::BackgroundStale
+        );
+        assert_eq!(
+            crate::providers::SupportedProvider::Agy.descriptor().models.refresh,
+            crate::providers::ModelRefreshPolicy::ManualOnly
+        );
 
         let root = temp_dir("stale-excludes-agy");
         let data_dir = root.join("data");

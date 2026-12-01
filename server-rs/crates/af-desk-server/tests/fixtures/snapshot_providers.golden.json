@@ -1,0 +1,78 @@
+{
+  "seq": 1,
+  "serverVersion": "0.1.0",
+  "generatedAt": "2026-12-01T00:00:00Z",
+  "runner": {
+    "state": "disconnected",
+    "runnerId": null,
+    "version": null,
+    "providers": [],
+    "lastError": null,
+    "responsive": null
+  },
+  "providers": [
+    {
+      "id": "claude",
+      "displayName": "Claude",
+      "aliases": ["claude-code"],
+      "enabled": true,
+      "setupLabel": "Claude Code",
+      "setupSubtitle": "Anthropic 구독 CLI",
+      "loginCommand": "claude login",
+      "loginDeferredToSession": false,
+      "manualRefreshOnly": false,
+      "modelRefresh": "background",
+      "capabilities": {
+        "reasoningEffort": true,
+        "routingTools": false,
+        "autoFallback": true,
+        "afCodingDelegation": true
+      },
+      "cliSyncSupported": true,
+      "cliSyncPath": ".claude/CLAUDE.md",
+      "configRoot": "claude"
+    },
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "aliases": [],
+      "enabled": true,
+      "setupLabel": "Codex",
+      "setupSubtitle": "OpenAI 구독 CLI",
+      "loginCommand": "codex login",
+      "loginDeferredToSession": false,
+      "manualRefreshOnly": false,
+      "modelRefresh": "background",
+      "capabilities": {
+        "reasoningEffort": true,
+        "routingTools": false,
+        "autoFallback": true,
+        "afCodingDelegation": true
+      },
+      "cliSyncSupported": true,
+      "cliSyncPath": ".codex/AGENTS.md",
+      "configRoot": "codex"
+    },
+    {
+      "id": "agy",
+      "displayName": "Antigravity",
+      "aliases": ["antigravity"],
+      "enabled": true,
+      "setupLabel": "Antigravity (agy)",
+      "setupSubtitle": "Antigravity 구독 CLI",
+      "loginCommand": "agy acp --login",
+      "loginDeferredToSession": true,
+      "manualRefreshOnly": true,
+      "modelRefresh": "manual",
+      "capabilities": {
+        "reasoningEffort": false,
+        "routingTools": true,
+        "autoFallback": false,
+        "afCodingDelegation": false
+      },
+      "cliSyncSupported": true,
+      "cliSyncPath": ".gemini/GEMINI.md",
+      "configRoot": null
+    }
+  ]
+}

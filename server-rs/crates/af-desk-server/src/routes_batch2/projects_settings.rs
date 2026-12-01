@@ -11,6 +11,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -361,39 +362,36 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let (base_dir, blocked): (PathBuf, &[&str]) = match root_kind {
-        "claude" => (PathBuf::from(home).join(".claude"), &[".credentials.json"]),
-        "codex" => (PathBuf::from(home).join(".codex"), &["auth.json"]),
-        "project" => {
-            let Some(pid) = body
-                .get("projectId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            else {
-                return json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Missing projectId field",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            };
-            let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-                Ok(p) => p,
-                Err(err) => return db_error_response(err, &b1),
-            };
-            (PathBuf::from(proj.path), &[])
-        }
-        _ => {
+    let (base_dir, blocked): (PathBuf, &[&str]) = if root_kind == "project" {
+        let Some(pid) = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
             return json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Invalid root field",
+                "Missing projectId field",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
-        }
+        };
+        let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            Ok(p) => p,
+            Err(err) => return db_error_response(err, &b1),
+        };
+        (PathBuf::from(proj.path), &[])
+    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
+        (PathBuf::from(home).join(cr.dir), cr.blocked_files)
+    } else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid root field",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
     };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");

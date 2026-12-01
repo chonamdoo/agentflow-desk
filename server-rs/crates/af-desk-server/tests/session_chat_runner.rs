@@ -1356,7 +1356,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
     assert_eq!(code, "usage_limit_reached");
     assert!(msg.contains("You've hit your weekly limit"));
-    assert!(msg.contains("하단 모델 선택에서 다른 공급자(codex, agy)나 계정으로 전환"));
+    assert!(msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
     assert!(!msg.contains("credential_expires_at"));
     assert!(!msg.contains("duration_api_ms"));
     assert!(!msg.contains("session_id"));
@@ -1485,7 +1485,7 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
             .as_str()
             .expect("error message");
         assert!(err_msg.contains("You've hit your weekly limit"));
-        assert!(err_msg.contains("하단 모델 선택에서 다른 공급자(codex, agy)나 계정으로 전환"));
+        assert!(err_msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
         assert!(!err_msg.contains("credential_expires_at"));
         assert!(!err_msg.contains("duration_api_ms"));
         assert!(!err_msg.contains("sess-429-leak"));

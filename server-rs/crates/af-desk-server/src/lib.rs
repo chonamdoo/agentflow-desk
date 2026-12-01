@@ -13,6 +13,7 @@ pub mod config;
 pub mod http1;
 pub mod lock;
 pub mod model_discovery;
+pub mod providers;
 pub mod proxy;
 mod qa_browser;
 pub mod room_runner;

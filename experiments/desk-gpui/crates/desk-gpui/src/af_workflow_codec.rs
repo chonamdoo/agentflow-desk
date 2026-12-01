@@ -1,20 +1,35 @@
 use std::collections::HashMap;
 
-use desk_protocol::{AfCompositionFinding, AfStartRefusalDiagnostic};
+use desk_protocol::{AfCompositionFinding, AfStartRefusalDiagnostic, ProviderRegistry};
 
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 
 pub const ACTIVE_RUN_IMMUTABILITY_NOTICE_KO: &str = "변경한 흐름은 다음 작업부터 적용됩니다.";
 pub const MODEL_PRIORITY_SUMMARY_KO: &str =
     "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
-pub const AF_PROVIDER_SCOPE_HINT_KO: &str =
-    "워크플로우 기본 모델과 단계별 개별 모델(Claude·Codex·Antigravity 포함)을 선택할 수 있습니다. 단계별 설정이 워크플로우 기본값보다 우선합니다.";
 pub const BUILTIN_APPROVAL_LOCK_NOTICE_KO: &str =
     "조사 보고서 확인과 사람 승인 단계는 내장 흐름 전용입니다.";
 pub const YAML_INVALID_FORM_LOCK_KO: &str =
     "YAML 원문에 문법 오류가 있어 단계 구성으로 덮어쓰지 않았습니다. 원문을 먼저 고쳐 주세요.";
 
-pub fn normalize_af_provider_id(raw: &str) -> Option<String> {
+pub fn af_provider_scope_hint_ko(registry: &ProviderRegistry) -> String {
+    let names: Vec<String> = registry
+        .descriptors()
+        .iter()
+        .map(|d| registry.display_name(&d.id))
+        .collect();
+    if names.is_empty() {
+        "워크플로우 기본 모델과 단계별 개별 모델을 선택할 수 있습니다. 단계별 설정이 워크플로우 기본값보다 우선합니다."
+            .to_string()
+    } else {
+        format!(
+            "워크플로우 기본 모델과 단계별 개별 모델({} 포함)을 선택할 수 있습니다. 단계별 설정이 워크플로우 기본값보다 우선합니다.",
+            names.join("·")
+        )
+    }
+}
+
+pub fn normalize_af_provider_id(registry: &ProviderRegistry, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("auto")
@@ -22,31 +37,26 @@ pub fn normalize_af_provider_id(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "claude-code" => Some("claude".to_string()),
-        "antigravity" => Some("agy".to_string()),
-        _ => Some(lower),
+    if let Some(canonical) = registry.canonical_id(trimmed) {
+        return Some(canonical.to_string());
     }
+    Some(trimmed.to_ascii_lowercase())
 }
 
-pub fn af_provider_display_name(provider_id: &str, providers: &[PickerProvider]) -> String {
-    let target = normalize_af_provider_id(provider_id);
+pub fn af_provider_display_name(
+    registry: &ProviderRegistry,
+    provider_id: &str,
+    providers: &[PickerProvider],
+) -> String {
+    let target = normalize_af_provider_id(registry, provider_id);
     if let Some(found) = providers.iter().find(|p| {
         p.id.eq_ignore_ascii_case(provider_id.trim())
-            || (target.is_some() && normalize_af_provider_id(&p.id) == target)
+            || (target.is_some() && normalize_af_provider_id(registry, &p.id) == target)
     }) && !found.display_name.trim().is_empty()
     {
         return found.display_name.clone();
     }
-    match target.as_deref().unwrap_or(provider_id.trim()) {
-        "claude" => "Claude".to_string(),
-        "codex" => "Codex".to_string(),
-        "agy" => "Antigravity".to_string(),
-        "cursor" => "Cursor".to_string(),
-        "gemini" => "Gemini".to_string(),
-        other => other.to_string(),
-    }
+    registry.display_name(provider_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -60,8 +70,11 @@ pub struct AfStepModelOverride {
 }
 
 impl AfStepModelOverride {
-    pub fn normalized(self) -> Self {
-        let provider = self.provider.as_deref().and_then(normalize_af_provider_id);
+    pub fn normalized_with_registry(self, registry: &ProviderRegistry) -> Self {
+        let provider = self
+            .provider
+            .as_deref()
+            .and_then(|p| normalize_af_provider_id(registry, p));
         let model = self
             .model
             .as_deref()
@@ -109,13 +122,14 @@ pub struct EffectiveStepModel {
     pub inherited: bool,
 }
 
-pub fn resolve_effective_step_model(
+pub fn resolve_effective_step_model_with_registry(
+    registry: &ProviderRegistry,
     workflow_default: Option<&AfWorkflowModelDefault>,
     step_id: &str,
 ) -> EffectiveStepModel {
     let wf_norm = workflow_default
         .cloned()
-        .map(AfWorkflowModelDefault::normalized);
+        .map(|d| d.normalized_with_registry(registry));
     let clean_step = step_id.trim();
     let step_ov = wf_norm
         .as_ref()
@@ -179,15 +193,16 @@ pub fn resolve_effective_step_model(
 }
 
 fn resolve_af_model_display_label(
+    registry: &ProviderRegistry,
     model_id: &str,
     provider_id: Option<&str>,
     providers: &[PickerProvider],
 ) -> String {
     let target = model_id.trim();
-    let norm_prov = provider_id.and_then(normalize_af_provider_id);
+    let norm_prov = provider_id.and_then(|p| normalize_af_provider_id(registry, p));
     for prov in providers {
         if let Some(ref np) = norm_prov
-            && normalize_af_provider_id(&prov.id).as_deref() != Some(np.as_str())
+            && normalize_af_provider_id(registry, &prov.id).as_deref() != Some(np.as_str())
         {
             continue;
         }
@@ -208,8 +223,11 @@ fn resolve_af_model_display_label(
 }
 
 impl AfWorkflowModelDefault {
-    pub fn normalized(self) -> Self {
-        let provider = self.provider.as_deref().and_then(normalize_af_provider_id);
+    pub fn normalized_with_registry(self, registry: &ProviderRegistry) -> Self {
+        let provider = self
+            .provider
+            .as_deref()
+            .and_then(|p| normalize_af_provider_id(registry, p));
         let model = self
             .model
             .as_deref()
@@ -231,7 +249,7 @@ impl AfWorkflowModelDefault {
             if clean_step.is_empty() {
                 continue;
             }
-            let norm_ov = raw_ov.normalized();
+            let norm_ov = raw_ov.normalized_with_registry(registry);
             if !norm_ov.is_empty() {
                 steps.insert(clean_step, norm_ov);
             }
@@ -251,24 +269,22 @@ impl AfWorkflowModelDefault {
             && self.steps.is_empty()
     }
 
-    #[allow(dead_code)]
-    pub fn badge_label_ko(&self) -> Option<String> {
-        self.badge_label_with_providers_ko(&[])
-    }
-
-    pub fn badge_label_with_providers_ko(&self, providers: &[PickerProvider]) -> Option<String> {
-        let norm = self.clone().normalized();
+    pub fn badge_label_with_providers_ko(
+        &self,
+        registry: &ProviderRegistry,
+        providers: &[PickerProvider],
+    ) -> Option<String> {
+        let norm = self.clone().normalized_with_registry(registry);
         if norm.is_empty() {
             return None;
         }
         let provider_label = norm
             .provider
             .as_deref()
-            .map(|p| af_provider_display_name(p, providers));
-        let model_label = norm
-            .model
-            .as_deref()
-            .map(|m| resolve_af_model_display_label(m, norm.provider.as_deref(), providers));
+            .map(|p| af_provider_display_name(registry, p, providers));
+        let model_label = norm.model.as_deref().map(|m| {
+            resolve_af_model_display_label(registry, m, norm.provider.as_deref(), providers)
+        });
         match (provider_label, model_label) {
             (Some(p), Some(m)) => Some(format!("{p} · {m}")),
             (Some(p), None) => Some(p),
@@ -279,14 +295,13 @@ impl AfWorkflowModelDefault {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn summary_label_ko(&self) -> Option<String> {
-        self.summary_label_with_providers_ko(&[])
-    }
-
-    pub fn summary_label_with_providers_ko(&self, providers: &[PickerProvider]) -> Option<String> {
-        let norm = self.clone().normalized();
-        let base = norm.badge_label_with_providers_ko(providers)?;
+    pub fn summary_label_with_providers_ko(
+        &self,
+        registry: &ProviderRegistry,
+        providers: &[PickerProvider],
+    ) -> Option<String> {
+        let norm = self.clone().normalized_with_registry(registry);
+        let base = norm.badge_label_with_providers_ko(registry, providers)?;
         if norm.provider.is_none() && norm.model.is_none() {
             return Some(base);
         }
@@ -321,6 +336,7 @@ pub fn normalize_workflow_default_key(selector_or_id: &str) -> String {
 }
 
 pub fn parse_workflow_defaults_from_settings(
+    registry: &ProviderRegistry,
     settings: &serde_json::Value,
 ) -> HashMap<String, AfWorkflowModelDefault> {
     let mut out = HashMap::new();
@@ -337,7 +353,7 @@ pub fn parse_workflow_defaults_from_settings(
             continue;
         }
         if let Ok(parsed) = serde_json::from_value::<AfWorkflowModelDefault>(raw_val.clone()) {
-            let norm = parsed.normalized();
+            let norm = parsed.normalized_with_registry(registry);
             if !norm.is_empty() {
                 out.insert(key, norm);
             }
@@ -363,8 +379,14 @@ pub fn lookup_workflow_default<'a>(
         .map(|(_, v)| v)
 }
 
-fn workflow_default_patch_entry(default: Option<&AfWorkflowModelDefault>) -> serde_json::Value {
-    match default.cloned().map(AfWorkflowModelDefault::normalized) {
+fn workflow_default_patch_entry(
+    registry: &ProviderRegistry,
+    default: Option<&AfWorkflowModelDefault>,
+) -> serde_json::Value {
+    match default
+        .cloned()
+        .map(|d| d.normalized_with_registry(registry))
+    {
         Some(norm) if !norm.is_empty() => {
             let mut obj = serde_json::Map::new();
             obj.insert("provider".to_string(), serde_json::json!(norm.provider));
@@ -379,12 +401,13 @@ fn workflow_default_patch_entry(default: Option<&AfWorkflowModelDefault>) -> ser
     }
 }
 
-pub fn build_workflow_default_settings_patch(
+pub fn build_workflow_default_settings_patch_with_registry(
+    registry: &ProviderRegistry,
     selector_or_id: &str,
     default: Option<&AfWorkflowModelDefault>,
 ) -> serde_json::Value {
     let key = normalize_workflow_default_key(selector_or_id);
-    let entry_val = workflow_default_patch_entry(default);
+    let entry_val = workflow_default_patch_entry(registry, default);
     serde_json::json!({
         "af": {
             "workflowDefaults": {
@@ -395,10 +418,11 @@ pub fn build_workflow_default_settings_patch(
 }
 
 pub fn build_bulk_workflow_defaults_settings_patch(
+    registry: &ProviderRegistry,
     keys: &[String],
     default: Option<&AfWorkflowModelDefault>,
 ) -> serde_json::Value {
-    let entry_val = workflow_default_patch_entry(default);
+    let entry_val = workflow_default_patch_entry(registry, default);
     let mut map = serde_json::Map::new();
     for raw_key in keys {
         let key = normalize_workflow_default_key(raw_key);
@@ -414,13 +438,15 @@ pub fn build_bulk_workflow_defaults_settings_patch(
 }
 
 pub fn resolve_af_models_for_provider(
+    registry: &ProviderRegistry,
     providers: &[PickerProvider],
     provider_id: &str,
 ) -> Vec<PickerModelOption> {
-    let target_norm = normalize_af_provider_id(provider_id);
+    let target_norm = normalize_af_provider_id(registry, provider_id);
     if let Some(found) = providers.iter().find(|p| {
         p.id.eq_ignore_ascii_case(provider_id.trim())
-            || (target_norm.is_some() && normalize_af_provider_id(&p.id) == target_norm)
+            || (target_norm.is_some()
+                && normalize_af_provider_id(registry, &p.id) == target_norm)
     }) {
         return found
             .models
@@ -433,6 +459,7 @@ pub fn resolve_af_models_for_provider(
 }
 
 pub fn available_af_efforts_for_model(
+    registry: &ProviderRegistry,
     providers: &[PickerProvider],
     provider_id: &str,
     model_id: Option<&str>,
@@ -440,7 +467,7 @@ pub fn available_af_efforts_for_model(
     let Some(target) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
-    let models = resolve_af_models_for_provider(providers, provider_id);
+    let models = resolve_af_models_for_provider(registry, providers, provider_id);
     models
         .iter()
         .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
@@ -449,6 +476,7 @@ pub fn available_af_efforts_for_model(
 }
 
 pub fn clamp_af_effort_for_model(
+    registry: &ProviderRegistry,
     providers: &[PickerProvider],
     provider_id: &str,
     model_id: Option<&str>,
@@ -456,7 +484,7 @@ pub fn clamp_af_effort_for_model(
 ) -> Option<String> {
     let target = model_id.map(str::trim).filter(|s| !s.is_empty())?;
     let req = requested_effort.map(str::trim).filter(|s| !s.is_empty())?;
-    let models = resolve_af_models_for_provider(providers, provider_id);
+    let models = resolve_af_models_for_provider(registry, providers, provider_id);
     let Some(matched) = models
         .iter()
         .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
@@ -1862,7 +1890,7 @@ edges:
         let mut samples = vec![
             ACTIVE_RUN_IMMUTABILITY_NOTICE_KO.to_string(),
             MODEL_PRIORITY_SUMMARY_KO.to_string(),
-            AF_PROVIDER_SCOPE_HINT_KO.to_string(),
+            af_provider_scope_hint_ko(&ProviderRegistry::default()),
             BUILTIN_APPROVAL_LOCK_NOTICE_KO.to_string(),
             YAML_INVALID_FORM_LOCK_KO.to_string(),
         ];
@@ -1971,7 +1999,7 @@ edges:
                 }
             }
         });
-        let parsed = parse_workflow_defaults_from_settings(&settings);
+        let parsed = parse_workflow_defaults_from_settings(&ProviderRegistry::default(), &settings);
         assert_eq!(parsed.len(), 2);
         assert_eq!(
             lookup_workflow_default(&parsed, "fast-flow"),
@@ -1992,7 +2020,9 @@ edges:
             })
         );
 
-        let save_patch = build_workflow_default_settings_patch(
+        let empty_registry = ProviderRegistry::default();
+        let save_patch = build_workflow_default_settings_patch_with_registry(
+            &empty_registry,
             ".agent-flow/compositions/fast-flow.yaml",
             Some(&AfWorkflowModelDefault {
                 provider: Some("claude".to_string()),
@@ -2016,8 +2046,11 @@ edges:
             })
         );
 
-        let reset_patch =
-            build_workflow_default_settings_patch(".agent-flow/compositions/fast-flow.yaml", None);
+        let reset_patch = build_workflow_default_settings_patch_with_registry(
+            &empty_registry,
+            ".agent-flow/compositions/fast-flow.yaml",
+            None,
+        );
         assert_eq!(
             reset_patch,
             serde_json::json!({
@@ -2032,13 +2065,14 @@ edges:
 
     #[test]
     fn filters_virtual_default_model_and_builds_bulk_workflow_defaults_patch() {
+        let registry = ProviderRegistry::default();
         let normalized_default = AfWorkflowModelDefault {
             provider: Some("Claude".to_string()),
             model: Some(" default ".to_string()),
             effort: Some("high".to_string()),
             steps: HashMap::new(),
         }
-        .normalized();
+        .normalized_with_registry(&registry);
         assert_eq!(normalized_default.provider.as_deref(), Some("claude"));
         assert_eq!(normalized_default.model, None);
         assert_eq!(normalized_default.effort, None);
@@ -2049,7 +2083,7 @@ edges:
             effort: Some("medium".to_string()),
             steps: HashMap::new(),
         }
-        .normalized();
+        .normalized_with_registry(&registry);
         assert_eq!(normalized_upper.model, None);
         assert_eq!(normalized_upper.effort, None);
 
@@ -2099,28 +2133,51 @@ edges:
             },
         ];
 
-        let claude_models = resolve_af_models_for_provider(&providers_with_virtual, "claude");
+        let empty_registry = ProviderRegistry::default();
+        let claude_models =
+            resolve_af_models_for_provider(&empty_registry, &providers_with_virtual, "claude");
         assert_eq!(claude_models.len(), 1);
         assert_eq!(claude_models[0].id, "opus");
         assert!(!claude_models.iter().any(|m| m.id.eq_ignore_ascii_case("default")));
 
-        let codex_models = resolve_af_models_for_provider(&providers_with_virtual, "codex");
+        let codex_models =
+            resolve_af_models_for_provider(&empty_registry, &providers_with_virtual, "codex");
         assert!(codex_models.is_empty());
-        assert!(resolve_af_models_for_provider(&[], "claude").is_empty());
-        assert!(available_af_efforts_for_model(&providers_with_virtual, "codex", Some("gpt-6.2-sol")).is_empty());
+        assert!(resolve_af_models_for_provider(&empty_registry, &[], "claude").is_empty());
+        assert!(
+            available_af_efforts_for_model(
+                &empty_registry,
+                &providers_with_virtual,
+                "codex",
+                Some("gpt-6.2-sol")
+            )
+            .is_empty()
+        );
         assert_eq!(
-            available_af_efforts_for_model(&providers_with_virtual, "claude", Some("opus")),
+            available_af_efforts_for_model(
+                &empty_registry,
+                &providers_with_virtual,
+                "claude",
+                Some("opus")
+            ),
             vec!["low".to_string(), "high".to_string()]
         );
 
+        let bulk_registry = ProviderRegistry::new(vec![desk_protocol::ProviderDescriptorDto {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            aliases: vec!["openai-codex".to_string()],
+            ..Default::default()
+        }]);
         let bulk_patch = build_bulk_workflow_defaults_settings_patch(
+            &bulk_registry,
             &[
                 "core-stage1".to_string(),
                 "bugfix".to_string(),
                 ".agent-flow/compositions/fast-flow.yaml".to_string(),
             ],
             Some(&AfWorkflowModelDefault {
-                provider: Some("codex".to_string()),
+                provider: Some("openai-codex".to_string()),
                 model: Some("gpt-6.1-sol".to_string()),
                 effort: Some("medium".to_string()),
                 steps: HashMap::new(),
@@ -2152,6 +2209,7 @@ edges:
         );
 
         let bulk_reset = build_bulk_workflow_defaults_settings_patch(
+            &bulk_registry,
             &["core-stage1".to_string(), "bugfix".to_string()],
             None,
         );
@@ -2253,44 +2311,75 @@ edges:
             steps,
         };
 
-        let patch = build_workflow_default_settings_patch("core-stage1", Some(&wf));
-        let round_trip = parse_workflow_defaults_from_settings(&patch);
+        let registry = ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                aliases: vec!["claude-code".to_string()],
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: vec!["antigravity".to_string()],
+                ..Default::default()
+            },
+        ]);
+        let patch = build_workflow_default_settings_patch_with_registry(
+            &registry,
+            "core-stage1",
+            Some(&wf),
+        );
+        let round_trip = parse_workflow_defaults_from_settings(&registry, &patch);
         let parsed = lookup_workflow_default(&round_trip, "core-stage1").expect("round-trip default");
 
         assert_eq!(parsed.provider.as_deref(), Some("claude"));
-        assert_eq!(parsed.badge_label_ko().as_deref(), Some("Claude · opus-5-5"));
         assert_eq!(
-            parsed.summary_label_ko().as_deref(),
+            parsed.badge_label_with_providers_ko(&registry, &[]).as_deref(),
+            Some("Claude · opus-5-5")
+        );
+        assert_eq!(
+            parsed.summary_label_with_providers_ko(&registry, &[]).as_deref(),
             Some("Claude · opus-5-5 · 중간 (+3단계)")
         );
         assert_eq!(
-            parsed.badge_label_with_providers_ko(&providers).as_deref(),
+            parsed
+                .badge_label_with_providers_ko(&registry, &providers)
+                .as_deref(),
             Some("Claude · Opus 5.5")
         );
         assert_eq!(
-            parsed.summary_label_with_providers_ko(&providers).as_deref(),
+            parsed
+                .summary_label_with_providers_ko(&registry, &providers)
+                .as_deref(),
             Some("Claude · Opus 5.5 · 중간 (+3단계)")
         );
 
-        let plan_eff = resolve_effective_step_model(Some(parsed), "plan");
+        let plan_eff = resolve_effective_step_model_with_registry(&registry, Some(parsed), "plan");
         assert!(!plan_eff.inherited);
         assert_eq!(plan_eff.provider.as_deref(), Some("claude"));
         assert_eq!(plan_eff.model.as_deref(), Some("opus-5-5"));
         assert_eq!(plan_eff.effort.as_deref(), Some("medium"));
 
-        let spec_eff = resolve_effective_step_model(Some(parsed), "spec");
+        let spec_eff = resolve_effective_step_model_with_registry(&registry, Some(parsed), "spec");
         assert!(spec_eff.inherited);
         assert_eq!(spec_eff.provider.as_deref(), Some("claude"));
         assert_eq!(spec_eff.model.as_deref(), Some("opus-5-5"));
         assert_eq!(spec_eff.effort.as_deref(), Some("medium"));
 
-        let work_eff = resolve_effective_step_model(Some(parsed), "work");
+        let work_eff = resolve_effective_step_model_with_registry(&registry, Some(parsed), "work");
         assert!(!work_eff.inherited);
         assert_eq!(work_eff.provider.as_deref(), Some("agy"));
         assert_eq!(work_eff.model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(work_eff.effort.as_deref(), Some("ultra"));
 
-        let review_eff = resolve_effective_step_model(Some(parsed), "review");
+        let review_eff =
+            resolve_effective_step_model_with_registry(&registry, Some(parsed), "review");
         assert!(!review_eff.inherited);
         assert_eq!(review_eff.provider.as_deref(), Some("codex"));
         assert_eq!(review_eff.model.as_deref(), Some("gpt-6.2-sol"));

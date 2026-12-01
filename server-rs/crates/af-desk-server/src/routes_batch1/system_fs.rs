@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
+use crate::providers::SupportedProvider;
 
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
@@ -472,34 +473,31 @@ async fn read_config_file(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let base_dir: PathBuf = match root_kind {
-        "claude" => PathBuf::from(&home).join(".claude"),
-        "codex" => PathBuf::from(&home).join(".codex"),
-        "project" => {
-            let Some(pid) = q.get("projectId").filter(|s| !s.is_empty()).cloned() else {
-                return json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Missing projectId parameter",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            };
-            let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-                Ok(p) => p,
-                Err(err) => return db_error_response(err, ctx),
-            };
-            PathBuf::from(proj.path)
-        }
-        _ => {
+    let base_dir: PathBuf = if root_kind == "project" {
+        let Some(pid) = q.get("projectId").filter(|s| !s.is_empty()).cloned() else {
             return json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Invalid root parameter",
+                "Missing projectId parameter",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
-        }
+        };
+        let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+            Ok(p) => p,
+            Err(err) => return db_error_response(err, ctx),
+        };
+        PathBuf::from(proj.path)
+    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
+        PathBuf::from(&home).join(cr.dir)
+    } else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid root parameter",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
     };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");

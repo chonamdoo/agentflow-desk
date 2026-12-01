@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{CustomModelEntry, ModelPickerSettings, ProviderInfo};
+use desk_protocol::{CustomModelEntry, ModelPickerSettings, ProviderInfo, ProviderRegistry};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -213,12 +213,62 @@ pub fn apply_model_settings_to_picker_providers(
 }
 
 /// Parses runner providers and applies `settings.models.hidden` and `settings.models.custom`.
+#[allow(dead_code)]
 pub fn parse_picker_providers_with_settings(
     providers: &[ProviderInfo],
     model_settings: &ModelPickerSettings,
 ) -> Vec<PickerProvider> {
     apply_model_settings_to_picker_providers(
         parse_picker_providers(providers),
+        &model_settings.hidden,
+        &model_settings.custom,
+    )
+}
+
+pub fn parse_picker_providers_with_registry(
+    registry: &ProviderRegistry,
+    runner_providers: &[ProviderInfo],
+    model_settings: &ModelPickerSettings,
+) -> Vec<PickerProvider> {
+    let mut parsed_live = parse_picker_providers(runner_providers);
+    if registry.is_empty() {
+        return apply_model_settings_to_picker_providers(
+            parsed_live,
+            &model_settings.hidden,
+            &model_settings.custom,
+        );
+    }
+    let mut combined: Vec<PickerProvider> = Vec::with_capacity(registry.len());
+    for desc in registry.descriptors() {
+        let live_pos = parsed_live.iter().position(|p| {
+            p.id.eq_ignore_ascii_case(&desc.id)
+                || desc.aliases.iter().any(|a| p.id.eq_ignore_ascii_case(a))
+        });
+        let display_name = if desc.display_name.trim().is_empty() {
+            desc.id.clone()
+        } else {
+            desc.display_name.clone()
+        };
+        if let Some(pos) = live_pos {
+            let mut live = parsed_live.remove(pos);
+            live.id = desc.id.clone();
+            live.display_name = display_name;
+            live.supports_effort = live.supports_effort || desc.capabilities.reasoning_effort;
+            combined.push(live);
+        } else {
+            combined.push(PickerProvider {
+                id: desc.id.clone(),
+                display_name,
+                supports_effort: desc.capabilities.reasoning_effort,
+                discovery_status: None,
+                discovery_error: None,
+                models: Vec::new(),
+            });
+        }
+    }
+    combined.extend(parsed_live);
+    apply_model_settings_to_picker_providers(
+        combined,
         &model_settings.hidden,
         &model_settings.custom,
     )

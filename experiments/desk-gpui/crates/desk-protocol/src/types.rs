@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub role_sessions: Option<Value>,
     pub runner: RunnerConnectionStatus,
     #[serde(default)]
+    pub providers: Vec<ProviderDescriptorDto>,
+    #[serde(default)]
     pub runners: Vec<RunnerRecord>,
     #[serde(default)]
     pub af: Option<AfState>,
@@ -51,6 +53,228 @@ pub struct Snapshot {
     pub host_mode: Option<HostMode>,
     #[serde(default)]
     pub features: Option<SnapshotFeatures>,
+}
+
+impl Snapshot {
+    pub fn provider_registry(&self) -> ProviderRegistry {
+        ProviderRegistry::from_snapshot(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRefreshDto {
+    Background,
+    Manual,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilitiesDto {
+    #[serde(default)]
+    pub reasoning_effort: bool,
+    #[serde(default)]
+    pub routing_tools: bool,
+    #[serde(default)]
+    pub auto_fallback: bool,
+    #[serde(default)]
+    pub af_coding_delegation: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDescriptorDto {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub setup_label: String,
+    #[serde(default)]
+    pub setup_subtitle: String,
+    #[serde(default)]
+    pub login_command: Option<String>,
+    #[serde(default)]
+    pub login_deferred_to_session: bool,
+    #[serde(default)]
+    pub manual_refresh_only: bool,
+    #[serde(default)]
+    pub model_refresh: ModelRefreshDto,
+    #[serde(default)]
+    pub capabilities: ProviderCapabilitiesDto,
+    #[serde(default)]
+    pub cli_sync_supported: bool,
+    #[serde(default)]
+    pub cli_sync_path: Option<String>,
+    #[serde(default)]
+    pub config_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderRegistry(pub Vec<ProviderDescriptorDto>);
+
+impl ProviderRegistry {
+    pub fn new(providers: Vec<ProviderDescriptorDto>) -> Self {
+        Self(providers)
+    }
+
+    pub fn from_snapshot(snap: &Snapshot) -> Self {
+        if !snap.providers.is_empty() {
+            return Self(snap.providers.clone());
+        }
+        Self::from_runner_providers(&snap.runner.providers)
+    }
+
+    pub fn from_runner_providers(providers: &[ProviderInfo]) -> Self {
+        let mapped = providers
+            .iter()
+            .filter_map(|p| {
+                let id = p.id.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let display_name = if p.display_name.trim().is_empty() {
+                    id.to_string()
+                } else {
+                    p.display_name.trim().to_string()
+                };
+                let reasoning_effort = p
+                    .capabilities
+                    .get("reasoningEffort")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some(ProviderDescriptorDto {
+                    id: id.to_string(),
+                    display_name: display_name.clone(),
+                    aliases: Vec::new(),
+                    enabled: true,
+                    setup_label: display_name,
+                    setup_subtitle: String::new(),
+                    login_command: None,
+                    login_deferred_to_session: false,
+                    manual_refresh_only: false,
+                    model_refresh: ModelRefreshDto::Unknown,
+                    capabilities: ProviderCapabilitiesDto {
+                        reasoning_effort,
+                        routing_tools: false,
+                        auto_fallback: false,
+                        af_coding_delegation: false,
+                    },
+                    cli_sync_supported: false,
+                    cli_sync_path: None,
+                    config_root: None,
+                })
+            })
+            .collect();
+        Self(mapped)
+    }
+
+    pub fn descriptors(&self) -> &[ProviderDescriptorDto] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        self.0.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    pub fn enabled_ids(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|d| d.enabled)
+            .map(|d| d.id.as_str())
+            .collect()
+    }
+
+    pub fn resolve(&self, raw: &str) -> Option<&ProviderDescriptorDto> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.0.iter().find(|d| {
+            d.id.eq_ignore_ascii_case(key)
+                || d.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(key))
+        })
+    }
+
+    pub fn canonical_id(&self, raw: &str) -> Option<&str> {
+        self.resolve(raw).map(|d| d.id.as_str())
+    }
+
+    pub fn normalize_or_raw(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        self.canonical_id(trimmed)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| trimmed.to_string())
+    }
+
+    pub fn display_name(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(desc) = self.resolve(trimmed) {
+            let label = desc.display_name.trim();
+            if !label.is_empty() {
+                return label.to_string();
+            }
+            return desc.id.clone();
+        }
+        trimmed.to_string()
+    }
+
+    pub fn setup_label(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(desc) = self.resolve(trimmed) {
+            let label = desc.setup_label.trim();
+            if !label.is_empty() {
+                return label.to_string();
+            }
+        }
+        self.display_name(trimmed)
+    }
+
+    pub fn is_manual_refresh_only(&self, provider_kind: &str, account_id: &str) -> bool {
+        if let Some(desc) = self.resolve(provider_kind) {
+            return desc.manual_refresh_only;
+        }
+        if let Some(suffix) = account_id.trim().to_ascii_lowercase().strip_prefix("default:")
+            && let Some(desc) = self.resolve(suffix)
+        {
+            return desc.manual_refresh_only;
+        }
+        false
+    }
+
+    pub fn cli_sync_ids(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|d| d.cli_sync_supported)
+            .map(|d| d.id.as_str())
+            .collect()
+    }
+
+    pub fn config_root_ids(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|d| {
+                d.config_root
+                    .as_deref()
+                    .is_some_and(|root| !root.trim().is_empty())
+            })
+            .map(|d| d.id.as_str())
+            .collect()
+    }
 }
 
 /// Operating mode of a headless cloud Desk host (`§7.4`).
@@ -758,4 +982,96 @@ pub struct SessionGitStatusResponse {
     pub behind: u64,
     #[serde(default)]
     pub files: Vec<SessionGitStatusFile>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_registry_resolves_aliases_and_preserves_unknown_verbatim() {
+        let registry = ProviderRegistry::new(vec![
+            ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                aliases: vec!["claude-code".to_string()],
+                enabled: true,
+                setup_label: "Claude Code".to_string(),
+                setup_subtitle: "Anthropic 구독 CLI".to_string(),
+                login_command: Some("claude login".to_string()),
+                cli_sync_supported: true,
+                cli_sync_path: Some(".claude/CLAUDE.md".to_string()),
+                config_root: Some(".claude".to_string()),
+                capabilities: ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback: true,
+                    af_coding_delegation: true,
+                },
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: vec!["antigravity".to_string()],
+                enabled: true,
+                setup_label: "Antigravity (agy)".to_string(),
+                setup_subtitle: "Antigravity 구독 CLI".to_string(),
+                login_command: Some("agy acp --login".to_string()),
+                login_deferred_to_session: true,
+                manual_refresh_only: true,
+                model_refresh: ModelRefreshDto::Manual,
+                cli_sync_supported: true,
+                cli_sync_path: Some(".gemini/GEMINI.md".to_string()),
+                config_root: None,
+                capabilities: ProviderCapabilitiesDto {
+                    reasoning_effort: false,
+                    routing_tools: true,
+                    auto_fallback: false,
+                    af_coding_delegation: false,
+                },
+            },
+        ]);
+
+        assert_eq!(registry.ids(), vec!["claude", "agy"]);
+        assert_eq!(registry.canonical_id("CLAUDE-CODE"), Some("claude"));
+        assert_eq!(registry.canonical_id("AntiGravity"), Some("agy"));
+        assert_eq!(registry.canonical_id("unknown-cli"), None);
+        assert_eq!(registry.display_name("antigravity"), "Antigravity");
+        assert_eq!(registry.display_name("unknown-cli"), "unknown-cli");
+        assert_eq!(registry.setup_label("claude-code"), "Claude Code");
+        assert!(registry.is_manual_refresh_only("antigravity", ""));
+        assert!(registry.is_manual_refresh_only("", "default:agy"));
+        assert!(!registry.is_manual_refresh_only("claude", "default:claude"));
+        assert_eq!(registry.config_root_ids(), vec!["claude"]);
+        assert_eq!(registry.cli_sync_ids(), vec!["claude", "agy"]);
+    }
+
+    #[test]
+    fn snapshot_provider_registry_falls_back_to_runner_only_when_providers_empty() {
+        let legacy: Snapshot = serde_json::from_value(json!({
+            "seq": 1,
+            "runner": {
+                "state": "connected",
+                "providers": [{
+                    "id": "codex",
+                    "displayName": "Codex",
+                    "capabilities": { "reasoningEffort": true },
+                    "models": []
+                }]
+            }
+        }))
+        .expect("legacy snapshot");
+        let legacy_reg = legacy.provider_registry();
+        assert_eq!(legacy_reg.ids(), vec!["codex"]);
+        assert!(legacy_reg.descriptors()[0].capabilities.reasoning_effort);
+
+        let empty: Snapshot = serde_json::from_value(json!({
+            "seq": 2,
+            "runner": { "state": "disconnected", "providers": [] }
+        }))
+        .expect("empty snapshot");
+        assert!(empty.provider_registry().is_empty());
+    }
 }

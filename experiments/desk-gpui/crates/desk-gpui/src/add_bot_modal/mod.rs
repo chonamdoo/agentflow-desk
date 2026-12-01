@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use desk_protocol::bots::{BotSubagentConfig, BotSubagentSpec};
 use desk_protocol::{
     BotCapabilityInput, BotPatchRequest, CreateBotRequest, CreateRoomRequest,
-    ProviderAccountWithStatus, RoomMode,
+    ProviderAccountWithStatus, ProviderDescriptorDto, ProviderRegistry, RoomMode,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -148,96 +148,70 @@ impl SubagentSlotDraft {
     }
 }
 
-pub fn default_subagent_provider_catalog() -> Vec<PickerProvider> {
-    let std_efforts = vec![
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
-    ];
-    let make_model = |id: &str, label: &str, is_default: bool, efforts: &[String]| {
-        PickerModelOption {
-            id: id.to_string(),
-            label: label.to_string(),
-            resolved_id: None,
-            description: None,
-            efforts: efforts.to_vec(),
-            default_effort: None,
-            is_default,
-        }
-    };
-    vec![
-        PickerProvider {
-            id: "claude".to_string(),
-            display_name: "Claude".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![
-                make_model("sonnet", "Sonnet", true, &std_efforts[..3]),
-                make_model("opus", "Opus", false, &std_efforts),
-                make_model("haiku", "Haiku", false, &std_efforts[..2]),
-            ],
-        },
-        PickerProvider {
-            id: "codex".to_string(),
-            display_name: "Codex".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![
-                make_model("gpt-5.4", "GPT-5.4", true, &std_efforts),
-                make_model("gpt-5.4-mini", "GPT-5.4 Mini", false, &std_efforts[..3]),
-            ],
-        },
-        PickerProvider {
-            id: "gemini".to_string(),
-            display_name: "Gemini".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![
-                make_model("gemini-2.5-pro", "Gemini 2.5 Pro", true, &std_efforts[..3]),
-                make_model(
-                    "gemini-2.5-flash",
-                    "Gemini 2.5 Flash",
-                    false,
-                    &std_efforts[..2],
-                ),
-            ],
-        },
-        PickerProvider {
-            id: "agy".to_string(),
-            display_name: "AGY".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![make_model("auto", "자동", true, &std_efforts[..3])],
-        },
-    ]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomPresetHarnessProfile {
+    ReasoningOrPrimary,
+    CodingDelegation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomPresetBotTemplate {
     pub slug_base: &'static str,
     pub display_name: &'static str,
-    pub agent_harness: &'static str,
+    pub harness_profile: RoomPresetHarnessProfile,
     pub role: &'static str,
     pub instructions: &'static str,
     pub execution_mode: &'static str,
 }
 
 impl RoomPresetBotTemplate {
-    pub fn to_spec(self, avatar_index: usize) -> PresetBotSpec {
-        PresetBotSpec {
+    pub fn resolve_harness(self, registry: &ProviderRegistry) -> Option<String> {
+        let descriptors = registry.descriptors();
+        let primary = descriptors
+            .iter()
+            .find(|d| d.enabled && d.capabilities.auto_fallback && d.capabilities.reasoning_effort)
+            .or_else(|| {
+                descriptors
+                    .iter()
+                    .find(|d| d.enabled && d.capabilities.auto_fallback)
+            })
+            .or_else(|| descriptors.iter().find(|d| d.enabled))
+            .or_else(|| descriptors.first())
+            .map(|d| d.id.clone());
+        match self.harness_profile {
+            RoomPresetHarnessProfile::ReasoningOrPrimary => primary,
+            RoomPresetHarnessProfile::CodingDelegation => descriptors
+                .iter()
+                .find(|d| {
+                    d.enabled
+                        && d.capabilities.af_coding_delegation
+                        && primary.as_deref() != Some(d.id.as_str())
+                })
+                .or_else(|| {
+                    descriptors
+                        .iter()
+                        .find(|d| d.enabled && d.capabilities.af_coding_delegation)
+                })
+                .map(|d| d.id.clone())
+                .or(primary),
+        }
+    }
+
+    pub fn to_spec(
+        self,
+        registry: &ProviderRegistry,
+        avatar_index: usize,
+    ) -> Option<PresetBotSpec> {
+        let agent_harness = self.resolve_harness(registry)?;
+        Some(PresetBotSpec {
             slug_base: self.slug_base.to_string(),
             display_name: self.display_name.to_string(),
-            agent_harness: self.agent_harness.to_string(),
+            agent_harness,
             role: self.role.to_string(),
             instructions_md: self.instructions.to_string(),
             execution_mode: self.execution_mode.to_string(),
             avatar_seed: format!("preset:{}", avatar_index % 7),
-        }
+        })
     }
 }
 
@@ -281,7 +255,7 @@ impl RoomPresetStarter {
 const PRESET_DEEP_DRILL_HELPER: [RoomPresetBotTemplate; 1] = [RoomPresetBotTemplate {
     slug_base: DEEP_DRILL_SLUG,
     display_name: "딥 드릴",
-    agent_harness: "claude",
+    harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
     role: "심층 리서치 전담",
     instructions: "시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.",
     execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
@@ -291,7 +265,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "market-research",
         display_name: "시장조사 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "시장·경쟁 분석",
         instructions: "경쟁 제품 3~5개, 가격·불만 리뷰, 출처 URL을 정리합니다. 심층 검증이 필요하면 @딥드릴에게 위임하세요.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -299,7 +273,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "redteam-verifier",
         display_name: "레드팀 검증 봇",
-        agent_harness: "codex",
+        harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "리스크·반론 검증",
         instructions: "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -307,7 +281,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "ui-design-bot",
         display_name: "UI 디자인 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "목업·UX 설계",
         instructions: "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -318,7 +292,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "spec-drafter",
         display_name: "스펙 초안 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "1페이지 PRD 작성",
         instructions: "목표·비목표·수락 기준·엣지 케이스를 1페이지 PRD로 고정합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -326,7 +300,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "arch-security-critic",
         display_name: "아키텍처·보안 비평 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "구조·보안·비용 점검",
         instructions: "데이터 모델·권한 경계·성능 병목·비용 누수를 점검하고 보완점을 제시합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -334,7 +308,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "impl-task-splitter",
         display_name: "구현·태스크 분해 봇",
-        agent_harness: "codex",
+        harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "파일 단위 작업·테스트 분해",
         instructions: "앞 단계 합의를 파일 단위 작업 목록과 검증 테스트 케이스로 변환합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -345,7 +319,7 @@ const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
     RoomPresetBotTemplate {
         slug_base: "ui-design-bot",
         display_name: "UI 디자인 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "시안·목업 생성",
         instructions: "요구사항에 맞는 UI 초안 시안과 캡처를 생성하고, 비평 지적 항목만 반영한 수정본을 만듭니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -353,7 +327,7 @@ const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
     RoomPresetBotTemplate {
         slug_base: "usability-a11y-critic",
         display_name: "사용성·접근성 비평 봇",
-        agent_harness: "codex",
+        harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "접근성·사용성 비평",
         instructions: "색 대비(4.5:1), 44px 터치 타깃, 정보 위계, 모바일 좁은 폭 깨짐만 구체적으로 지적하고 @UI 디자인 봇에게 수정본을 요청합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -364,7 +338,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "feedback-summary",
         display_name: "피드백 요약 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "VOC·이슈 클러스터링",
         instructions: "고객 피드백과 이슈를 빈도와 심각도별로 묶어 핵심 패턴을 요약합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -372,7 +346,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "support-bug-triage",
         display_name: "지원·버그 분류 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "치명적 결함 분리",
         instructions: "당장 사용자 이탈을 부르는 치명적 결함과 재현 조건을 최우선으로 분리합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -380,7 +354,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "product-strategy-pm",
         display_name: "제품 전략(PM) 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "주간 우선순위 확정",
         instructions: "요약과 결함 분석을 바탕으로 이번 주 Top 3 우선순위와 보류 목록을 확정합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -391,7 +365,7 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "qa-verifier",
         display_name: "QA 검증 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "핵심 플로우·회귀 점검",
         instructions: "핵심 사용자 흐름, 빌드 상태, 회귀 테스트 결과를 근거로 출시 가능 여부를 점검합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -399,7 +373,7 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "sec-ops-risk",
         display_name: "보안·운영 리스크 봇",
-        agent_harness: "codex",
+        harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "보안·롤백·장애 점검",
         instructions: "권한·비밀 노출, 오류 복구, 롤백 계획을 점검하고 치명적 차단 요인을 보고합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -407,7 +381,7 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
     RoomPresetBotTemplate {
         slug_base: "launch-decision-pm",
         display_name: "출시 판정(PM) 봇",
-        agent_harness: "claude",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "Go / No-Go 최종 판정",
         instructions: "앞 보고를 종합해 Go / 조건부 Go / No-Go 판정과 남은 필수 조치만 정리합니다.",
         execution_mode: BotExecutionMode::SinglePass.as_str(),
@@ -689,30 +663,15 @@ impl ExecHostChoice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentChoice {
-    pub harness: &'static str,
-    pub label: &'static str,
-    pub outcome_hint: &'static str,
+fn agent_outcome_hint(desc: &ProviderDescriptorDto) -> String {
+    if desc.capabilities.auto_fallback {
+        "한도에 걸리면 준비된 다른 프로바이더로 옮깁니다.".to_string()
+    } else if !desc.setup_subtitle.trim().is_empty() {
+        format!("{} · 기본 워크스페이스 에이전트 런타임으로 실행합니다.", desc.setup_subtitle.trim())
+    } else {
+        "기본 워크스페이스 에이전트 런타임으로 실행합니다.".to_string()
+    }
 }
-
-pub const AGENT_CHOICES: [AgentChoice; 3] = [
-    AgentChoice {
-        harness: "claude",
-        label: "Claude",
-        outcome_hint: "한도에 걸리면 준비된 다른 제공자로 옮깁니다.",
-    },
-    AgentChoice {
-        harness: "codex",
-        label: "Codex",
-        outcome_hint: "코드 변경과 검증 중심 작업에 맞춘 에이전트입니다.",
-    },
-    AgentChoice {
-        harness: "agy",
-        label: "AGY",
-        outcome_hint: "기본 워크스페이스 에이전트 런타임으로 실행합니다.",
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerSelection {
@@ -753,6 +712,7 @@ pub struct AddBotModalState {
     pub custom_avatar_preview: Option<Arc<gpui::Image>>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
+    pub registry: ProviderRegistry,
     pub providers: Vec<PickerProvider>,
     pub subagent_mode: SubagentModeChoice,
     pub subagent_max_concurrency: u8,
@@ -792,7 +752,7 @@ impl Default for AddBotModalState {
             lock_safe_tier: false,
             hosts: vec![ExecHostChoice::local_default()],
             selected_host_id: "local".to_string(),
-            selected_agent_harness: AGENT_CHOICES[0].harness.to_string(),
+            selected_agent_harness: String::new(),
             resolve_host_id: None,
             browser_enabled: false,
             browser_interact: false,
@@ -801,7 +761,8 @@ impl Default for AddBotModalState {
             custom_avatar_preview: None,
             accounts: Vec::new(),
             selected_account_id: None,
-            providers: default_subagent_provider_catalog(),
+            registry: ProviderRegistry::default(),
+            providers: Vec::new(),
             subagent_mode: SubagentModeChoice::Auto,
             subagent_max_concurrency: 2,
             subagent_failover_on_limit: true,
@@ -1148,7 +1109,12 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.lock_safe_tier = false;
         self.selected_host_id = "local".to_string();
-        self.selected_agent_harness = AGENT_CHOICES[0].harness.to_string();
+        self.selected_agent_harness = self
+            .registry
+            .ids()
+            .first()
+            .map(|id| (*id).to_string())
+            .unwrap_or_default();
         self.resolve_host_id = None;
         self.browser_enabled = false;
         self.browser_interact = false;
@@ -1243,19 +1209,25 @@ impl AddBotModalState {
             RoomMode::Coordinator => Some(4),
             _ => None,
         };
-        let helper_bots = preset
+        let helper_bots: Option<Vec<PresetBotSpec>> = preset
             .helper_bots
             .iter()
             .enumerate()
-            .map(|(ix, bot)| bot.to_spec(ix + 1))
+            .map(|(ix, bot)| bot.to_spec(&self.registry, ix + 1))
             .collect();
         let member_offset = preset.helper_bots.len() + 1;
-        let member_bots = preset
+        let member_bots: Option<Vec<PresetBotSpec>> = preset
             .member_bots
             .iter()
             .enumerate()
-            .map(|(ix, bot)| bot.to_spec(member_offset + ix))
+            .map(|(ix, bot)| bot.to_spec(&self.registry, member_offset + ix))
             .collect();
+        let (Some(helper_bots), Some(member_bots)) = (helper_bots, member_bots) else {
+            return Err(
+                "등록된 프로바이더가 없어 프리셋 봇을 생성할 수 없습니다. 서버 연결 후 다시 확인해 주세요."
+                    .to_string(),
+            );
+        };
         Ok(PresetRoomProvisionPlan {
             room_name,
             mode,
@@ -1318,18 +1290,63 @@ impl AddBotModalState {
                     a.account.enabled
                         && a.account.archived_at.is_none()
                         && &a.account.id == aid
-                        && provider_kind_matches_harness(&a.account.provider_kind, &slot.harness)
-                })
+                    && provider_kind_matches_harness(
+                        &self.registry,
+                        &a.account.provider_kind,
+                        &slot.harness,
+                    )
+            })
             {
                 slot.account_id = None;
             }
         }
     }
 
+    fn synthesize_providers_from_registry(registry: &ProviderRegistry) -> Vec<PickerProvider> {
+        registry
+            .descriptors()
+            .iter()
+            .map(|desc| PickerProvider {
+                id: desc.id.clone(),
+                display_name: if desc.display_name.trim().is_empty() {
+                    desc.id.clone()
+                } else {
+                    desc.display_name.clone()
+                },
+                supports_effort: desc.capabilities.reasoning_effort,
+                discovery_status: None,
+                discovery_error: None,
+                models: Vec::new(),
+            })
+            .collect()
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+        if self.registry.is_empty() {
+            self.providers.clear();
+            self.selected_agent_harness.clear();
+            return;
+        }
+        if self.providers.is_empty() {
+            self.providers = Self::synthesize_providers_from_registry(&self.registry);
+        }
+        if self.selected_agent_harness.trim().is_empty()
+            || self.registry.resolve(&self.selected_agent_harness).is_none()
+        {
+            self.selected_agent_harness = self
+                .registry
+                .ids()
+                .first()
+                .map(|id| (*id).to_string())
+                .unwrap_or_default();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn set_providers(&mut self, providers: Vec<PickerProvider>) {
-        if providers.is_empty() {
-            self.providers = default_subagent_provider_catalog();
+        if providers.is_empty() && !self.registry.is_empty() {
+            self.providers = Self::synthesize_providers_from_registry(&self.registry);
         } else {
             self.providers = providers;
         }
@@ -1353,10 +1370,10 @@ impl AddBotModalState {
     }
 
     pub fn models_for_subagent_provider(&self, harness: &str) -> Vec<PickerModelOption> {
-        let needle = normalize_subagent_harness(harness);
+        let needle = normalize_subagent_harness(&self.registry, harness);
         self.providers
             .iter()
-            .find(|p| normalize_subagent_harness(&p.id) == needle)
+            .find(|p| normalize_subagent_harness(&self.registry, &p.id) == needle)
             .map(|p| p.models.clone())
             .unwrap_or_default()
     }
@@ -1376,7 +1393,7 @@ impl AddBotModalState {
             .filter(|a| {
                 a.account.enabled
                     && a.account.archived_at.is_none()
-                    && provider_kind_matches_harness(&a.account.provider_kind, harness)
+                    && provider_kind_matches_harness(&self.registry, &a.account.provider_kind, harness)
             })
             .collect()
     }
@@ -1393,12 +1410,18 @@ impl AddBotModalState {
         if self.subagent_slots.len() >= MAX_SUBAGENT_SLOTS {
             return;
         }
+        let providers = self.effective_subagent_providers();
+        if providers.is_empty() {
+            self.error_message = Some(
+                "등록된 프로바이더가 없어 서브 에이전트를 추가할 수 없습니다.".to_string(),
+            );
+            return;
+        }
         let next_ix = self.subagent_slots.len();
-        let harness = self
-            .providers
-            .get(next_ix % self.providers.len().max(1))
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| "claude".to_string());
+        let Some(prov) = providers.get(next_ix % providers.len()) else {
+            return;
+        };
+        let harness = prov.id.clone();
         let default_model = self.default_model_for_subagent_provider(&harness);
         self.subagent_slots
             .push(SubagentSlotDraft::with_harness(harness, default_model));
@@ -1596,7 +1619,8 @@ impl AddBotModalState {
             role: Some(role),
             instructions_md: Some(self.instructions_composer.text().to_string()),
             execution_mode: Some(self.execution_mode.as_str().to_string()),
-            agent_harness: Some(Some(self.selected_agent_harness.clone())),
+            agent_harness: (!self.selected_agent_harness.trim().is_empty())
+                .then(|| Some(self.selected_agent_harness.clone())),
             subagent_config: Some(subagent_config),
             ..Default::default()
         })
@@ -1707,7 +1731,8 @@ impl AddBotModalState {
             execution_mode: Some(self.execution_mode.as_str().to_string()),
             origin_template_id: self.selected_template_id.clone(),
             exec_host_id: Some(self.selected_host_id.clone()),
-            agent_harness: Some(self.selected_agent_harness.clone()),
+            agent_harness: (!self.selected_agent_harness.trim().is_empty())
+                .then(|| self.selected_agent_harness.clone()),
             capabilities,
             avatar_seed: Some(self.effective_avatar_seed()),
             subagent_config,
@@ -1722,16 +1747,17 @@ impl AddBotModalState {
     }
 }
 
-fn normalize_subagent_harness(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "antigravity" => "agy".to_string(),
-        "gemini-cli" => "gemini".to_string(),
-        other => other.to_string(),
-    }
+fn normalize_subagent_harness(registry: &ProviderRegistry, raw: &str) -> String {
+    registry.normalize_or_raw(raw).to_ascii_lowercase()
 }
 
-fn provider_kind_matches_harness(provider_kind: &str, harness: &str) -> bool {
-    normalize_subagent_harness(provider_kind) == normalize_subagent_harness(harness)
+fn provider_kind_matches_harness(
+    registry: &ProviderRegistry,
+    provider_kind: &str,
+    harness: &str,
+) -> bool {
+    normalize_subagent_harness(registry, provider_kind)
+        == normalize_subagent_harness(registry, harness)
 }
 
 fn is_archived_picker_bot(bot: &PickerBotEntry) -> bool {
@@ -1852,12 +1878,8 @@ pub fn match_existing_bot_id<'a>(
     normalized_match
 }
 
-fn harness_display_label(agent_harness: &str) -> &'static str {
-    match agent_harness.trim().to_ascii_lowercase().as_str() {
-        "codex" => "Codex",
-        "agy" => "AGY",
-        _ => "Claude",
-    }
+fn harness_display_label(registry: &ProviderRegistry, agent_harness: &str) -> String {
+    registry.display_name(agent_harness)
 }
 
 fn current_epoch_millis() -> u128 {
@@ -1992,6 +2014,11 @@ impl AddBotModal {
     #[allow(dead_code)]
     pub fn providers(&self) -> &[PickerProvider] {
         &self.state.providers
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry, cx: &mut Context<Self>) {
+        self.state.set_registry(registry);
+        cx.notify();
     }
 
     pub fn set_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
@@ -4881,6 +4908,7 @@ impl AddBotModal {
             }
         }
 
+        let descriptors = self.state.registry.descriptors();
         let mut agent_row = div()
             .w_full()
             .min_w_0()
@@ -4888,56 +4916,68 @@ impl AddBotModal {
             .flex_wrap()
             .items_center()
             .gap_1p5();
-        for (idx, agent) in AGENT_CHOICES.iter().enumerate() {
-            let active = self.state.selected_agent_harness == agent.harness;
-            let harness = agent.harness;
+        if descriptors.is_empty() {
             agent_row = agent_row.child(
                 div()
-                    .id(("add-bot-agent", idx))
-                    .flex_1()
-                    .min_w_0()
-                    .py_1p5()
-                    .px_2p5()
-                    .rounded(px(radius::MD))
-                    .bg(if active {
-                        rgb(palette.s2)
-                    } else {
-                        rgb(palette.sunk)
-                    })
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_center()
                     .text_xs()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.selected_agent_harness = harness.to_string();
-                        cx.notify();
-                    }))
-                    .child(agent.label),
+                    .text_color(rgb(palette.fg3))
+                    .child("연결된 프로바이더가 아직 없습니다."),
             );
+        } else {
+            for (idx, desc) in descriptors.iter().enumerate() {
+                let active = self.state.selected_agent_harness == desc.id;
+                let harness = desc.id.clone();
+                let label = self.state.registry.display_name(&desc.id);
+                agent_row = agent_row.child(
+                    div()
+                        .id(("add-bot-agent", idx))
+                        .flex_1()
+                        .min_w_0()
+                        .py_1p5()
+                        .px_2p5()
+                        .rounded(px(radius::MD))
+                        .bg(if active {
+                            rgb(palette.s2)
+                        } else {
+                            rgb(palette.sunk)
+                        })
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_center()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_agent_harness = harness.clone();
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
         }
-        let selected_agent_hint = AGENT_CHOICES
-            .iter()
-            .find(|a| a.harness == self.state.selected_agent_harness)
-            .map(|a| a.outcome_hint)
-            .unwrap_or(AGENT_CHOICES[0].outcome_hint);
+        let selected_agent_hint = self
+            .state
+            .registry
+            .resolve(&self.state.selected_agent_harness)
+            .or_else(|| descriptors.first())
+            .map(agent_outcome_hint)
+            .unwrap_or_else(|| "기본 워크스페이스 에이전트 런타임으로 실행합니다.".to_string());
 
         let mut tier_row = div()
             .w_full()
@@ -6014,7 +6054,18 @@ impl AddBotModal {
             ));
         }
 
-        if self.state.subagent_slots.len() < MAX_SUBAGENT_SLOTS {
+        if self.state.effective_subagent_providers().is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("등록된 프로바이더가 없습니다. 서버 연결 후 다시 확인해 주세요."),
+            );
+        }
+
+        if self.state.subagent_slots.len() < MAX_SUBAGENT_SLOTS
+            && !self.state.effective_subagent_providers().is_empty()
+        {
             card = card.child(
                 div()
                     .id("add-bot-subagent-add")
@@ -6053,9 +6104,17 @@ impl AddBotModal {
     ) -> gpui::Div {
         let providers = self.state.effective_subagent_providers();
         let mut provider_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
+        if providers.is_empty() {
+            provider_pills = provider_pills.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("등록된 프로바이더가 없습니다."),
+            );
+        }
         for (p_ix, prov) in providers.iter().enumerate() {
-            let active =
-                normalize_subagent_harness(&slot.harness) == normalize_subagent_harness(&prov.id);
+            let active = normalize_subagent_harness(&self.state.registry, &slot.harness)
+                == normalize_subagent_harness(&self.state.registry, &prov.id);
             let pid = prov.id.clone();
             provider_pills = provider_pills.child(
                 div()
@@ -6790,10 +6849,12 @@ impl AddBotModal {
                             .text_color(rgb(palette.fg))
                             .child(title),
                     )
-                    .child(render_bot_model_badge(
-                        harness_display_label(bot.agent_harness),
-                        palette,
-                    ))
+                    .when_some(bot.resolve_harness(&self.state.registry), |row, harness| {
+                        row.child(render_bot_model_badge(
+                            &harness_display_label(&self.state.registry, &harness),
+                            palette,
+                        ))
+                    })
                     .child(
                         div()
                             .min_w(px(120.0))
@@ -7525,6 +7586,11 @@ mod tests {
     #[test]
     fn add_bot_modal_state_validates_required_name_and_defaults_role() {
         let mut state = AddBotModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            ..Default::default()
+        }]));
         assert_eq!(state.mode, AddBotModalMode::Picker);
         state.open_blank_form();
         assert_eq!(state.mode, AddBotModalMode::CreateForm);
@@ -7856,10 +7922,42 @@ mod tests {
             ("런칭 전 최종 점검실 (Go / No-Go)", RoomMode::Standup, None, 0, 3),
         ];
 
+        let make_preset_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: display_name.to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: false,
+            manual_refresh_only: false,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto {
+                reasoning_effort: true,
+                routing_tools: false,
+                auto_fallback: true,
+                af_coding_delegation: true,
+            },
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
+        let preset_registry = ProviderRegistry::new(vec![
+            make_preset_desc("claude", "Claude"),
+            make_preset_desc("codex", "Codex"),
+        ]);
+
+        let mut zero_provider_state = AddBotModalState::default();
+        zero_provider_state.open_create_room();
+        zero_provider_state.apply_room_preset(0);
+        assert!(zero_provider_state.build_room_provision_plan().is_err());
+
         for (idx, (title, mode, max_hops, helper_len, member_len)) in
             expected_titles.iter().enumerate()
         {
             let mut state = AddBotModalState::default();
+            state.set_registry(preset_registry.clone());
             assert!(state.existing_bots.is_empty());
             state.open_create_room();
             assert!(state.room_member_ids.is_empty());
@@ -7899,6 +7997,7 @@ mod tests {
         }
 
         let mut state = AddBotModalState::default();
+        state.set_registry(preset_registry);
         state.open_create_room();
         state.apply_room_preset(0);
         let plan_0 = state.build_room_provision_plan().expect("preset 0");
@@ -8399,6 +8498,40 @@ mod tests {
         assert_eq!(state.subagent_max_concurrency, 2);
         assert!(state.subagent_failover_on_limit);
         assert!(state.subagent_slots.is_empty());
+        assert!(state.providers.is_empty());
+        state.add_subagent_slot();
+        assert!(state.subagent_slots.is_empty());
+        assert!(state.error_message.is_some());
+        state.error_message = None;
+
+        let make_desc = |id: &str, display_name: &str, auto_fallback: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: Vec::new(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback,
+                    af_coding_delegation: auto_fallback,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        state.set_registry(ProviderRegistry::new(vec![
+            make_desc("claude", "Claude", true),
+            make_desc("codex", "Codex", true),
+            make_desc("gemini", "Gemini", true),
+        ]));
         assert!(state.providers.iter().any(|p| p.id == "claude"));
         assert!(state.providers.iter().any(|p| p.id == "codex"));
         assert!(state.providers.iter().any(|p| p.id == "gemini"));

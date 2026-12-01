@@ -1,0 +1,1745 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+use crate::agy_account::resolve_user_home_dir;
+use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::providers::claude::{ingest_claude_value, is_claude_terminal_record, parse_claude_output};
+use crate::providers::codex::{
+    codex_object_has_assistant_message, ingest_codex_value, parse_codex_output,
+};
+use crate::providers::{
+    AccountEnvSpec, ApiKeyEnv, ProcessSpec, StartupTimeout, StreamDialect, SupportedProvider,
+    TurnTransport,
+};
+use crate::routes_batch3::Batch3State;
+use crate::session_runner::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
+    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
+    UsageSnapshotSink, classify_cli_turn_error, codex_startup_timeout_duration,
+    collect_rate_limits_from_value, pgid_reap_grace_duration, turn_timeout_duration,
+};
+use crate::turn_files::FileEvidence;
+
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
+const PIPE_READ_CHUNK_BYTES: usize = 8_192;
+pub(crate) const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) trait JsonStreamIngestor: Send {
+    fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value);
+    fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot);
+    fn captures_claude_terminal(&self) -> bool {
+        false
+    }
+}
+
+struct OfficialStreamIngestor {
+    dialect: StreamDialect,
+    claude_saw_result: bool,
+    codex_saw_turn_completed: bool,
+}
+
+impl OfficialStreamIngestor {
+    fn new(dialect: StreamDialect) -> Self {
+        Self {
+            dialect,
+            claude_saw_result: false,
+            codex_saw_turn_completed: false,
+        }
+    }
+}
+
+impl JsonStreamIngestor for OfficialStreamIngestor {
+    fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value) {
+        match self.dialect {
+            StreamDialect::CodexJsonl => files.codex(val),
+            StreamDialect::ClaudeStreamJson => files.cli_message(val),
+        }
+    }
+
+    fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot) {
+        match self.dialect {
+            StreamDialect::ClaudeStreamJson => {
+                ingest_claude_value(val, snapshot, &mut self.claude_saw_result);
+            }
+            StreamDialect::CodexJsonl => {
+                ingest_codex_value(val, snapshot, &mut self.codex_saw_turn_completed);
+            }
+        }
+    }
+
+    fn captures_claude_terminal(&self) -> bool {
+        matches!(self.dialect, StreamDialect::ClaudeStreamJson)
+    }
+}
+
+pub(crate) struct TurnHandles<'a> {
+    pub provider_label: &'a str,
+    pub heartbeat_interval: Duration,
+    pub usage_sink: Option<UsageSnapshotSink>,
+    pub file_sink: Option<FileEvidenceSink>,
+    pub cancel_rx: Option<oneshot::Receiver<()>>,
+}
+
+/// Resolved provider binary, enriched `PATH`, and working directory for spawning a turn.
+#[derive(Debug, Clone)]
+pub struct ProviderCli {
+    pub binary: PathBuf,
+    pub path: String,
+    pub cwd: PathBuf,
+}
+
+impl ProviderCli {
+    /// Resolves an official `SupportedProvider` binary, checking test overrides before `PATH` and standard dirs.
+    pub(crate) fn resolve(
+        state: &Batch3State,
+        provider: SupportedProvider,
+        data_dir: &Path,
+        cwd: &Path,
+    ) -> Result<Self, CliTurnError> {
+        let desc = provider.descriptor();
+        Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
+    }
+
+    pub(crate) fn resolve_named(
+        state: &Batch3State,
+        provider_label: &str,
+        bin_name: &str,
+        data_dir: &Path,
+        cwd: &Path,
+    ) -> Result<Self, CliTurnError> {
+        let home_dir = resolve_user_home_dir(data_dir);
+        let env_path = std::env::var("PATH").ok();
+        let binary = resolve_test_or_system_binary(state, bin_name, &home_dir, env_path.as_deref())
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    "binary_not_found",
+                    format!(
+                        "Provider CLI '{provider_label}' was not found in PATH or standard installation paths"
+                    ),
+                )
+            })?;
+        Ok(Self {
+            binary,
+            path: build_enriched_path(Some(&home_dir), env_path.as_deref()),
+            cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&spec.args).env("PATH", &self.path);
+        for key in &spec.env_remove {
+            cmd.env_remove(key);
+        }
+        cmd.envs(&spec.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        if self.cwd.is_dir() {
+            cmd.current_dir(&self.cwd);
+        }
+        cmd
+    }
+}
+
+/// Executes a `TurnTransport` (one-shot CLI or persistent ACP session) with uniform cancellation, usage tracking, and PGID cleanup.
+pub(crate) async fn run_turn<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    match transport {
+        TurnTransport::OneShotCli {
+            spawn,
+            dialect,
+            startup_timeout,
+        } => {
+            run_one_shot(cli, spawn, *dialect, *startup_timeout, handles, on_progress).await
+        }
+        TurnTransport::AcpSession { spawn, plan } => {
+            run_agy_acp_turn(
+                cli.command_from_spec(spawn),
+                AcpTurnRequest {
+                    plan,
+                    cwd: &cli.cwd,
+                    heartbeat_interval: handles.heartbeat_interval,
+                    usage_sink: handles.usage_sink,
+                    file_sink: handles.file_sink,
+                    cancel_rx: handles.cancel_rx,
+                },
+                on_progress,
+            )
+            .await
+        }
+    }
+}
+
+pub(crate) struct OneShotProcessOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: String,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_bytes: Vec<u8>,
+    pub(crate) usage: Option<CliUsageSnapshot>,
+    pub(crate) claude_terminal: Option<Value>,
+    pub(crate) streamed_files: Option<bool>,
+}
+
+pub(crate) async fn execute_managed_one_shot<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    mut tracker: StreamingUsageTracker,
+    on_progress: F,
+) -> Result<OneShotProcessOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let mut cmd = cli.command_from_spec(spawn);
+    let child = cmd.spawn().map_err(|err| {
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start {}: {err}", cli.binary.display()),
+        )
+    })?;
+    let child_pgid = child.id();
+    let reap_grace = pgid_reap_grace_duration();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let timeout = turn_timeout_duration();
+    let startup_timeout = match startup_timeout_policy {
+        StartupTimeout::Standard => None,
+        StartupTimeout::CodexAppServer => Some(codex_startup_timeout_duration()),
+    };
+    let usage_sink = handles
+        .usage_sink
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
+    tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
+    tracker.file_sink = handles.file_sink.clone();
+    let collected = tokio::select! {
+        biased;
+        _ = wait_cancel_opt(handles.cancel_rx) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(Box::new);
+            return Err(cli_err);
+        }
+        outcome = tokio::time::timeout(
+            timeout,
+            collect_child_output_with_limits(
+                child,
+                ChildCollectConfig {
+                    child_pgid,
+                    reap_grace,
+                    stdout_cap: MAX_CLI_STDOUT_BYTES,
+                    stderr_cap: MAX_CLI_STDERR_BYTES,
+                    heartbeat_interval: handles.heartbeat_interval,
+                    startup_timeout,
+                },
+                tracker,
+                on_progress,
+            ),
+        ) => outcome,
+    };
+
+    let CollectedChildOutput {
+        status,
+        stdout,
+        stdout_truncated,
+        stderr: stderr_bytes,
+        usage,
+        claude_terminal,
+    } = match collected {
+        Ok(Ok(output)) => {
+            pgid_guard.disarm();
+            output
+        }
+        Ok(Err(err)) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let mut cli_err = if err.kind() == ErrorKind::TimedOut
+                && err.to_string() == "cli_startup_timeout"
+            {
+                CliTurnError::new(
+                    "cli_startup_timeout",
+                    "Codex CLI startup timed out before emitting output",
+                )
+            } else {
+                CliTurnError::new(
+                    "cli_wait_failed",
+                    format!("Failed waiting on provider CLI: {err}"),
+                )
+            };
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(Box::new);
+            return Err(cli_err);
+        }
+        Err(_) => {
+            reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let mut cli_err = CliTurnError::new(
+                "turn_timeout",
+                format!("Turn timed out after {}s", timeout.as_secs()),
+            );
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(Box::new);
+            return Err(cli_err);
+        }
+    };
+
+    let streamed_files = handles
+        .file_sink
+        .as_ref()
+        .map(|s| s.lock().expect("file evidence").has_records());
+
+    Ok(OneShotProcessOutput {
+        status,
+        stdout,
+        stdout_truncated,
+        stderr_bytes,
+        usage,
+        claude_terminal,
+        streamed_files,
+    })
+}
+
+pub(crate) async fn run_one_shot<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    dialect: StreamDialect,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let provider_label = handles.provider_label;
+    let tracker = StreamingUsageTracker::new(dialect, None);
+    let OneShotProcessOutput {
+        status,
+        stdout,
+        stdout_truncated: truncated,
+        stderr_bytes,
+        usage: streamed_usage,
+        claude_terminal,
+        streamed_files,
+    } = execute_managed_one_shot(
+        cli,
+        spawn,
+        startup_timeout_policy,
+        handles,
+        tracker,
+        on_progress,
+    )
+    .await?;
+
+    let usage = streamed_usage.or_else(|| extract_usage_for_dialect(dialect, &stdout));
+    match dialect {
+        StreamDialect::ClaudeStreamJson => {
+            if status.success()
+                && !claude_terminal
+                    .as_ref()
+                    .is_some_and(json_object_has_error_signal)
+            {
+                if let Some(terminal) = claude_terminal.as_ref() {
+                    let parsed = parse_claude_output(&stdout, Some(terminal));
+                    if !parsed.text.is_empty() {
+                        return Ok(ProviderCliOutput {
+                            parsed,
+                            machine_fallback: false,
+                            usage,
+                            routing_call: None,
+                        });
+                    }
+                }
+                let mut err = CliTurnError::new(
+                    "cli_missing_result",
+                    "Claude did not return a final answer.",
+                );
+                err.usage = usage.map(Box::new);
+                return Err(err);
+            }
+            let safe_result = claude_terminal.map(|v| v.to_string()).unwrap_or_default();
+            let mut err = classify_cli_turn_error(
+                provider_label,
+                &safe_result,
+                &String::from_utf8_lossy(&stderr_bytes),
+                status.code(),
+            );
+            err.usage = usage.map(Box::new);
+            Err(err)
+        }
+        StreamDialect::CodexJsonl => {
+            if status.success() && !is_cli_error_output_for_dialect(dialect, &stdout) {
+                let parsed =
+                    parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
+                let machine_fallback =
+                    parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
+                return Ok(ProviderCliOutput {
+                    parsed,
+                    machine_fallback,
+                    usage,
+                    routing_call: None,
+                });
+            }
+            let mut err = classify_cli_turn_error(
+                provider_label,
+                &stdout,
+                &String::from_utf8_lossy(&stderr_bytes),
+                status.code(),
+            );
+            err.usage = usage.map(Box::new);
+            Err(err)
+        }
+    }
+}
+
+/// Frames a user prompt with optional `[Role & Workspace Context]` and handoff context sections.
+pub fn frame_prompt(
+    prompt: &str,
+    role_prompt: Option<&str>,
+    handoff_context: Option<&str>,
+) -> String {
+    let mut formatted = String::new();
+    if let Some(role_prompt) = role_prompt {
+        formatted.push_str("[Role & Workspace Context]\n");
+        formatted.push_str(role_prompt);
+        formatted.push_str("\n\n");
+    }
+    if let Some(handoff_context) = handoff_context {
+        formatted.push_str(handoff_context);
+        formatted.push_str("\n\n");
+    }
+    if !formatted.is_empty() {
+        formatted.push_str("[User Message]\n");
+    }
+    formatted.push_str(prompt);
+    formatted
+}
+
+pub(crate) fn is_safe_effort_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn resolve_account_env_for_spec(
+    spec: AccountEnvSpec,
+    data_dir: &Path,
+    profile_dir: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return env;
+    };
+    let p = PathBuf::from(raw);
+    let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
+    env.insert(
+        spec.profile_dir.env_var_name().to_string(),
+        resolved.display().to_string(),
+    );
+    env
+}
+
+pub(crate) fn bind_api_key_env_for_spec(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut Vec<String>,
+    spec: ApiKeyEnv,
+    api_key: &str,
+    endpoint_url: Option<&str>,
+) {
+    let clean_endpoint = endpoint_url.map(str::trim).filter(|s| !s.is_empty());
+    env.insert(spec.api_key_var.to_string(), api_key.to_string());
+    for var in spec.always_clear_vars {
+        env_remove.push((*var).to_string());
+    }
+    match (spec.base_url_var, clean_endpoint) {
+        (Some(var), Some(ep)) => {
+            env.insert(var.to_string(), ep.to_string());
+        }
+        (_, None) => {
+            for var in spec.clear_vars_without_endpoint {
+                env_remove.push((*var).to_string());
+            }
+        }
+        (None, Some(_)) => {}
+    }
+}
+
+fn parse_node_version_tuple(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| {
+            let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn newest_nvm_node_bin(home_dir: &Path) -> Option<PathBuf> {
+    let node_root = home_dir.join(".nvm").join("versions").join("node");
+    let entries = fs::read_dir(&node_root).ok()?;
+    let mut candidates: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let bin_dir = path.join("bin");
+        if !bin_dir.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let ver = parse_node_version_tuple(&name.to_string_lossy());
+        candidates.push((ver, bin_dir));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, dir)| dir)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Builds an enriched `PATH` including standard Homebrew, local, nvm node, npm-global, and cargo bin directories.
+pub fn build_enriched_path(home_dir: Option<&Path>, env_path: Option<&str>) -> String {
+    build_enriched_path_with_system_dirs(
+        home_dir,
+        env_path,
+        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+    )
+}
+
+/// Builds an enriched `PATH` using explicit system fallback directories for deterministic discovery tests.
+pub fn build_enriched_path_with_system_dirs(
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+    system_dirs: &[&Path],
+) -> String {
+    let mut ordered: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            ordered.push(dir);
+        }
+    };
+
+    if let Some(raw_path) = env_path {
+        for dir in std::env::split_paths(raw_path) {
+            push_unique(dir);
+        }
+    }
+    if let Some(home) = home_dir {
+        push_unique(home.join(".local").join("bin"));
+    }
+    for sys_dir in system_dirs {
+        push_unique((*sys_dir).to_path_buf());
+    }
+    if let Some(home) = home_dir {
+        if let Some(nvm_bin) = newest_nvm_node_bin(home) {
+            push_unique(nvm_bin);
+        }
+        push_unique(home.join(".npm-global").join("bin"));
+        push_unique(home.join(".cargo").join("bin"));
+    }
+
+    match std::env::join_paths(&ordered) {
+        Ok(joined) => joined.to_string_lossy().into_owned(),
+        Err(_) => ordered
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":"),
+    }
+}
+
+pub(crate) fn resolve_binary_for_name(
+    bin_name: &str,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+    system_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
+    for dir in std::env::split_paths(&enriched) {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_test_or_system_binary(
+    state: &Batch3State,
+    bin_name: &str,
+    home_dir: &Path,
+    env_path: Option<&str>,
+) -> Option<PathBuf> {
+    if let Ok(guard) = state.test_provider_bin.lock()
+        && let Some(path) = guard.as_ref()
+    {
+        return Some(path.clone());
+    }
+    if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
+        let trimmed = override_bin.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    resolve_binary_for_name(
+        bin_name,
+        Some(home_dir),
+        env_path,
+        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+    )
+}
+
+/// Probes an installed `SupportedProvider` CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
+pub fn probe_installed_provider_binary(
+    provider: SupportedProvider,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_binary_for_name(
+        provider.descriptor().binary_name,
+        home_dir,
+        env_path,
+        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+    )
+}
+
+/// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
+pub fn resolve_provider_binary(
+    provider: SupportedProvider,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_provider_binary_with_system_dirs(
+        provider,
+        home_dir,
+        env_path,
+        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+    )
+}
+
+/// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
+pub fn resolve_provider_binary_with_system_dirs(
+    provider: SupportedProvider,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+    system_dirs: &[&Path],
+) -> Option<PathBuf> {
+    if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
+        let trimmed = override_bin.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    resolve_binary_for_name(
+        provider.descriptor().binary_name,
+        home_dir,
+        env_path,
+        system_dirs,
+    )
+}
+
+pub(crate) fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(i) = v.as_i64() {
+                return Some(i);
+            }
+            if let Some(u) = v.as_u64() {
+                return i64::try_from(u).ok();
+            }
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+            {
+                return Some(f.round() as i64);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(v) = obj.get(*key)
+            && let Some(f) = v.as_f64()
+            && f.is_finite()
+        {
+            return Some(f);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_single_json_payload(stdout: &str) -> Option<Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return Some(val);
+    }
+    for line in trimmed.lines().rev() {
+        let candidate = line.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(candidate)
+            && val.is_object()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_codex_item_text(item: &Value) -> Option<String> {
+    if let Some(text) = non_empty_trimmed(item.get("text")) {
+        return Some(text);
+    }
+    let arr = item.get("content").and_then(Value::as_array)?;
+    let mut parts = Vec::new();
+    for entry in arr {
+        if let Some(txt) = non_empty_trimmed(entry.get("text")) {
+            parts.push(txt);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+pub(crate) fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return match val {
+            Value::Array(items) => items,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Object(_) => vec![val],
+        };
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| {
+            let candidate = line.trim();
+            (!candidate.is_empty())
+                .then(|| serde_json::from_str::<Value>(candidate).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+pub(crate) fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return vec![val];
+    }
+    let mut objects = Vec::new();
+    for line in trimmed.lines().rev() {
+        let candidate = line.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(candidate)
+            && val.is_object()
+        {
+            objects.push(val);
+        }
+    }
+    objects
+}
+
+pub(crate) fn json_object_has_error_signal(val: &Value) -> bool {
+    val.get("is_error").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            val.get("type").and_then(Value::as_str),
+            Some("error" | "turn.failed")
+        )
+        || (val["type"] == "result"
+            && (val["subtype"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("error_"))
+                || matches!(val["status"].as_str(), Some("failed" | "error"))))
+        || val.get("error").is_some_and(|v| !v.is_null())
+        || val.get("api_error").is_some_and(|v| !v.is_null())
+        || val.get("api_error_type").is_some_and(|v| !v.is_null())
+        || val
+            .get("api_error_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+        || val
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+}
+
+pub(crate) fn is_cli_error_output_for_dialect(dialect: StreamDialect, stdout: &str) -> bool {
+    let objects = parse_json_objects_rev(stdout);
+    if objects.is_empty() {
+        return false;
+    }
+    if objects
+        .iter()
+        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if objects
+        .iter()
+        .any(|val| val.get("type").and_then(Value::as_str) == Some("turn.failed"))
+    {
+        return true;
+    }
+    if matches!(dialect, StreamDialect::CodexJsonl) {
+        let has_message = objects.iter().any(codex_object_has_assistant_message);
+        return !has_message && objects.iter().any(json_object_has_error_signal);
+    }
+    let primary = &objects[0];
+    if matches!(primary.get("type").and_then(Value::as_str), Some("error"))
+        || primary
+            .get("api_error_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+        || primary
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+    {
+        return true;
+    }
+    primary.get("error").is_some_and(|v| !v.is_null())
+        && non_empty_trimmed(primary.get("result")).is_none()
+        && non_empty_trimmed(primary.get("response")).is_none()
+        && non_empty_trimmed(primary.get("text")).is_none()
+}
+
+pub(crate) fn parse_captured_output_for_dialect(
+    dialect: StreamDialect,
+    stdout: &str,
+    truncated: bool,
+    streamed_files: Option<bool>,
+) -> ParsedCliOutput {
+    match dialect {
+        StreamDialect::ClaudeStreamJson => {
+            let mut tracker = StreamingUsageTracker::new(dialect, None);
+            tracker.feed_bytes(stdout.as_bytes());
+            tracker.flush_remaining();
+            parse_claude_output(stdout, tracker.claude_terminal.as_ref())
+        }
+        StreamDialect::CodexJsonl => parse_codex_output(stdout, truncated, streamed_files),
+    }
+}
+
+#[derive(Default)]
+struct JsonNestingScanner {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl JsonNestingScanner {
+    fn reset(&mut self) {
+        self.depth = 0;
+        self.in_string = false;
+        self.escaped = false;
+    }
+
+    fn scan(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum StreamFrame {
+    #[default]
+    Between,
+    PlainText,
+    Json {
+        multiline: bool,
+        discarded: bool,
+    },
+}
+
+pub(crate) struct StreamingUsageTracker {
+    ingestor: Box<dyn JsonStreamIngestor>,
+    snapshot: CliUsageSnapshot,
+    frame: StreamFrame,
+    record: Vec<u8>,
+    nesting: JsonNestingScanner,
+    pub(crate) claude_terminal: Option<Value>,
+    sink: Option<UsageSnapshotSink>,
+    pub(crate) file_sink: Option<FileEvidenceSink>,
+}
+
+impl StreamingUsageTracker {
+    pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
+        Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink)
+    }
+
+    pub(crate) fn with_ingestor(
+        ingestor: Box<dyn JsonStreamIngestor>,
+        sink: Option<UsageSnapshotSink>,
+    ) -> Self {
+        Self {
+            ingestor,
+            snapshot: CliUsageSnapshot::default(),
+            frame: StreamFrame::Between,
+            record: Vec::new(),
+            nesting: JsonNestingScanner::default(),
+            claude_terminal: None,
+            sink,
+            file_sink: None,
+        }
+    }
+
+    pub(crate) fn set_usage_sink(&mut self, sink: Option<UsageSnapshotSink>) {
+        self.sink = sink;
+    }
+
+    pub(crate) fn feed_bytes(&mut self, chunk: &[u8]) {
+        for line in chunk.split_inclusive(|&byte| byte == b'\n') {
+            self.feed_line_piece(line);
+        }
+    }
+
+    fn feed_line_piece(&mut self, mut line: &[u8]) {
+        let newline = line.ends_with(b"\n");
+        let (multiline, mut discarded) = match self.frame {
+            StreamFrame::Between => {
+                line = line.trim_ascii_start();
+                let Some(first) = line.first() else {
+                    return;
+                };
+                if !matches!(first, b'{' | b'[') {
+                    if !newline {
+                        self.frame = StreamFrame::PlainText;
+                    }
+                    return;
+                }
+                if newline
+                    && line.len() - 1 <= MAX_USAGE_LINE_BYTES
+                    && let Ok(value) = serde_json::from_slice::<Value>(line)
+                {
+                    self.ingest_complete_json(value);
+                    return;
+                }
+                (false, false)
+            }
+            StreamFrame::PlainText => {
+                if newline {
+                    self.frame = StreamFrame::Between;
+                }
+                return;
+            }
+            StreamFrame::Json {
+                multiline,
+                discarded,
+            } => (multiline, discarded),
+        };
+
+        let piece = line.strip_suffix(b"\n").unwrap_or(line);
+        self.nesting.scan(line);
+        let open = self.nesting.depth != 0 || self.nesting.in_string;
+        if open && !multiline && !discarded && self.impossible_opening_line(line, newline) {
+            self.record.clear();
+            self.nesting.reset();
+            self.frame = if newline {
+                StreamFrame::Between
+            } else {
+                StreamFrame::PlainText
+            };
+            return;
+        }
+        let continues = newline && open;
+        let multiline = multiline || continues;
+        let cap = if multiline {
+            MAX_USAGE_MULTILINE_BYTES
+        } else {
+            MAX_USAGE_LINE_BYTES
+        };
+        if !discarded {
+            if self
+                .record
+                .len()
+                .saturating_add(piece.len())
+                .saturating_add(usize::from(continues))
+                > cap
+            {
+                self.mark_file_stream_truncated();
+                self.record.clear();
+                discarded = true;
+            } else {
+                self.record.extend_from_slice(piece);
+                if continues {
+                    self.record.push(b'\n');
+                }
+            }
+        }
+        self.frame = StreamFrame::Json {
+            multiline,
+            discarded,
+        };
+        if newline && !continues {
+            self.flush_remaining();
+        }
+    }
+
+    fn impossible_opening_line(&self, line: &[u8], newline: bool) -> bool {
+        let available = MAX_USAGE_LINE_BYTES - self.record.len();
+        if !newline && line.len() <= available {
+            return false;
+        }
+        let prefix = &line[..line.len().min(available)];
+        let parsed = if self.record.is_empty() {
+            serde_json::from_slice::<serde::de::IgnoredAny>(prefix)
+        } else {
+            let parts = std::io::Read::chain(self.record.as_slice(), prefix);
+            serde_json::from_reader::<_, serde::de::IgnoredAny>(parts)
+        };
+        let full_line = newline && prefix.len() == line.len();
+        let prefix_len = self.record.len() + prefix.len();
+        parsed.is_err_and(|error| !error.is_eof() && (full_line || error.column() < prefix_len))
+    }
+
+    fn looks_like_multiline_json_start(trimmed: &[u8]) -> bool {
+        trimmed.starts_with(b"{")
+            || trimmed == b"["
+            || trimmed.starts_with(b"[{")
+            || trimmed.starts_with(b"[\"")
+            || trimmed.starts_with(b"[[")
+    }
+
+    fn ingest_complete_json(&mut self, value: Value) {
+        self.observe_file_record(&value);
+        self.ingest_parsed_json(&value);
+        if self.ingestor.captures_claude_terminal() {
+            let terminal = match value {
+                Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
+                Value::Object(_) | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                    is_claude_terminal_record(&value).then_some(value)
+                }
+            };
+            if let Some(result) = terminal {
+                self.claude_terminal = Some(result);
+            }
+        }
+    }
+
+    pub(crate) fn mark_file_stream_truncated(&self) {
+        if let Some(sink) = &self.file_sink {
+            sink.lock().expect("file evidence").mark_truncated();
+        }
+    }
+
+    fn observe_file_record(&mut self, val: &Value) {
+        if let Some(sink) = &self.file_sink {
+            let mut files = sink.lock().expect("file evidence");
+            if val.is_object() {
+                self.ingestor.observe_file_record(&mut files, val);
+            } else if val.as_array().is_some_and(|entries| !entries.is_empty()) {
+                files.mark_truncated();
+            }
+        }
+    }
+
+    fn try_parse_json_candidate(bytes: &[u8]) -> Option<Value> {
+        if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+            return Some(val);
+        }
+        bytes
+            .strip_suffix(b",")
+            .map(|s| s.trim_ascii())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_slice::<Value>(s).ok())
+    }
+
+    fn line_brace_delta(bytes: &[u8]) -> isize {
+        let mut delta: isize = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &b in bytes {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => delta += 1,
+                b'}' | b']' => delta -= 1,
+                _ => {}
+            }
+        }
+        delta
+    }
+
+    fn replay_multiline_subblocks(&mut self, buf: &[u8]) {
+        let lines: Vec<&[u8]> = buf
+            .split(|&b| b == b'\n')
+            .map(|line| line.trim_ascii())
+            .collect();
+        if lines.len() <= 1 {
+            return;
+        }
+        let line_deltas: Vec<isize> = lines.iter().map(|line| Self::line_brace_delta(line)).collect();
+        let mut sub_buf: Vec<u8> = Vec::new();
+        let mut parsed_chronological: Vec<Value> = Vec::new();
+        let mut end = lines.len();
+        let mut recovery_budget = MAX_USAGE_MULTILINE_BYTES * 2;
+
+        while end > 1 {
+            let trimmed = lines[end - 1];
+            if trimmed.is_empty() {
+                end -= 1;
+                continue;
+            }
+            if let Some(val) = Self::try_parse_json_candidate(trimmed) {
+                parsed_chronological.push(val);
+                end -= 1;
+                continue;
+            }
+            if line_deltas[end - 1] < 0 && recovery_budget > 0 {
+                let mut balance = line_deltas[end - 1];
+                let mut start = end - 1;
+                let mut total_bytes = trimmed.len();
+                let mut matched_val: Option<Value> = None;
+                while start > 1 && total_bytes <= MAX_USAGE_MULTILINE_BYTES && recovery_budget > 0 {
+                    start -= 1;
+                    let candidate_line = lines[start];
+                    recovery_budget = recovery_budget.saturating_sub(candidate_line.len() + 1);
+                    if candidate_line.is_empty() {
+                        continue;
+                    }
+                    total_bytes += 1 + candidate_line.len();
+                    balance += line_deltas[start];
+                    if balance == 0 && Self::looks_like_multiline_json_start(candidate_line) {
+                        sub_buf.clear();
+                        for part in &lines[start..end] {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if !sub_buf.is_empty() {
+                                sub_buf.push(b'\n');
+                            }
+                            sub_buf.extend_from_slice(part);
+                        }
+                        if let Some(val) = Self::try_parse_json_candidate(&sub_buf) {
+                            matched_val = Some(val);
+                        }
+                        break;
+                    }
+                    if balance > 0 {
+                        break;
+                    }
+                }
+                if let Some(val) = matched_val {
+                    parsed_chronological.push(val);
+                    end = start;
+                    continue;
+                }
+            }
+            end -= 1;
+        }
+
+        for val in parsed_chronological.into_iter().rev() {
+            self.ingest_parsed_json(&val);
+        }
+    }
+
+    fn ingest_parsed_json(&mut self, val: &Value) {
+        match val {
+            Value::Object(_) => self.ingest_value(val),
+            Value::Array(items) => {
+                for item in items.iter().filter(|item| item.is_object()) {
+                    self.ingest_value(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
+    fn ingest_value(&mut self, val: &Value) {
+        collect_rate_limits_from_value(val, &mut self.snapshot.rate_limits);
+        self.ingestor.ingest_value(val, &mut self.snapshot);
+        self.sync_sink();
+    }
+
+    pub(crate) fn flush_remaining(&mut self) {
+        let frame = std::mem::take(&mut self.frame);
+        self.nesting.reset();
+        if let StreamFrame::Json {
+            discarded: false, ..
+        } = frame
+        {
+            match serde_json::from_slice::<Value>(&self.record) {
+                Ok(value) => {
+                    self.ingest_complete_json(value);
+                }
+                Err(_) => {
+                    self.mark_file_stream_truncated();
+                    let buf = std::mem::take(&mut self.record);
+                    self.replay_multiline_subblocks(&buf);
+                    self.record = buf;
+                }
+            }
+        }
+        self.record.clear();
+    }
+
+    fn sync_sink(&self) {
+        if let Some(sink) = &self.sink
+            && (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
+            && let Ok(mut guard) = sink.lock()
+        {
+            *guard = Some(self.snapshot.clone());
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Option<CliUsageSnapshot> {
+        self.flush_remaining();
+        (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
+            .then(|| self.snapshot.clone())
+    }
+}
+
+impl Drop for StreamingUsageTracker {
+    fn drop(&mut self) {
+        if !matches!(self.frame, StreamFrame::Between) {
+            self.mark_file_stream_truncated();
+        }
+        self.flush_remaining();
+    }
+}
+
+pub(crate) fn extract_usage_for_dialect(
+    dialect: StreamDialect,
+    stdout: &str,
+) -> Option<CliUsageSnapshot> {
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    let mut tracker = StreamingUsageTracker::new(dialect, None);
+    tracker.feed_bytes(stdout.as_bytes());
+    tracker.finish()
+}
+
+/// Returns `true` only when `pgid` can safely be targeted for `-pgid` process-group signaling.
+pub fn is_safe_child_pgid(pgid: u32) -> bool {
+    pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let sig_arg = format!("-{signal}");
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args([sig_arg.as_str(), "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn is_process_group_alive(pgid: u32) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match std::process::Command::new(kill_bin)
+            .args(["-0", "--", target.as_str()])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return crate::lock::interpret_kill_probe(out.status.success(), &stderr);
+            }
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+async fn finish_reap_process_group_async(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    while is_process_group_alive(pgid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let _ = signal_process_group(pgid, "KILL");
+            return;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
+    }
+}
+
+#[cfg(unix)]
+fn finish_reap_process_group_blocking(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while is_process_group_alive(pgid) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = signal_process_group(pgid, "KILL");
+            return;
+        }
+        std::thread::sleep(PGID_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn reap_process_group_async(pgid: u32, grace: Duration) {
+    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
+        return;
+    }
+    let _ = signal_process_group(pgid, "TERM");
+    finish_reap_process_group_async(pgid, grace).await;
+}
+
+pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        reap_process_group_async(pgid, grace).await;
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, grace);
+}
+
+pub(crate) struct ProcessGroupGuard {
+    pgid: Option<u32>,
+    grace: Duration,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(pgid: Option<u32>, grace: Duration) -> Self {
+        Self {
+            pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
+            grace,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let grace = self.grace;
+            let _ = signal_process_group(pgid, "TERM");
+            if is_process_group_alive(pgid) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        finish_reap_process_group_async(pgid, grace).await;
+                    });
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("af-pgid-reap".to_string())
+                        .spawn(move || finish_reap_process_group_blocking(pgid, grace));
+                }
+            }
+        }
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let start = bytes.len().saturating_sub(4);
+    let tail = &bytes[start..];
+    let mut idx = tail.len();
+    while idx > 0 {
+        let byte = tail[idx - 1];
+        if byte < 0x80 {
+            return bytes;
+        }
+        if (byte & 0b1100_0000) == 0b1100_0000 {
+            let expected_len = if (byte & 0b1110_0000) == 0b1100_0000 {
+                2
+            } else if (byte & 0b1111_0000) == 0b1110_0000 {
+                3
+            } else if (byte & 0b1111_1000) == 0b1111_0000 {
+                4
+            } else {
+                return bytes;
+            };
+            let actual_len = tail.len() - (idx - 1);
+            if actual_len < expected_len {
+                return &bytes[..start + idx - 1];
+            }
+            return bytes;
+        }
+        idx -= 1;
+    }
+    bytes
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !s.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+/// Converts a bounded pipe buffer into valid UTF-8, appending a truncation marker when capped.
+pub fn finalize_capped_stream_bytes(
+    bytes: &[u8],
+    cap: usize,
+    truncated: bool,
+    stream_name: &str,
+) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let marker = format!("\n[{stream_name} truncated at {cap} bytes]");
+    if cap <= marker.len() {
+        let end = floor_char_boundary(&marker, cap);
+        return marker[..end].to_string();
+    }
+    let prefix_budget = cap - marker.len();
+    let prefix_raw = &bytes[..bytes.len().min(prefix_budget)];
+    let clean_prefix = trim_incomplete_utf8_tail(prefix_raw);
+    let mut text = String::from_utf8_lossy(clean_prefix).into_owned();
+    if text.len() > prefix_budget {
+        let end = floor_char_boundary(&text, prefix_budget);
+        text.truncate(end);
+    }
+    text.push_str(&marker);
+    text
+}
+
+pub(crate) fn append_capped_chunk(
+    kept: &mut Vec<u8>,
+    truncated: &mut bool,
+    cap: usize,
+    chunk: &[u8],
+) {
+    if kept.len() < cap {
+        let take = (cap - kept.len()).min(chunk.len());
+        kept.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            *truncated = true;
+        }
+    } else if !chunk.is_empty() {
+        *truncated = true;
+    }
+}
+
+async fn read_opt_pipe<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    match pipe.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) struct ChildCollectConfig {
+    pub(crate) child_pgid: Option<u32>,
+    pub(crate) reap_grace: Duration,
+    pub(crate) stdout_cap: usize,
+    pub(crate) stderr_cap: usize,
+    pub(crate) heartbeat_interval: Duration,
+    pub(crate) startup_timeout: Option<Duration>,
+}
+
+pub(crate) struct CollectedChildOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: String,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) usage: Option<CliUsageSnapshot>,
+    pub(crate) claude_terminal: Option<Value>,
+}
+
+async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
+    match cancel_rx {
+        Some(rx) => {
+            let _ = rx.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn collect_child_output_with_limits<F>(
+    mut child: tokio::process::Child,
+    cfg: ChildCollectConfig,
+    mut tracker: StreamingUsageTracker,
+    mut on_progress: F,
+) -> Result<CollectedChildOutput, std::io::Error>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let ChildCollectConfig {
+        child_pgid,
+        reap_grace,
+        stdout_cap,
+        stderr_cap,
+        heartbeat_interval,
+        startup_timeout,
+    } = cfg;
+    #[cfg(not(unix))]
+    let _ = (child_pgid, reap_grace);
+
+    let mut stdout_reader = child.stdout.take();
+    let mut stderr_reader = child.stderr.take();
+    let effective_interval = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+    let stdout_throttle = (effective_interval / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
+
+    let mut stdout_kept = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_kept = Vec::new();
+    let mut stderr_truncated = false;
+    let mut stdout_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+    let mut stderr_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+
+    let mut heartbeat = tokio::time::interval(effective_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut last_progress = tokio::time::Instant::now();
+    let mut saw_output = false;
+    let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
+
+    let mut wait_fut = std::pin::pin!(child.wait());
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+    let mut reaped_after_exit = false;
+
+    while exit_status.is_none() || stdout_reader.is_some() || stderr_reader.is_some() {
+        tokio::select! {
+            res = &mut wait_fut, if exit_status.is_none() => {
+                exit_status = Some(res?);
+                startup_deadline = None;
+                post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+            }
+            res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
+                match res? {
+                    0 => stdout_reader = None,
+                    n => {
+                        tracker.feed_bytes(&stdout_chunk[..n]);
+                        append_capped_chunk(
+                            &mut stdout_kept,
+                            &mut stdout_truncated,
+                            stdout_cap,
+                            &stdout_chunk[..n],
+                        );
+                        saw_output = true;
+                        startup_deadline = None;
+                        if exit_status.is_some() {
+                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                        } else if last_progress.elapsed() >= stdout_throttle {
+                            on_progress(CliProgressSignal {
+                                heartbeat: false,
+                                has_output: true,
+                            });
+                            last_progress = tokio::time::Instant::now();
+                        }
+                    }
+                }
+            }
+            res = read_opt_pipe(&mut stderr_reader, &mut stderr_chunk), if stderr_reader.is_some() => {
+                match res? {
+                    0 => stderr_reader = None,
+                    n => {
+                        append_capped_chunk(
+                            &mut stderr_kept,
+                            &mut stderr_truncated,
+                            stderr_cap,
+                            &stderr_chunk[..n],
+                        );
+                        if exit_status.is_some() {
+                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                        }
+                    }
+                }
+            }
+            _ = heartbeat.tick(), if exit_status.is_none() => {
+                on_progress(CliProgressSignal {
+                    heartbeat: true,
+                    has_output: saw_output,
+                });
+                last_progress = tokio::time::Instant::now();
+            }
+            _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
+            }
+            _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
+                if !reaped_after_exit {
+                    reaped_after_exit = true;
+                    #[cfg(unix)]
+                    if let Some(pgid) = child_pgid {
+                        reap_process_group_async(pgid, reap_grace).await;
+                    }
+                    post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                } else {
+                    if stdout_reader.is_some() {
+                        tracker.mark_file_stream_truncated();
+                    }
+                    stdout_reader = None;
+                    stderr_reader = None;
+                    post_exit_deadline = None;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if !reaped_after_exit
+        && let Some(pgid) = child_pgid
+    {
+        reap_process_group_async(pgid, reap_grace).await;
+    }
+
+    tracker.flush_remaining();
+    let claude_terminal = tracker.claude_terminal.take();
+    let usage = tracker.finish();
+    let stdout_text =
+        finalize_capped_stream_bytes(&stdout_kept, stdout_cap, stdout_truncated, "stdout");
+    let stderr_bytes =
+        finalize_capped_stream_bytes(&stderr_kept, stderr_cap, stderr_truncated, "stderr")
+            .into_bytes();
+    Ok(CollectedChildOutput {
+        status: exit_status.expect("child process exited before collection finished"),
+        stdout: stdout_text,
+        stdout_truncated,
+        stderr: stderr_bytes,
+        usage,
+        claude_terminal,
+    })
+}

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCheckCompositionResponse, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
-    AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest,
+    AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest, ProviderRegistry,
     validate_composition_id,
 };
 use gpui::{
@@ -15,15 +15,16 @@ use gpui::{
 };
 
 use crate::af_workflow_codec::{
-    ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AF_PROVIDER_SCOPE_HINT_KO, AfStageKind, AfStepModelOverride,
-    AfV2GraphDraft, AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
+    ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfStepModelOverride, AfV2GraphDraft,
+    AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
     MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
-    af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, clone_template_yaml_with_id, fallback_builtin_template_yaml,
-    format_finding_diagnostic_line, format_finding_summary_ko, format_route_key_ko,
-    format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
-    normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
-    resolve_effective_step_model, serialize_v2_composition_yaml,
+    af_provider_display_name, af_provider_scope_hint_ko, available_af_efforts_for_model,
+    builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
+    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
+    format_route_key_ko, format_route_target_ko, lookup_workflow_default,
+    normalize_af_provider_id, normalize_workflow_default_key, parse_v2_composition_yaml,
+    resolve_af_models_for_provider, resolve_effective_step_model_with_registry,
+    serialize_v2_composition_yaml,
 };
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
@@ -91,6 +92,7 @@ pub struct AfWorkflowModalState {
     pub selected_is_new_draft: bool,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
+    pub registry: ProviderRegistry,
     pub picker_providers: Vec<PickerProvider>,
     pub workflow_defaults: HashMap<String, AfWorkflowModelDefault>,
     pub model_default_provider: Option<String>,
@@ -126,14 +128,20 @@ pub struct AfWorkflowModalState {
 
 impl AfWorkflowModalState {
     pub fn reset_for_project(&mut self, connection: u64, project_id: String, project_name: String) {
+        let registry = self.registry.clone();
         *self = Self {
             connection,
             project_id,
             project_name,
+            registry,
             loading: true,
             save_sequence: self.save_sequence,
             ..Self::default()
         };
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
     }
 
     fn leave_save_target(&mut self) {
@@ -149,6 +157,7 @@ impl AfWorkflowModalState {
         self.picker_providers = providers;
         let effective = self.effective_default_provider_id();
         self.model_default_effort = clamp_af_effort_for_model(
+            &self.registry,
             &self.picker_providers,
             &effective,
             self.model_default_model.as_deref(),
@@ -159,6 +168,7 @@ impl AfWorkflowModalState {
             if ov.model.is_some() && ov.effort.is_some() {
                 let step_prov = ov.provider.as_deref().unwrap_or(&default_prov);
                 ov.effort = clamp_af_effort_for_model(
+                    &self.registry,
                     &self.picker_providers,
                     step_prov,
                     ov.model.as_deref(),
@@ -198,6 +208,7 @@ impl AfWorkflowModalState {
             self.model_default_steps = def.steps;
             let eff_provider = self.effective_default_provider_id();
             self.model_default_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &eff_provider,
                 self.model_default_model.as_deref(),
@@ -216,18 +227,21 @@ impl AfWorkflowModalState {
         self.model_default_provider
             .as_deref()
             .or(self.default_provider.as_deref())
-            .and_then(normalize_af_provider_id)
-            .unwrap_or_else(|| "claude".to_string())
+            .and_then(|p| normalize_af_provider_id(&self.registry, p))
+            .or_else(|| self.registry.ids().first().map(|s| (*s).to_string()))
+            .or_else(|| self.picker_providers.first().map(|p| p.id.clone()))
+            .unwrap_or_default()
     }
 
     pub fn available_default_models(&self) -> Vec<PickerModelOption> {
         let eff = self.effective_default_provider_id();
-        resolve_af_models_for_provider(&self.picker_providers, &eff)
+        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &eff)
     }
 
     pub fn available_default_efforts(&self) -> Vec<String> {
         let eff = self.effective_default_provider_id();
         available_af_efforts_for_model(
+            &self.registry,
             &self.picker_providers,
             &eff,
             self.model_default_model.as_deref(),
@@ -236,7 +250,8 @@ impl AfWorkflowModalState {
 
     pub fn select_default_provider(&mut self, provider: Option<&str>) {
         let prev_effective = self.effective_default_provider_id();
-        self.model_default_provider = provider.and_then(normalize_af_provider_id);
+        self.model_default_provider =
+            provider.and_then(|p| normalize_af_provider_id(&self.registry, p));
         let next_effective = self.effective_default_provider_id();
         if prev_effective != next_effective {
             self.model_default_model = None;
@@ -256,7 +271,7 @@ impl AfWorkflowModalState {
             effort: self.model_default_effort.clone(),
             steps: self.model_default_steps.clone(),
         };
-        resolve_effective_step_model(Some(&draft), step_id)
+        resolve_effective_step_model_with_registry(&self.registry, Some(&draft), step_id)
     }
 
     pub fn effective_step_provider_id(&self, step_id: &str) -> String {
@@ -267,7 +282,7 @@ impl AfWorkflowModalState {
 
     pub fn available_step_models(&self, step_id: &str) -> Vec<PickerModelOption> {
         let prov = self.effective_step_provider_id(step_id);
-        resolve_af_models_for_provider(&self.picker_providers, &prov)
+        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &prov)
     }
 
     pub fn available_step_efforts(&self, step_id: &str) -> Vec<String> {
@@ -275,7 +290,12 @@ impl AfWorkflowModalState {
         let prov = eff
             .provider
             .unwrap_or_else(|| self.effective_default_provider_id());
-        available_af_efforts_for_model(&self.picker_providers, &prov, eff.model.as_deref())
+        available_af_efforts_for_model(
+            &self.registry,
+            &self.picker_providers,
+            &prov,
+            eff.model.as_deref(),
+        )
     }
 
     pub fn clear_step_override(&mut self, step_id: &str) {
@@ -288,7 +308,9 @@ impl AfWorkflowModalState {
         if clean_step.is_empty() {
             return;
         }
-        let Some(norm_provider) = provider.and_then(normalize_af_provider_id) else {
+        let Some(norm_provider) =
+            provider.and_then(|p| normalize_af_provider_id(&self.registry, p))
+        else {
             self.clear_step_override(&clean_step);
             return;
         };
@@ -330,6 +352,7 @@ impl AfWorkflowModalState {
         }
         entry.model = cleaned;
         entry.effort = clamp_af_effort_for_model(
+            &self.registry,
             &self.picker_providers,
             entry.provider.as_deref().unwrap_or(&eff_provider),
             entry.model.as_deref(),
@@ -351,6 +374,7 @@ impl AfWorkflowModalState {
             .provider
             .unwrap_or_else(|| self.effective_default_provider_id());
         let clamped = clamp_af_effort_for_model(
+            &self.registry,
             &self.picker_providers,
             &eff_provider,
             Some(&model_id),
@@ -416,8 +440,9 @@ impl AfWorkflowModalState {
             } else {
                 item.id.clone()
             };
-            let summary = lookup_workflow_default(&self.workflow_defaults, raw_key)
-                .and_then(|d| d.summary_label_with_providers_ko(&self.picker_providers));
+            let summary = lookup_workflow_default(&self.workflow_defaults, raw_key).and_then(|d| {
+                d.summary_label_with_providers_ko(&self.registry, &self.picker_providers)
+            });
             out.push((key, display_label, summary));
         }
         out
@@ -458,6 +483,7 @@ impl AfWorkflowModalState {
         } else {
             let eff_provider = self.effective_default_provider_id();
             self.model_default_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &eff_provider,
                 self.model_default_model.as_deref(),
@@ -473,6 +499,7 @@ impl AfWorkflowModalState {
         } else {
             let eff_provider = self.effective_default_provider_id();
             self.model_default_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &eff_provider,
                 self.model_default_model.as_deref(),
@@ -499,7 +526,7 @@ impl AfWorkflowModalState {
                     .to_string(),
             );
         }
-        let norm = self.draft_model_default().normalized();
+        let norm = self.draft_model_default().normalized_with_registry(&self.registry);
         if norm.is_empty() {
             Ok((key, None))
         } else {
@@ -561,7 +588,7 @@ impl AfWorkflowModalState {
             effort: self.model_default_effort.clone(),
             steps: HashMap::new(),
         }
-        .normalized();
+        .normalized_with_registry(&self.registry);
         let value = (!norm.is_empty()).then_some(norm);
         (keys, value)
     }
@@ -572,7 +599,10 @@ impl AfWorkflowModalState {
         value: Option<AfWorkflowModelDefault>,
     ) {
         let norm_key = normalize_workflow_default_key(key);
-        if let Some(val) = value.map(AfWorkflowModelDefault::normalized).filter(|v| !v.is_empty()) {
+        if let Some(val) = value
+            .map(|d| d.normalized_with_registry(&self.registry))
+            .filter(|v| !v.is_empty())
+        {
             self.model_default_provider = val.provider.clone();
             self.model_default_model = val.model.clone();
             self.model_default_effort = val.effort.clone();
@@ -597,7 +627,7 @@ impl AfWorkflowModalState {
         value: Option<AfWorkflowModelDefault>,
     ) {
         let cleaned = value
-            .map(AfWorkflowModelDefault::normalized)
+            .map(|d| d.normalized_with_registry(&self.registry))
             .filter(|v| !v.is_empty());
         if let Some(val) = cleaned {
             self.model_default_provider = val.provider.clone();
@@ -725,7 +755,7 @@ impl AfWorkflowModalState {
                     effort: self.model_default_effort.clone(),
                     steps: self.model_default_steps.clone(),
                 }
-                .normalized(),
+                .normalized_with_registry(&self.registry),
             )
             .filter(|d| !d.is_empty())
         } else {
@@ -766,6 +796,7 @@ impl AfWorkflowModalState {
             self.model_default_steps = def.steps;
             let eff_provider = self.effective_default_provider_id();
             self.model_default_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &eff_provider,
                 self.model_default_model.as_deref(),
@@ -1278,7 +1309,7 @@ impl AfWorkflowModalState {
                         && self.model_default_model == default.model
                         && self.model_default_effort == default.effort
                         && self.model_default_steps == default.steps;
-                    let value = default.normalized();
+                    let value = default.normalized_with_registry(&self.registry);
                     if value.is_empty() {
                         self.workflow_defaults.remove(&save.id);
                     } else {
@@ -2716,7 +2747,12 @@ impl Render for AfWorkflowModal {
             let active =
                 self.state.selected_is_builtin && self.state.selected_id.as_deref() == Some(item.id.as_str());
             let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
-                .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
+                .and_then(|d| {
+                    d.badge_label_with_providers_ko(
+                        &self.state.registry,
+                        &self.state.picker_providers,
+                    )
+                });
             let label = match model_badge {
                 Some(badge) => format!("{} · {badge}", item.label),
                 None => item.label.clone(),
@@ -2766,8 +2802,15 @@ impl Render for AfWorkflowModal {
                     && !self.state.selected_is_new_draft
                     && self.state.selected_id.as_deref() == Some(item.id.as_str());
                 let badge = if item.valid { "✓" } else { "!" };
-                let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &item.selector)
-                    .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
+                let model_badge =
+                    lookup_workflow_default(&self.state.workflow_defaults, &item.selector).and_then(
+                        |d| {
+                            d.badge_label_with_providers_ko(
+                                &self.state.registry,
+                                &self.state.picker_providers,
+                            )
+                        },
+                    );
                 let label = match model_badge {
                     Some(mb) => format!("{} {badge} · {mb}", item.id),
                     None => format!("{} {badge}", item.id),
@@ -3460,11 +3503,15 @@ impl Render for AfWorkflowModal {
     }
 }
 
-fn empty_af_models_notice_ko(providers: &[PickerProvider], provider_id: &str) -> String {
-    let target = normalize_af_provider_id(provider_id);
+fn empty_af_models_notice_ko(
+    registry: &ProviderRegistry,
+    providers: &[PickerProvider],
+    provider_id: &str,
+) -> String {
+    let target = normalize_af_provider_id(registry, provider_id);
     if let Some(found) = providers.iter().find(|p| {
         p.id.eq_ignore_ascii_case(provider_id.trim())
-            || (target.is_some() && normalize_af_provider_id(&p.id) == target)
+            || (target.is_some() && normalize_af_provider_id(registry, &p.id) == target)
     }) {
         if found.discovery_status.as_deref() == Some("pending") {
             return "모델 목록을 불러오는 중...".to_string();
@@ -3477,26 +3524,36 @@ fn empty_af_models_notice_ko(providers: &[PickerProvider], provider_id: &str) ->
 }
 
 fn collect_af_provider_chips(
+    registry: &ProviderRegistry,
     providers: &[PickerProvider],
     extra_selected: Option<&str>,
 ) -> Vec<(String, String)> {
-    let mut chips: Vec<(String, String)> = if providers.is_empty() {
-        ["claude", "codex", "agy"]
-            .iter()
-            .map(|id| ((*id).to_string(), af_provider_display_name(id, providers)))
-            .collect()
-    } else {
+    let mut chips: Vec<(String, String)> = if !providers.is_empty() {
         providers
             .iter()
-            .map(|p| (p.id.clone(), p.display_name.clone()))
+            .map(|p| {
+                let label = af_provider_display_name(registry, &p.id, providers);
+                (p.id.clone(), label)
+            })
+            .collect()
+    } else {
+        registry
+            .ids()
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    af_provider_display_name(registry, id, providers),
+                )
+            })
             .collect()
     };
-    if let Some(sel) = extra_selected.and_then(normalize_af_provider_id)
-        && !chips
-            .iter()
-            .any(|(id, _)| normalize_af_provider_id(id).as_deref() == Some(sel.as_str()))
+    if let Some(sel) = extra_selected.and_then(|s| normalize_af_provider_id(registry, s))
+        && !chips.iter().any(|(id, _)| {
+            normalize_af_provider_id(registry, id).as_deref() == Some(sel.as_str())
+        })
     {
-        let label = af_provider_display_name(&sel, providers);
+        let label = af_provider_display_name(registry, &sel, providers);
         chips.push((sel, label));
     }
     chips
@@ -3516,6 +3573,7 @@ impl AfWorkflowModal {
         let available_models = self.state.available_step_models(&sel_id);
         let available_efforts = self.state.available_step_efforts(&sel_id);
         let provider_chips = collect_af_provider_chips(
+            &self.state.registry,
             &self.state.picker_providers,
             step_override.as_ref().and_then(|ov| ov.provider.as_deref()),
         );
@@ -3601,8 +3659,8 @@ impl AfWorkflowModal {
                 && step_override
                     .as_ref()
                     .and_then(|ov| ov.provider.as_deref())
-                    .and_then(normalize_af_provider_id)
-                    == normalize_af_provider_id(&pid);
+                    .and_then(|p| normalize_af_provider_id(&self.state.registry, p))
+                    == normalize_af_provider_id(&self.state.registry, &pid);
             let step_for_prov = sel_id.clone();
             let next_pid = pid.clone();
             prov_row = prov_row.child(
@@ -3645,6 +3703,7 @@ impl AfWorkflowModal {
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg3))
                     .child(empty_af_models_notice_ko(
+                        &self.state.registry,
                         &self.state.picker_providers,
                         &eff_provider,
                     )),
@@ -3901,7 +3960,10 @@ impl AfWorkflowModal {
                                             effort: eff.effort,
                                             steps: HashMap::new(),
                                         }
-                                        .summary_label_with_providers_ko(&self.state.picker_providers);
+                                        .summary_label_with_providers_ko(
+                                            &self.state.registry,
+                                            &self.state.picker_providers,
+                                        );
                                         let (pill_label, pill_tone) = match (eff.inherited, eff_badge) {
                                             (false, Some(label)) => {
                                                 (format!("개별 · {label}"), StatusTone::Running)
@@ -4395,9 +4457,9 @@ impl AfWorkflowModal {
             .selected_flow_default_key()
             .and_then(|k| lookup_workflow_default(&self.state.workflow_defaults, &k))
             .cloned();
-        let saved_badge = saved_default
-            .as_ref()
-            .and_then(|d| d.summary_label_with_providers_ko(&self.state.picker_providers));
+        let saved_badge = saved_default.as_ref().and_then(|d| {
+            d.summary_label_with_providers_ko(&self.state.registry, &self.state.picker_providers)
+        });
         let eff_default_provider = self.state.effective_default_provider_id();
         let available_models = self.state.available_default_models();
         let available_efforts = self.state.available_default_efforts();
@@ -4440,6 +4502,7 @@ impl AfWorkflowModal {
                 .child("기본값 따름"),
         );
         let provider_chips = collect_af_provider_chips(
+            &self.state.registry,
             &self.state.picker_providers,
             self.state.model_default_provider.as_deref(),
         );
@@ -4448,8 +4511,8 @@ impl AfWorkflowModal {
                 .state
                 .model_default_provider
                 .as_deref()
-                .and_then(normalize_af_provider_id)
-                == normalize_af_provider_id(&pid);
+                .and_then(|p| normalize_af_provider_id(&self.state.registry, p))
+                == normalize_af_provider_id(&self.state.registry, &pid);
             let next_val = pid.clone();
             provider_row = provider_row.child(
                 div()
@@ -4502,6 +4565,7 @@ impl AfWorkflowModal {
                     .text_size(px(11.0))
                     .text_color(rgb(palette.fg3))
                     .child(empty_af_models_notice_ko(
+                        &self.state.registry,
                         &self.state.picker_providers,
                         &eff_default_provider,
                     )),
@@ -4737,7 +4801,7 @@ impl AfWorkflowModal {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg3))
-                            .child(AF_PROVIDER_SCOPE_HINT_KO),
+                            .child(af_provider_scope_hint_ko(&self.state.registry)),
                     ),
             )
             .child(
@@ -5308,7 +5372,28 @@ mod tests {
             has_active_run: Some(false),
         };
 
+        let make_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: display_name.to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: false,
+            manual_refresh_only: false,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
         let mut state = AfWorkflowModalState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                make_desc("claude", "Claude"),
+                make_desc("codex", "Codex"),
+                make_desc("agy", "Antigravity"),
+            ]),
             project_id: "proj-1".to_string(),
             builtins: vec![sample_builtin_item(), bugfix_item],
             customs: vec![custom_item],
@@ -5338,6 +5423,7 @@ mod tests {
         );
 
         let patch = crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
+            &state.registry,
             &keys,
             value.as_ref(),
         );

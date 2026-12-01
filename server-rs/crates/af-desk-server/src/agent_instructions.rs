@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::providers::SupportedProvider;
+
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 
@@ -461,21 +463,16 @@ pub fn compute_unified_diff(old: &str, new: &str, label: &str) -> String {
 }
 
 fn normalize_sync_target_name(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "claude-code" => "claude".to_string(),
-        "antigravity" => "agy".to_string(),
-        _ => lower,
+    match SupportedProvider::from_id(raw) {
+        Ok(provider) => provider.id().to_string(),
+        Err(_) => raw.trim().to_ascii_lowercase(),
     }
 }
 
 fn cli_sync_spec(home: &Path, target: &str) -> Option<(&'static str, PathBuf, &'static str)> {
-    match target {
-        "claude" => Some(("claude", home.join(".claude"), "CLAUDE.md")),
-        "codex" => Some(("codex", home.join(".codex"), "AGENTS.md")),
-        "agy" => Some(("agy", home.join(".gemini"), "GEMINI.md")),
-        _ => None,
-    }
+    let provider = SupportedProvider::from_id(target).ok()?;
+    let sync = provider.descriptor().cli_sync?;
+    Some((provider.id(), home.join(sync.user_dir), sync.file_name))
 }
 
 fn atomic_write_regular_file(parent_dir: &Path, target_file: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -668,9 +665,12 @@ pub fn sync_instructions_to_installed_clis(
     home: &Path,
     targets: Option<&[String]>,
 ) -> Vec<CliSyncTargetOutcome> {
-    let default_targets = ["claude", "codex", "agy"];
     let resolved_targets: Vec<String> = match targets {
-        None => default_targets.iter().map(|s| (*s).to_string()).collect(),
+        None => SupportedProvider::ALL
+            .into_iter()
+            .filter(|provider| provider.descriptor().cli_sync.is_some())
+            .map(|provider| provider.id().to_string())
+            .collect(),
         Some(list) => {
             let mut seen = HashSet::new();
             let mut ordered = Vec::new();
@@ -795,32 +795,27 @@ pub fn discover_agent_config_files(
             project_id: clean_pid,
             is_default: false,
         }));
-        files.push(build_config_file_entry(ConfigFileEntrySpec {
-            root: "project",
-            rel_path: "CLAUDE.md",
-            role: "legacy",
-            provider: "claude",
-            scope: "project",
-            kind: "memory",
-            name: "CLAUDE.md",
-            description: "프로젝트 기존 Claude 지침 (참고 · 가져오기)",
-            full_path: &proj_dir.join("CLAUDE.md"),
-            project_id: clean_pid,
-            is_default: false,
-        }));
-        files.push(build_config_file_entry(ConfigFileEntrySpec {
-            root: "project",
-            rel_path: "AGENTS.md",
-            role: "legacy",
-            provider: "codex",
-            scope: "project",
-            kind: "memory",
-            name: "AGENTS.md",
-            description: "프로젝트 기존 Codex 지침 (참고 · 가져오기)",
-            full_path: &proj_dir.join("AGENTS.md"),
-            project_id: clean_pid,
-            is_default: false,
-        }));
+        for provider in SupportedProvider::ALL {
+            let desc = provider.descriptor();
+            if let Some(sync) = desc.cli_sync
+                && let Some(legacy_file) = sync.project_legacy_file
+            {
+                let description = format!("프로젝트 기존 {} 지침 (참고 · 가져오기)", desc.display_name);
+                files.push(build_config_file_entry(ConfigFileEntrySpec {
+                    root: "project",
+                    rel_path: legacy_file,
+                    role: "legacy",
+                    provider: desc.id,
+                    scope: "project",
+                    kind: "memory",
+                    name: legacy_file,
+                    description: &description,
+                    full_path: &proj_dir.join(legacy_file),
+                    project_id: clean_pid,
+                    is_default: false,
+                }));
+            }
+        }
     } else {
         let primary_path = global_instructions_path(data_dir);
         let global_missing_on_disk = !is_regular_non_symlink_file(&primary_path)
@@ -845,32 +840,27 @@ pub fn discover_agent_config_files(
         }));
     }
 
-    files.push(build_config_file_entry(ConfigFileEntrySpec {
-        root: "claude",
-        rel_path: "CLAUDE.md",
-        role: "legacy",
-        provider: "claude",
-        scope: "user",
-        kind: "memory",
-        name: "CLAUDE.md",
-        description: "사용자 Claude 지침 (참고 · 가져오기)",
-        full_path: &home.join(".claude").join("CLAUDE.md"),
-        project_id: None,
-        is_default: false,
-    }));
-    files.push(build_config_file_entry(ConfigFileEntrySpec {
-        root: "codex",
-        rel_path: "AGENTS.md",
-        role: "legacy",
-        provider: "codex",
-        scope: "user",
-        kind: "memory",
-        name: "AGENTS.md",
-        description: "사용자 Codex 지침 (참고 · 가져오기)",
-        full_path: &home.join(".codex").join("AGENTS.md"),
-        project_id: None,
-        is_default: false,
-    }));
+    for provider in SupportedProvider::ALL {
+        let desc = provider.descriptor();
+        if let Some(sync) = desc.cli_sync
+            && desc.config_root.is_some()
+        {
+            let description = format!("사용자 {} 지침 (참고 · 가져오기)", desc.display_name);
+            files.push(build_config_file_entry(ConfigFileEntrySpec {
+                root: desc.id,
+                rel_path: sync.file_name,
+                role: "legacy",
+                provider: desc.id,
+                scope: "user",
+                kind: "memory",
+                name: sync.file_name,
+                description: &description,
+                full_path: &home.join(sync.user_dir).join(sync.file_name),
+                project_id: None,
+                is_default: false,
+            }));
+        }
+    }
 
     let auto_memory_dir = resolve_auto_memory_dir(home, project_dir);
     json!({
@@ -1140,11 +1130,9 @@ pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> 
 }
 
 fn normalize_provider_filter(provider: &str) -> String {
-    let lower = provider.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "claude-code" => "claude".to_string(),
-        "antigravity" => "agy".to_string(),
-        _ => lower,
+    match SupportedProvider::from_id(provider) {
+        Ok(p) => p.id().to_string(),
+        Err(_) => provider.trim().to_ascii_lowercase(),
     }
 }
 
@@ -1208,22 +1196,28 @@ pub fn discover_loaded_session_config(
         }
     }
 
-    if norm_provider == "agy" {
-        let gemini_md = home.join(".gemini").join("GEMINI.md");
-        if is_regular_non_symlink_file(&gemini_md) {
-            files.push(build_config_file_entry(ConfigFileEntrySpec {
-                root: "agy",
-                rel_path: "GEMINI.md",
-                role: "legacy",
-                provider: "agy",
-                scope: "user",
-                kind: "memory",
-                name: "GEMINI.md",
-                description: "사용자 AGY 지침",
-                full_path: &gemini_md,
-                project_id: None,
-                is_default: false,
-            }));
+    if let Ok(resolved_provider) = SupportedProvider::from_id(&norm_provider) {
+        let desc = resolved_provider.descriptor();
+        if desc.config_root.is_none()
+            && let Some(sync) = desc.cli_sync
+        {
+            let cli_md = home.join(sync.user_dir).join(sync.file_name);
+            if is_regular_non_symlink_file(&cli_md) {
+                let description = format!("사용자 {} 지침", desc.display_name);
+                files.push(build_config_file_entry(ConfigFileEntrySpec {
+                    root: desc.id,
+                    rel_path: sync.file_name,
+                    role: "legacy",
+                    provider: desc.id,
+                    scope: "user",
+                    kind: "memory",
+                    name: sync.file_name,
+                    description: &description,
+                    full_path: &cli_md,
+                    project_id: None,
+                    is_default: false,
+                }));
+            }
         }
     }
 

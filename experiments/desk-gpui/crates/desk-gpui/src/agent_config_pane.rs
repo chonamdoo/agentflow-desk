@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigSyncCliResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem, DeskClient,
-    LoadedSessionAgentConfig, WriteAgentConfigFileRequest,
+    LoadedSessionAgentConfig, ProviderRegistry, WriteAgentConfigFileRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -30,7 +30,6 @@ use crate::ui_components::render_block_scroll_viewport;
 
 actions!(desk_agent_config, [AgentConfigPaste, AgentConfigCopy]);
 
-const NEW_FILE_ROOTS: [&str; 4] = ["project", "agentflow", "claude", "codex"];
 const EDITOR_GUTTER_WIDTH_PX: f32 = 34.0;
 const EDITOR_TEXT_PAD_X_PX: f32 = 10.0;
 const EDITOR_TOP_PAD_PX: f32 = 10.0;
@@ -352,14 +351,36 @@ fn non_empty_str_field(item: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn format_provider_label_ko(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "all" => "Claude · Codex · AGY".to_string(),
-        "claude" => "Claude".to_string(),
-        "codex" => "Codex".to_string(),
-        "agy" => "AGY".to_string(),
-        "" => "미지정".to_string(),
-        _ => raw.trim().to_string(),
+fn format_provider_label_ko(registry: &ProviderRegistry, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        let names: Vec<String> = registry
+            .descriptors()
+            .iter()
+            .map(|d| registry.display_name(&d.id))
+            .collect();
+        return if names.is_empty() {
+            "전체".to_string()
+        } else {
+            names.join(" · ")
+        };
+    }
+    if trimmed.is_empty() {
+        return "미지정".to_string();
+    }
+    registry.display_name(trimmed)
+}
+
+fn format_common_instructions_subtitle(registry: &ProviderRegistry) -> String {
+    let names: Vec<String> = registry
+        .cli_sync_ids()
+        .into_iter()
+        .map(|id| registry.display_name(id))
+        .collect();
+    if names.is_empty() {
+        "공통 지침 · 자동 적용".to_string()
+    } else {
+        format!("공통 지침 · {} 자동 적용", names.join(" / "))
     }
 }
 
@@ -373,7 +394,7 @@ fn format_scope_label_ko(raw: &str) -> String {
 }
 
 /// Parses `LoadedSessionAgentConfig.files` into Korean summary items with role and scope badges.
-pub fn parse_loaded_file_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_file_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -397,7 +418,7 @@ pub fn parse_loaded_file_items(items: &[Value]) -> Vec<LoadedDetailItem> {
                 badges.push(format_scope_label_ko(&scope));
             }
             if let Some(provider) = non_empty_str_field(item, "provider") {
-                badges.push(format_provider_label_ko(&provider));
+                badges.push(format_provider_label_ko(registry, &provider));
             }
             let status_pill = item.get("exists").and_then(Value::as_bool).map(|exists| {
                 if exists {
@@ -418,7 +439,7 @@ pub fn parse_loaded_file_items(items: &[Value]) -> Vec<LoadedDetailItem> {
 }
 
 /// Parses `LoadedSessionAgentConfig.hooks` into Korean summary items.
-pub fn parse_loaded_hook_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_hook_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -431,7 +452,7 @@ pub fn parse_loaded_hook_items(items: &[Value]) -> Vec<LoadedDetailItem> {
                 badges.push(matcher);
             }
             if let Some(provider) = non_empty_str_field(item, "provider") {
-                badges.push(format_provider_label_ko(&provider));
+                badges.push(format_provider_label_ko(registry, &provider));
             }
             if let Some(scope) = non_empty_str_field(item, "scope") {
                 badges.push(format_scope_label_ko(&scope));
@@ -456,7 +477,7 @@ pub fn parse_loaded_hook_items(items: &[Value]) -> Vec<LoadedDetailItem> {
 }
 
 /// Parses `LoadedSessionAgentConfig.skills` into Korean summary items.
-pub fn parse_loaded_skill_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_skill_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -466,7 +487,7 @@ pub fn parse_loaded_skill_items(items: &[Value]) -> Vec<LoadedDetailItem> {
                 .unwrap_or_else(|| summarize_loaded_entry(item, &format!("스킬 {}", idx + 1)));
             let mut badges = Vec::new();
             if let Some(provider) = non_empty_str_field(item, "provider") {
-                badges.push(format_provider_label_ko(&provider));
+                badges.push(format_provider_label_ko(registry, &provider));
             }
             if let Some(visibility) = non_empty_str_field(item, "visibility") {
                 badges.push(visibility);
@@ -533,7 +554,10 @@ pub fn merge_imported_instructions(
 }
 
 /// Formats `POST /api/agent-config/sync-cli` target outcomes into a Korean status or error banner.
-pub fn format_cli_sync_banner(resp: &AgentConfigSyncCliResponse) -> Result<String, String> {
+pub fn format_cli_sync_banner(
+    registry: &ProviderRegistry,
+    resp: &AgentConfigSyncCliResponse,
+) -> Result<String, String> {
     if resp.outcomes.is_empty() {
         return if resp.ok {
             Ok("동기화할 설치된 CLI가 감지되지 않았습니다.".to_string())
@@ -545,7 +569,7 @@ pub fn format_cli_sync_banner(resp: &AgentConfigSyncCliResponse) -> Result<Strin
     let mut synced_count = 0usize;
     let mut error_count = 0usize;
     for outcome in &resp.outcomes {
-        let cli_label = format_provider_label_ko(&outcome.root);
+        let cli_label = format_provider_label_ko(registry, &outcome.root);
         let path_label = if outcome.path.trim().is_empty() {
             outcome.root.as_str()
         } else {
@@ -708,6 +732,7 @@ pub struct AgentConfigPane {
     runtime: Option<Arc<Runtime>>,
     on_back_to_settings: Option<BackToSettingsCallback>,
     on_sync_cli: Option<SyncCliCallback>,
+    registry: ProviderRegistry,
     projects: Vec<AgentConfigProjectRef>,
     sessions: Vec<AgentConfigSessionRef>,
     selected_project_id: Option<String>,
@@ -777,6 +802,7 @@ impl AgentConfigPane {
             runtime: None,
             on_back_to_settings: None,
             on_sync_cli: None,
+            registry: ProviderRegistry::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
             selected_project_id: None,
@@ -1176,11 +1202,30 @@ impl AgentConfigPane {
         );
     }
 
+    fn new_file_roots(&self) -> Vec<String> {
+        let mut roots = vec!["project".to_string(), "agentflow".to_string()];
+        for root_id in self.registry.config_root_ids() {
+            if !roots.iter().any(|existing| existing == root_id) {
+                roots.push(root_id.to_string());
+            }
+        }
+        roots
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+        let len = self.new_file_roots().len();
+        if self.new_file_root_idx >= len {
+            self.new_file_root_idx = 0;
+        }
+    }
+
     fn create_new_file(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let root = NEW_FILE_ROOTS[self.new_file_root_idx % NEW_FILE_ROOTS.len()].to_string();
+        let roots = self.new_file_roots();
+        let root = roots[self.new_file_root_idx % roots.len()].clone();
         let path = self.new_file_path.text().trim().to_string();
         if path.is_empty() {
             self.error_message = Some("새 구성 파일 경로를 입력해 주세요.".to_string());
@@ -1532,7 +1577,7 @@ impl AgentConfigPane {
         self.busy = false;
         self.pending_cli_sync_confirm = false;
         match result {
-            Ok(resp) => match format_cli_sync_banner(&resp) {
+            Ok(resp) => match format_cli_sync_banner(&self.registry, &resp) {
                 Ok(msg) => {
                     self.error_message = None;
                     self.status_banner = Some(msg);
@@ -2135,7 +2180,9 @@ impl AgentConfigPane {
             .is_some_and(|f| f.content != self.file_draft.text());
         let exists = self.loaded_file.as_ref().is_some_and(|f| f.exists);
         let is_default = self.loaded_file.as_ref().is_some_and(|f| f.is_default);
-        let new_root = NEW_FILE_ROOTS[self.new_file_root_idx % NEW_FILE_ROOTS.len()];
+        let new_file_roots = self.new_file_roots();
+        let new_root = new_file_roots[self.new_file_root_idx % new_file_roots.len()].clone();
+        let new_root_count = new_file_roots.len();
 
         let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
 
@@ -2166,9 +2213,9 @@ impl AgentConfigPane {
                                 &format!("루트: {new_root}"),
                                 !self.busy,
                                 palette,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     this.new_file_root_idx =
-                                        (this.new_file_root_idx + 1) % NEW_FILE_ROOTS.len();
+                                        (this.new_file_root_idx + 1) % new_root_count;
                                     cx.notify();
                                 }),
                             )),
@@ -2732,7 +2779,7 @@ impl AgentConfigPane {
                                 .min_w_0()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.fg2))
-                                .child("공통 지침 · Claude / Codex / AGY 자동 적용"),
+                                .child(format_common_instructions_subtitle(&self.registry)),
                         )
                     })
                     .child(
@@ -2744,7 +2791,7 @@ impl AgentConfigPane {
                             .text_color(rgb(palette.fg4))
                             .child(format!(
                                 "{} · {}",
-                                format_provider_label_ko(file.resolved_provider()),
+                                format_provider_label_ko(&self.registry, file.resolved_provider()),
                                 format_scope_label_ko(file.resolved_scope())
                             )),
                     ),
@@ -3422,9 +3469,9 @@ impl AgentConfigPane {
                 }
                 card = card.child(mcp_box);
 
-                let file_items = parse_loaded_file_items(&loaded.files);
-                let hook_items = parse_loaded_hook_items(&loaded.hooks);
-                let skill_items = parse_loaded_skill_items(&loaded.skills);
+                let file_items = parse_loaded_file_items(&self.registry, &loaded.files);
+                let hook_items = parse_loaded_hook_items(&self.registry, &loaded.hooks);
+                let skill_items = parse_loaded_skill_items(&self.registry, &loaded.skills);
                 card = card
                     .child(self.render_loaded_detail_section(
                         "적용된 지침 · 파일",
@@ -5034,6 +5081,28 @@ mod tests {
 
     #[test]
     fn format_cli_sync_banner_summarizes_outcomes_and_errors() {
+        let registry = ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                cli_sync_supported: true,
+                config_root: Some("claude".to_string()),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                cli_sync_supported: true,
+                config_root: Some("codex".to_string()),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                cli_sync_supported: true,
+                ..Default::default()
+            },
+        ]);
         let ok_resp = AgentConfigSyncCliResponse {
             ok: true,
             outcomes: vec![
@@ -5060,10 +5129,10 @@ mod tests {
                 },
             ],
         };
-        let banner = format_cli_sync_banner(&ok_resp).unwrap();
+        let banner = format_cli_sync_banner(&registry, &ok_resp).unwrap();
         assert!(banner.contains("Claude(CLAUDE.md) 동기화됨 · 백업: /Users/test/.claude/CLAUDE.md.bak-123"));
         assert!(banner.contains("Codex 건너뜀(미설치)"));
-        assert!(banner.contains("AGY(GEMINI.md) 변경 없음"));
+        assert!(banner.contains("Antigravity(GEMINI.md) 변경 없음"));
 
         let err_resp = AgentConfigSyncCliResponse {
             ok: false,
@@ -5075,8 +5144,8 @@ mod tests {
                 backup_path: None,
             }],
         };
-        let err_msg = format_cli_sync_banner(&err_resp).unwrap_err();
-        assert!(err_msg.contains("AGY 오류(심볼릭 링크 차단)"));
+        let err_msg = format_cli_sync_banner(&registry, &err_resp).unwrap_err();
+        assert!(err_msg.contains("Antigravity 오류(심볼릭 링크 차단)"));
 
         let partial_err_resp = AgentConfigSyncCliResponse {
             ok: false,
@@ -5097,47 +5166,77 @@ mod tests {
                 },
             ],
         };
-        let partial_err_msg = format_cli_sync_banner(&partial_err_resp).unwrap_err();
+        let partial_err_msg = format_cli_sync_banner(&registry, &partial_err_resp).unwrap_err();
         assert!(partial_err_msg.contains("Claude(CLAUDE.md) 동기화됨"));
         assert!(partial_err_msg.contains("Codex 오류(권한 거부)"));
     }
 
     #[test]
     fn loaded_detail_parsers_extract_korean_badges_and_metadata() {
-        let files = parse_loaded_file_items(&[json!({
-            "root": "agentflow",
-            "path": "INSTRUCTIONS.md",
-            "role": "primary",
-            "scope": "project",
-            "provider": "all",
-            "exists": true,
-            "absolutePath": "/tmp/repo/.agent-flow/INSTRUCTIONS.md"
-        })]);
+        let registry = ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                ..Default::default()
+            },
+        ]);
+        let files = parse_loaded_file_items(
+            &registry,
+            &[json!({
+                "root": "agentflow",
+                "path": "INSTRUCTIONS.md",
+                "role": "primary",
+                "scope": "project",
+                "provider": "all",
+                "exists": true,
+                "absolutePath": "/tmp/repo/.agent-flow/INSTRUCTIONS.md"
+            })],
+        );
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].title, "INSTRUCTIONS.md");
         assert!(files[0].badges.contains(&"공통 지침".to_string()));
         assert!(files[0].badges.contains(&"프로젝트".to_string()));
-        assert!(files[0].badges.contains(&"Claude · Codex · AGY".to_string()));
+        assert!(
+            files[0]
+                .badges
+                .contains(&"Claude · Codex · Antigravity".to_string())
+        );
 
-        let hooks = parse_loaded_hook_items(&[json!({
-            "event": "PreToolUse",
-            "matcher": "Bash",
-            "provider": "claude",
-            "scope": "project",
-            "command": "sh tools/lint.sh",
-            "enabled": true
-        })]);
+        let hooks = parse_loaded_hook_items(
+            &registry,
+            &[json!({
+                "event": "PreToolUse",
+                "matcher": "Bash",
+                "provider": "claude",
+                "scope": "project",
+                "command": "sh tools/lint.sh",
+                "enabled": true
+            })],
+        );
         assert_eq!(hooks[0].title, "PreToolUse");
         assert_eq!(hooks[0].subtitle.as_deref(), Some("sh tools/lint.sh"));
         assert!(hooks[0].badges.contains(&"Bash".to_string()));
 
-        let skills = parse_loaded_skill_items(&[json!({
-            "name": "write-for-work",
-            "provider": "agentflow",
-            "visibility": "켜짐",
-            "path": "skills/write-for-work/SKILL.md",
-            "enabled": true
-        })]);
+        let skills = parse_loaded_skill_items(
+            &registry,
+            &[json!({
+                "name": "write-for-work",
+                "provider": "agentflow",
+                "visibility": "켜짐",
+                "path": "skills/write-for-work/SKILL.md",
+                "enabled": true
+            })],
+        );
         assert_eq!(skills[0].title, "write-for-work");
         assert_eq!(
             skills[0].subtitle.as_deref(),

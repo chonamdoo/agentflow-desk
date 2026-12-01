@@ -5,8 +5,7 @@ use url::Url;
 
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
-
-pub const PRIMARY_SETUP_PROVIDER_IDS: [&str; 3] = ["claude", "codex", "agy"];
+use crate::types::ProviderRegistry;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +81,8 @@ pub struct SetupCheck {
     #[serde(default)]
     pub fix: Option<SetupCommand>,
     #[serde(default)]
+    pub login_deferred_to_session: bool,
+    #[serde(default)]
     pub duration_ms: u64,
 }
 
@@ -101,7 +102,7 @@ impl SetupCheck {
         self.installed
             && self.logged_in.is_none()
             && matches!(self.state, SetupCheckState::Unknown | SetupCheckState::Ok)
-            && self.id == "agy"
+            && self.login_deferred_to_session
     }
 }
 
@@ -138,9 +139,10 @@ impl SetupStatusResponse {
         self.checks.iter().find(|check| check.id == id)
     }
 
-    pub fn ready_primary_provider_count(&self) -> usize {
-        PRIMARY_SETUP_PROVIDER_IDS
-            .iter()
+    pub fn ready_primary_provider_count(&self, registry: &ProviderRegistry) -> usize {
+        registry
+            .ids()
+            .into_iter()
             .filter(|id| {
                 self.check_by_id(id)
                     .is_some_and(|check| check.is_provider_ready())
@@ -360,6 +362,7 @@ mod tests {
                     "authMethod": null,
                     "account": null,
                     "loginExpiresAt": null,
+                    "loginDeferredToSession": true,
                     "message": "세션 시작 시 확인",
                     "fix": {
                         "kind": "login",
@@ -372,10 +375,29 @@ mod tests {
             "warnings": []
         });
 
+        let registry = ProviderRegistry::new(vec![
+            crate::types::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            crate::types::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            crate::types::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                login_deferred_to_session: true,
+                ..Default::default()
+            },
+        ]);
+
         let parsed: SetupStatusResponse = serde_json::from_value(payload).expect("deserialize");
         assert!(!parsed.is_completed());
         assert_eq!(parsed.checks.len(), 3);
-        assert_eq!(parsed.ready_primary_provider_count(), 1);
+        assert_eq!(parsed.ready_primary_provider_count(&registry), 1);
         assert!(!parsed.checks[0].is_provider_ready());
         assert!(parsed.checks[1].is_provider_ready());
         assert!(!parsed.checks[2].is_provider_ready());

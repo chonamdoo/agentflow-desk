@@ -14,9 +14,8 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use crate::agy_account::{
-    is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir,
-};
+use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -98,8 +97,11 @@ pub async fn handle(
             .get("provider")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "agy".to_string());
-        let provider = normalize_account_provider_kind(&raw_provider).to_string();
+            .unwrap_or_else(|| SupportedProvider::Agy.id().to_string());
+        let resolved_provider = SupportedProvider::from_id(&raw_provider).ok();
+        let provider = resolved_provider
+            .map(|p| p.id().to_string())
+            .unwrap_or_else(|| normalize_account_provider_kind(&raw_provider).to_string());
         let requested_account_id = q
             .get("accountId")
             .map(|s| s.trim().to_string())
@@ -116,7 +118,7 @@ pub async fn handle(
             .as_ref()
             .and_then(|a| a.get("id").and_then(Value::as_str))
             .map(ToString::to_string);
-        if provider == "agy" {
+        if resolved_provider == Some(SupportedProvider::Agy) {
             let home_dir = resolve_user_home_dir(ctx.data_dir);
             let env_agy_home = std::env::var("AGY_HOME").ok();
             let resolved = resolve_agy_account_env(
@@ -128,7 +130,7 @@ pub async fn handle(
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({
-                    "provider": "agy",
+                    "provider": provider,
                     "accountId": resolved_id,
                     "agyHome": resolved.agy_home,
                     "env": resolved.env,
@@ -157,16 +159,35 @@ pub async fn handle(
         return Some(match res {
             Ok(list) => {
                 let secrets = read_secrets_map(ctx.data_dir);
-                let include_host = ctx.model_discovery.is_some_and(|cache| cache.has_verified_host_codex())
-                    && !list.iter().any(is_host_codex_subscription);
-                let candidates = list.iter().filter(|a| eligible_codex_subscription(a))
-                    .filter_map(|a| Some((a["id"].as_str()?, Some(a))))
-                    .chain(include_host.then_some(("default:codex", None)));
+                let mut candidates: Vec<(SupportedProvider, String, Option<&Value>)> = Vec::new();
+                for provider in SupportedProvider::ALL
+                    .into_iter()
+                    .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
+                {
+                    let include_host = ctx
+                        .model_discovery
+                        .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
+                        && !list
+                            .iter()
+                            .any(|a| is_host_quota_subscription_for(a, provider));
+                    for acc in &list {
+                        if eligible_quota_subscription_for(acc, provider)
+                            && let Some(id) = acc["id"].as_str()
+                        {
+                            candidates.push((provider, id.to_owned(), Some(acc)));
+                        }
+                    }
+                    if include_host {
+                        candidates.push((provider, format!("default:{}", provider.id()), None));
+                    }
+                }
                 let mut pending = stream::FuturesUnordered::new();
                 let mut results = Vec::new();
-                for (id, account) in candidates {
+                for (provider, id, account) in candidates {
                     pending.push(async move {
-                        batch_quota_probe_result(id, probe_codex_quota(id, account, ctx).await)
+                        let outcome =
+                            probe_account_quota(provider, &id, account, ctx).await;
+                        batch_quota_probe_result(&id, outcome)
                     });
                     if pending.len() == 4 && let Some(Some(result)) = pending.next().await {
                         results.push(result);
@@ -225,13 +246,17 @@ pub async fn handle(
                         Err(r) => return Some(*r),
                     };
                     let manual_refresh = has_explicit_manual_refresh(ctx.raw_query, &body);
-                    if is_legacy_agy_alias(&id) {
+                    if let Some(legacy_provider) = SupportedProvider::ALL
+                        .into_iter()
+                        .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                    {
+                        let desc = legacy_provider.descriptor();
                         if !manual_refresh {
-                            return Some(manual_refresh_required_response(ctx));
+                            return Some(manual_refresh_required_response(ctx, desc.display_name));
                         }
                         let secrets = read_secrets_map(ctx.data_dir);
                         let wrapped = wrap_provider_account_with_status(
-                            build_default_agy_probe_account(&id),
+                            build_default_legacy_probe_account(&id, legacy_provider),
                             &secrets,
                         );
                         return Some(json_response_opts(
@@ -244,20 +269,27 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            let is_agy = acc
+                            let resolved = acc
                                 .get("providerKind")
                                 .and_then(Value::as_str)
-                                .is_some_and(is_agy_provider_kind);
-                            if is_agy && !manual_refresh {
-                                return Some(manual_refresh_required_response(ctx));
-                            }
-                            let fresh = if is_agy {
-                                None
-                            } else {
-                                match refresh_account_quota(&acc, ctx).await {
-                                    Ok(fresh) => fresh,
-                                    Err(err) => return Some(db_error_response(err, &b1)),
+                                .and_then(|raw| SupportedProvider::from_id(raw).ok());
+                            let fresh = match resolved.map(|p| (p, p.descriptor().quota_refresh)) {
+                                Some((provider, QuotaRefreshPolicy::ManualOnly)) => {
+                                    if !manual_refresh {
+                                        return Some(manual_refresh_required_response(
+                                            ctx,
+                                            provider.descriptor().display_name,
+                                        ));
+                                    }
+                                    None
                                 }
+                                Some((provider, QuotaRefreshPolicy::AutomaticProbe)) => {
+                                    match refresh_account_quota(provider, &acc, ctx).await {
+                                        Ok(fresh) => fresh,
+                                        Err(err) => return Some(db_error_response(err, &b1)),
+                                    }
+                                }
+                                Some((_, QuotaRefreshPolicy::NotTracked)) | None => None,
                             };
                             let secrets = read_secrets_map(ctx.data_dir);
                             let mut wrapped = wrap_provider_account_with_status(acc, &secrets);
@@ -270,13 +302,24 @@ pub async fn handle(
                     });
                 }
                 (&Method::POST, Some("login-command")) => {
-                    if is_legacy_agy_alias(&id) {
-                        let payload = build_login_command_payload(
+                    if let Some(legacy_provider) = SupportedProvider::ALL
+                        .into_iter()
+                        .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                    {
+                        let Some(payload) = build_login_command_payload(
                             &id,
-                            "agy",
+                            legacy_provider.id(),
                             None,
                             ctx.data_dir,
-                        );
+                        ) else {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                "unknown_provider",
+                                "Unsupported provider for login command",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        };
                         return Some(json_response_opts(
                             StatusCode::OK,
                             &payload,
@@ -288,13 +331,21 @@ pub async fn handle(
                     return Some(match res {
                         Ok(acc) => {
                             let acc_id = acc["id"].as_str().unwrap_or("").to_string();
-                            let kind = acc["providerKind"].as_str().unwrap_or("claude");
-                            let payload = build_login_command_payload(
+                            let kind = acc["providerKind"].as_str().unwrap_or("");
+                            let Some(payload) = build_login_command_payload(
                                 &acc_id,
                                 kind,
                                 Some(&acc),
                                 ctx.data_dir,
-                            );
+                            ) else {
+                                return Some(json_error_opts(
+                                    StatusCode::BAD_REQUEST,
+                                    "unknown_provider",
+                                    "Unsupported provider for login command",
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            };
                             json_response_opts(
                                 StatusCode::OK,
                                 &payload,
@@ -690,14 +741,35 @@ fn infer_account_host_compatibility(account: &Value) -> &'static str {
     }
 }
 
-fn is_host_codex_subscription(account: &Value) -> bool {
-    account["providerKind"] == "codex" && account["authMode"] == "subscription_cli"
-        && (account["profileIsolation"] == "host_default" || account["id"] == "host:codex" || account["id"] == "default:codex")
+fn is_host_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
+    let matches_provider = account["providerKind"]
+        .as_str()
+        .is_some_and(|raw| SupportedProvider::from_id(raw) == Ok(provider));
+    let host_alias = format!("host:{}", provider.id());
+    let default_alias = format!("default:{}", provider.id());
+    matches_provider
+        && account["authMode"] == "subscription_cli"
+        && (account["profileIsolation"] == "host_default"
+            || account["id"] == host_alias.as_str()
+            || account["id"] == default_alias.as_str())
 }
 
-fn eligible_codex_subscription(account: &Value) -> bool {
-    account["providerKind"] == "codex" && account["authMode"] == "subscription_cli"
-        && account["enabled"] == true && account["archivedAt"].is_null()
+fn eligible_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
+    let matches_provider = provider.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe
+        && account["providerKind"]
+            .as_str()
+            .is_some_and(|raw| SupportedProvider::from_id(raw) == Ok(provider));
+    matches_provider
+        && account["authMode"] == "subscription_cli"
+        && account["enabled"] == true
+        && account["archivedAt"].is_null()
+}
+
+#[cfg(test)]
+fn eligible_quota_subscription(account: &Value) -> Option<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|&provider| eligible_quota_subscription_for(account, provider))
 }
 
 fn batch_quota_probe_result(id: &str, outcome: Result<Option<bool>, DbError>) -> Option<Value> {
@@ -708,26 +780,41 @@ fn batch_quota_probe_result(id: &str, outcome: Result<Option<bool>, DbError>) ->
     }
 }
 
-async fn refresh_account_quota(account: &Value, ctx: &Batch2Context<'_>) -> Result<Option<bool>, DbError> {
-    let Some(id) = account["id"].as_str().filter(|_| eligible_codex_subscription(account)) else {
+async fn refresh_account_quota(
+    provider: SupportedProvider,
+    account: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<bool>, DbError> {
+    let Some(id) = account["id"]
+        .as_str()
+        .filter(|_| eligible_quota_subscription_for(account, provider))
+    else {
         return Ok(None);
     };
-    probe_codex_quota(id, Some(account), ctx).await
+    probe_account_quota(provider, id, Some(account), ctx).await
 }
 
-async fn probe_codex_quota(id: &str, account: Option<&Value>, ctx: &Batch2Context<'_>) -> Result<Option<bool>, DbError> {
-    if is_provider_disabled("codex", &read_disabled_providers(ctx.data_dir)) {
+async fn probe_account_quota(
+    provider: SupportedProvider,
+    id: &str,
+    account: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<bool>, DbError> {
+    if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe
+        || is_provider_disabled(provider.id(), &read_disabled_providers(ctx.data_dir))
+    {
         return Ok(None);
     }
     let Some(cache) = ctx.model_discovery else { return Ok(None); };
     let account_id = id.to_owned();
+    let provider_id = provider.id().to_owned();
     let started = now_iso();
     let key = account_id.clone();
     let generation = run_db(ctx.db, move |db| db.begin_codex_quota_probe(&key)).await?;
-    let observed = cache.codex_account_quota(ctx.data_dir, account).await;
+    let observed = cache.probe_account_quota(provider, ctx.data_dir, account).await;
     let fresh = observed.is_some();
     let windows = observed.unwrap_or_default().into_iter().map(|w| af_desk_db::RecordRateLimitWindowInput {
-        account_id: account_id.clone(), provider: "codex".into(), window_id: w.window_id, status: w.status,
+        account_id: account_id.clone(), provider: provider_id.clone(), window_id: w.window_id, status: w.status,
         used_percent: w.used_percent, resets_at: w.resets_at, observed_at: Some(started.clone()), session_id: None,
     }).collect();
     let applied = run_db(ctx.db, move |db| db.apply_codex_quota_probe(&account_id, generation, &started, windows)).await?;
@@ -783,10 +870,6 @@ fn build_provider_accounts_list_response(
     })
 }
 
-fn is_agy_provider_kind(raw: &str) -> bool {
-    normalize_account_provider_kind(raw) == "agy"
-}
-
 fn has_explicit_manual_refresh(raw_query: Option<&str>, body: &Value) -> bool {
     let q = parse_query_map(raw_query);
     let query_refresh = q.get("refresh").map(|s| s.trim());
@@ -808,21 +891,25 @@ fn has_explicit_manual_refresh(raw_query: Option<&str>, body: &Value) -> bool {
         || body_refresh.is_some_and(|v| v.eq_ignore_ascii_case("manual"))
 }
 
-fn manual_refresh_required_response(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn manual_refresh_required_response(
+    ctx: &Batch2Context<'_>,
+    display_name: &str,
+) -> Response<Full<Bytes>> {
     json_error_opts(
         StatusCode::BAD_REQUEST,
         "manual_refresh_required",
-        "Antigravity usage quota can only be refreshed manually with refresh=manual",
+        &format!("{display_name} usage quota can only be refreshed manually with refresh=manual"),
         ctx.csp_host,
         ctx.skip_csp,
     )
 }
 
-fn build_default_agy_probe_account(id: &str) -> Value {
+fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvider) -> Value {
+    let desc = legacy_provider.descriptor();
     json!({
         "id": id,
-        "providerKind": "agy",
-        "label": "AGY Default",
+        "providerKind": legacy_provider.id(),
+        "label": format!("{} Default", desc.display_name),
         "authMode": "subscription_cli",
         "profileIsolation": "host_default",
         "enabled": true,
@@ -830,11 +917,9 @@ fn build_default_agy_probe_account(id: &str) -> Value {
 }
 
 fn normalize_account_provider_kind(raw: &str) -> &str {
-    let normalized = normalize_provider_id(raw);
-    if normalized.eq_ignore_ascii_case("antigravity") || normalized.eq_ignore_ascii_case("agy") {
-        "agy"
-    } else {
-        normalized
+    match SupportedProvider::from_id(raw) {
+        Ok(provider) => provider.id(),
+        Err(_) => normalize_provider_id(raw),
     }
 }
 
@@ -853,7 +938,9 @@ pub(crate) fn select_active_account_for_provider(
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
     if let Some(req_id) = requested_account_id {
-        if norm_provider == "agy" && is_legacy_agy_alias(req_id) {
+        if SupportedProvider::from_id(norm_provider)
+            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
+        {
             return None;
         }
         if let Some(exact) = accounts.iter().find(|a| {
@@ -874,7 +961,9 @@ fn build_login_command_payload(
     provider_kind: &str,
     account: Option<&Value>,
     data_dir: &Path,
-) -> Value {
+) -> Option<Value> {
+    let provider = SupportedProvider::from_id(provider_kind).ok()?;
+    let desc = provider.descriptor();
     let home_dir = resolve_user_home_dir(data_dir);
     let profile_dir_opt = account
         .and_then(|acc| acc.get("profileDir").and_then(Value::as_str))
@@ -889,8 +978,12 @@ fn build_login_command_payload(
             }
         });
 
-    match normalize_account_provider_kind(provider_kind) {
-        "agy" => {
+    let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
+    argv.push(desc.binary_name);
+    argv.extend_from_slice(desc.setup.login_args);
+
+    match desc.account_env.profile_dir {
+        ProfileDirEnv::AgyHome => {
             let env_agy_home = std::env::var("AGY_HOME").ok();
             let resolved = resolve_agy_account_env(
                 data_dir,
@@ -898,51 +991,34 @@ fn build_login_command_payload(
                 env_agy_home.as_deref(),
                 account,
             );
-            json!({
+            Some(json!({
                 "accountId": account_id,
-                "command": "agy acp --login",
-                "argv": ["agy", "acp", "--login"],
-                "envKeys": ["AGY_HOME"],
+                "command": desc.setup.login_command,
+                "argv": argv,
+                "envKeys": [desc.account_env.profile_dir.env_var_name()],
                 "env": resolved.env,
                 "cwd": resolved.agy_home,
                 "profileDir": resolved.agy_home,
-            })
+            }))
         }
-        "codex" => {
+        ProfileDirEnv::ClaudeConfigDir | ProfileDirEnv::CodexHome => {
+            let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
             if let Some(ref pdir) = profile_dir_opt {
-                env.insert("CODEX_HOME".to_string(), pdir.clone());
-                env_keys.push("CODEX_HOME".to_string());
+                env.insert(env_key.to_string(), pdir.clone());
+                env_keys.push(env_key.to_string());
             }
             let dir = profile_dir_opt.unwrap_or_else(|| home_dir.display().to_string());
-            json!({
+            Some(json!({
                 "accountId": account_id,
-                "command": "codex login",
-                "argv": ["codex", "login"],
+                "command": desc.setup.login_command,
+                "argv": argv,
                 "envKeys": env_keys,
                 "env": env,
                 "cwd": dir,
                 "profileDir": dir,
-            })
-        }
-        _ => {
-            let mut env = BTreeMap::new();
-            let mut env_keys = Vec::new();
-            if let Some(ref pdir) = profile_dir_opt {
-                env.insert("CLAUDE_CONFIG_DIR".to_string(), pdir.clone());
-                env_keys.push("CLAUDE_CONFIG_DIR".to_string());
-            }
-            let dir = profile_dir_opt.unwrap_or_else(|| home_dir.display().to_string());
-            json!({
-                "accountId": account_id,
-                "command": "claude login",
-                "argv": ["claude", "login"],
-                "envKeys": env_keys,
-                "env": env,
-                "cwd": dir,
-                "profileDir": dir,
-            })
+            }))
         }
     }
 }
@@ -995,11 +1071,11 @@ mod tests {
     #[test]
     fn host_api_key_does_not_shadow_a_verified_codex_subscription() {
         let mut account = json!({ "id":"work", "providerKind":"codex", "authMode":"api_key", "profileIsolation":"host_default" });
-        assert!(!super::is_host_codex_subscription(&account));
+        assert!(!super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
         account["authMode"] = json!("subscription_cli");
-        assert!(super::is_host_codex_subscription(&account));
+        assert!(super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
         account["profileIsolation"] = json!("isolated_dir");
-        assert!(!super::is_host_codex_subscription(&account));
+        assert!(!super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
     }
 
     #[test]
@@ -1042,9 +1118,14 @@ mod tests {
 
     #[test]
     fn agy_manual_refresh_contract_and_probe_all_exclusion() {
-        assert!(super::is_agy_provider_kind("agy"));
-        assert!(super::is_agy_provider_kind("antigravity"));
-        assert!(!super::is_agy_provider_kind("codex"));
+        let is_manual = |id: &str| {
+            crate::providers::SupportedProvider::from_id(id).is_ok_and(|p| {
+                p.descriptor().quota_refresh == crate::providers::QuotaRefreshPolicy::ManualOnly
+            })
+        };
+        assert!(is_manual("agy"));
+        assert!(is_manual("antigravity"));
+        assert!(!is_manual("codex"));
 
         assert!(!super::has_explicit_manual_refresh(None, &json!({})));
         assert!(!super::has_explicit_manual_refresh(
@@ -1079,6 +1160,6 @@ mod tests {
             "enabled": true,
             "archivedAt": null,
         });
-        assert!(!super::eligible_codex_subscription(&agy_acc));
+        assert!(super::eligible_quota_subscription(&agy_acc).is_none());
     }
 }

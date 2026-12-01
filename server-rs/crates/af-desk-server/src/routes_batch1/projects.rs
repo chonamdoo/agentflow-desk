@@ -8,6 +8,7 @@ use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -114,7 +115,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let provider = q
                 .get("provider")
                 .cloned()
-                .unwrap_or_else(|| "claude".to_string());
+                .unwrap_or_else(|| SupportedProvider::ALL[0].id().to_string());
             let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
             let project = match res {
                 Ok(p) => p,

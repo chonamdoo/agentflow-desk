@@ -1,0 +1,758 @@
+#![deny(clippy::wildcard_enum_match_arm)]
+
+pub mod agy;
+pub mod claude;
+pub mod codex;
+pub mod drivers;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+
+use af_desk_db::SessionRecord;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::agy_acp::AcpTurnPlan;
+use crate::agy_routing::RoutingToolset;
+use crate::session_runner::{
+    ToolProfile, TurnPermissionPolicy, effective_permission_policy,
+    effective_session_tool_profile_with_autonomy, effective_tool_profile_for_policy,
+    is_unattended_session, resolve_turn_permission_policy_with_effective,
+};
+use crate::setup_status::{SetupCheck, SetupProbeEnv};
+
+use self::agy::AgyAdapter;
+use self::claude::ClaudeAdapter;
+use self::codex::CodexAdapter;
+
+macro_rules! supported_providers {
+    ($($variant:ident => $adapter:ident),+ $(,)?) => {
+        /// Closed set of official runtime conversation providers supported by AgentFlow Desk.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(usize)]
+        pub enum SupportedProvider { $($variant),+ }
+
+        impl SupportedProvider {
+            /// Canonical ordered list of all supported providers.
+            pub const ALL: [SupportedProvider; [$(stringify!($variant)),+].len()] =
+                [$(SupportedProvider::$variant),+];
+
+            /// Zero-based index into `SupportedProvider::ALL` for fixed-size per-provider arrays.
+            pub const fn ordinal(self) -> usize {
+                self as usize
+            }
+
+            /// Returns the static descriptor for this provider.
+            pub const fn descriptor(self) -> &'static ProviderDescriptor {
+                match self {
+                    $(SupportedProvider::$variant => &<$adapter as ProviderAdapter>::DESCRIPTOR),+
+                }
+            }
+
+            /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
+            pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.launch(request)),+
+                }
+            }
+
+            /// Probes installation and authentication status for this provider.
+            pub async fn probe_setup(self, env: &SetupProbeEnv) -> SetupCheck {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.probe(env).await),+
+                }
+            }
+
+            /// Runs zero-turn live model discovery for this provider.
+            pub async fn discover_models(
+                self,
+                ctx: &DiscoveryContext<'_>,
+            ) -> Result<Vec<Value>, String> {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.discover(ctx).await),+
+                }
+            }
+
+            /// Probes live quota / rate-limit windows for an account when supported by this provider.
+            pub async fn probe_quota(
+                self,
+                data_dir: &Path,
+                home: &Path,
+                env_path: Option<&str>,
+                account: Option<&Value>,
+            ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+                match self {
+                    $(
+                        SupportedProvider::$variant => {
+                            $adapter.probe_quota(data_dir, home, env_path, account).await
+                        }
+                    ),+
+                }
+            }
+        }
+    };
+}
+
+supported_providers! {
+    Claude => ClaudeAdapter,
+    Codex => CodexAdapter,
+    Agy => AgyAdapter,
+}
+
+/// Fail-fast error returned when a provider identifier is not in `SupportedProvider`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProviderError {
+    #[error("지원하지 않는 프로바이더입니다: {raw}")]
+    Unsupported { raw: String },
+}
+
+/// Static metadata describing a supported provider across setup, instructions, models, accounts, and capabilities.
+#[derive(Debug)]
+pub struct ProviderDescriptor {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub binary_name: &'static str,
+    pub display_name: &'static str,
+    pub setup: SetupSpec,
+    pub instructions: InstructionPolicy,
+    pub models: ModelPolicy,
+    pub quota_refresh: QuotaRefreshPolicy,
+    pub cli_sync: Option<CliSyncSpec>,
+    pub config_root: Option<ConfigRootSpec>,
+    pub account_env: AccountEnvSpec,
+    pub turn: TurnSpec,
+    pub capabilities: Capabilities,
+}
+
+impl ProviderDescriptor {
+    /// Returns `true` when `raw` matches the canonical id or any alias case-insensitively.
+    pub fn matches(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        self.id.eq_ignore_ascii_case(key)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    }
+
+    /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
+    pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
+        ProviderDescriptorDto {
+            id: self.id.to_string(),
+            display_name: self.display_name.to_string(),
+            aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
+            enabled,
+            setup_label: self.setup.label.to_string(),
+            setup_subtitle: self.setup.subtitle.to_string(),
+            login_command: Some(self.setup.login_command.to_string()),
+            login_deferred_to_session: match self.setup.login_verification {
+                LoginVerification::CliStatusCommand => false,
+                LoginVerification::DeferredToSession => true,
+            },
+            manual_refresh_only: match self.quota_refresh {
+                QuotaRefreshPolicy::NotTracked | QuotaRefreshPolicy::AutomaticProbe => false,
+                QuotaRefreshPolicy::ManualOnly => true,
+            },
+            model_refresh: match self.models.refresh {
+                ModelRefreshPolicy::BackgroundStale => ModelRefreshDto::Background,
+                ModelRefreshPolicy::ManualOnly => ModelRefreshDto::Manual,
+            },
+            capabilities: ProviderCapabilitiesDto {
+                reasoning_effort: self.models.reasoning_effort,
+                routing_tools: match self.capabilities.bot_routing {
+                    BotRouting::ResponseTags => false,
+                    BotRouting::DeskMcpTools => true,
+                },
+                auto_fallback: self.capabilities.auto_fallback,
+                af_coding_delegation: self.capabilities.af_coding_delegation,
+            },
+            cli_sync_supported: self.cli_sync.is_some(),
+            cli_sync_path: self
+                .cli_sync
+                .map(|spec| format!("{}/{}", spec.user_dir, spec.file_name)),
+            config_root: self.config_root.map(|_| self.id.to_string()),
+        }
+    }
+}
+
+/// Setup probe and login command metadata for a provider.
+#[derive(Debug, Clone, Copy)]
+pub struct SetupSpec {
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub install: InstallHint,
+    pub login_command: &'static str,
+    pub login_args: &'static [&'static str],
+    pub login_verification: LoginVerification,
+    pub legacy_account_aliases: &'static [&'static str],
+}
+
+impl SetupSpec {
+    /// Returns `true` when `raw` matches a legacy synthetic account alias for this provider.
+    pub fn matches_legacy_account_alias(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        self.legacy_account_aliases.contains(&key)
+    }
+}
+
+/// Install command and optional documentation link shown when a provider CLI is missing.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallHint {
+    pub command: &'static str,
+    pub docs_url: Option<&'static str>,
+}
+
+/// How setup probes verify login status for a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginVerification {
+    CliStatusCommand,
+    DeferredToSession,
+}
+
+/// How role and shared `INSTRUCTIONS.md` prompts are injected across initial and resumed turns.
+#[derive(Debug, Clone, Copy)]
+pub struct InstructionPolicy {
+    pub channel: InstructionChannel,
+    pub handoff_on_resume: bool,
+}
+
+/// Transport channel used to pass instructions to the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionChannel {
+    SystemPromptEveryTurn,
+    FirstTurnPrompt,
+    FirstTurnPromptWithResumeFallback,
+}
+
+impl InstructionChannel {
+    /// Returns `true` when role/shared instructions are directly included in this turn's primary prompt or system prompt.
+    pub const fn needs_role_prompt(self, has_resume: bool) -> bool {
+        match self {
+            Self::SystemPromptEveryTurn => true,
+            Self::FirstTurnPrompt => !has_resume,
+            Self::FirstTurnPromptWithResumeFallback => !has_resume,
+        }
+    }
+
+    /// Returns `true` when session execution should resolve role/shared context (including ACP resume fallback).
+    pub const fn resolves_role_context(self, has_resume: bool) -> bool {
+        match self {
+            Self::SystemPromptEveryTurn => true,
+            Self::FirstTurnPrompt => !has_resume,
+            Self::FirstTurnPromptWithResumeFallback => true,
+        }
+    }
+}
+
+/// Live model discovery refresh cadence and reasoning effort support.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelPolicy {
+    pub refresh: ModelRefreshPolicy,
+    pub reasoning_effort: bool,
+}
+
+/// Whether live model discovery refreshes automatically in the background or only on manual trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRefreshPolicy {
+    BackgroundStale,
+    ManualOnly,
+}
+
+/// Account quota probe policy for a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaRefreshPolicy {
+    NotTracked,
+    AutomaticProbe,
+    ManualOnly,
+}
+
+/// Target path specification for explicit manual CLI `INSTRUCTIONS.md` synchronization.
+#[derive(Debug, Clone, Copy)]
+pub struct CliSyncSpec {
+    pub user_dir: &'static str,
+    pub file_name: &'static str,
+    pub project_legacy_file: Option<&'static str>,
+}
+
+/// Host directory and sensitive blocked files for `/api/agent-config` file browsing and editing.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigRootSpec {
+    pub dir: &'static str,
+    pub blocked_files: &'static [&'static str],
+}
+
+/// Environment variable bindings for isolated profiles, subscription auth, and API keys.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountEnvSpec {
+    pub profile_dir: ProfileDirEnv,
+    pub subscription_env_removals: &'static [&'static str],
+    pub isolated_only_subscription_removals: &'static [&'static str],
+    pub api_key: ApiKeyEnv,
+    pub isolated_subscription_profiles: bool,
+}
+
+impl AccountEnvSpec {
+    /// Returns subscription-auth environment keys to strip for host-default or isolated runs.
+    pub fn subscription_removals(self, isolated: bool) -> Vec<String> {
+        self.subscription_env_removals
+            .iter()
+            .filter(|&&key| isolated || !self.isolated_only_subscription_removals.contains(&key))
+            .map(|&key| key.to_string())
+            .collect()
+    }
+}
+
+/// Environment variable storing an isolated account profile directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileDirEnv {
+    ClaudeConfigDir,
+    CodexHome,
+    AgyHome,
+}
+
+impl ProfileDirEnv {
+    /// Returns the environment variable name for this profile directory kind.
+    pub const fn env_var_name(self) -> &'static str {
+        match self {
+            Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
+            Self::CodexHome => "CODEX_HOME",
+            Self::AgyHome => "AGY_HOME",
+        }
+    }
+}
+
+/// Environment variable mapping for API-key authenticated provider accounts.
+#[derive(Debug, Clone, Copy)]
+pub struct ApiKeyEnv {
+    pub api_key_var: &'static str,
+    pub base_url_var: Option<&'static str>,
+    pub clear_vars_without_endpoint: &'static [&'static str],
+    pub always_clear_vars: &'static [&'static str],
+}
+
+/// Turn startup timeout policy.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnSpec {
+    pub startup_timeout: StartupTimeout,
+}
+
+/// Whether a provider uses standard turn timeout or an initial output startup guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupTimeout {
+    Standard,
+    CodexAppServer,
+}
+
+/// How turn usage accounting aggregates token/cost records across turns in a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageMode {
+    PerTurnDelta,
+    CumulativeThread,
+    DeduplicatedAcpSession,
+}
+
+/// Behavioral feature flags advertised to callers and the GPUI client.
+#[derive(Debug, Clone, Copy)]
+pub struct Capabilities {
+    pub bot_routing: BotRouting,
+    pub auto_fallback: bool,
+    pub auto_fallback_priority: Option<u8>,
+    pub af_coding_delegation: bool,
+    pub text_only_one_shot: bool,
+    pub usage_mode: UsageMode,
+}
+
+/// Bot/room routing communication mechanism used by a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotRouting {
+    ResponseTags,
+    DeskMcpTools,
+}
+
+/// Wire DTO emitted in `/api/snapshot` `providers[]` in `SupportedProvider::ALL` order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDescriptorDto {
+    pub id: String,
+    pub display_name: String,
+    pub aliases: Vec<String>,
+    pub enabled: bool,
+    pub setup_label: String,
+    pub setup_subtitle: String,
+    pub login_command: Option<String>,
+    pub login_deferred_to_session: bool,
+    pub manual_refresh_only: bool,
+    pub model_refresh: ModelRefreshDto,
+    pub capabilities: ProviderCapabilitiesDto,
+    pub cli_sync_supported: bool,
+    pub cli_sync_path: Option<String>,
+    pub config_root: Option<String>,
+}
+
+/// Wire enum for `ProviderDescriptorDto.modelRefresh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRefreshDto {
+    Background,
+    Manual,
+}
+
+/// Wire capabilities object inside `ProviderDescriptorDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilitiesDto {
+    pub reasoning_effort: bool,
+    pub routing_tools: bool,
+    pub auto_fallback: bool,
+    pub af_coding_delegation: bool,
+}
+
+/// Returns the ordered wire DTO list for all supported providers using the current disabled list.
+pub fn all_provider_dtos(disabled: &[String]) -> Vec<ProviderDescriptorDto> {
+    SupportedProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            let desc = provider.descriptor();
+            let enabled = !af_desk_db::is_provider_disabled(desc.id, disabled);
+            desc.to_dto(enabled)
+        })
+        .collect()
+}
+
+/// Maps a resolved turn permission into provider-specific CLI arguments or ACP permission plans.
+pub trait PermissionMapping {
+    type Plan;
+    fn permission_plan(&self, permission: ResolvedPermission) -> Self::Plan;
+}
+
+/// Builds the concrete process or ACP session launch plan for a turn request.
+pub trait TurnLauncher {
+    fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport;
+}
+
+/// Probes local installation and authentication status for `/api/setup/status`.
+pub trait SetupProbe {
+    fn probe(&self, env: &SetupProbeEnv) -> impl Future<Output = SetupCheck> + Send;
+}
+
+/// Performs zero-turn live model discovery for a provider.
+pub trait ModelDiscoverer {
+    fn discover(
+        &self,
+        ctx: &DiscoveryContext<'_>,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+}
+
+/// Probes live quota / rate-limit windows for a provider account when supported.
+pub trait QuotaProbe {
+    fn probe_quota(
+        &self,
+        data_dir: &Path,
+        home: &Path,
+        env_path: Option<&str>,
+        account: Option<&Value>,
+    ) -> impl Future<Output = Option<Vec<crate::session_runner::CliRateLimitWindow>>> + Send;
+}
+
+/// Combined adapter contract implemented by every variant of `SupportedProvider`.
+pub trait ProviderAdapter:
+    PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
+{
+    const DESCRIPTOR: ProviderDescriptor;
+}
+
+/// Clamped, non-bypassable permission state resolved for a single turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPermission {
+    policy: TurnPermissionPolicy,
+    profile: ToolProfile,
+    unattended_non_full: bool,
+}
+
+impl ResolvedPermission {
+    /// Resolves permission for a session using its stored autonomy setting.
+    pub fn for_session(session: &SessionRecord) -> Self {
+        Self::for_session_with_effective(session, &session.autonomy)
+    }
+
+    /// Resolves permission for a session using an effective autonomy level from the Option 1 priority chain.
+    pub fn for_session_with_effective(session: &SessionRecord, effective_autonomy: &str) -> Self {
+        let tool_profile = effective_session_tool_profile_with_autonomy(session, effective_autonomy);
+        let requested_policy =
+            resolve_turn_permission_policy_with_effective(session, tool_profile, effective_autonomy);
+        let unattended_non_full =
+            is_unattended_session(session) && !effective_autonomy.eq_ignore_ascii_case("full");
+        Self::from_parts(tool_profile, requested_policy, unattended_non_full)
+    }
+
+    /// Resolves read-only permission for bot and room passes, clamping `WriteWorker` to `NoTools`.
+    pub fn for_bot(profile: ToolProfile) -> Self {
+        let clamped_profile = match profile {
+            ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
+            ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
+        };
+        Self {
+            policy: TurnPermissionPolicy::ReadOnly,
+            profile: clamped_profile,
+            unattended_non_full: false,
+        }
+    }
+
+    /// Constructs a validated permission state from explicit profile, requested policy, and unattended flag.
+    pub fn from_parts(
+        tool_profile: ToolProfile,
+        requested_policy: TurnPermissionPolicy,
+        unattended_non_full: bool,
+    ) -> Self {
+        let policy = effective_permission_policy(tool_profile, requested_policy);
+        let profile = effective_tool_profile_for_policy(tool_profile, policy);
+        Self {
+            policy,
+            profile,
+            unattended_non_full,
+        }
+    }
+
+    pub const fn policy(self) -> TurnPermissionPolicy {
+        self.policy
+    }
+
+    pub const fn profile(self) -> ToolProfile {
+        self.profile
+    }
+
+    pub const fn rejects_interactive_prompts(self) -> bool {
+        self.unattended_non_full
+    }
+}
+
+/// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveInstructions(Option<String>);
+
+impl EffectiveInstructions {
+    /// Loads effective instructions with symlink guards and 10+8 baseline fallback.
+    pub fn load(data_dir: &Path, project_dir: Option<&Path>) -> Self {
+        Self(crate::agent_instructions::load_effective_instructions(
+            data_dir,
+            project_dir,
+        ))
+    }
+
+    pub(crate) fn empty_for_compat() -> Self {
+        Self(None)
+    }
+
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+/// Combined role prompt and shared `INSTRUCTIONS.md` text carried into `TurnRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnInstructions {
+    role_and_shared: Option<String>,
+}
+
+impl TurnInstructions {
+    /// Combines optional role prompt and loaded shared instructions without mutating DB content.
+    pub fn compose(role_prompt: Option<String>, shared: EffectiveInstructions) -> Self {
+        let role = role_prompt.filter(|s| !s.trim().is_empty());
+        let inst = shared.0.filter(|s| !s.trim().is_empty());
+        let combined = match (role, inst) {
+            (Some(r), Some(i)) => Some(format!("{r}\n\n{i}")),
+            (Some(r), None) => Some(r),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
+        };
+        Self {
+            role_and_shared: combined,
+        }
+    }
+
+    /// Combines a bot identity/boundary prompt with loaded shared instructions.
+    pub fn with_bot_identity(identity: String, shared: EffectiveInstructions) -> Self {
+        Self::compose(Some(identity), shared)
+    }
+
+    /// Appends an additional prompt section (such as a bot subagent roster) while preserving loaded instructions.
+    pub fn with_section(&self, section: &str) -> Self {
+        let extra = section.trim();
+        if extra.is_empty() {
+            return self.clone();
+        }
+        let combined = match self.as_deref() {
+            Some(base) => format!("{base}\n\n{extra}"),
+            None => extra.to_string(),
+        };
+        Self {
+            role_and_shared: Some(combined),
+        }
+    }
+
+    /// Returns an empty `TurnInstructions` with no role or shared instructions.
+    pub fn empty() -> Self {
+        Self {
+            role_and_shared: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(role_prompt: Option<&str>) -> Self {
+        Self::compose(
+            role_prompt.map(ToOwned::to_owned),
+            EffectiveInstructions::empty_for_compat(),
+        )
+    }
+
+    pub fn as_deref(&self) -> Option<&str> {
+        self.role_and_shared
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Whether a turn runs with session-level or bot-level isolation flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationScope {
+    Session,
+    Bot,
+}
+
+/// Resolved environment additions and removals for a provider account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountRuntimeEnv {
+    pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+}
+
+/// Normalized turn launch request accepted by `TurnLauncher`.
+pub struct TurnRequest<'a> {
+    pub prompt: &'a str,
+    pub resume_token: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub instructions: &'a TurnInstructions,
+    pub handoff_context: Option<&'a str>,
+    pub permission: ResolvedPermission,
+    pub isolation: IsolationScope,
+    pub account_env: &'a AccountRuntimeEnv,
+    pub routing: Option<RoutingToolset>,
+}
+
+/// Concrete arguments and environment overrides for spawning a provider child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpec {
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+}
+
+/// Output stream dialect parsed by `drivers::run_one_shot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDialect {
+    ClaudeStreamJson,
+    CodexJsonl,
+}
+
+/// Transport produced by `TurnLauncher` and executed by `drivers::run_turn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnTransport {
+    OneShotCli {
+        spawn: ProcessSpec,
+        dialect: StreamDialect,
+        startup_timeout: StartupTimeout,
+    },
+    AcpSession {
+        spawn: ProcessSpec,
+        plan: AcpTurnPlan,
+    },
+}
+
+impl TurnTransport {
+    /// Returns `true` when this turn runs over a persistent ACP stdio connection.
+    pub const fn is_acp(&self) -> bool {
+        match self {
+            Self::OneShotCli { .. } => false,
+            Self::AcpSession { .. } => true,
+        }
+    }
+
+    /// Attaches invocation trace environment variables to the spawned process specification.
+    pub fn with_trace(mut self, trace: &crate::session_runner::InvocationTrace) -> Self {
+        let env = match &mut self {
+            Self::OneShotCli { spawn, .. } => &mut spawn.env,
+            Self::AcpSession { spawn, .. } => &mut spawn.env,
+        };
+        env.insert(
+            "AFDESK_INVOCATION_ID".to_string(),
+            trace.invocation_id.clone(),
+        );
+        if let Some(parent_id) = trace.parent_invocation_id.as_deref() {
+            env.insert(
+                "AFDESK_PARENT_INVOCATION_ID".to_string(),
+                parent_id.to_string(),
+            );
+        }
+        self
+    }
+
+    /// Extracts the underlying `ProcessSpec` regardless of transport variant.
+    pub const fn spawn_spec(&self) -> &ProcessSpec {
+        match self {
+            Self::OneShotCli { spawn, .. } => spawn,
+            Self::AcpSession { spawn, .. } => spawn,
+        }
+    }
+}
+
+/// Context passed to `ModelDiscoverer::discover`.
+pub struct DiscoveryContext<'a> {
+    pub bin_path: &'a Path,
+    pub child_env: &'a crate::model_discovery::ChildDiscoveryEnv,
+    pub extra_env: Option<&'a BTreeMap<String, String>>,
+}
+
+impl SupportedProvider {
+    /// Returns the canonical provider identifier (`"claude"`, `"codex"`, `"agy"`).
+    pub const fn id(self) -> &'static str {
+        self.descriptor().id
+    }
+
+    /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
+    pub fn from_id(raw: &str) -> Result<Self, ProviderError> {
+        let key = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.descriptor().matches(key))
+            .ok_or_else(|| ProviderError::Unsupported {
+                raw: key.to_owned(),
+            })
+    }
+
+    /// Returns official provider IDs eligible for automatic fallback ordered by explicit priority.
+    pub fn auto_fallback_ids() -> Vec<&'static str> {
+        let mut eligible: Vec<(u8, &'static str)> = Self::ALL
+            .into_iter()
+            .filter_map(|provider| {
+                let caps = provider.descriptor().capabilities;
+                caps.auto_fallback
+                    .then_some((caps.auto_fallback_priority.unwrap_or(u8::MAX), provider.id()))
+            })
+            .collect();
+        eligible.sort_by_key(|(priority, _)| *priority);
+        eligible.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Finds a provider and its config root specification by root identifier (`"claude"`, `"codex"`).
+    pub fn by_config_root(root_id: &str) -> Option<(Self, ConfigRootSpec)> {
+        Self::from_id(root_id).ok().and_then(|provider| {
+            provider
+                .descriptor()
+                .config_root
+                .map(|spec| (provider, spec))
+        })
+    }
+}

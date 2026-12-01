@@ -216,7 +216,8 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
         model: Some("gpt-5.4".to_string()),
         effort: Some("high".to_string()),
     };
-    let (next_provider, _) = resolve_session_model_patch(Some("agy"), &codex_sel, &[]);
+    let registry = desk_protocol::ProviderRegistry::default();
+    let (next_provider, _) = resolve_session_model_patch(&registry, Some("agy"), &codex_sel, &[]);
     assert_eq!(next_provider.as_deref(), Some("codex"));
 
     pending.insert("sess-1".to_string(), (1, codex_sel.clone()));
@@ -225,7 +226,9 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     let displayed_during_race = pending
         .get("sess-1")
         .map(|(_, sel)| sel.clone())
-        .or_else(|| resolve_active_session_selection(&sessions_meta["sess-1"], &providers, None));
+        .or_else(|| {
+            resolve_active_session_selection(&registry, &sessions_meta["sess-1"], &providers, None)
+        });
     assert_eq!(displayed_during_race, Some(codex_sel.clone()));
 
     let claude_sel = ModelSelection {
@@ -237,6 +240,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     session_providers.insert("sess-1".to_string(), "claude".to_string());
 
     let stale_matched = apply_session_model_patch_confirmed(
+        &registry,
         &mut pending,
         &mut sessions_meta,
         &mut session_providers,
@@ -253,6 +257,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("claude"));
 
     let failed_matched = apply_session_model_patch_failed(
+        &registry,
         &mut pending,
         &sessions_meta,
         &mut session_providers,
@@ -270,6 +275,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     pending.insert("sess-1".to_string(), (3, codex_sel.clone()));
     session_providers.insert("sess-1".to_string(), "codex".to_string());
     let confirmed = apply_session_model_patch_confirmed(
+        &registry,
         &mut pending,
         &mut sessions_meta,
         &mut session_providers,

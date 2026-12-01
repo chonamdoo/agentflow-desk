@@ -23,22 +23,32 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
-use crate::agent_instructions::load_effective_instructions;
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
-use crate::model_discovery::subscription_env_removals;
+use crate::providers::claude::ingest_claude_value;
+use crate::providers::drivers::{
+    JsonStreamIngestor, ProviderCli, StreamingUsageTracker, TurnHandles, bind_api_key_env_for_spec,
+    execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
+    resolve_account_env_for_spec, run_turn,
+};
+use crate::providers::{
+    AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, EffectiveInstructions,
+    IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError, ResolvedPermission, StartupTimeout,
+    SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ProviderCliOutput, ToolProfile,
-    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, build_cli_turn_invocation,
-    combine_role_and_shared_instructions, emit_turn_progress, format_conversation_handoff,
-    format_utc_date_instruction, is_agy_provider, isolated_subscription_env_removals,
-    merge_activity_events, persist_usage_snapshot, push_activity_event,
-    resolve_agy_env_for_session, resolve_isolated_profile_env,
+    InvocationTrace, MAX_HANDOFF_TURNS, ParsedCliOutput, ProviderCliOutput, ToolProfile,
+    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
+    emit_turn_progress, extract_claude_or_agy_tool_events, format_conversation_handoff,
+    format_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
+    push_activity_event, resolve_agy_env_for_session,
 };
+use crate::turn_files::FileEvidence;
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
 pub const DEFAULT_MAX_CONCURRENT_BOT_TURNS: usize = 4;
@@ -96,29 +106,445 @@ pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task,
 const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego). Never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
 const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
 const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
-const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
-    "--ephemeral",
-    "--ignore-user-config",
-    "--ignore-rules",
-    "--disable",
-    "hooks",
-    "-c",
-    "approval_policy=\"never\"",
-    "-c",
-    "skills.bundled.enabled=false",
-    "--",
-];
-const CLAUDE_BOT_ISOLATION_ARGS: &[&str] = &[
-    "--setting-sources",
-    "",
-    "--no-session-persistence",
-];
-const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
-const AUTO_FALLBACK_PROVIDERS: &[&str] = &["codex", "claude"];
-const EXPLICIT_ONLY_PROVIDER: &str = "agy";
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacySubagentHarness {
+    Gemini,
+    Cursor,
+}
+
+impl LegacySubagentHarness {
+    fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gemini" => Some(Self::Gemini),
+            "cursor" => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    const fn subscription_env_removals(self) -> &'static [&'static str] {
+        match self {
+            Self::Gemini => &[
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+            ],
+            Self::Cursor => &[],
+        }
+    }
+
+    fn isolated_profile_env(self, data_dir: &Path, profile_dir: Option<&str>) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+            return env;
+        };
+        let p = PathBuf::from(raw);
+        let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
+        let val = resolved.display().to_string();
+        match self {
+            Self::Gemini => {
+                env.insert("GEMINI_CLI_HOME".to_string(), val);
+                env.insert(
+                    "XDG_CONFIG_HOME".to_string(),
+                    resolved.join("config").display().to_string(),
+                );
+                env.insert(
+                    "XDG_DATA_HOME".to_string(),
+                    resolved.join("data").display().to_string(),
+                );
+            }
+            Self::Cursor => {
+                env.insert("CURSOR_CONFIG_DIR".to_string(), val);
+                env.insert(
+                    "XDG_CONFIG_HOME".to_string(),
+                    resolved.join("config").display().to_string(),
+                );
+            }
+        }
+        env
+    }
+
+    fn bind_api_key_env(
+        self,
+        env: &mut BTreeMap<String, String>,
+        env_remove: &mut Vec<String>,
+        api_key: &str,
+        endpoint_url: Option<&str>,
+    ) {
+        let clean_endpoint = endpoint_url.map(str::trim).filter(|s| !s.is_empty());
+        match self {
+            Self::Gemini => {
+                env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
+                if clean_endpoint.is_none() {
+                    env_remove.push("GOOGLE_GEMINI_BASE_URL".to_string());
+                    env_remove.push("GEMINI_API_BASE".to_string());
+                }
+            }
+            Self::Cursor => {
+                env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
+            }
+        }
+    }
+}
+
+fn legacy_readonly_subagent_invocation(
+    harness: LegacySubagentHarness,
+    prompt: &str,
+    resume_token: Option<&str>,
+    model: Option<&str>,
+    role_prompt: Option<&str>,
+    handoff_context: Option<&str>,
+    tool_profile: ToolProfile,
+) -> crate::providers::ProcessSpec {
+    let clamped_profile = match tool_profile {
+        ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
+        ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
+    };
+    let clean_resume = resume_token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+    let clean_role_prompt = role_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let clean_handoff = handoff_context.map(str::trim).filter(|s| !s.is_empty());
+    let prefixed_role = clean_role_prompt.filter(|_| clean_resume.is_none());
+    let handoff = clean_handoff.filter(|_| resume_token.is_none());
+
+    let mut args = vec![
+        "-p".to_string(),
+        frame_prompt(prompt, prefixed_role, handoff),
+        "--output-format".to_string(),
+        "json".to_string(),
+    ];
+    if let Some(tok) = clean_resume {
+        args.push("--resume".to_string());
+        args.push(tok.to_string());
+    }
+    if let Some(m) = clean_model {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+    match (harness, clamped_profile) {
+        (LegacySubagentHarness::Gemini, ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer) => {
+            args.push("--approval-mode".to_string());
+            args.push("plan".to_string());
+            args.push("--sandbox".to_string());
+        }
+        (LegacySubagentHarness::Cursor, ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer) => {
+            args.push("--mode".to_string());
+            args.push("plan".to_string());
+        }
+        (_, ToolProfile::WriteWorker) => {}
+    }
+
+    crate::providers::ProcessSpec {
+        args,
+        env: BTreeMap::new(),
+        env_remove: Vec::new(),
+    }
+}
+
+fn apply_legacy_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
+    let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
+    let raw_input = prompt_tokens
+        .or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]))
+        .unwrap_or(0);
+    let cached = json_i64(
+        meta,
+        &[
+            "cachedContentTokenCount",
+            "cached_content_token_count",
+            "cache_read_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_tokens",
+            "cached_input_tokens",
+            "cacheReadTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let output = json_i64(
+        meta,
+        &[
+            "candidatesTokenCount",
+            "candidates_token_count",
+            "output_tokens",
+            "outputTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let thoughts = json_i64(
+        meta,
+        &[
+            "thoughtsTokenCount",
+            "thoughts_token_count",
+            "reasoning_tokens",
+            "thinking_tokens",
+            "thinkingTokens",
+            "reasoningTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_write = json_i64(
+        meta,
+        &[
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "cacheWriteTokens",
+        ],
+    )
+    .unwrap_or(0);
+    snapshot.input_tokens = if prompt_tokens.is_some() {
+        raw_input.saturating_sub(cached)
+    } else {
+        raw_input
+    };
+    snapshot.output_tokens = output;
+    snapshot.cache_read_tokens = cached;
+    snapshot.cache_write_tokens = cache_write;
+    snapshot.reasoning_tokens = thoughts;
+}
+
+fn ingest_legacy_gemini_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
+    if let Some(m) = non_empty_trimmed(val.get("model"))
+        .or_else(|| non_empty_trimmed(val.get("modelVersion")))
+        .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")))
+        .or_else(|| non_empty_trimmed(val.pointer("/result/model")))
+        .or_else(|| non_empty_trimmed(val.pointer("/step_update/model")))
+        .or_else(|| non_empty_trimmed(val.pointer("/stepUpdate/model")))
+    {
+        snapshot.model = Some(m);
+    }
+    if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
+        .or_else(|| {
+            val.get("result")
+                .and_then(|r| json_f64(r, &["total_cost_usd", "cost_usd", "costUsd"]))
+        })
+        .filter(|c| *c >= 0.0)
+    {
+        snapshot.reported_cost_usd = Some(cost);
+    }
+    let meta = val
+        .get("usageMetadata")
+        .or_else(|| val.pointer("/response/usageMetadata"))
+        .or_else(|| val.pointer("/result/usageMetadata"))
+        .or_else(|| val.pointer("/result/usage"))
+        .or_else(|| val.pointer("/step_update/usage"))
+        .or_else(|| val.pointer("/stepUpdate/usage"))
+        .or_else(|| val.get("usage"))
+        .filter(|v| v.is_object());
+    if let Some(m) = meta {
+        let mut candidate = CliUsageSnapshot::default();
+        apply_legacy_gemini_usage_object(m, &mut candidate);
+        if candidate.has_tokens() {
+            snapshot.input_tokens = candidate.input_tokens;
+            snapshot.output_tokens = candidate.output_tokens;
+            snapshot.cache_read_tokens = candidate.cache_read_tokens;
+            snapshot.cache_write_tokens = candidate.cache_write_tokens;
+            snapshot.reasoning_tokens = candidate.reasoning_tokens;
+            return;
+        }
+    }
+    if let Some(models) = val.pointer("/stats/models").and_then(Value::as_object) {
+        let mut inp = 0i64;
+        let mut outp = 0i64;
+        let mut cached = 0i64;
+        let mut thoughts = 0i64;
+        for (model_name, entry) in models {
+            if snapshot.model.is_none() && !model_name.trim().is_empty() {
+                snapshot.model = Some(model_name.trim().to_string());
+            }
+            if let Some(tokens) = entry.get("tokens") {
+                let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
+                let c = json_i64(tokens, &["cached"]).unwrap_or(0);
+                inp += p.saturating_sub(c);
+                cached += c;
+                outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
+                thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
+            }
+        }
+        if inp + outp + cached + thoughts > 0 {
+            snapshot.input_tokens = inp;
+            snapshot.output_tokens = outp;
+            snapshot.cache_read_tokens = cached;
+            snapshot.reasoning_tokens = thoughts;
+        }
+    }
+}
+
+struct LegacySubagentIngestor {
+    harness: LegacySubagentHarness,
+    cursor_saw_result: bool,
+}
+
+impl LegacySubagentIngestor {
+    fn new(harness: LegacySubagentHarness) -> Self {
+        Self {
+            harness,
+            cursor_saw_result: false,
+        }
+    }
+}
+
+impl JsonStreamIngestor for LegacySubagentIngestor {
+    fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value) {
+        files.cli_message(val);
+    }
+
+    fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot) {
+        match self.harness {
+            LegacySubagentHarness::Gemini => ingest_legacy_gemini_value(val, snapshot),
+            LegacySubagentHarness::Cursor => {
+                ingest_claude_value(val, snapshot, &mut self.cursor_saw_result);
+                if !snapshot.has_tokens() {
+                    ingest_legacy_gemini_value(val, snapshot);
+                }
+            }
+        }
+    }
+}
+
+fn legacy_subagent_is_cli_error(stdout: &str) -> bool {
+    let objects = parse_json_objects_rev(stdout);
+    let Some(primary) = objects.first() else {
+        return false;
+    };
+    if objects
+        .iter()
+        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if matches!(primary.get("type").and_then(Value::as_str), Some("error"))
+        || primary
+            .get("api_error_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+        || primary
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+    {
+        return true;
+    }
+    primary.get("error").is_some_and(|v| !v.is_null())
+        && non_empty_trimmed(primary.get("result")).is_none()
+        && non_empty_trimmed(primary.get("response")).is_none()
+        && non_empty_trimmed(primary.get("text")).is_none()
+}
+
+fn parse_legacy_subagent_output(
+    stdout: &str,
+    truncated: bool,
+    streamed_files: Option<bool>,
+) -> ParsedCliOutput {
+    let trimmed = stdout.trim();
+    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
+    let values = parse_json_values_fwd(stdout);
+    let mut tool_events = Vec::new();
+    for val in &values {
+        if let Some(e) = &mut evidence {
+            e.cli_message(val);
+        }
+        extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
+    }
+    let fallback_text = if streamed_files
+        .unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
+        || (truncated && trimmed.starts_with(['{', '[']))
+    {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    };
+    if let Some(val) = parse_single_json_payload(stdout)
+        .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
+    {
+        let resume_token = non_empty_trimmed(val.get("conversation_id"))
+            .or_else(|| non_empty_trimmed(val.get("session_id")));
+        let text = val
+            .get("result")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .or_else(|| non_empty_trimmed(val.get("response")))
+            .or_else(|| non_empty_trimmed(val.get("text")))
+            .unwrap_or(fallback_text);
+        return ParsedCliOutput {
+            text,
+            resume_token,
+            tool_events,
+        };
+    }
+    ParsedCliOutput {
+        text: fallback_text,
+        resume_token: None,
+        tool_events,
+    }
+}
+
+async fn run_legacy_readonly_subagent_one_shot<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    harness: LegacySubagentHarness,
+    handles: TurnHandles<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    let provider_label = handles.provider_label;
+    let tracker =
+        StreamingUsageTracker::with_ingestor(Box::new(LegacySubagentIngestor::new(harness)), None);
+    let out = execute_managed_one_shot(
+        cli,
+        spawn,
+        StartupTimeout::Standard,
+        handles,
+        tracker,
+        on_progress,
+    )
+    .await?;
+    let usage = out.usage.or_else(|| {
+        if out.stdout.trim().is_empty() {
+            return None;
+        }
+        let mut fallback_tracker = StreamingUsageTracker::with_ingestor(
+            Box::new(LegacySubagentIngestor::new(harness)),
+            None,
+        );
+        fallback_tracker.feed_bytes(out.stdout.as_bytes());
+        fallback_tracker.finish()
+    });
+    if out.status.success() && !legacy_subagent_is_cli_error(&out.stdout) {
+        let parsed =
+            parse_legacy_subagent_output(&out.stdout, out.stdout_truncated, out.streamed_files);
+        let machine_fallback =
+            parsed.text == out.stdout.trim() && !parse_json_objects_rev(&out.stdout).is_empty();
+        return Ok(ProviderCliOutput {
+            parsed,
+            machine_fallback,
+            usage,
+            routing_call: None,
+        });
+    }
+    let mut err = classify_cli_turn_error(
+        provider_label,
+        &out.stdout,
+        &String::from_utf8_lossy(&out.stderr_bytes),
+        out.status.code(),
+    );
+    err.usage = usage.map(Box::new);
+    Err(err)
+}
 
 pub fn extract_rewritten_prompt(pass1_output: &str) -> String {
     const OPEN: &str = "<rewritten_prompt>";
@@ -274,13 +700,15 @@ pub fn resolve_bot_provider(
         .map(str::trim)
         .filter(|harness| !harness.is_empty())
         .map(str::to_ascii_lowercase);
-    if let Some(harness) = requested.as_deref().map(normalize_provider_id)
-        && PROVIDERS.contains(&harness)
-        && !is_provider_disabled(harness, &disabled)
+    if let Some(provider) = requested
+        .as_deref()
+        .and_then(|raw| SupportedProvider::from_id(raw).ok())
+        && !is_provider_disabled(provider.id(), &disabled)
     {
-        return Ok((harness.to_owned(), pref.model, pref.account_id));
+        return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
-    let fallback = resolve_enabled_provider(None, &disabled, AUTO_FALLBACK_PROVIDERS)?;
+    let fallback_order = SupportedProvider::auto_fallback_ids();
+    let fallback = resolve_enabled_provider(None, &disabled, &fallback_order)?;
     let model = if requested.is_none() {
         pref.model
     } else {
@@ -698,7 +1126,7 @@ struct BotCliTurn {
     agy_env: Option<BTreeMap<String, String>>,
     context: Option<String>,
     instructions: Option<String>,
-    shared_instructions: Option<String>,
+    shared_instructions: EffectiveInstructions,
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
     trace: InvocationTrace,
@@ -736,38 +1164,76 @@ impl Drop for BotCliTurn {
     }
 }
 
-fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
+/// Builds a bot pass CLI invocation, failing fast when the provider is unsupported.
+pub fn try_build_bot_pass_invocation(
+    input: &CliTurnInvocationInput<'_>,
+) -> Result<CliInvocation, ProviderError> {
     let effective_profile = match input.tool_profile {
         ToolProfile::ReadOnlyExplorer => ToolProfile::ReadOnlyExplorer,
         ToolProfile::NoTools | ToolProfile::WriteWorker => ToolProfile::NoTools,
     };
-    let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
-        provider: input.provider,
-        prompt: input.prompt,
-        resume_token: input.resume_token,
-        model: input.model,
-        effort: input.effort,
-        agy_env: input.agy_env,
-        role_prompt: input.role_prompt,
-        handoff_context: input.handoff_context,
-        tool_profile: effective_profile,
-        permission_policy: TurnPermissionPolicy::ReadOnly,
-    });
-    match input.provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => {
-            invocation.args.splice(
-                invocation.args.len() - 1..invocation.args.len() - 1,
-                CODEX_BOT_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned()),
-            );
+    if let Ok(provider) = SupportedProvider::from_id(input.provider) {
+        let mut account_env = ProviderAccountRuntimeEnv::default();
+        if let Some(agy) = input.agy_env {
+            account_env
+                .env
+                .extend(agy.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        "claude" | "claude-code" => invocation.args.extend(
-            CLAUDE_BOT_ISOLATION_ARGS
-                .iter()
-                .map(|arg| (*arg).to_owned()),
-        ),
-        _ => {}
+        let instructions = TurnInstructions::compose(
+            input.role_prompt.map(ToOwned::to_owned),
+            EffectiveInstructions::empty_for_compat(),
+        );
+        let transport = provider.launch(&TurnRequest {
+            prompt: input.prompt,
+            resume_token: input.resume_token,
+            model: input.model,
+            effort: input.effort,
+            instructions: &instructions,
+            handoff_context: input.handoff_context,
+            permission: ResolvedPermission::for_bot(effective_profile),
+            isolation: IsolationScope::Bot,
+            account_env: &account_env,
+            routing: None,
+        });
+        return Ok(match transport {
+            TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+                args: spawn.args,
+                env: spawn.env,
+                env_remove: spawn.env_remove,
+                acp_turn: None,
+            },
+            TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+                args: spawn.args,
+                env: spawn.env,
+                env_remove: spawn.env_remove,
+                acp_turn: Some(plan),
+            },
+        });
     }
-    invocation
+    if let Some(legacy) = LegacySubagentHarness::from_id(input.provider) {
+        let spawn = legacy_readonly_subagent_invocation(
+            legacy,
+            input.prompt,
+            input.resume_token,
+            input.model,
+            input.role_prompt,
+            input.handoff_context,
+            effective_profile,
+        );
+        return Ok(CliInvocation {
+            args: spawn.args,
+            env: spawn.env,
+            env_remove: spawn.env_remove,
+            acp_turn: None,
+        });
+    }
+    Err(ProviderError::Unsupported {
+        raw: input.provider.trim().to_owned(),
+    })
+}
+
+fn build_bot_pass_invocation_with_input(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
+    try_build_bot_pass_invocation(input).unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Builds a bot pass CLI invocation enforcing the given read-only `ToolProfile` and bot isolation flags.
@@ -799,13 +1265,38 @@ fn resolve_account_extra_env(
     provider: &str,
     profile_dir: Option<&str>,
 ) -> BTreeMap<String, String> {
-    resolve_isolated_profile_env(data_dir, provider, profile_dir)
+    if let Ok(official) = SupportedProvider::from_id(provider) {
+        return resolve_account_env_for_spec(
+            official.descriptor().account_env,
+            data_dir,
+            profile_dir,
+        );
+    }
+    if let Some(legacy) = LegacySubagentHarness::from_id(provider) {
+        return legacy.isolated_profile_env(data_dir, profile_dir);
+    }
+    BTreeMap::new()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct AccountRuntimeEnv {
-    env: BTreeMap<String, String>,
-    env_remove: Vec<String>,
+fn provider_subscription_env_removals(norm_provider: &str, isolated: bool) -> Vec<String> {
+    if let Ok(official) = SupportedProvider::from_id(norm_provider) {
+        return official
+            .descriptor()
+            .account_env
+            .subscription_removals(isolated);
+    }
+    if let Some(legacy) = LegacySubagentHarness::from_id(norm_provider) {
+        return legacy
+            .subscription_env_removals()
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect();
+    }
+    Vec::new()
+}
+
+fn provider_isolated_subscription_env_removals(norm_provider: &str) -> Vec<String> {
+    provider_subscription_env_removals(norm_provider, true)
 }
 
 fn resolve_vault_secret_str(secret_keys: &BTreeMap<String, Value>, vault_ref: Option<&str>) -> Option<String> {
@@ -828,53 +1319,29 @@ fn bind_api_key_env(
     api_key: &str,
     endpoint_url: Option<&str>,
 ) -> Result<(), CliTurnError> {
-    let clean_endpoint = endpoint_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match norm_provider {
-        "claude" => {
-            env.insert("ANTHROPIC_API_KEY".to_string(), api_key.to_string());
-            if let Some(ep) = clean_endpoint {
-                env.insert("ANTHROPIC_BASE_URL".to_string(), ep.to_string());
-            } else {
-                env_remove.push("ANTHROPIC_BASE_URL".to_string());
-            }
-            Ok(())
-        }
-        "codex" => {
-            env.insert("OPENAI_API_KEY".to_string(), api_key.to_string());
-            env_remove.push("OPENAI_API_BASE".to_string());
-            if let Some(ep) = clean_endpoint {
-                env.insert("OPENAI_BASE_URL".to_string(), ep.to_string());
-            } else {
-                env_remove.push("OPENAI_BASE_URL".to_string());
-            }
-            Ok(())
-        }
-        "agy" | "gemini" => {
-            env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
-            if clean_endpoint.is_none() {
-                env_remove.push("GOOGLE_GEMINI_BASE_URL".to_string());
-                env_remove.push("GEMINI_API_BASE".to_string());
-            }
-            Ok(())
-        }
-        "cursor" => {
-            env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
-            Ok(())
-        }
-        _ => Err(CliTurnError::new(
-            "account_binding_unsupported",
-            format!("공급자 '{norm_provider}'에 대한 API 키 실행 환경 바인딩을 지원하지 않습니다."),
-        )),
+    if let Ok(official) = SupportedProvider::from_id(norm_provider) {
+        bind_api_key_env_for_spec(
+            env,
+            env_remove,
+            official.descriptor().account_env.api_key,
+            api_key,
+            endpoint_url,
+        );
+        return Ok(());
     }
+    if let Some(legacy) = LegacySubagentHarness::from_id(norm_provider) {
+        legacy.bind_api_key_env(env, env_remove, api_key, endpoint_url);
+        return Ok(());
+    }
+    Err(CliTurnError::new(
+        "account_binding_unsupported",
+        format!("프로바이더 '{norm_provider}'에 대한 API 키 실행 환경 바인딩을 지원하지 않습니다."),
+    ))
 }
 
 fn is_supported_isolated_provider(norm_provider: &str) -> bool {
-    matches!(
-        norm_provider,
-        "claude" | "codex" | "agy" | "gemini" | "cursor"
-    )
+    SupportedProvider::from_id(norm_provider).is_ok()
+        || LegacySubagentHarness::from_id(norm_provider).is_some()
 }
 
 async fn resolve_account_runtime_env(
@@ -884,15 +1351,15 @@ async fn resolve_account_runtime_env(
     account_id: Option<&str>,
     profile_dir: Option<&str>,
     subscription_only: bool,
-) -> Result<AccountRuntimeEnv, CliTurnError> {
+) -> Result<ProviderAccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
         if subscription_only {
-            env_remove = subscription_env_removals(&norm_provider, false);
+            env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
-        return Ok(AccountRuntimeEnv { env, env_remove });
+        return Ok(ProviderAccountRuntimeEnv { env, env_remove });
     };
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
@@ -922,7 +1389,7 @@ async fn resolve_account_runtime_env(
     if acc_kind != norm_provider {
         return Err(CliTurnError::new(
             "account_unavailable",
-            format!("선택한 계정({aid})의 공급자가 '{norm_provider}'와 일치하지 않습니다."),
+            format!("선택한 계정({aid})의 프로바이더가 '{norm_provider}'와 일치하지 않습니다."),
         ));
     }
     let is_isolated_dir = acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
@@ -930,7 +1397,7 @@ async fn resolve_account_runtime_env(
         if !is_supported_isolated_provider(&norm_provider) {
             return Err(CliTurnError::new(
                 "account_binding_unsupported",
-                format!("공급자 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."),
+                format!("프로바이더 '{norm_provider}'에 대한 격리 프로필 바인딩을 지원하지 않습니다."),
             ));
         }
         let isolated_dir = profile_dir
@@ -964,11 +1431,11 @@ async fn resolve_account_runtime_env(
         let endpoint = acc.get("endpointUrl").and_then(Value::as_str);
         bind_api_key_env(&mut env, &mut env_remove, &norm_provider, &api_key, endpoint)?;
     } else if subscription_only {
-        env_remove = subscription_env_removals(&norm_provider, is_isolated_dir);
+        env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
-        env_remove.extend(isolated_subscription_env_removals(&norm_provider));
+        env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
     }
-    Ok(AccountRuntimeEnv { env, env_remove })
+    Ok(ProviderAccountRuntimeEnv { env, env_remove })
 }
 
 struct BotCliSpec<'a> {
@@ -1001,8 +1468,27 @@ impl BotCliTurn {
             spec.subscription_only,
         )
         .await?;
-        let cli = ProviderCli::resolve(&runtime.state, &spec.provider, &runtime.data_dir, spec.cwd)?;
-        let agy_env = if spec.provider == "agy" {
+        let cli = match SupportedProvider::from_id(&spec.provider) {
+            Ok(provider) => ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?,
+            Err(_) => {
+                let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
+                    return Err(CliTurnError::new(
+                        "unsupported_provider",
+                        format!("지원하지 않는 프로바이더입니다: {}", spec.provider),
+                    ));
+                };
+                ProviderCli::resolve_named(
+                    &runtime.state,
+                    legacy.id(),
+                    legacy.id(),
+                    &runtime.data_dir,
+                    spec.cwd,
+                )?
+            }
+        };
+        let agy_env = if SupportedProvider::from_id(&spec.provider)
+            .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
+        {
             let home = resolve_user_home_dir(&runtime.data_dir);
             Some(
                 resolve_agy_env_for_session(
@@ -1017,7 +1503,7 @@ impl BotCliTurn {
             None
         };
         let project_dir = (spec.cwd != runtime.data_dir.as_path()).then_some(spec.cwd);
-        let shared_instructions = load_effective_instructions(&runtime.data_dir, project_dir);
+        let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
         Ok(Self {
             db: Arc::clone(&runtime.db),
             cli,
@@ -1185,38 +1671,92 @@ impl BotCliTurn {
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let role_prompt = match roster {
-            Some(slots) => Cow::Owned(format!(
-                "{}\n\n{}",
-                pass.role_prompt,
-                build_subagent_roster_prompt(slots, is_agy_provider(&self.provider))
-            )),
-            None => Cow::Borrowed(pass.role_prompt),
+        let uses_mcp_routing = SupportedProvider::from_id(&self.provider)
+            .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+        let instructions = match roster {
+            Some(slots) => Cow::Owned(
+                pass.instructions
+                    .with_section(&build_subagent_roster_prompt(slots, uses_mcp_routing)),
+            ),
+            None => Cow::Borrowed(pass.instructions),
         };
-        let mut invocation = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
-            provider: &self.provider,
-            prompt: pass.prompt,
-            resume_token: None,
-            model: self.model.as_deref(),
-            effort: self.effort.as_deref(),
-            agy_env: self.agy_env.as_ref(),
-            role_prompt: Some(&role_prompt),
-            handoff_context: self.context.as_deref(),
-            tool_profile,
-            permission_policy: TurnPermissionPolicy::ReadOnly,
-        })
-        .with_trace(&self.trace);
-        if let (Some(plan), Some(slots)) = (invocation.acp_turn.as_mut(), roster) {
-            plan.routing = Some(RoutingToolset::Subagents {
-                slot_count: slots.len(),
-            });
+        let mut account_env = ProviderAccountRuntimeEnv::default();
+        if let Some(agy) = &self.agy_env {
+            account_env
+                .env
+                .extend(agy.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        for (k, v) in &self.extra_env {
-            invocation.env.insert(k.clone(), v.clone());
-        }
-        invocation
+        account_env
+            .env
+            .extend(self.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        account_env
             .env_remove
             .extend(self.extra_env_remove.iter().cloned());
+        let routing = roster.map(|slots| RoutingToolset::Subagents {
+            slot_count: slots.len(),
+        });
+        enum BotPassTransport {
+            Official(TurnTransport),
+            LegacyOneShot {
+                spawn: crate::providers::ProcessSpec,
+                harness: LegacySubagentHarness,
+            },
+        }
+        impl BotPassTransport {
+            fn is_acp(&self) -> bool {
+                match self {
+                    Self::Official(t) => t.is_acp(),
+                    Self::LegacyOneShot { .. } => false,
+                }
+            }
+        }
+        let exec_transport = if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
+            let transport = provider
+                .launch(&TurnRequest {
+                    prompt: pass.prompt,
+                    resume_token: None,
+                    model: self.model.as_deref(),
+                    effort: self.effort.as_deref(),
+                    instructions: instructions.as_ref(),
+                    handoff_context: self.context.as_deref(),
+                    permission: ResolvedPermission::for_bot(tool_profile),
+                    isolation: IsolationScope::Bot,
+                    account_env: &account_env,
+                    routing,
+                })
+                .with_trace(&self.trace);
+            BotPassTransport::Official(transport)
+        } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+            let mut spawn = legacy_readonly_subagent_invocation(
+                legacy,
+                pass.prompt,
+                None,
+                self.model.as_deref(),
+                instructions.as_deref(),
+                self.context.as_deref(),
+                tool_profile,
+            );
+            spawn.env.extend(account_env.env);
+            spawn.env_remove.extend(account_env.env_remove);
+            spawn
+                .env
+                .insert("AFDESK_INVOCATION_ID".to_string(), self.trace.invocation_id.clone());
+            if let Some(parent_id) = self.trace.parent_invocation_id.as_deref() {
+                spawn
+                    .env
+                    .insert("AFDESK_PARENT_INVOCATION_ID".to_string(), parent_id.to_string());
+            }
+            BotPassTransport::LegacyOneShot {
+                spawn,
+                harness: legacy,
+            }
+        } else {
+            return Err(CliTurnError::new(
+                "unsupported_provider",
+                format!("지원하지 않는 프로바이더입니다: {}", self.provider),
+            ));
+        };
+        let is_acp = exec_transport.is_acp();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let target = self.build_usage_target(thread_id, turn_id);
         let (persisted, managed_by_registry) = match &self.subagent_pending {
@@ -1246,22 +1786,37 @@ impl BotCliTurn {
                     pending::<()>().await;
                 }
             };
-            let mut cli_fut = std::pin::pin!(self.cli.run_with_progress_and_usage_sink_with_cancel(
-                &self.provider,
-                &invocation,
-                pass.heartbeat_interval,
-                Some(Arc::clone(&usage_sink)),
-                None,
-                Some(acp_cancel_rx),
-                on_progress,
-            ));
+            let handles = TurnHandles {
+                provider_label: &self.provider,
+                heartbeat_interval: pass.heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                cancel_rx: Some(acp_cancel_rx),
+            };
+            let mut cli_fut = std::pin::pin!(async {
+                match &exec_transport {
+                    BotPassTransport::Official(transport) => {
+                        run_turn(&self.cli, transport, handles, on_progress).await
+                    }
+                    BotPassTransport::LegacyOneShot { spawn, harness } => {
+                        run_legacy_readonly_subagent_one_shot(
+                            &self.cli,
+                            spawn,
+                            *harness,
+                            handles,
+                            on_progress,
+                        )
+                        .await
+                    }
+                }
+            });
             tokio::select! {
                 biased;
                 _ = cancelled => {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if invocation.acp_turn.is_some() {
+                    if is_acp {
                         let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
                     }
                     BotPassOutcome::Cancelled
@@ -1274,7 +1829,7 @@ impl BotCliTurn {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if invocation.acp_turn.is_some() {
+                    if is_acp {
                         let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
                     }
                     BotPassOutcome::Stopped(error)
@@ -1372,7 +1927,7 @@ struct BotPassParams<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
-    role_prompt: &'a str,
+    instructions: &'a TurnInstructions,
     heartbeat_interval: Duration,
 }
 
@@ -1533,11 +2088,10 @@ async fn run_delegated_bot_turn(
 
     if !is_deep_drill_bot(mentioned_bot) {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let role_prompt = combine_role_and_shared_instructions(
-            Some(format!("{identity}\n\n{instructions}")),
+        let turn_instructions = TurnInstructions::with_bot_identity(
+            format!("{identity}\n\n{instructions}"),
             cli.shared_instructions.clone(),
-        )
-        .unwrap_or_default();
+        );
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -1559,7 +2113,7 @@ async fn run_delegated_bot_turn(
                     thread_id: &host_turn.conversation_id,
                     turn_id: &delegated_turn_base,
                     prompt: task,
-                    role_prompt: &role_prompt,
+                    instructions: &turn_instructions,
                     heartbeat_interval,
                 },
                 |signal| {
@@ -1583,14 +2137,10 @@ async fn run_delegated_bot_turn(
         &pass1_label,
         CliProgressSignal::PHASE_START,
     );
-    let rewrite_prompt = combine_role_and_shared_instructions(
-        Some(build_deep_drill_pass1_role_prompt(
-            &identity,
-            cli.instructions.as_deref(),
-        )),
+    let rewrite_instructions = TurnInstructions::with_bot_identity(
+        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
         cli.shared_instructions.clone(),
-    )
-    .unwrap_or_default();
+    );
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
     let (raw_analysis, pass1_events) = cli
         .run_cancellable_pass_with_profile(
@@ -1604,7 +2154,7 @@ async fn run_delegated_bot_turn(
                 thread_id: &host_turn.conversation_id,
                 turn_id: &pass1_turn_id,
                 prompt: task,
-                role_prompt: &rewrite_prompt,
+                instructions: &rewrite_instructions,
                 heartbeat_interval,
             },
             ToolProfile::NoTools,
@@ -1630,11 +2180,10 @@ async fn run_delegated_bot_turn(
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
-    let pass2_role_prompt = combine_role_and_shared_instructions(
-        Some(build_deep_drill_pass2_role_prompt(&identity)),
+    let pass2_instructions = TurnInstructions::with_bot_identity(
+        build_deep_drill_pass2_role_prompt(&identity),
         cli.shared_instructions.clone(),
-    )
-    .unwrap_or_default();
+    );
     let pass2_turn_id = format!("{delegated_turn_base}:pass2");
     let (raw_result, pass2_events) = cli
         .run_cancellable_pass(
@@ -1648,7 +2197,7 @@ async fn run_delegated_bot_turn(
                 thread_id: &host_turn.conversation_id,
                 turn_id: &pass2_turn_id,
                 prompt: &rewritten,
-                role_prompt: &pass2_role_prompt,
+                instructions: &pass2_instructions,
                 heartbeat_interval,
             },
             |signal| {
@@ -1785,10 +2334,8 @@ struct SubagentTaskCall {
 }
 
 fn is_bot_cli_provider(provider: &str) -> bool {
-    matches!(
-        provider,
-        "claude" | "codex" | "agy" | "cursor" | "gemini"
-    )
+    SupportedProvider::from_id(provider).is_ok()
+        || LegacySubagentHarness::from_id(provider).is_some()
 }
 
 fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
@@ -2014,7 +2561,7 @@ fn is_same_subscription(
 }
 
 fn is_auto_poolable_harness(harness: &str) -> bool {
-    harness != EXPLICIT_ONLY_PROVIDER
+    SupportedProvider::from_id(harness).is_ok_and(|p| p.descriptor().capabilities.auto_fallback)
 }
 
 fn build_auto_account_slots(
@@ -2402,7 +2949,9 @@ fn planned_subagent_tasks(
     if slots.is_empty() {
         return None;
     }
-    if !is_agy_provider(&out.used_provider) {
+    let uses_mcp_routing = SupportedProvider::from_id(&out.used_provider)
+        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+    if !uses_mcp_routing {
         return parse_subagent_plan(&out.text, slots);
     }
     match &out.routing_call {
@@ -2646,7 +3195,7 @@ struct PassExecRequest<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
-    role_prompt: &'a str,
+    instructions: &'a TurnInstructions,
     tool_profile: ToolProfile,
     subagent_roster: Option<&'a [ResolvedSubagentSlot]>,
     phase: &'static str,
@@ -2669,7 +3218,7 @@ async fn run_pass_with_failover(
                 thread_id: req.thread_id,
                 turn_id: req.turn_id,
                 prompt: req.prompt,
-                role_prompt: req.role_prompt,
+                instructions: req.instructions,
                 heartbeat_interval,
             },
             req.tool_profile,
@@ -2733,7 +3282,7 @@ async fn run_pass_with_failover(
                     thread_id: req.thread_id,
                     turn_id: &failover_turn_id,
                     prompt: req.prompt,
-                    role_prompt: req.role_prompt,
+                    instructions: req.instructions,
                     heartbeat_interval,
                 },
                 req.tool_profile,
@@ -2817,13 +3366,12 @@ async fn run_single_subagent_task(
     let identity = build_bot_identity_prompt(&display_name, role_name);
     let cwd = turn_cwd(runtime, turn);
     let project_dir = (cwd != runtime.data_dir).then_some(cwd.as_path());
-    let shared_instructions = load_effective_instructions(&runtime.data_dir, project_dir);
+    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
     let instructions = base_instructions.as_deref().unwrap_or_default();
-    let role_prompt = combine_role_and_shared_instructions(
-        Some(format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}")),
+    let turn_instructions = TurnInstructions::with_bot_identity(
+        format!("{identity}\n\n{instructions}\n\n{SUBAGENT_EXECUTION_BOUNDARY}"),
         shared_instructions,
-    )
-    .unwrap_or_default();
+    );
     let sub_thread_id = format!("{}:subagent:{task_seq}:{}", turn.conversation_id, sub_trace.invocation_id);
     let sub_turn_id = format!("{}:subagent:{task_seq}:{}", turn.base_turn_id(), sub_trace.invocation_id);
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
@@ -2854,7 +3402,7 @@ async fn run_single_subagent_task(
                             thread_id: &sub_thread_id,
                             turn_id: &sub_turn_id,
                             prompt: &task_call.task,
-                            role_prompt: &role_prompt,
+                            instructions: &turn_instructions,
                             heartbeat_interval,
                         },
                         |signal| {
@@ -2930,7 +3478,7 @@ async fn run_single_subagent_task(
                                 thread_id: &sub_thread_id,
                                 turn_id: &failover_turn_id,
                                 prompt: &task_call.task,
-                                role_prompt: &role_prompt,
+                                instructions: &turn_instructions,
                                 heartbeat_interval,
                             },
                             |signal| {
@@ -3035,7 +3583,7 @@ async fn run_single_subagent_task(
 struct SubagentFanoutRequest<'a> {
     tasks: Vec<SubagentTaskCall>,
     original_prompt: &'a str,
-    base_role_prompt: &'a str,
+    base_instructions: &'a TurnInstructions,
 }
 
 async fn run_subagent_fanout_and_synthesis(
@@ -3179,7 +3727,7 @@ async fn run_subagent_fanout_and_synthesis(
             thread_id: &turn.conversation_id,
             turn_id: &synthesis_turn_id,
             prompt: &synthesis_prompt,
-            role_prompt: req.base_role_prompt,
+            instructions: req.base_instructions,
             tool_profile: primary_cli.tool_profile,
             subagent_roster: None,
             phase: "synthesis",
@@ -3202,7 +3750,9 @@ fn direct_pass_answer(
     tool_events: &mut Vec<Value>,
     display_name: &str,
 ) -> Result<String, CliTurnError> {
-    let answer = if is_agy_provider(&out.used_provider) {
+    let uses_mcp_routing = SupportedProvider::from_id(&out.used_provider)
+        .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+    let answer = if uses_mcp_routing {
         visible_bot_answer(&out.text)?
     } else if slots.is_empty() {
         redact_bot_response(&out.text)
@@ -3319,11 +3869,10 @@ async fn run_bot_passes(
     let identity = build_bot_identity_prompt(&display_name, role);
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
-        let base_role_prompt = combine_role_and_shared_instructions(
-            Some(format!("{identity}\n\n{instructions}")),
+        let base_instructions = TurnInstructions::with_bot_identity(
+            format!("{identity}\n\n{instructions}"),
             cli.shared_instructions.clone(),
-        )
-        .unwrap_or_default();
+        );
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -3343,7 +3892,7 @@ async fn run_bot_passes(
                 thread_id: &turn.conversation_id,
                 turn_id: turn.base_turn_id(),
                 prompt: &turn.prompt,
-                role_prompt: &base_role_prompt,
+                instructions: &base_instructions,
                 tool_profile: cli.tool_profile,
                 subagent_roster: Some(&pool.slots),
                 phase: "single",
@@ -3365,7 +3914,7 @@ async fn run_bot_passes(
                 SubagentFanoutRequest {
                     tasks,
                     original_prompt: &turn.prompt,
-                    base_role_prompt: &base_role_prompt,
+                    base_instructions: &base_instructions,
                 },
                 cancel,
                 tool_events,
@@ -3385,14 +3934,10 @@ async fn run_bot_passes(
         &pass1_label,
         CliProgressSignal::PHASE_START,
     );
-    let rewrite_prompt = combine_role_and_shared_instructions(
-        Some(build_deep_drill_pass1_role_prompt(
-            &identity,
-            cli.instructions.as_deref(),
-        )),
+    let rewrite_instructions = TurnInstructions::with_bot_identity(
+        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
         cli.shared_instructions.clone(),
-    )
-    .unwrap_or_default();
+    );
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
     let pass1_out = run_pass_with_failover(
         runtime,
@@ -3404,7 +3949,7 @@ async fn run_bot_passes(
             thread_id: &turn.conversation_id,
             turn_id: &pass1_turn_id,
             prompt: &turn.prompt,
-            role_prompt: &rewrite_prompt,
+            instructions: &rewrite_instructions,
             tool_profile: ToolProfile::NoTools,
             subagent_roster: None,
             phase: "pass1",
@@ -3432,11 +3977,10 @@ async fn run_bot_passes(
         &pass2_label,
         CliProgressSignal::PHASE_START,
     );
-    let base_pass2_role_prompt = combine_role_and_shared_instructions(
-        Some(build_deep_drill_pass2_role_prompt(&identity)),
+    let base_pass2_instructions = TurnInstructions::with_bot_identity(
+        build_deep_drill_pass2_role_prompt(&identity),
         cli.shared_instructions.clone(),
-    )
-    .unwrap_or_default();
+    );
     let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
     let pass2_out = run_pass_with_failover(
         runtime,
@@ -3448,7 +3992,7 @@ async fn run_bot_passes(
             thread_id: &turn.conversation_id,
             turn_id: &pass2_turn_id,
             prompt: &rewritten,
-            role_prompt: &base_pass2_role_prompt,
+            instructions: &base_pass2_instructions,
             tool_profile: cli.tool_profile,
             subagent_roster: Some(&pool.slots),
             phase: "pass2",
@@ -3470,7 +4014,7 @@ async fn run_bot_passes(
             SubagentFanoutRequest {
                 tasks,
                 original_prompt: &rewritten,
-                base_role_prompt: &base_pass2_role_prompt,
+                base_instructions: &base_pass2_instructions,
             },
             cancel,
             tool_events,
@@ -5438,6 +5982,7 @@ done
 
         let (sent_tx, mut sent_rx) = oneshot::channel::<()>();
         let _ = sent_tx.send(());
+        let helper_instructions = TurnInstructions::for_test(Some("helper"));
         let bot_cli = BotCliTurn::resolve(&runtime, &turn, None)
             .await
             .expect("resolve bot cli");
@@ -5448,7 +5993,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
-                    role_prompt: "helper",
+                    instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
                 |_| {},
@@ -5470,7 +6015,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
-                    role_prompt: "helper",
+                    instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
                 |_| {},
@@ -5513,7 +6058,7 @@ done
                     thread_id: &turn.conversation_id,
                     turn_id: turn.base_turn_id(),
                     prompt: &turn.prompt,
-                    role_prompt: "helper",
+                    instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
                 },
                 |_| {},

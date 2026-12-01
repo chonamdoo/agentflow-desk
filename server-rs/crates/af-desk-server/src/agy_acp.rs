@@ -14,14 +14,16 @@ use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
     is_routing_tool_call,
 };
+use crate::providers::SupportedProvider;
+use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput,
-    ProcessGroupGuard, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
     append_capped_chunk, finalize_capped_stream_bytes, format_auth_required_message,
     format_usage_limit_message, pgid_reap_grace_duration, push_activity_event,
-    reap_child_process_group, summarize_tool_input, text_indicates_auth_error,
-    text_indicates_rate_limit, turn_timeout_duration,
+    summarize_tool_input, text_indicates_auth_error, text_indicates_rate_limit,
+    turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -38,7 +40,7 @@ pub const AGY_ACP_ENV_DEFAULTS: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDA
 /// The only ACP protocol version this client speaks.
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
-const ACP_PROVIDER: &str = "agy";
+const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
 const ACP_CLIENT_NAME: &str = "agentflow-desk";
 const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
 const ACP_CLIENT_VERSION: &str = "0.7.10";
@@ -669,7 +671,8 @@ fn default_policy_for_profile(profile: ToolProfile) -> TurnPermissionPolicy {
     }
 }
 
-fn permission_outcome_for_policy(
+/// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
+pub fn permission_outcome_for_policy(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
     params: &Value,
