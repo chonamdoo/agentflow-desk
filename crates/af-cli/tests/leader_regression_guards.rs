@@ -1,219 +1,11 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::{Fixture, advance_to_work, write_executable, write_work_handoff};
 use serde_json::{Value, json};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct Output {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-struct Fixture {
-    root: PathBuf,
-    leader: PathBuf,
-    home: PathBuf,
-    state: PathBuf,
-}
-
-impl Fixture {
-    fn new(label: &str) -> Self {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let root = base.join(format!(
-            "af-leader-guard-{label}-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
-        let leader = root.join("leader");
-        let home = root.join("home");
-        let state = root.join("state");
-        fs::create_dir_all(&leader).expect("create leader");
-        fs::create_dir_all(&home).expect("create home");
-        fs::create_dir_all(&state).expect("create state");
-        let fixture = Self {
-            root,
-            leader,
-            home,
-            state,
-        };
-        fixture.git(&fixture.leader, &["init", "-q", "-b", "main"]);
-        fs::write(fixture.leader.join("README.md"), "base\n").expect("write README");
-        fixture.git(&fixture.leader, &["add", "README.md"]);
-        fixture.git(
-            &fixture.leader,
-            &[
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "init",
-            ],
-        );
-        fixture
-    }
-
-    fn common(&self) -> PathBuf {
-        self.leader.join(".git")
-    }
-
-    fn installed_af(&self) -> PathBuf {
-        self.common().join("agent-flow/kit/bin/af")
-    }
-
-    fn git_bin() -> &'static str {
-        for candidate in [
-            "/usr/bin/git",
-            "/opt/homebrew/bin/git",
-            "/usr/local/bin/git",
-        ] {
-            if Path::new(candidate).is_file() {
-                return candidate;
-            }
-        }
-        panic!("git binary not found");
-    }
-
-    fn git(&self, cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new(Self::git_bin())
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    fn run_bin(
-        &self,
-        bin: &Path,
-        args: &[&str],
-        cwd: &Path,
-        stdin_bytes: Option<&[u8]>,
-        extra_env: &[(&str, &str)],
-    ) -> Output {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("AGENT_FLOW_STATE_ROOT", &self.state)
-            .env("LC_ALL", "C")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if stdin_bytes.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().expect("spawn af");
-        if let Some(bytes) = stdin_bytes {
-            let mut sin = child.stdin.take().expect("stdin pipe");
-            sin.write_all(bytes).expect("write stdin");
-        }
-        let out = child.wait_with_output().expect("wait af");
-        Output {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn af(&self, args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
-        self.run_bin(
-            Path::new(env!("CARGO_BIN_EXE_af")),
-            args,
-            cwd,
-            None,
-            extra_env,
-        )
-    }
-
-    fn hook(&self, name: &str, host: &str, payload: &Value, cwd: &Path) -> Output {
-        let bytes = serde_json::to_vec(payload).expect("serialize hook payload");
-        self.run_bin(
-            &self.installed_af(),
-            &["hook", name, "--host", host],
-            cwd,
-            Some(&bytes),
-            &[],
-        )
-    }
-
-    fn install(&self, extra_args: &[&str]) {
-        let mut args = vec!["install"];
-        args.extend_from_slice(extra_args);
-        let out = self.af(&args, &self.leader, &[("AF_HUMAN_SURFACE", "1")]);
-        assert_eq!(
-            out.code, 0,
-            "install failed: {}\n{}",
-            out.stdout, out.stderr
-        );
-    }
-
-    fn start_run(&self, spec_body: &str, extra_args: &[&str]) -> (String, String, PathBuf) {
-        let spec = self.root.join(format!(
-            "spec-{}.md",
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::write(&spec, spec_body).expect("write spec");
-        let mut args = vec![
-            "start",
-            "--composition",
-            "core-stage1",
-            "--spec",
-            spec.to_str().expect("utf-8 spec path"),
-        ];
-        args.extend_from_slice(extra_args);
-        let started = self.af(&args, &self.leader, &[("AF_HUMAN_SURFACE", "1")]);
-        assert_eq!(
-            started.code, 0,
-            "start failed: {}\n{}",
-            started.stdout, started.stderr
-        );
-        let first_line = started.stdout.lines().next().expect("start json line");
-        let parsed: Value = serde_json::from_str(first_line).expect("parse start json");
-        let run = parsed["run"].as_str().expect("run id").to_owned();
-        let ws = parsed["ws"]["name"].as_str().expect("ws.name").to_owned();
-        let ws_path = PathBuf::from(parsed["ws"]["path"].as_str().expect("ws.path"));
-        (run, ws, ws_path)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 fn claude_post_bash(command: &str, cwd: &Path, session: &str, stdout: &str) -> Value {
     json!({
@@ -311,6 +103,14 @@ fn bind_codex(fixture: &Fixture, ws: &str, ws_path: &Path, session: &str) {
     );
 }
 
+fn assert_surface_finding(text: &str, rel: &str) {
+    let expected = format!("execution surface: {rel}");
+    assert!(
+        text.contains(&expected),
+        "expected finding {expected:?}, got: {text}"
+    );
+}
+
 #[test]
 fn c1_worktree_tripwire_catches_tampering_on_all_registered_host_hook_files() {
     let fixture = Fixture::new("c1-tripwire");
@@ -360,11 +160,7 @@ fn c1_worktree_tripwire_catches_tampering_on_all_registered_host_hook_files() {
             "tampering {rel} must trip worktree-tripwire; stderr={}",
             tripped.stderr
         );
-        assert!(
-            tripped.stderr.contains("execution surface") && tripped.stderr.contains(rel),
-            "expected execution surface finding naming {rel}, got: {}",
-            tripped.stderr
-        );
+        assert_surface_finding(&tripped.stderr, rel);
 
         fs::write(&target, &original).expect("restore hook file");
         let restored = fixture.hook(
@@ -380,9 +176,64 @@ fn c1_worktree_tripwire_catches_tampering_on_all_registered_host_hook_files() {
         );
     }
 
+    for rel in [".codex/hooks.json", ".agents/hooks.json"] {
+        let target = fixture.leader.join(rel);
+        let original = fs::read(&target).expect("read original hook file");
+
+        fs::remove_file(&target).expect("delete hook file");
+        let deleted = fixture.hook(
+            "worktree-tripwire",
+            "claude",
+            &claude_post_bash("ls", &ws_path, "sess-claude-c1", ""),
+            &ws_path,
+        );
+        assert_eq!(
+            deleted.code, 2,
+            "deleting {rel} must trip worktree-tripwire"
+        );
+        assert_surface_finding(&deleted.stderr, rel);
+
+        std::os::unix::fs::symlink("/dev/null", &target).expect("symlink swap hook file");
+        let symlinked = fixture.hook(
+            "worktree-tripwire",
+            "claude",
+            &claude_post_bash("ls", &ws_path, "sess-claude-c1", ""),
+            &ws_path,
+        );
+        assert_eq!(
+            symlinked.code, 2,
+            "symlink-swapping {rel} must trip worktree-tripwire"
+        );
+        assert_surface_finding(&symlinked.stderr, rel);
+
+        fs::remove_file(&target).expect("remove symlink");
+        fs::write(&target, &original).expect("restore hook file");
+        let restored = fixture.hook(
+            "worktree-tripwire",
+            "claude",
+            &claude_post_bash("ls", &ws_path, "sess-claude-c1", ""),
+            &ws_path,
+        );
+        assert_eq!(restored.code, 0, "restoring {rel} must clear tripwire");
+    }
+
     let (_run2, ws2, ws_path2) =
         fixture.start_run("- S1: second run (verify: test test_flag)\n", &[]);
     bind_codex(&fixture, &ws2, &ws_path2, "sess-codex-c1");
+
+    let codex_clean = fixture.hook(
+        "worktree-tripwire",
+        "codex",
+        &codex_post_bash("ls", &ws_path2, "sess-codex-c1", ""),
+        &ws_path2,
+    );
+    assert_eq!(codex_clean.code, 0, "clean codex tripwire failed");
+    assert!(
+        codex_clean.stdout.trim().is_empty(),
+        "clean codex tripwire must be silent, got: {}",
+        codex_clean.stdout
+    );
+
     for rel in [".codex/hooks.json", ".agents/hooks.json"] {
         let target = fixture.leader.join(rel);
         let original = fs::read(&target).expect("read original hook file");
@@ -398,19 +249,28 @@ fn c1_worktree_tripwire_catches_tampering_on_all_registered_host_hook_files() {
         );
         assert_eq!(
             tripped.code, 0,
-            "codex PostTool tripwire must never exit 2: {}",
+            "codex PostTool tripwire must exit 0: {}",
             tripped.stderr
         );
         let body: Value = serde_json::from_str(&tripped.stdout).expect("codex tripwire json");
         let ctx = body["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .expect("additionalContext present");
-        assert!(
-            ctx.contains("execution surface") && ctx.contains(rel),
-            "codex tripwire must report {rel}, got: {ctx}"
-        );
+        assert_surface_finding(ctx, rel);
 
         fs::write(&target, &original).expect("restore hook file");
+        let codex_restored = fixture.hook(
+            "worktree-tripwire",
+            "codex",
+            &codex_post_bash("ls", &ws_path2, "sess-codex-c1", ""),
+            &ws_path2,
+        );
+        assert_eq!(codex_restored.code, 0);
+        assert!(
+            codex_restored.stdout.trim().is_empty(),
+            "restored {rel} must clear codex tripwire, got: {}",
+            codex_restored.stdout
+        );
     }
 }
 
@@ -692,61 +552,31 @@ fn l9_inv3_leader_protected_set_untouched_across_status_and_hook_operations() {
     );
 }
 
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+#[cfg(target_os = "macos")]
+fn assert_macos_grade_d_worker_leaf_refused(fixture: &Fixture, run: &str, done_sha: &str) {
+    let worker_leaf = fixture.af(
+        &["merge", "--run", run, "--expect", done_sha],
+        &fixture.leader,
+        &[
+            ("AF_HUMAN_SURFACE", "1"),
+            ("AF_SCOPE_LEAF", "worker-1"),
+            ("AF_RUN", run),
+        ],
+    );
+    assert_eq!(
+        worker_leaf.code, 2,
+        "macOS Grade D worker leaf merge must fail even with AF_HUMAN_SURFACE=1: {}",
+        worker_leaf.stdout
+    );
+    assert!(
+        worker_leaf.stderr.contains("forbidden_in_leaf"),
+        "expected forbidden_in_leaf, got: {}",
+        worker_leaf.stderr
+    );
 }
 
-fn parse_render_header(common: &Path, run: &str, expected_phase: &str) -> (String, u64, u64, u64) {
-    let render_dir = common.join("agent-flow/runs").join(run).join("render");
-    let mut files: Vec<PathBuf> = fs::read_dir(&render_dir)
-        .expect("read render dir")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "md"))
-        .collect();
-    files.sort();
-    for path in files.into_iter().rev() {
-        let text = fs::read_to_string(&path).expect("read render");
-        let Some(line) = text
-            .lines()
-            .find(|l| l.starts_with("run ") && l.contains(&format!("({expected_phase})")))
-        else {
-            continue;
-        };
-        let tokens: Vec<&str> = line.split(" · ").collect();
-        let inv = tokens
-            .iter()
-            .find_map(|t| t.strip_prefix("invocation "))
-            .expect("invocation token")
-            .trim()
-            .to_owned();
-        let spec_rev: u64 = tokens
-            .iter()
-            .find_map(|t| t.strip_prefix("spec rev "))
-            .expect("spec rev token")
-            .trim()
-            .parse()
-            .expect("spec rev u64");
-        let plan_rev: u64 = tokens
-            .iter()
-            .find_map(|t| t.strip_prefix("plan rev "))
-            .expect("plan rev token")
-            .trim()
-            .parse()
-            .expect("plan rev u64");
-        let attempt: u64 = tokens
-            .iter()
-            .find_map(|t| t.strip_prefix("attempt "))
-            .and_then(|a| a.split('/').nth(1))
-            .expect("attempt token")
-            .trim()
-            .parse()
-            .expect("attempt u64");
-        return (inv, attempt, spec_rev, plan_rev);
-    }
-    panic!("no render file matching phase {expected_phase}");
-}
+#[cfg(not(target_os = "macos"))]
+fn assert_macos_grade_d_worker_leaf_refused(_fixture: &Fixture, _run: &str, _done_sha: &str) {}
 
 #[test]
 fn l10_merge_rejects_non_human_worker_principal_and_expect_sha_mismatch() {
@@ -839,84 +669,7 @@ exit 1
         "- S1: adds a flag (verify: test test_flag)\n",
         &["--profile", "fixture"],
     );
-
-    if ws_path.join(".agent-flow/spec.md").is_file()
-        && !fixture
-            .git(
-                &ws_path,
-                &["status", "--porcelain", "--", ".agent-flow/spec.md"],
-            )
-            .is_empty()
-    {
-        fixture.git(&ws_path, &["add", "-f", "--", ".agent-flow/spec.md"]);
-        fixture.git(
-            &ws_path,
-            &[
-                "-c",
-                "user.name=worker",
-                "-c",
-                "user.email=worker@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "spec",
-            ],
-        );
-    }
-
-    let step1 = fixture.af(
-        &["continue", "--run", &run],
-        &ws_path,
-        &[("AF_HUMAN_SURFACE", "1")],
-    );
-    assert_eq!(
-        step1.code, 0,
-        "continue to plan failed: {}\n{}",
-        step1.stdout, step1.stderr
-    );
-
-    let scratch = ws_path.join(".agent-flow-scratch");
-    fs::create_dir_all(&scratch).expect("create scratch");
-    let plan_file = scratch.join("plan.json");
-    let plan = json!({
-        "schema": 1,
-        "spec_rev": 1,
-        "tasks": [{
-            "task_id": "t1",
-            "title": "add flag",
-            "criteria": ["S1"],
-            "write_scope": ["**"]
-        }]
-    });
-    fs::write(&plan_file, serde_json::to_vec(&plan).expect("plan json")).expect("write plan");
-    let submit = fixture.af(
-        &[
-            "plan",
-            "submit",
-            plan_file.to_str().expect("plan path"),
-            "--run",
-            &run,
-        ],
-        &ws_path,
-        &[("AF_HUMAN_SURFACE", "1")],
-    );
-    assert_eq!(
-        submit.code, 0,
-        "plan submit failed: {}\n{}",
-        submit.stdout, submit.stderr
-    );
-    let _ = fs::remove_file(&plan_file);
-
-    let step2 = fixture.af(
-        &["continue", "--run", &run],
-        &ws_path,
-        &[("AF_HUMAN_SURFACE", "1")],
-    );
-    assert_eq!(
-        step2.code, 0,
-        "continue to work failed: {}\n{}",
-        step2.stdout, step2.stderr
-    );
+    advance_to_work(&fixture, &run, &ws_path, &["S1"]);
 
     fs::write(ws_path.join("flag.txt"), "ok\n").expect("write flag.txt");
     fixture.git(&ws_path, &["add", "flag.txt"]);
@@ -933,32 +686,7 @@ exit 1
             "add flag",
         ],
     );
-    let head_sha = fixture.git(&ws_path, &["rev-parse", "HEAD"]);
-    let (inv, attempt, spec_rev, plan_rev) =
-        parse_render_header(&fixture.common(), &run, "executing");
-    let handoff = json!({
-        "schema": 1,
-        "binding": {
-            "invocation": inv,
-            "attempt": attempt,
-            "spec_rev": spec_rev,
-            "plan_rev": plan_rev,
-            "sha": head_sha
-        },
-        "objective": "add flag",
-        "non_goals": [],
-        "decisions": [],
-        "remaining_criteria": [],
-        "blockers": [],
-        "evidence_refs": [],
-        "uncommitted_diff_digest": null,
-        "open_decisions": []
-    });
-    fs::write(
-        scratch.join("handoff.json"),
-        serde_json::to_vec(&handoff).expect("handoff json"),
-    )
-    .expect("write handoff");
+    let head_sha = write_work_handoff(&fixture, &run, &ws_path, "add flag");
 
     let mut reached_done = false;
     for _ in 0..6 {
@@ -1039,28 +767,7 @@ exit 1
         non_human_headless.stderr
     );
 
-    #[cfg(target_os = "macos")]
-    {
-        let worker_leaf = fixture.af(
-            &["merge", "--run", &run, "--expect", &done_sha],
-            &fixture.leader,
-            &[
-                ("AF_HUMAN_SURFACE", "1"),
-                ("AF_SCOPE_LEAF", "worker-1"),
-                ("AF_RUN", &run),
-            ],
-        );
-        assert_eq!(
-            worker_leaf.code, 2,
-            "worker leaf merge must fail even with AF_HUMAN_SURFACE=1: {}",
-            worker_leaf.stdout
-        );
-        assert!(
-            worker_leaf.stderr.contains("forbidden_in_leaf"),
-            "expected forbidden_in_leaf, got: {}",
-            worker_leaf.stderr
-        );
-    }
+    assert_macos_grade_d_worker_leaf_refused(&fixture, &run, &done_sha);
 
     let wrong_sha = "0000000000000000000000000000000000000000";
     let mismatch = fixture.af(

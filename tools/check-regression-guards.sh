@@ -22,6 +22,7 @@ trap 'rm -f "$log"' EXIT
 run_suite() {
     pkg=$1
     suite=$2
+    min_passed=$3
     if [ -n "$target" ]; then
         cargo test --locked -p "$pkg" --target "$target" --test "$suite" > "$log" || {
             cat "$log"
@@ -34,19 +35,19 @@ run_suite() {
         }
     fi
     cat "$log"
-    summary=$(grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$log" | tail -n 1 || true)
+    summary=$(grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$log" | tail -n 1 || true)
     if [ -z "$summary" ]; then
-        echo "error: regression guard suite ${pkg}::${suite} missing clean non-ignored pass summary" >&2
+        echo "error: regression guard suite ${pkg}::${suite} missing clean zero-ignored zero-filtered pass summary" >&2
         exit 1
     fi
     passed=$(printf '%s\n' "$summary" | sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed;.*/\1/p')
-    if [ -z "$passed" ] || [ "$passed" -lt 1 ]; then
-        echo "error: regression guard suite ${pkg}::${suite} executed 0 tests" >&2
+    if [ -z "$passed" ] || [ "$passed" -lt "$min_passed" ]; then
+        echo "error: regression guard suite ${pkg}::${suite} executed ${passed:-0} tests (expected >= ${min_passed})" >&2
         exit 1
     fi
 }
 
-run_suite af-boundary git_observation_hygiene
-run_suite af-cli leader_regression_guards
-run_suite af-cli core_invariants_guards
-run_suite af-cli agy_host
+run_suite af-boundary git_observation_hygiene 4
+run_suite af-cli leader_regression_guards 5
+run_suite af-cli core_invariants_guards 4
+run_suite af-cli agy_host 26

@@ -196,7 +196,10 @@ mod tests {
 
     #[test]
     fn an_unreadable_input_is_an_error_with_a_fixed_reason_never_a_pass() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("af-lint-verdict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let params = json!({"exclude": [], "max_file_lines": 3});
         let spec = spec_of("size-limits", &params);
@@ -222,6 +225,28 @@ mod tests {
             (Outcome::Error, "file_unreadable")
         );
         assert!(missing.detail.get("findings").is_none());
+        let escaped = with_source(&dir, |src| {
+            verdict(Ok(adds("../escape.txt", &["a"])), src, &spec, &params, ".")
+        });
+        assert_eq!(
+            (escaped.outcome, escaped.reason),
+            (Outcome::Error, "file_unreadable")
+        );
+        assert!(escaped.detail.get("findings").is_none());
+        let unreadable = dir.join("locked.txt");
+        fs::write(&unreadable, "a\nb\nc\nd\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&unreadable).is_err() {
+            let locked = with_source(&dir, |src| {
+                verdict(Ok(adds("locked.txt", &["a"])), src, &spec, &params, ".")
+            });
+            assert_eq!(
+                (locked.outcome, locked.reason),
+                (Outcome::Error, "file_unreadable")
+            );
+            assert!(locked.detail.get("findings").is_none());
+        }
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

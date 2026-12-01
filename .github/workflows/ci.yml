@@ -47,12 +47,11 @@ jobs:
           elif git rev-parse --verify HEAD~1 > /dev/null 2>&1; then
             base="HEAD~1"
           else
-            base=""
+            echo "error: unable to resolve base commit for static diff lint" >&2
+            exit 1
           fi
-          if [ -n "$base" ]; then
-            mb=$(git merge-base "$base" HEAD)
-            sh tools/lint-diff.sh --repo . "${mb}..HEAD"
-          fi
+          mb=$(git merge-base "$base" HEAD)
+          sh tools/lint-diff.sh --repo . "${mb}..HEAD"
       - name: Static lint gate self-tests
         run: uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py
 
@@ -72,9 +71,9 @@ jobs:
           cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION"
           cargo deny check
       - run: cargo test --workspace --locked
-      - run: cargo test -p af-cli --locked --features test-seams
       - name: Regression guard suites (non-zero, non-ignored)
         run: sh tools/check-regression-guards.sh
+      - run: cargo test -p af-cli --locked --features test-seams
 
   build-linux-x64:
     runs-on: ubuntu-24.04
@@ -168,10 +167,10 @@ jobs:
       - run: cargo build --release --locked --target "$DARWIN_TARGET"
       - name: Workspace tests on macOS (Seatbelt confinement included)
         run: cargo test --workspace --locked --target "$DARWIN_TARGET"
-      - name: Test-seams tests on macOS
-        run: cargo test -p af-cli --locked --target "$DARWIN_TARGET" --features test-seams
       - name: Regression guard suites on macOS (non-zero, non-ignored)
         run: sh tools/check-regression-guards.sh --target "$DARWIN_TARGET"
+      - name: Test-seams tests on macOS
+        run: cargo test -p af-cli --locked --target "$DARWIN_TARGET" --features test-seams
       - name: Sandbox probe (Seatbelt expected)
         run: |
           out="$(sh tools/sandbox-probe-fixture.sh "target/$DARWIN_TARGET/release/af")"

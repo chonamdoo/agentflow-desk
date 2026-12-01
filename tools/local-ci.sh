@@ -82,8 +82,8 @@ job_rust() (
     # The default-off test-seams feature code is never built by the workspace commands above: lint and test it too.
     cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings
     cargo test --workspace --locked
-    cargo test -p af-cli --locked --features test-seams
     sh "$root/tools/check-regression-guards.sh"
+    cargo test -p af-cli --locked --features test-seams
 )
 
 # ci.yml runs it inside the rust job; here it is its own job so that a missing
@@ -134,8 +134,8 @@ job_build_darwin_arm64() (
     set -e
     cargo build --release --locked --target "$darwin"
     cargo test --workspace --locked --target "$darwin"
-    cargo test -p af-cli --locked --target "$darwin" --features test-seams
     sh "$root/tools/check-regression-guards.sh" --target "$darwin"
+    cargo test -p af-cli --locked --target "$darwin" --features test-seams
     bin="$root/target/$darwin/release/af"
     probe=$(sh tools/sandbox-probe-fixture.sh "$bin")
     echo "$probe"

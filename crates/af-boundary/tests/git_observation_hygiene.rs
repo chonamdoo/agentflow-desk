@@ -402,5 +402,14 @@ fn unreadable_sentinel_is_stable_and_distinct_from_absent_and_empty() {
         );
     } else {
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).expect("restore perms");
+        let uid = Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .expect("check effective uid");
+        let uid_str = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
+        assert_eq!(
+            uid_str, "0",
+            "mode-000 file was unexpectedly readable by non-root uid {uid_str}"
+        );
     }
 }
