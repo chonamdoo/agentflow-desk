@@ -3,16 +3,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Download, Loader2, RotateCw, X } from "lucide-react";
 import { useCallback } from "react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const KEY = ["setup", "claude-sdk"] as const;
 
-/**
- * Claude Code support (§14): the Claude Agent SDK, installed from npm into `<home>/deps` the
- * first time it is needed. Polls while an install runs so the row shows live progress.
- */
 export function useClaudeSdkStatus(enabled: boolean) {
   const client = useClient();
   return useQuery({
@@ -23,9 +20,9 @@ export function useClaudeSdkStatus(enabled: boolean) {
   });
 }
 
-/** Start (or join) the install; the status query picks up the progress. */
 export function useInstallClaudeSdk() {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   return useCallback(async (): Promise<ClaudeSdkStatus | null> => {
     try {
@@ -33,29 +30,34 @@ export function useInstallClaudeSdk() {
       queryClient.setQueryData<ClaudeSdkStatus>(KEY, status);
       return status;
     } catch (error) {
-      toast.error("Couldn't start the install", { description: (error as Error).message });
+      toast.error(t("setup.claudeSupportStartError"), { description: (error as Error).message });
       return null;
     }
-  }, [client, queryClient]);
+  }, [client, queryClient, t]);
 }
 
-function message(status: ClaudeSdkStatus | undefined): string {
-  if (!status) return "Checking…";
+function statusMessage(
+  status: ClaudeSdkStatus | undefined,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (!status) return t("setup.checking");
   switch (status.state) {
     case "ready":
+      if (status.version === "built-in") return t("setup.claudeSupportBuiltIn");
       return status.source === "workspace"
-        ? `Agent SDK ${status.version} (development checkout)`
-        : `Agent SDK ${status.version} installed`;
+        ? t("setup.claudeSupportWorkspace", { version: status.version })
+        : t("setup.claudeSupportInstalled", { version: status.version });
     case "installing":
-      return status.progress ?? "Installing…";
+      return status.progress ?? t("setup.claudeSupportInstalling");
     case "failed":
-      return status.error ?? "The install failed";
+      return status.error ?? t("setup.claudeSupportFailed");
     default:
-      return "Installs the Claude Agent SDK from npm (about 5 MB) when you continue";
+      return t("setup.claudeSupportMissing");
   }
 }
 
 export function ClaudeSupportRow() {
+  const { t } = useI18n();
   const { data } = useClaudeSdkStatus(true);
   const install = useInstallClaudeSdk();
   const state = data?.state;
@@ -67,6 +69,7 @@ export function ClaudeSupportRow() {
         : state === "installing" || !data
           ? "idle"
           : "skip";
+  const text = statusMessage(data, t);
   return (
     <div className="wrow sub" data-check="claude-sdk">
       <span className="mk shrink-0 transition-all duration-300" data-r={markState}>
@@ -81,25 +84,25 @@ export function ClaudeSupportRow() {
         )}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="t-ui font-medium text-foreground">Claude Code support</div>
+        <div className="t-ui font-medium text-foreground">{t("setup.claudeSupportTitle")}</div>
         <div
           className={cn(
             "t-2xs mt-0.5 break-words",
             state === "failed" ? "text-status-failed/90" : "ink3",
           )}
-          title={message(data)}
+          title={text}
           data-testid="claude-sdk-message"
         >
-          {message(data)}
+          {text}
         </div>
       </div>
       {state === "failed" ? (
         <Button size="sm" variant="outline" onClick={() => void install()}>
-          <RotateCw /> Retry
+          <RotateCw /> {t("setup.claudeSupportRetry")}
         </Button>
       ) : state === "missing" ? (
         <Button size="xs" variant="ghost" onClick={() => void install()}>
-          <Download /> Install now
+          <Download /> {t("setup.claudeSupportInstallNow")}
         </Button>
       ) : (
         <span />

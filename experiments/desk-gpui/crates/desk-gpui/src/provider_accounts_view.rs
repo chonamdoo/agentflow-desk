@@ -122,12 +122,15 @@ pub fn extract_disabled_providers_from_settings(settings: &Value) -> Vec<String>
 
 #[derive(Debug, Clone)]
 pub enum ProviderSettingsAction {
+    OpenSetup,
     OpenAddAccount,
     ToggleProviderEnabled { id: String, enabled: bool },
     ToggleAccountEnabled { id: String, enabled: bool },
     ReorderAccounts(Vec<String>),
     ProbeAccount(String),
     ShowLoginCommand(String),
+    CopyLoginCommand(String),
+    OpenLoginCommandInTerminal(AccountLoginCommandResponse),
     DeleteAccount(String),
     DismissLoginCommand,
     PatchFailoverSettings(Value),
@@ -149,6 +152,7 @@ pub struct ProviderAccountsViewState {
     pub error_message: Option<String>,
     pub probing_account_id: Option<String>,
     pub login_command: Option<AccountLoginCommandResponse>,
+    pub login_command_notice: Option<String>,
 }
 
 impl Default for ProviderAccountsViewState {
@@ -168,7 +172,55 @@ impl Default for ProviderAccountsViewState {
             error_message: None,
             probing_account_id: None,
             login_command: None,
+            login_command_notice: None,
         }
+    }
+}
+
+pub fn isolated_login_env_entries(
+    cmd: &AccountLoginCommandResponse,
+) -> Vec<(String, Option<String>)> {
+    let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for key in &cmd.env_keys {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            merged.entry(trimmed.to_string()).or_insert(None);
+        }
+    }
+    for (key, value) in &cmd.env {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            merged.insert(trimmed.to_string(), Some(value.clone()));
+        }
+    }
+    merged.into_iter().collect()
+}
+
+pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> String {
+    let trimmed = cmd.command.trim();
+    let entries = isolated_login_env_entries(cmd);
+    let mut prefixes: Vec<String> = Vec::new();
+    for (key, value) in entries {
+        let Some(val) = value else {
+            continue;
+        };
+        let assignment_prefix = format!("{key}=");
+        if trimmed.contains(&assignment_prefix) {
+            continue;
+        }
+        let quoted = if val.contains('\'') {
+            format!("'{}'", val.replace('\'', "'\\''"))
+        } else if val.chars().any(char::is_whitespace) {
+            format!("'{val}'")
+        } else {
+            val
+        };
+        prefixes.push(format!("{key}={quoted}"));
+    }
+    if prefixes.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{} {trimmed}", prefixes.join(" "))
     }
 }
 
@@ -751,7 +803,7 @@ fn render_provider_accounts_settings_observed_internal(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
-                                .child("AI 제공자 및 계정"),
+                                .child("프로바이더 및 계정"),
                         )
                         .child(
                             div()
@@ -766,6 +818,7 @@ fn render_provider_accounts_settings_observed_internal(
                 )
                 .child({
                     let cb = on_action.clone();
+                    let setup_cb = on_action.clone();
                     div()
                         .flex_shrink_0()
                         .max_w_full()
@@ -781,9 +834,17 @@ fn render_provider_accounts_settings_observed_internal(
                                     .child("동기화 중…"),
                             )
                         })
+                        .child(small_btn(
+                            palette,
+                            "settings-open-cli-setup",
+                            "CLI 초기 설정",
+                            move || setup_cb(ProviderSettingsAction::OpenSetup),
+                        ))
                         .child(
                             div()
                                 .id("settings-add-account-btn")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(radius::MD))
@@ -872,7 +933,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .child(if is_filtering {
                                 search_query.to_string()
                             } else {
-                                "계정 이름, 제공자, 이메일 또는 상태 검색…".to_string()
+                                "계정 이름, 프로바이더, 이메일 또는 상태 검색…".to_string()
                             }),
                     ),
             );
@@ -913,7 +974,7 @@ fn render_provider_accounts_settings_observed_internal(
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(palette.text_tertiary))
-                .child("등록된 AI 제공자 계정이 없습니다."),
+                .child("등록된 프로바이더 계정이 없습니다."),
         );
     } else if filtered_accounts.is_empty() {
         let mut empty_row = div()
@@ -1142,40 +1203,227 @@ fn render_provider_accounts_settings_observed_internal(
     }
 
     if let Some(cmd) = &state.login_command {
-        let cb = on_action.clone();
+        let copy_cb = on_action.clone();
+        let term_cb = on_action.clone();
+        let probe_cb = on_action.clone();
+        let close_cb = on_action.clone();
+        let full_command = format_isolated_login_command(cmd);
+        let copy_payload = full_command.clone();
+        let term_cmd = cmd.clone();
+        let recheck_account_id = cmd.account_id.clone();
+        let env_entries = isolated_login_env_entries(cmd);
+        let is_probing = state.probing_account_id.as_deref() == Some(cmd.account_id.as_str());
+
+        let has_env = !env_entries.is_empty();
+        let has_notice = state.login_command_notice.is_some();
+        let mut login_box = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .when_some(probe.clone(), |el, p| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = p.lock() {
+                        if let Some(first) = children.first().copied() {
+                            map.insert("acct-login-box-first", first);
+                        }
+                        if let Some(cmd_b) = children.get(1).copied() {
+                            map.insert("acct-login-box-cmd", cmd_b);
+                        }
+                        if has_env && let Some(env_b) = children.get(2).copied() {
+                            map.insert("acct-login-env-row", env_b);
+                        }
+                        if has_notice
+                            && let Some(notice_b) = children.get(2 + usize::from(has_env)).copied()
+                        {
+                            map.insert("acct-login-notice", notice_b);
+                        }
+                        if let Some(last) = children.last().copied() {
+                            map.insert("acct-login-box-last", last);
+                        }
+                    }
+                })
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .when_some(probe.clone(), |el, p| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = p.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("acct-login-header-title", b);
+                                }
+                                if let Some(b) = children.get(1).copied() {
+                                    map.insert("acct-login-header-actions", b);
+                                }
+                            }
+                        })
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child("격리 프로필 로그인 명령"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(small_btn(palette, "acct-login-copy", "명령 복사", move || {
+                                copy_cb(ProviderSettingsAction::CopyLoginCommand(
+                                    copy_payload.clone(),
+                                ))
+                            }))
+                            .child(small_btn(
+                                palette,
+                                "acct-login-terminal",
+                                "터미널에서 열기",
+                                move || {
+                                    term_cb(ProviderSettingsAction::OpenLoginCommandInTerminal(
+                                        term_cmd.clone(),
+                                    ))
+                                },
+                            ))
+                            .child(small_btn(
+                                palette,
+                                "acct-login-recheck",
+                                if is_probing {
+                                    "확인 중…"
+                                } else {
+                                    "다시 확인"
+                                },
+                                move || {
+                                    probe_cb(ProviderSettingsAction::ProbeAccount(
+                                        recheck_account_id.clone(),
+                                    ))
+                                },
+                            ))
+                            .child(small_btn(palette, "acct-login-close", "닫기", move || {
+                                close_cb(ProviderSettingsAction::DismissLoginCommand)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(160.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg))
+                    .child(full_command),
+            );
+
+        if !env_entries.is_empty() {
+            let mut env_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .when_some(probe.clone(), |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        const ENV_CHIP_KEYS: [&str; 4] = [
+                            "acct-login-env-chip-0",
+                            "acct-login-env-chip-1",
+                            "acct-login-env-chip-2",
+                            "acct-login-env-chip-3",
+                        ];
+                        if let Ok(mut map) = p.lock() {
+                            if let Some(lbl) = children.first().copied() {
+                                map.insert("acct-login-env-label", lbl);
+                            }
+                            for (i, chip) in children.iter().skip(1).take(ENV_CHIP_KEYS.len()).enumerate() {
+                                map.insert(ENV_CHIP_KEYS[i], *chip);
+                            }
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("격리 환경 변수"),
+                );
+            for (key, value) in env_entries {
+                let text = match value {
+                    Some(v) => format!("{key}={v}"),
+                    None => key,
+                };
+                env_row = env_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(text),
+                );
+            }
+            login_box = login_box.child(env_row);
+        }
+
+        if let Some(notice) = &state.login_command_notice {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Running);
+            login_box = login_box.child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(10.5))
+                    .text_color(fg)
+                    .child(notice.clone()),
+            );
+        }
+
         accounts_card = accounts_card.child(
             div()
-                .p(px(10.0))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.sunk))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.text_primary))
-                                .child("격리 프로필 로그인 명령"),
-                        )
-                        .child(small_btn(palette, "acct-login-close", "닫기", move || {
-                            cb(ProviderSettingsAction::DismissLoginCommand)
-                        })),
-                )
-                .child(
-                    div()
-                        .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(rgb(palette.fg))
-                        .child(cmd.command.clone()),
-                ),
+                .w_full()
+                .when_some(probe.clone(), |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock()
+                            && let Some(b) = children.first().copied()
+                        {
+                            map.insert("acct-login-box-outer", b);
+                        }
+                    })
+                })
+                .child(login_box),
         );
     }
 
@@ -1461,13 +1709,13 @@ fn render_provider_accounts_settings_observed_internal(
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child("설치된 AI 제공자"),
+                        .child("설치된 프로바이더"),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(palette.text_tertiary))
-                        .child("새 작업과 자동 선택에 사용할 AI 제공자를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
+                        .child("새 작업과 자동 선택에 사용할 프로바이더를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
                 ),
         );
 
@@ -2404,5 +2652,57 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn isolated_login_command_formats_env_vars_and_uses_standard_provider_copy() {
+        let mut env = HashMap::new();
+        env.insert("CODEX_HOME".to_string(), "/tmp/profiles/codex work".to_string());
+        env.insert("AGY_HOME".to_string(), "/tmp/profiles/agy".to_string());
+        let cmd = AccountLoginCommandResponse {
+            account_id: "acct-codex-2".to_string(),
+            command: "codex login".to_string(),
+            argv: vec!["codex".to_string(), "login".to_string()],
+            env_keys: vec![
+                "CODEX_HOME".to_string(),
+                "CLAUDE_CONFIG_DIR".to_string(),
+            ],
+            env,
+            cwd: "/tmp".to_string(),
+            profile_dir: "/tmp/profiles/codex work".to_string(),
+        };
+
+        let entries = isolated_login_env_entries(&cmd);
+        assert_eq!(
+            entries,
+            vec![
+                ("AGY_HOME".to_string(), Some("/tmp/profiles/agy".to_string())),
+                ("CLAUDE_CONFIG_DIR".to_string(), None),
+                (
+                    "CODEX_HOME".to_string(),
+                    Some("/tmp/profiles/codex work".to_string())
+                ),
+            ]
+        );
+        assert_eq!(
+            format_isolated_login_command(&cmd),
+            "AGY_HOME=/tmp/profiles/agy CODEX_HOME='/tmp/profiles/codex work' codex login"
+        );
+
+        let state = ProviderAccountsViewState {
+            login_command: Some(cmd),
+            login_command_notice: Some("명령을 복사했습니다.".to_string()),
+            ..Default::default()
+        };
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let _ = render_provider_accounts_settings(&state, palette, |_| {});
+        }
+
+        let prod_source = include_str!("provider_accounts_view.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(!prod_source.contains("AI 제공자"));
     }
 }

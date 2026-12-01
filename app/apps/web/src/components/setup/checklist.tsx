@@ -8,15 +8,14 @@ import {
   Loader2,
   LogIn,
   RefreshCw,
-  Terminal,
   TriangleAlert,
   Wrench,
   X,
 } from "lucide-react";
-import { type CSSProperties, Fragment, useState } from "react";
+import { Fragment, useState } from "react";
 import { toast } from "sonner";
 import { TerminalView } from "@/components/on-demand";
-import { Button } from "@/components/ui/button";
+import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
 import {
   Dialog,
   DialogContent,
@@ -29,7 +28,8 @@ import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
-import { useSetupStatus, useSnapshotData } from "@/lib/queries";
+import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import { isNeutralSetupCheck, SUBSCRIPTION_CLI_IDS } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
 
@@ -39,14 +39,20 @@ type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
 const PENDING: { id: string; label: string }[] = [
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "agy", label: PROVIDER_NAMES.agy ?? "agy" },
+  { id: "agy", label: PROVIDER_NAMES.agy ?? "Antigravity (agy)" },
   { id: "gh", label: "GitHub CLI" },
   { id: "git", label: "git identity" },
   { id: "browser", label: "Browser for agents" },
 ];
 
-const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
+const SUBSCRIPTION_CLI_SET = new Set<string>(SUBSCRIPTION_CLI_IDS);
+const SUBSCRIPTION_CLI_ORDER: Readonly<Record<string, number>> = {
+  claude: 0,
+  codex: 1,
+  agy: 2,
+};
 
+const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
 const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
 const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], MessageKey> = {
@@ -57,7 +63,7 @@ const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], MessageKey> = 
 };
 
 function markResult(state: RowState): MarkResult {
-  if (state === "checking") return "idle";
+  if (state === "checking" || state === "unknown") return "idle";
   if (state === "ok") return "ok";
   if (state === "warning") return "warn";
   return "no";
@@ -72,6 +78,8 @@ function StateIcon({ state }: { state: RowState }) {
     >
       {state === "checking" ? (
         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+      ) : state === "unknown" ? (
+        <DsIcon name="info" size={14} />
       ) : state === "ok" ? (
         <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
       ) : state === "warning" ? (
@@ -83,10 +91,6 @@ function StateIcon({ state }: { state: RowState }) {
   );
 }
 
-/**
- * What lies behind a check's message: copies of the tool that were found but do not run, and
- * the underlying error. Collapsed by default; nothing when the check has neither.
- */
 function CheckDetails({ check }: { check: SetupCheck }) {
   const { t } = useI18n();
   const broken = check.broken ?? [];
@@ -117,10 +121,19 @@ function CheckDetails({ check }: { check: SetupCheck }) {
   );
 }
 
-/** Live setup status, shared by the checklist, the setup page and the model picker. */
+function sortPrimaryRows<T extends { id: string }>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => {
+    const aOrder = SUBSCRIPTION_CLI_ORDER[a.id];
+    const bOrder = SUBSCRIPTION_CLI_ORDER[b.id];
+    if (aOrder !== undefined && bOrder !== undefined) return aOrder - bOrder;
+    if (aOrder !== undefined) return -1;
+    if (bOrder !== undefined) return 1;
+    return 0;
+  });
+}
+
 export { useSetupStatus };
 
-/** First-run checklist (§14): parallel checks with live ticks; one fix per failed check. */
 export function SetupChecklist() {
   const client = useClient();
   const { t } = useI18n();
@@ -128,7 +141,6 @@ export function SetupChecklist() {
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
   const { data } = useSetupStatus();
-  // Rows for the agent providers the runner loaded carry a "provider" tag (data, not ids).
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const providerIds = new Set(providers.map((p) => p.id));
 
@@ -136,7 +148,7 @@ export function SetupChecklist() {
     setRechecking(true);
     try {
       const next = await client.getSetupStatus({ refresh: true });
-      queryClient.setQueryData<SetupStatus>(["setup"], next);
+      queryClient.setQueryData<SetupStatus>(setupKey, next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
@@ -163,11 +175,13 @@ export function SetupChecklist() {
     return true;
   };
 
-  const primaryRows = rows.filter(isPrimaryRow);
+  const primaryRows = sortPrimaryRows(rows.filter(isPrimaryRow));
   const optionalRows = rows.filter((row) => !isPrimaryRow(row));
   const primaryFixableChecks = primaryRows
     .map((row) => row.check)
-    .filter((check): check is SetupCheck => Boolean(check && check.state !== "ok" && check.fix));
+    .filter((check): check is SetupCheck =>
+      Boolean(check && check.state !== "ok" && !isNeutralSetupCheck(check) && check.fix),
+    );
 
   const renderRow = ({
     id,
@@ -179,31 +193,55 @@ export function SetupChecklist() {
     check?: SetupCheck;
   }) => {
     const state: RowState = !c || rechecking ? "checking" : c.state;
-    const needsAttention = state !== "ok" && state !== "checking";
+    const neutral = !rechecking && isNeutralSetupCheck(c);
+    const needsAttention = state !== "ok" && state !== "checking" && !neutral;
+    const neutralBadgeText = t("setup.verifyOnSessionStart");
+    const subtitle =
+      state === "checking"
+        ? t("setup.checking")
+        : neutral
+          ? c?.message && c.message !== neutralBadgeText
+            ? c.message
+            : t("setup.neutralHint")
+          : c?.message;
+
     return (
       <Fragment key={id}>
-        <div className="wrow max-sm:flex max-sm:flex-wrap max-sm:gap-y-2" data-check={id}>
+        <div
+          className="wrow max-sm:flex max-sm:flex-wrap max-sm:gap-y-2"
+          data-check={id}
+          data-state={state}
+        >
           <StateIcon state={state} />
           <div className="min-w-0 flex-1">
-            <div className="t-ui flex items-center gap-2 font-medium text-foreground">
+            <div className="t-ui flex flex-wrap items-center gap-2 font-medium text-foreground">
               <span>{label}</span>
-              {providerIds.has(id) ? (
-                <span className="t-3xs ink4 font-normal">{t("setup.providerTag")}</span>
+              {SUBSCRIPTION_CLI_SET.has(id) ? (
+                <Chip className="t-3xs py-px px-2 font-normal">
+                  {t("setup.subscriptionCliTag")}
+                </Chip>
+              ) : providerIds.has(id) ? (
+                <Chip className="t-3xs py-px px-2 font-normal">{t("setup.providerTag")}</Chip>
+              ) : null}
+              {neutral ? (
+                <Badge tone="idle" icon="info" data-testid="setup-neutral-badge">
+                  {neutralBadgeText}
+                </Badge>
               ) : null}
             </div>
             <div
               className={cn(
                 "t-2xs mt-0.5",
-                needsAttention ? "break-words" : "truncate",
+                needsAttention || neutral ? "break-words" : "truncate",
                 state === "missing" || state === "error" ? "text-status-failed/90" : "ink3",
               )}
               title={c?.message}
             >
-              {state === "checking" ? t("setup.checking") : c?.message}
+              {subtitle}
             </div>
             {c && needsAttention && <CheckDetails check={c} />}
           </div>
-          {c?.fix && needsAttention ? (
+          {c?.fix && (needsAttention || neutral) ? (
             <div className="flex min-w-0 basis-full items-center gap-2 pl-10 sm:basis-auto sm:pl-0">
               <Button
                 size="xs"
@@ -216,7 +254,11 @@ export function SetupChecklist() {
               >
                 <Copy /> <span className="truncate">{c.fix.command}</span>
               </Button>
-              <Button size="sm" onClick={() => setFixing(c)}>
+              <Button
+                size={neutral ? "xs" : "sm"}
+                variant={neutral ? "outline" : "default"}
+                onClick={() => setFixing(c)}
+              >
                 {c.fix.kind === "login" ? (
                   <LogIn />
                 ) : c.fix.kind === "install" ? (
@@ -249,19 +291,19 @@ export function SetupChecklist() {
               aria-hidden="true"
             />
             <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>
-            <span
-              className="chip t-3xs py-px px-2 tabular-nums"
+            <Chip
+              className="t-3xs py-px px-2 tabular-nums"
               data-testid="setup-optional-providers-count"
             >
               {optionalRows.length}
-            </span>
+            </Chip>
           </summary>
           <div className="border-t border-[var(--line)]">{optionalRows.map(renderRow)}</div>
         </details>
       ) : null}
       {data && !data.ready ? (
-        <div
-          className="card mt-4 p-4"
+        <Card
+          className="mt-4 p-4"
           style={{
             boxShadow:
               "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--failed) 32%, transparent)",
@@ -269,17 +311,14 @@ export function SetupChecklist() {
           data-testid="setup-no-providers-notice"
         >
           <div className="flex items-start gap-2.5">
-            <TriangleAlert
-              className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
-              aria-hidden="true"
-            />
+            <DsIcon name="warn" size={16} className="mt-0.5 shrink-0 text-[var(--failed)]" />
             <p className="t-2xs ink2 leading-relaxed">
               {t("setup.noProvidersBefore")}
               <strong>{t("setup.skip")}</strong>
               {t("setup.noProvidersAfter")}
             </p>
           </div>
-        </div>
+        </Card>
       ) : data && primaryFixableChecks.length > 0 ? (
         <div
           className="banner mt-4 rounded-[var(--r-lg)]"
@@ -291,16 +330,11 @@ export function SetupChecklist() {
         >
           {primaryFixableChecks.slice(0, 2).map((check) => (
             <div key={check.id} className="banner-row flex-wrap sm:flex-nowrap">
-              <span
-                className="chip shrink-0"
-                data-tone=""
-                style={{ "--tone": "var(--needs)" } as CSSProperties}
-              >
-                <Terminal className="size-3.5" aria-hidden="true" />
-                <span>{t("setup.terminalChip")}</span>
-              </span>
+              <Chip tone="needs" icon="terminal" className="shrink-0">
+                {t("setup.terminalChip")}
+              </Chip>
               <span className="txt">{check.label}</span>
-              <code className="cmd">$ {check.fix?.command}</code>
+              <CommandPill>$ {check.fix?.command}</CommandPill>
               <Button
                 size="xs"
                 variant="outline"

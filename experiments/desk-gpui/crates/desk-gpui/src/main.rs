@@ -53,6 +53,7 @@ mod schedule_pane;
 mod selectable_text;
 mod server_host;
 mod settings_pane;
+mod setup_view;
 mod studios_think_pane;
 mod surface_state;
 mod task_pane;
@@ -161,6 +162,10 @@ use crate::reports_pane::{
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
+use crate::setup_view::{
+    SetupAction, SetupViewState, open_command_in_external_terminal, render_setup_body,
+    should_auto_enter_setup,
+};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
@@ -208,6 +213,7 @@ actions!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterMode {
     Home,
+    Setup,
     WorkspaceEmpty,
     Project,
     Confirm,
@@ -1624,6 +1630,8 @@ struct DeskApp {
     action_notice: Option<(String, bool)>,
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
+    setup_state: SetupViewState,
+    setup_scroll: ScrollHandle,
     factory_settings: Option<desk_protocol::FactorySettings>,
     workflow_records: workflow_progress::WorkflowRecords,
     workflow_drawer: workflow_progress::WorkflowDrawer,
@@ -3137,6 +3145,8 @@ impl DeskApp {
             action_notice: None,
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            setup_state: SetupViewState::default(),
+            setup_scroll: ScrollHandle::new(),
             factory_settings: None,
             workflow_records: Default::default(),
             workflow_drawer: Default::default(),
@@ -3176,6 +3186,9 @@ impl DeskApp {
             app.backend.fetch_host_status();
             app.backend.refresh_factory_settings();
             app.sync_status_bar_usage(true);
+            let initial_generation = app.quota_connection_generation.load(Ordering::Acquire);
+            app.setup_state.loading = true;
+            app.backend.fetch_setup_status(initial_generation, false);
         }
 
         match app.center_mode {
@@ -3198,7 +3211,7 @@ impl DeskApp {
                 .focus_handle
                 .focus(window),
             CenterMode::StudiosThink => app.studios_think_pane.read(cx).focus_handle.focus(window),
-            CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
+            CenterMode::Settings | CenterMode::WorkspaceEmpty | CenterMode::Setup => {}
         }
 
         cx.spawn(async move |this, cx| {
@@ -4379,6 +4392,9 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
+                self.setup_state.reset_for_new_connection();
+                self.setup_state.loading = true;
+                self.backend.fetch_setup_status(generation, false);
                 if SecondaryHydrationTracker::should_hydrate_qa_now(
                     self.center_mode,
                     self.project_tab,
@@ -4955,7 +4971,8 @@ impl DeskApp {
                     });
                 } else if matches!(
                     self.center_mode,
-                    CenterMode::WorkspaceEmpty
+                    CenterMode::Setup
+                        | CenterMode::WorkspaceEmpty
                         | CenterMode::Confirm
                         | CenterMode::Bots
                         | CenterMode::Connections
@@ -7309,17 +7326,198 @@ impl DeskApp {
             BackendMsg::AccountLoginCommandLoaded(_, _, res) => match res {
                 Ok(cmd) => {
                     self.provider_accounts_state.login_command = Some(cmd);
+                    self.provider_accounts_state.login_command_notice = None;
                     self.provider_accounts_state.error_message = None;
                     cx.notify();
                 }
                 Err(err) => {
                     self.provider_accounts_state.login_command = None;
+                    self.provider_accounts_state.login_command_notice = None;
                     self.provider_accounts_state.error_message = Some(err);
                     cx.notify();
                 }
             },
             BackendMsg::DismissAccountLoginCommand(_, _) => {
                 self.provider_accounts_state.login_command = None;
+                self.provider_accounts_state.login_command_notice = None;
+                cx.notify();
+            }
+            BackendMsg::CopyProviderLoginCommand(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+                self.provider_accounts_state.login_command_notice =
+                    Some("격리 프로필 로그인 명령을 클립보드에 복사했습니다.".to_string());
+                cx.notify();
+            }
+            BackendMsg::OpenProviderLoginCommandInTerminal(cmd) => {
+                match plan_provider_login_terminal_action(self.connection_mode.is_remote(), &cmd) {
+                    ProviderLoginTerminalAction::CopyOnlyWithNotice {
+                        clipboard_command,
+                        notice,
+                    } => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_command));
+                        self.provider_accounts_state.error_message = None;
+                        self.provider_accounts_state.login_command_notice = Some(notice);
+                    }
+                    ProviderLoginTerminalAction::LaunchLocalTerminal { command, env, cwd } => {
+                        match open_command_in_external_terminal(&command, &env, cwd.as_deref()) {
+                            Ok(()) => {
+                                self.provider_accounts_state.error_message = None;
+                                self.provider_accounts_state.login_command_notice = Some(
+                                    "터미널에서 로그인 명령을 열었습니다. 로그인을 마친 뒤 '다시 확인'을 눌러 주세요."
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                let full =
+                                    crate::provider_accounts_view::format_isolated_login_command(&cmd);
+                                cx.write_to_clipboard(ClipboardItem::new_string(full));
+                                self.provider_accounts_state.login_command_notice =
+                                    Some(format!("{err} 명령을 클립보드에 복사했습니다."));
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::OpenSetupView => {
+                self.center_mode = CenterMode::Setup;
+                self.setup_state.loading = true;
+                self.setup_state.error_message = None;
+                self.setup_state.notice_message = None;
+                self.backend.fetch_setup_status(generation, true);
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::SetupStatusLoaded(_, _, res) => {
+                self.setup_state.loading = false;
+                match res {
+                    Ok(status) => {
+                        let user_navigated_away = !matches!(
+                            self.center_mode,
+                            CenterMode::Home | CenterMode::WorkspaceEmpty
+                        );
+                        let should_enter = should_auto_enter_setup(
+                            &status,
+                            self.setup_state.settings_setup_completed,
+                            self.setup_state.auto_entry_evaluated,
+                            user_navigated_away,
+                        );
+                        self.setup_state.auto_entry_evaluated = true;
+                        self.setup_state.status = Some(status);
+                        self.setup_state.error_message = None;
+                        if should_enter {
+                            self.center_mode = CenterMode::Setup;
+                            self.sync_sidebar_selection(cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.setup_state.auto_entry_evaluated = true;
+                        self.setup_state.error_message = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SetupCompleted(_, res) => {
+                if apply_setup_completed(
+                    &mut self.setup_state,
+                    &mut self.center_mode,
+                    &mut self.last_workspace_mode,
+                    &mut self.pending_thread_focus,
+                    res,
+                ) {
+                    self.sync_sidebar_selection(cx);
+                }
+                cx.notify();
+            }
+            BackendMsg::SetupLoginCommandLoaded {
+                tool,
+                fallback_command,
+                result,
+                ..
+            } => {
+                if self.setup_state.opening_terminal_tool.as_deref() == Some(tool.as_str()) {
+                    self.setup_state.opening_terminal_tool = None;
+                }
+                let cmd_line = match result {
+                    Ok(resp) => resp.full_command_line(),
+                    Err(_) => fallback_command,
+                };
+                let empty_env = std::collections::BTreeMap::new();
+                match open_command_in_external_terminal(&cmd_line, &empty_env, None) {
+                    Ok(()) => {
+                        self.setup_state.error_message = None;
+                        self.setup_state.notice_message = Some(format!(
+                            "터미널에서 `{cmd_line}` 명령을 열었습니다. 로그인을 마친 뒤 '다시 확인'을 눌러 주세요."
+                        ));
+                    }
+                    Err(err) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd_line.clone()));
+                        self.setup_state.error_message =
+                            Some(format!("{err} 명령을 클립보드에 복사했습니다: {cmd_line}"));
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SetupUiAction(action) => {
+                match action {
+                    SetupAction::Refresh => {
+                        self.setup_state.loading = true;
+                        self.setup_state.error_message = None;
+                        self.setup_state.notice_message = None;
+                        self.backend.fetch_setup_status(generation, true);
+                    }
+                    SetupAction::CopyCommand { command, .. } => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                        self.setup_state.error_message = None;
+                        self.setup_state.notice_message =
+                            Some(format!("명령을 클립보드에 복사했습니다: {command}"));
+                    }
+                    SetupAction::OpenInTerminal {
+                        tool_id,
+                        fallback_command,
+                        use_login_api,
+                    } => {
+                        self.setup_state.error_message = None;
+                        if use_login_api {
+                            self.setup_state.opening_terminal_tool = Some(tool_id.clone());
+                            self.backend.fetch_setup_login_command(
+                                generation,
+                                tool_id,
+                                fallback_command,
+                            );
+                        } else {
+                            let empty_env = std::collections::BTreeMap::new();
+                            match open_command_in_external_terminal(
+                                &fallback_command,
+                                &empty_env,
+                                None,
+                            ) {
+                                Ok(()) => {
+                                    self.setup_state.notice_message = Some(format!(
+                                        "터미널에서 `{fallback_command}` 명령을 열었습니다. 완료 후 '다시 확인'을 눌러 주세요."
+                                    ));
+                                }
+                                Err(err) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        fallback_command.clone(),
+                                    ));
+                                    self.setup_state.error_message = Some(format!(
+                                        "{err} 명령을 클립보드에 복사했습니다: {fallback_command}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    SetupAction::ToggleDetails(tool_id) => {
+                        self.setup_state.toggle_details(&tool_id);
+                    }
+                    SetupAction::Complete | SetupAction::Skip => {
+                        if !self.setup_state.completing {
+                            begin_setup_completion(&mut self.setup_state);
+                            self.backend.complete_setup(generation);
+                        }
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::OpenAddAccountModal(connection) => {
@@ -7629,6 +7827,7 @@ impl DeskApp {
                 match res {
                     Ok(doc) => {
                         self.settings_document_connection.store(connection, Ordering::Release);
+                        self.setup_state.settings_setup_completed = doc.is_setup_completed();
                         self.settings_pane.update(cx, |p, cx| {
                             p.apply_settings_document(*doc, cx);
                         });
@@ -7954,6 +8153,9 @@ impl DeskApp {
 
         if let Some(snap) = &state.snapshot {
             let settings_doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
+            self.setup_state.settings_setup_completed =
+                desk_protocol::is_setup_completed_in_settings(&snap.settings)
+                    || settings_doc.is_setup_completed();
             self.picker_providers =
                 parse_picker_providers_with_settings(&snap.runner.providers, &settings_doc.models);
             self.settings_pane.update(cx, |p, cx| {
@@ -8782,7 +8984,7 @@ impl DeskApp {
             .or_else(|| self.projects.first().map(|p| p.id.clone()));
         let selection = match self.center_mode {
             CenterMode::Home => SidebarSelection::Home,
-            CenterMode::WorkspaceEmpty => SidebarSelection::None,
+            CenterMode::Setup | CenterMode::WorkspaceEmpty => SidebarSelection::None,
             CenterMode::Confirm => SidebarSelection::Confirm,
             CenterMode::Project => self
                 .active_project_id
@@ -8897,6 +9099,12 @@ impl DeskApp {
             CenterMode::Settings => {
                 self.ensure_mcp_marketplace_hydrated(false);
                 self.ensure_connections_hydrated(false);
+            }
+            CenterMode::Setup => {
+                let generation = self.quota_connection_generation.load(Ordering::Acquire);
+                self.setup_state.loading = true;
+                self.setup_state.error_message = None;
+                self.backend.fetch_setup_status(generation, true);
             }
             CenterMode::WorkspaceEmpty => {}
         }
@@ -11061,6 +11269,9 @@ impl DeskApp {
                 &self.provider_account_search_state.search_query,
                 palette,
                 move |action| match action {
+                    ProviderSettingsAction::OpenSetup => {
+                        let _ = ui_tx.try_send(BackendMsg::OpenSetupView);
+                    }
                     ProviderSettingsAction::OpenAddAccount => {
                         let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
                     }
@@ -11078,6 +11289,12 @@ impl DeskApp {
                     }
                     ProviderSettingsAction::ShowLoginCommand(id) => {
                         backend.fetch_account_login_command(view_generation, id);
+                    }
+                    ProviderSettingsAction::CopyLoginCommand(command) => {
+                        let _ = ui_tx.try_send(BackendMsg::CopyProviderLoginCommand(command));
+                    }
+                    ProviderSettingsAction::OpenLoginCommandInTerminal(cmd) => {
+                        let _ = ui_tx.try_send(BackendMsg::OpenProviderLoginCommandInTerminal(cmd));
                     }
                     ProviderSettingsAction::DeleteAccount(id) => {
                         backend.delete_provider_account(view_generation, id);
@@ -11869,6 +12086,12 @@ impl DeskApp {
     ) -> gpui::Div {
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
+            CenterMode::Setup => {
+                let ui_tx = self.backend.ui_tx.clone();
+                render_setup_body(&self.setup_state, &self.setup_scroll, palette, move |action| {
+                    let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));
+                })
+            }
             CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
             CenterMode::Confirm => div()
                 .flex_1()
@@ -12478,6 +12701,7 @@ fn resolve_context_label(
     match mode {
         CenterMode::Home => "홈".to_string(),
         CenterMode::WorkspaceEmpty => "AgentFlow".to_string(),
+        CenterMode::Setup => "초기 설정".to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
                 format!("확인 · {confirm_count}건")
@@ -13630,6 +13854,82 @@ fn build_sidebar_project_items(
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderLoginTerminalAction {
+    CopyOnlyWithNotice {
+        clipboard_command: String,
+        notice: String,
+    },
+    LaunchLocalTerminal {
+        command: String,
+        env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
+    },
+}
+
+fn plan_provider_login_terminal_action(
+    is_remote: bool,
+    cmd: &desk_protocol::AccountLoginCommandResponse,
+) -> ProviderLoginTerminalAction {
+    if is_remote {
+        return ProviderLoginTerminalAction::CopyOnlyWithNotice {
+            clipboard_command: crate::provider_accounts_view::format_isolated_login_command(cmd),
+            notice: "원격 연결에서는 서버 경로로 로컬 터미널을 열 수 없어 로그인 명령을 클립보드에 복사했습니다. 원격 호스트 터미널에서 실행한 뒤 '다시 확인'을 눌러 주세요.".to_string(),
+        };
+    }
+    let env: std::collections::BTreeMap<String, String> = cmd.env.clone().into_iter().collect();
+    let cwd = (!cmd.cwd.trim().is_empty()).then(|| cmd.cwd.clone());
+    ProviderLoginTerminalAction::LaunchLocalTerminal {
+        command: cmd.command.clone(),
+        env,
+        cwd,
+    }
+}
+
+fn begin_setup_completion(state: &mut SetupViewState) {
+    state.completing = true;
+    state.error_message = None;
+    state.notice_message = None;
+}
+
+fn apply_setup_completed(
+    state: &mut SetupViewState,
+    center_mode: &mut CenterMode,
+    last_workspace_mode: &mut CenterMode,
+    pending_thread_focus: &mut bool,
+    res: Result<desk_protocol::SetupCompleteResponse, String>,
+) -> bool {
+    state.completing = false;
+    match res {
+        Ok(done) => {
+            if !done.is_completed() {
+                state.error_message = Some(
+                    "초기 설정 완료 상태를 저장하지 못했습니다. 다시 시도해 주세요.".to_string(),
+                );
+                return false;
+            }
+            state.settings_setup_completed = true;
+            state.auto_entry_evaluated = true;
+            if let Some(status) = &mut state.status {
+                status.setup_completed = true;
+            }
+            state.error_message = None;
+            if *center_mode == CenterMode::Setup {
+                *center_mode = CenterMode::Home;
+                *last_workspace_mode = CenterMode::Home;
+                *pending_thread_focus = true;
+                return true;
+            }
+            false
+        }
+        Err(err) => {
+            state.notice_message = None;
+            state.error_message = Some(err);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13687,6 +13987,10 @@ mod tests {
         assert_eq!(
             resolve_context_label(CenterMode::WorkspaceEmpty, None, None, None, None, 0),
             "AgentFlow"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Setup, None, None, None, None, 0),
+            "초기 설정"
         );
         assert_eq!(
             resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
@@ -15568,5 +15872,131 @@ mod tests {
         );
 
         backend.finish_bot_model_patch_for_test("bot-1", true);
+    }
+
+    #[test]
+    fn setup_completion_waits_for_server_and_stays_on_setup_on_error() {
+        let mut state = SetupViewState {
+            status: Some(desk_protocol::SetupStatusResponse {
+                setup_completed: false,
+                ..Default::default()
+            }),
+            settings_setup_completed: false,
+            auto_entry_evaluated: false,
+            ..Default::default()
+        };
+        let mut center_mode = CenterMode::Setup;
+        let mut last_workspace_mode = CenterMode::WorkspaceEmpty;
+        let mut pending_thread_focus = false;
+
+        begin_setup_completion(&mut state);
+        assert!(state.completing);
+        assert!(!state.settings_setup_completed);
+        assert!(!state.auto_entry_evaluated);
+
+        let switched_on_err = apply_setup_completed(
+            &mut state,
+            &mut center_mode,
+            &mut last_workspace_mode,
+            &mut pending_thread_focus,
+            Err("서버 저장 실패 (500)".to_string()),
+        );
+        assert!(!switched_on_err);
+        assert!(!state.completing);
+        assert!(!state.settings_setup_completed);
+        assert_eq!(state.error_message.as_deref(), Some("서버 저장 실패 (500)"));
+        assert_eq!(center_mode, CenterMode::Setup);
+        assert!(!pending_thread_focus);
+
+        begin_setup_completion(&mut state);
+        assert!(state.error_message.is_none());
+        let switched_on_incomplete = apply_setup_completed(
+            &mut state,
+            &mut center_mode,
+            &mut last_workspace_mode,
+            &mut pending_thread_focus,
+            Ok(desk_protocol::SetupCompleteResponse {
+                ok: Some(false),
+                setup_completed: Some(false),
+                setup: None,
+            }),
+        );
+        assert!(!switched_on_incomplete);
+        assert!(!state.settings_setup_completed);
+        assert!(state.error_message.is_some());
+        assert_eq!(center_mode, CenterMode::Setup);
+
+        begin_setup_completion(&mut state);
+        let switched_on_ok = apply_setup_completed(
+            &mut state,
+            &mut center_mode,
+            &mut last_workspace_mode,
+            &mut pending_thread_focus,
+            Ok(desk_protocol::SetupCompleteResponse {
+                ok: Some(true),
+                setup_completed: Some(true),
+                setup: None,
+            }),
+        );
+        assert!(switched_on_ok);
+        assert!(!state.completing);
+        assert!(state.settings_setup_completed);
+        assert!(state.auto_entry_evaluated);
+        assert!(state.error_message.is_none());
+        assert_eq!(center_mode, CenterMode::Home);
+        assert_eq!(last_workspace_mode, CenterMode::Home);
+        assert!(pending_thread_focus);
+        assert!(state.status.as_ref().is_some_and(|s| s.setup_completed));
+    }
+
+    #[test]
+    fn provider_login_terminal_action_copies_instead_of_launching_when_remote() {
+        let mut env = HashMap::new();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/srv/remote/profiles/claude-work".to_string(),
+        );
+        let cmd = desk_protocol::AccountLoginCommandResponse {
+            account_id: "acct-1".to_string(),
+            command: "claude login".to_string(),
+            argv: vec!["claude".to_string(), "login".to_string()],
+            env_keys: vec!["CLAUDE_CONFIG_DIR".to_string()],
+            env,
+            cwd: "/srv/remote/workspace".to_string(),
+            profile_dir: "/srv/remote/profiles/claude-work".to_string(),
+        };
+
+        let remote_action = plan_provider_login_terminal_action(true, &cmd);
+        match remote_action {
+            ProviderLoginTerminalAction::CopyOnlyWithNotice {
+                clipboard_command,
+                notice,
+            } => {
+                assert_eq!(
+                    clipboard_command,
+                    "CLAUDE_CONFIG_DIR=/srv/remote/profiles/claude-work claude login"
+                );
+                assert!(notice.contains("원격 연결"));
+                assert!(notice.contains("클립보드"));
+            }
+            ProviderLoginTerminalAction::LaunchLocalTerminal { .. } => {
+                panic!("remote mode must not launch local terminal with server cwd");
+            }
+        }
+
+        let local_action = plan_provider_login_terminal_action(false, &cmd);
+        match local_action {
+            ProviderLoginTerminalAction::LaunchLocalTerminal { command, env, cwd } => {
+                assert_eq!(command, "claude login");
+                assert_eq!(cwd.as_deref(), Some("/srv/remote/workspace"));
+                assert_eq!(
+                    env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+                    Some("/srv/remote/profiles/claude-work")
+                );
+            }
+            ProviderLoginTerminalAction::CopyOnlyWithNotice { .. } => {
+                panic!("local mode should launch local terminal");
+            }
+        }
     }
 }

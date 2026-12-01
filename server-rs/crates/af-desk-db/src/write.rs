@@ -2799,6 +2799,7 @@ fn apply_settings_patch_on_conn(
     let mut base = try_read_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
+    crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::dedup_disabled_providers(&mut base);
     let next_disabled = disabled_providers_from_settings(&base);
     let newly_disabled: Vec<String> = next_disabled

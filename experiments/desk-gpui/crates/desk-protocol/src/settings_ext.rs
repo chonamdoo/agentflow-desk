@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::client::{DeskClient, FactorySettings, decode_json_response};
 use crate::error::DeskError;
+use crate::setup::SetupSettings;
 use crate::types::AfState;
 
 fn default_true() -> bool {
@@ -653,12 +654,20 @@ pub struct SettingsDocument {
     pub image_generation: ImageGenerationSettings,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(default)]
+    pub setup: SetupSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_completed: Option<bool>,
 }
 
 impl SettingsDocument {
     /// Parses a `Snapshot.settings` JSON value into a normalized `SettingsDocument`.
     pub fn from_snapshot_value(value: &Value) -> Self {
         serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+
+    pub fn is_setup_completed(&self) -> bool {
+        self.setup.completed || self.setup_completed.unwrap_or(false)
     }
 
     /// Returns the effective UI language (`"ko"` or `"en"`).

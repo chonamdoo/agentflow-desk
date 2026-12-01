@@ -62,3 +62,7 @@ harness = false
 [[test]]
 name = "pane_layout_audit"
 harness = false
+
+[[test]]
+name = "setup_onboarding_layout"
+harness = false

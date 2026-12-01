@@ -414,6 +414,25 @@ impl RunningServer {
         self.state.tailscale_serve.set_test_binary(bin);
     }
 
+    /// Configures isolated setup CLI probe paths and cache TTL for tests.
+    pub fn set_test_setup_probe_env(
+        &self,
+        env: Option<crate::setup_status::SetupProbeEnv>,
+        ttl: Option<Duration>,
+    ) {
+        self.state
+            .batch2_state
+            .setup_status_cache
+            .configure_for_test(env, ttl);
+    }
+
+    /// Subscribes to realtime events broadcast by the server.
+    pub fn subscribe_realtime_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::routes_batch4::RealtimeEvent> {
+        self.state.batch4_state.subscribe()
+    }
+
     pub fn url(&self) -> String {
         let ip = self.local_addr.ip();
         if ip.is_ipv6() {

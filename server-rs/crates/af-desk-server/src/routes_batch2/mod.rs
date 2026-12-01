@@ -110,6 +110,7 @@ pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
+    pub setup_status_cache: crate::setup_status::SetupStatusCache,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     remote_access_lock: Mutex<()>,

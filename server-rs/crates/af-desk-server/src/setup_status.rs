@@ -1,0 +1,1327 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use af_desk_db::write::now_iso;
+use af_redact::redact_sensitive_text;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+
+use crate::agy_account::resolve_user_home_dir;
+use crate::session_runner::build_enriched_path_with_system_dirs;
+
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
+const MIN_NODE_MAJOR: u64 = 24;
+const MAX_DETAIL_CHARS: usize = 300;
+const AGY_INSTALL_COMMAND: &str = "curl -fsSL https://antigravity.google/install.sh | sh";
+
+/// Fix command shown for a setup check item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupCommand {
+    pub kind: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Detection result for a single CLI tool in `/api/setup/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupCheck {
+    pub id: String,
+    pub label: String,
+    pub state: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub executable_path: Option<String>,
+    pub logged_in: Option<bool>,
+    pub auth_method: Option<String>,
+    pub account: Option<String>,
+    pub login_expires_at: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub fix: Option<SetupCommand>,
+    pub duration_ms: u64,
+}
+
+/// Warning entry included in `/api/setup/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupWarning {
+    pub id: String,
+    pub message: String,
+}
+
+/// Response payload for `GET /api/setup/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupStatus {
+    pub checked_at: String,
+    pub setup_completed: bool,
+    pub ready: bool,
+    pub checks: Vec<SetupCheck>,
+    pub warnings: Vec<SetupWarning>,
+}
+
+/// Search path and timeout configuration for CLI setup probes.
+#[derive(Debug, Clone)]
+pub struct SetupProbeEnv {
+    pub path: String,
+    pub home: PathBuf,
+    pub system_dirs: Vec<PathBuf>,
+    pub use_enriched_home_dirs: bool,
+    pub command_timeout: Duration,
+}
+
+impl SetupProbeEnv {
+    pub fn for_production(data_dir: &Path) -> Self {
+        let home = resolve_user_home_dir(data_dir);
+        let path = std::env::var("PATH").unwrap_or_default();
+        Self {
+            path,
+            home,
+            system_dirs: vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ],
+            use_enriched_home_dirs: true,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+        }
+    }
+
+    pub fn for_isolated_path(bin_dir: PathBuf, home: PathBuf, command_timeout: Duration) -> Self {
+        Self {
+            path: bin_dir.display().to_string(),
+            home,
+            system_dirs: Vec::new(),
+            use_enriched_home_dirs: false,
+            command_timeout,
+        }
+    }
+
+    fn effective_search_path(&self) -> String {
+        if !self.use_enriched_home_dirs {
+            return self.path.clone();
+        }
+        let sys_refs: Vec<&Path> = self.system_dirs.iter().map(PathBuf::as_path).collect();
+        build_enriched_path_with_system_dirs(Some(&self.home), Some(&self.path), &sys_refs)
+    }
+}
+
+struct SetupCacheInner {
+    cached: Option<(Instant, SetupStatus)>,
+    ttl: Duration,
+    test_env: Option<SetupProbeEnv>,
+}
+
+impl Default for SetupCacheInner {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            ttl: DEFAULT_CACHE_TTL,
+            test_env: None,
+        }
+    }
+}
+
+/// TTL cache and serialized runner for `GET /api/setup/status`.
+#[derive(Default)]
+pub struct SetupStatusCache {
+    inner: Mutex<SetupCacheInner>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl SetupStatusCache {
+    pub fn configure_for_test(&self, env: Option<SetupProbeEnv>, ttl: Option<Duration>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.test_env = env;
+        if let Some(custom_ttl) = ttl {
+            guard.ttl = custom_ttl;
+        }
+        guard.cached = None;
+    }
+
+    pub async fn get_status(
+        &self,
+        data_dir: &Path,
+        setup_completed: bool,
+        refresh: bool,
+    ) -> SetupStatus {
+        if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
+            return cached;
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
+            return cached;
+        }
+        let (env, previous) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let env = guard
+                .test_env
+                .clone()
+                .unwrap_or_else(|| SetupProbeEnv::for_production(data_dir));
+            let previous = guard.cached.as_ref().map(|(_, s)| s.clone());
+            (env, previous)
+        };
+
+        let status = run_all_checks(&env, setup_completed, previous.as_ref()).await;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.cached = Some((Instant::now(), status.clone()));
+        status
+    }
+
+    fn read_fresh_cached(&self, setup_completed: bool) -> Option<SetupStatus> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (cached_at, status) = guard.cached.as_ref()?;
+        if cached_at.elapsed() >= guard.ttl {
+            return None;
+        }
+        let mut out = status.clone();
+        out.setup_completed = setup_completed;
+        Some(out)
+    }
+}
+
+pub fn login_command_spec(tool: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match tool {
+        "claude" => Some(("claude login", vec!["login"])),
+        "codex" => Some(("codex login", vec!["login"])),
+        "agy" => Some(("agy acp --login", vec!["acp", "--login"])),
+        "gh" => Some(("gh auth login", vec!["auth", "login"])),
+        _ => None,
+    }
+}
+
+async fn run_all_checks(
+    env: &SetupProbeEnv,
+    setup_completed: bool,
+    previous: Option<&SetupStatus>,
+) -> SetupStatus {
+    let (claude, codex, agy, gh, git, node) = tokio::join!(
+        check_claude(env),
+        check_codex(env),
+        check_agy(env),
+        check_gh(env),
+        check_git(env),
+        check_node(env),
+    );
+    let checks = vec![claude, codex, agy, gh, git, node];
+    let ready = is_setup_ready(&checks);
+    let warnings = build_warnings(&checks, previous);
+    SetupStatus {
+        checked_at: now_iso(),
+        setup_completed,
+        ready,
+        checks,
+        warnings,
+    }
+}
+
+fn is_setup_ready(checks: &[SetupCheck]) -> bool {
+    checks.iter().any(|check| match check.id.as_str() {
+        "claude" | "codex" => check.installed && check.logged_in == Some(true),
+        "agy" => check.installed,
+        _ => false,
+    })
+}
+
+fn build_warnings(checks: &[SetupCheck], previous: Option<&SetupStatus>) -> Vec<SetupWarning> {
+    checks
+        .iter()
+        .filter(|check| {
+            check.state == "warning"
+                || (check.state == "missing"
+                    && previous.is_some_and(|prev| {
+                        prev.checks
+                            .iter()
+                            .any(|before| before.id == check.id && before.state == "ok")
+                    }))
+        })
+        .map(|check| SetupWarning {
+            id: check.id.clone(),
+            message: check.message.clone(),
+        })
+        .collect()
+}
+
+fn base_check(id: &str, label: &str) -> SetupCheck {
+    SetupCheck {
+        id: id.to_string(),
+        label: label.to_string(),
+        state: "missing".to_string(),
+        installed: false,
+        version: None,
+        executable_path: None,
+        logged_in: None,
+        auth_method: None,
+        account: None,
+        login_expires_at: None,
+        message: String::new(),
+        detail: None,
+        fix: None,
+        duration_ms: 0,
+    }
+}
+
+fn fix_cmd(kind: &str, command: &str, url: Option<&str>) -> SetupCommand {
+    SetupCommand {
+        kind: kind.to_string(),
+        command: command.to_string(),
+        url: url.map(ToString::to_string),
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+async fn check_claude(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("claude", "Claude Code");
+    let Some(bin) = find_executable("claude", env) else {
+        check.message = "Claude Code가 설치되지 않았습니다".to_string();
+        check.fix = Some(fix_cmd(
+            "install",
+            "npm install -g @anthropic-ai/claude-code",
+            None,
+        ));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    let (ver_run, auth_run) = tokio::join!(
+        run_cli_command(&bin, &["--version"], env),
+        run_cli_command(&bin, &["auth", "status"], env),
+    );
+    if ver_run.code == Some(0) {
+        check.version = parse_version(&ver_run.stdout);
+    }
+
+    let login = fix_cmd("login", "claude login", None);
+    if auth_run.timed_out {
+        check.state = "warning".to_string();
+        check.message = "Claude Code 로그인 상태 확인 시간이 초과되었습니다".to_string();
+        check.detail = Some(format_run_detail("claude auth status", &auth_run));
+        check.fix = Some(login);
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    let Some(auth) = parse_claude_auth(&auth_run.stdout) else {
+        check.state = "warning".to_string();
+        check.message = "Claude Code 로그인 상태를 확인할 수 없습니다".to_string();
+        check.detail = Some(format_run_detail("claude auth status", &auth_run));
+        check.fix = Some(login);
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.logged_in = Some(auth.logged_in);
+    check.auth_method = auth.auth_method;
+    check.account = auth.account;
+    check.login_expires_at = auth.login_expires_at.clone();
+
+    if !auth.logged_in {
+        check.state = "missing".to_string();
+        check.message = "Claude Code 로그인이 필요합니다".to_string();
+        check.fix = Some(login);
+    } else if expires_within(auth.login_expires_at.as_deref(), LOGIN_EXPIRY_WARNING_DAYS) {
+        check.state = "warning".to_string();
+        check.message = "Claude Code 로그인이 곧 만료됩니다. 다시 로그인하세요".to_string();
+        check.fix = Some(login);
+    } else {
+        check.state = "ok".to_string();
+        check.message = "로그인됨".to_string();
+    }
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+async fn check_codex(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("codex", "Codex");
+    let Some(bin) = find_executable("codex", env) else {
+        check.message = "Codex가 설치되지 않았습니다".to_string();
+        check.fix = Some(fix_cmd("install", "npm install -g @openai/codex", None));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    let (ver_run, auth_run) = tokio::join!(
+        run_cli_command(&bin, &["--version"], env),
+        run_cli_command(&bin, &["login", "status"], env),
+    );
+    if ver_run.code == Some(0) {
+        check.version = parse_version(&ver_run.stdout);
+    }
+
+    let login = fix_cmd("login", "codex login", None);
+    if auth_run.timed_out {
+        check.state = "warning".to_string();
+        check.message = "Codex 로그인 상태 확인 시간이 초과되었습니다".to_string();
+        check.detail = Some(format_run_detail("codex login status", &auth_run));
+        check.fix = Some(login);
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    let combined = format!("{}\n{}", auth_run.stdout, auth_run.stderr);
+    let parsed = parse_codex_login(auth_run.code, &combined);
+    if !parsed.logged_in {
+        check.state = "missing".to_string();
+        check.logged_in = Some(false);
+        check.message = "Codex 로그인이 필요합니다".to_string();
+        if auth_run.code != Some(0) && !contains_ascii_ci(&combined, "not logged in") {
+            check.detail = Some(format_run_detail("codex login status", &auth_run));
+        }
+        check.fix = Some(login);
+    } else {
+        check.state = "ok".to_string();
+        check.logged_in = Some(true);
+        check.auth_method = parsed.auth_method;
+        check.message = "로그인됨".to_string();
+    }
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+async fn check_agy(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("agy", "Antigravity (agy)");
+    let Some(bin) = find_executable("agy", env) else {
+        check.message = "Antigravity (agy)가 설치되지 않았습니다".to_string();
+        check.fix = Some(fix_cmd(
+            "install",
+            AGY_INSTALL_COMMAND,
+            Some("https://antigravity.google/docs/getting-started"),
+        ));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    check.state = "unknown".to_string();
+    check.logged_in = None;
+    check.message = "세션 시작 시 확인".to_string();
+    check.fix = Some(fix_cmd("login", "agy acp --login", None));
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+async fn check_gh(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("gh", "GitHub CLI");
+    let Some(bin) = find_executable("gh", env) else {
+        check.fix = gh_install_command(std::env::consts::OS)
+            .map(|cmd| fix_cmd("install", cmd, Some("https://cli.github.com")));
+        check.message = if check.fix.is_some() {
+            "GitHub CLI가 설치되지 않았습니다 (선택)".to_string()
+        } else {
+            "GitHub CLI가 설치되지 않았습니다 (선택 · https://github.com/cli/cli#installation 참고)"
+                .to_string()
+        };
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    let (ver_run, json_run) = tokio::join!(
+        run_cli_command(&bin, &["--version"], env),
+        run_cli_command(&bin, &["auth", "status", "--json", "hosts"], env),
+    );
+    if ver_run.code == Some(0) {
+        check.version = parse_version(&ver_run.stdout);
+    }
+
+    let auth = if let Some(parsed) = parse_gh_auth_json(&json_run.stdout) {
+        parsed
+    } else if json_run.timed_out {
+        check.state = "warning".to_string();
+        check.message = "GitHub CLI 로그인 상태 확인 시간이 초과되었습니다".to_string();
+        check.detail = Some(format_run_detail("gh auth status", &json_run));
+        check.fix = Some(fix_cmd("login", "gh auth login", None));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    } else {
+        let text_run = run_cli_command(&bin, &["auth", "status"], env).await;
+        let combined = format!("{}\n{}", text_run.stdout, text_run.stderr);
+        parse_gh_auth_text(text_run.code, &combined)
+    };
+
+    if !auth.logged_in {
+        check.state = "missing".to_string();
+        check.logged_in = Some(false);
+        check.message = "GitHub CLI 로그인이 필요합니다".to_string();
+        check.fix = Some(fix_cmd("login", "gh auth login", None));
+    } else {
+        check.state = "ok".to_string();
+        check.logged_in = Some(true);
+        check.account = auth.account;
+        check.message = "로그인됨".to_string();
+    }
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+async fn check_git(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("git", "git");
+    let Some(bin) = find_executable("git", env) else {
+        check.fix = git_install_command(std::env::consts::OS)
+            .map(|cmd| fix_cmd("install", cmd, Some("https://git-scm.com/downloads")));
+        check.message = if check.fix.is_some() {
+            "git이 설치되지 않았습니다".to_string()
+        } else {
+            "git이 설치되지 않았습니다 (패키지 관리자로 설치 · https://git-scm.com/downloads)"
+                .to_string()
+        };
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    let (ver_run, name_run, email_run) = tokio::join!(
+        run_cli_command(&bin, &["--version"], env),
+        run_cli_command(&bin, &["config", "--get", "user.name"], env),
+        run_cli_command(&bin, &["config", "--get", "user.email"], env),
+    );
+    if ver_run.code != Some(0) {
+        check.message = "git을 실행할 수 없습니다".to_string();
+        check.detail = Some(format_run_detail("git --version", &ver_run));
+        check.fix = git_install_command(std::env::consts::OS)
+            .map(|cmd| fix_cmd("install", cmd, Some("https://git-scm.com/downloads")));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    check.version = parse_version(&ver_run.stdout);
+    let user = name_run.stdout.trim();
+    let email = email_run.stdout.trim();
+    check.account = match (user.is_empty(), email.is_empty()) {
+        (false, false) => Some(format!("{user} <{email}>")),
+        (false, true) => Some(user.to_string()),
+        (true, false) => Some(email.to_string()),
+        (true, true) => None,
+    };
+
+    if user.is_empty() || email.is_empty() {
+        check.state = "warning".to_string();
+        check.message = "git user.name과 user.email이 설정되지 않았습니다".to_string();
+        check.fix = Some(fix_cmd(
+            "configure",
+            "git config --global user.name \"Your Name\" && git config --global user.email \"you@example.com\"",
+            None,
+        ));
+    } else {
+        check.state = "ok".to_string();
+        check.message = "사용자 정보 설정됨".to_string();
+    }
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+async fn check_node(env: &SetupProbeEnv) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_check("node", "Node.js");
+    let Some(bin) = find_executable("node", env) else {
+        check.message = format!(
+            "Node.js가 설치되지 않았습니다 (Node.js {MIN_NODE_MAJOR} 이상 필요 · https://nodejs.org)"
+        );
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    };
+
+    let ver_run = run_cli_command(&bin, &["--version"], env).await;
+    check.executable_path = Some(bin.display().to_string());
+    if ver_run.timed_out {
+        check.installed = true;
+        check.state = "warning".to_string();
+        check.message = "Node.js 버전 확인 시간이 초과되었습니다".to_string();
+        check.detail = Some(format_run_detail("node --version", &ver_run));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+    if ver_run.code != Some(0) {
+        check.state = "missing".to_string();
+        check.message = format!(
+            "Node.js를 실행할 수 없습니다 (Node.js {MIN_NODE_MAJOR} 이상 필요 · https://nodejs.org)"
+        );
+        check.detail = Some(format_run_detail("node --version", &ver_run));
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
+    check.installed = true;
+    let version = parse_version(&ver_run.stdout);
+    check.version = version.clone();
+    let major = version
+        .as_deref()
+        .and_then(|v| v.split('.').next())
+        .and_then(|m| m.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    if major < MIN_NODE_MAJOR {
+        check.state = "missing".to_string();
+        check.message = format!("Node.js {MIN_NODE_MAJOR} 이상이 필요합니다 (https://nodejs.org)");
+        if version.is_none() {
+            check.detail = Some(format_run_detail("node --version", &ver_run));
+        }
+    } else {
+        check.state = "ok".to_string();
+        check.message = format!("Node.js {}", version.as_deref().unwrap_or(""));
+    }
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+fn gh_install_command(os: &str) -> Option<&'static str> {
+    match os {
+        "macos" => Some("brew install gh"),
+        "windows" => Some("winget install --id GitHub.cli"),
+        _ => None,
+    }
+}
+
+fn git_install_command(os: &str) -> Option<&'static str> {
+    match os {
+        "macos" => Some("xcode-select --install"),
+        "windows" => Some("winget install --id Git.Git"),
+        _ => None,
+    }
+}
+
+fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
+    let search_path = env.effective_search_path();
+    for dir in std::env::split_paths(&search_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+struct CommandRun {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    spawn_error: Option<String>,
+}
+
+async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> CommandRun {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", env.effective_search_path())
+        .env("HOME", &env.home);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            };
+        }
+    };
+
+    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => CommandRun {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            spawn_error: None,
+        },
+        Ok(Err(err)) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(err.to_string()),
+        },
+        Err(_) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            spawn_error: None,
+        },
+    }
+}
+
+fn format_run_detail(label: &str, run: &CommandRun) -> String {
+    if run.timed_out {
+        return format!("`{label}` 실행 시간이 초과되었습니다.");
+    }
+    if let Some(ref err) = run.spawn_error {
+        return clip_redacted(&format!("`{label}` 실행 실패: {err}"));
+    }
+    let code_text = run
+        .code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let mut parts = vec![format!("`{label}` 종료 코드: {code_text}")];
+    let stderr = clip_redacted(&run.stderr);
+    let stdout = clip_redacted(&run.stdout);
+    if !stderr.is_empty() {
+        parts.push(format!("stderr: {stderr}"));
+    }
+    if !stdout.is_empty() {
+        parts.push(format!("stdout: {stdout}"));
+    }
+    parts.join("\n")
+}
+
+fn clip_redacted(raw: &str) -> String {
+    let redacted = redact_sensitive_text(raw.trim());
+    let trimmed = redacted.trim();
+    if trimmed.chars().count() <= MAX_DETAIL_CHARS {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(MAX_DETAIL_CHARS - 3).collect();
+    format!("{prefix}...")
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
+pub fn parse_version(output: &str) -> Option<String> {
+    let bytes = output.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'.' {
+            continue;
+        }
+        i += 1;
+        let minor_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == minor_start {
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && matches!(bytes[i], b'-' | b'+') {
+            let suffix_start = i + 1;
+            let mut j = suffix_start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
+            {
+                j += 1;
+            }
+            if j > suffix_start {
+                i = j;
+            }
+        }
+        return Some(output[start..i].to_string());
+    }
+    None
+}
+
+struct ClaudeAuth {
+    logged_in: bool,
+    auth_method: Option<String>,
+    account: Option<String>,
+    login_expires_at: Option<String>,
+}
+
+fn parse_claude_auth(stdout: &str) -> Option<ClaudeAuth> {
+    let raw: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let logged_in = raw.get("loggedIn")?.as_bool()?;
+    let auth_method = raw
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let account = raw
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let login_expires_at = raw
+        .get("loginExpiresAt")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
+    Some(ClaudeAuth {
+        logged_in,
+        auth_method,
+        account,
+        login_expires_at,
+    })
+}
+
+fn expires_within(iso: Option<&str>, days: i64) -> bool {
+    let Some(raw) = iso else {
+        return false;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+        return false;
+    };
+    let remaining = parsed.with_timezone(&Utc).signed_duration_since(Utc::now());
+    remaining < chrono::Duration::days(days)
+}
+
+struct CodexLogin {
+    logged_in: bool,
+    auth_method: Option<String>,
+}
+
+fn parse_codex_login(code: Option<i32>, output: &str) -> CodexLogin {
+    let trimmed = output.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if code == Some(0)
+        && let Some(idx) = lower.find("logged in using ")
+    {
+        let after = trimmed[idx + "logged in using ".len()..].trim();
+        let method = after
+            .strip_prefix("an ")
+            .or_else(|| after.strip_prefix("An "))
+            .or_else(|| after.strip_prefix("a "))
+            .or_else(|| after.strip_prefix("A "))
+            .unwrap_or(after)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !method.is_empty() {
+            return CodexLogin {
+                logged_in: true,
+                auth_method: Some(method.to_string()),
+            };
+        }
+    }
+    if lower.contains("not logged in") {
+        return CodexLogin {
+            logged_in: false,
+            auth_method: None,
+        };
+    }
+    CodexLogin {
+        logged_in: code == Some(0),
+        auth_method: None,
+    }
+}
+
+struct GhAuth {
+    logged_in: bool,
+    account: Option<String>,
+}
+
+fn parse_gh_auth_json(stdout: &str) -> Option<GhAuth> {
+    let raw: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let hosts = raw.get("hosts")?.as_object()?;
+    let accounts: Vec<&Value> = hosts
+        .get("github.com")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_else(|| {
+            hosts
+                .values()
+                .filter_map(Value::as_array)
+                .flat_map(|arr| arr.iter())
+                .collect()
+        });
+    let Some(active) = accounts
+        .iter()
+        .copied()
+        .find(|entry| entry.get("active").and_then(Value::as_bool) == Some(true))
+        .or_else(|| accounts.first().copied())
+    else {
+        return Some(GhAuth {
+            logged_in: false,
+            account: None,
+        });
+    };
+    let logged_in = active.get("state").and_then(Value::as_str) == Some("success");
+    let account = active
+        .get("login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(GhAuth { logged_in, account })
+}
+
+fn parse_gh_auth_text(code: Option<i32>, output: &str) -> GhAuth {
+    let lower = output.to_ascii_lowercase();
+    let Some(idx) = lower.find("logged in to ") else {
+        return GhAuth {
+            logged_in: false,
+            account: None,
+        };
+    };
+    let tail = &output[idx + "logged in to ".len()..];
+    let mut parts = tail.split_whitespace();
+    let _host = parts.next();
+    let account = match (parts.next(), parts.next()) {
+        (Some(kw), Some(login))
+            if kw.eq_ignore_ascii_case("account") || kw.eq_ignore_ascii_case("as") =>
+        {
+            let cleaned = login.trim_end_matches(['(', ')', ',', '.']);
+            (!cleaned.is_empty()).then(|| cleaned.to_string())
+        }
+        _ => None,
+    };
+    GhAuth {
+        logged_in: code == Some(0) && account.is_some(),
+        account,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("af-setup-status-{label}-{nanos}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn write_fake_bin(dir: &Path, name: &str, script: &str) {
+        let path = dir.join(name);
+        fs::write(&path, script).expect("write script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn parses_versions_and_auth_outputs_without_secrets() {
+        assert_eq!(
+            parse_version("2.1.300 (Claude Code)").as_deref(),
+            Some("2.1.300")
+        );
+        assert_eq!(
+            parse_version("codex-cli 0.160.0-beta.1").as_deref(),
+            Some("0.160.0-beta.1")
+        );
+        assert_eq!(parse_version("v24.2.0").as_deref(), Some("24.2.0"));
+        assert_eq!(parse_version("no version here"), None);
+
+        let claude = parse_claude_auth(
+            r#"{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com","loginExpiresAt":"2099-01-01T00:00:00Z"}"#,
+        )
+        .expect("claude auth");
+        assert!(claude.logged_in);
+        assert_eq!(claude.auth_method.as_deref(), Some("oauth"));
+        assert_eq!(claude.account.as_deref(), Some("dev@example.com"));
+
+        let codex_ok = parse_codex_login(Some(0), "Logged in using ChatGPT\n");
+        assert!(codex_ok.logged_in);
+        assert_eq!(codex_ok.auth_method.as_deref(), Some("ChatGPT"));
+
+        let codex_api = parse_codex_login(Some(0), "Logged in using an API key");
+        assert!(codex_api.logged_in);
+        assert_eq!(codex_api.auth_method.as_deref(), Some("API key"));
+
+        let codex_no = parse_codex_login(Some(1), "Not logged in");
+        assert!(!codex_no.logged_in);
+
+        let gh_json = parse_gh_auth_json(
+            r#"{"hosts":{"github.com":[{"state":"success","active":true,"login":"octocat"}]}}"#,
+        )
+        .expect("gh json");
+        assert!(gh_json.logged_in);
+        assert_eq!(gh_json.account.as_deref(), Some("octocat"));
+
+        let gh_text =
+            parse_gh_auth_text(Some(0), "Logged in to github.com account octocat (keyring)");
+        assert!(gh_text.logged_in);
+        assert_eq!(gh_text.account.as_deref(), Some("octocat"));
+    }
+
+    #[tokio::test]
+    async fn agy_is_detected_by_binary_presence_only_without_spawning_process() {
+        let root = temp_dir("agy-neutral");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let agy_marker = root.join("agy-was-spawned");
+        write_fake_bin(
+            &bin_dir,
+            "agy",
+            &format!(
+                "#!/bin/sh\necho spawned > '{}'\nexit 1\n",
+                agy_marker.display()
+            ),
+        );
+
+        let cache = SetupStatusCache::default();
+        cache.configure_for_test(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir,
+                home_dir,
+                Duration::from_secs(2),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+
+        let status = cache.get_status(&root, false, false).await;
+        assert!(!agy_marker.exists());
+        assert!(status.ready);
+        assert!(status.warnings.is_empty());
+
+        let agy = status
+            .checks
+            .iter()
+            .find(|c| c.id == "agy")
+            .expect("agy check");
+        assert_eq!(agy.state, "unknown");
+        assert!(agy.installed);
+        assert_eq!(agy.logged_in, None);
+        assert_eq!(agy.version, None);
+        assert_eq!(agy.message, "세션 시작 시 확인");
+        assert_eq!(
+            agy.fix.as_ref().map(|f| f.command.as_str()),
+            Some("agy acp --login")
+        );
+
+        let refreshed = cache.get_status(&root, false, true).await;
+        assert!(!agy_marker.exists());
+        assert!(refreshed.ready);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn probes_claude_codex_gh_git_node_caches_by_ttl_and_refreshes_on_demand() {
+        let root = temp_dir("full-probe");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let claude_counter = root.join("claude.hits");
+        let codex_state = root.join("codex.state");
+        fs::write(&codex_state, "out").expect("codex out");
+
+        write_fake_bin(
+            &bin_dir,
+            "claude",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho hit >> '{}'\necho '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}}'\n",
+                claude_counter.display()
+            ),
+        );
+        write_fake_bin(
+            &bin_dir,
+            "codex",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\nread -r state < '{}'\nif [ \"$state\" = \"in\" ]; then\n  echo 'Logged in using ChatGPT'\n  exit 0\nfi\necho 'Not logged in'\nexit 1\n",
+                codex_state.display()
+            ),
+        );
+        write_fake_bin(
+            &bin_dir,
+            "gh",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'gh version 2.60.0'\n  exit 0\nfi\necho '{\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"login\":\"octocat\"}]}}'\n",
+        );
+        write_fake_bin(
+            &bin_dir,
+            "git",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'git version 2.45.0'\n  exit 0\nfi\nif [ \"$3\" = \"user.name\" ]; then\n  echo 'Desk User'\n  exit 0\nfi\nif [ \"$3\" = \"user.email\" ]; then\n  echo 'desk@example.com'\n  exit 0\nfi\nexit 1\n",
+        );
+        write_fake_bin(&bin_dir, "node", "#!/bin/sh\necho 'v24.1.0'\n");
+
+        let cache = SetupStatusCache::default();
+        cache.configure_for_test(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir,
+                home_dir,
+                Duration::from_secs(2),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+
+        let first = cache.get_status(&root, false, false).await;
+        assert!(first.ready);
+        assert!(!first.setup_completed);
+        let ids: Vec<&str> = first.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude", "codex", "agy", "gh", "git", "node"]);
+
+        let claude = first
+            .checks
+            .iter()
+            .find(|c| c.id == "claude")
+            .expect("claude");
+        assert_eq!(claude.state, "ok");
+        assert_eq!(claude.logged_in, Some(true));
+        assert_eq!(claude.version.as_deref(), Some("2.1.300"));
+        assert_eq!(claude.account.as_deref(), Some("dev@example.com"));
+
+        let codex = first
+            .checks
+            .iter()
+            .find(|c| c.id == "codex")
+            .expect("codex");
+        assert_eq!(codex.state, "missing");
+        assert!(codex.installed);
+        assert_eq!(codex.logged_in, Some(false));
+        assert_eq!(
+            codex.fix.as_ref().map(|f| f.command.as_str()),
+            Some("codex login")
+        );
+
+        let agy = first.checks.iter().find(|c| c.id == "agy").expect("agy");
+        assert_eq!(agy.state, "missing");
+        assert!(!agy.installed);
+
+        let gh = first.checks.iter().find(|c| c.id == "gh").expect("gh");
+        assert_eq!(gh.state, "ok");
+        assert_eq!(gh.account.as_deref(), Some("octocat"));
+
+        let git = first.checks.iter().find(|c| c.id == "git").expect("git");
+        assert_eq!(git.state, "ok");
+        assert_eq!(git.account.as_deref(), Some("Desk User <desk@example.com>"));
+
+        let node = first.checks.iter().find(|c| c.id == "node").expect("node");
+        assert_eq!(node.state, "ok");
+        assert_eq!(node.version.as_deref(), Some("24.1.0"));
+
+        fs::write(&codex_state, "in").expect("codex in");
+        let cached = cache.get_status(&root, true, false).await;
+        assert!(cached.setup_completed);
+        assert_eq!(
+            cached
+                .checks
+                .iter()
+                .find(|c| c.id == "codex")
+                .expect("codex")
+                .state,
+            "missing"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_counter)
+                .expect("hits")
+                .lines()
+                .count(),
+            1
+        );
+
+        let refreshed = cache.get_status(&root, true, true).await;
+        let codex_after = refreshed
+            .checks
+            .iter()
+            .find(|c| c.id == "codex")
+            .expect("codex");
+        assert_eq!(codex_after.state, "ok");
+        assert_eq!(codex_after.logged_in, Some(true));
+        assert_eq!(codex_after.auth_method.as_deref(), Some("ChatGPT"));
+        assert_eq!(
+            fs::read_to_string(&claude_counter)
+                .expect("hits")
+                .lines()
+                .count(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn slow_cli_times_out_cleanly_without_blocking_other_checks() {
+        let root = temp_dir("timeout");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        write_fake_bin(
+            &bin_dir,
+            "claude",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300'\n  exit 0\nfi\nexec /bin/sleep 5\n",
+        );
+        write_fake_bin(
+            &bin_dir,
+            "codex",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '0.160.0'\n  exit 0\nfi\necho 'Logged in using ChatGPT'\n",
+        );
+
+        let cache = SetupStatusCache::default();
+        cache.configure_for_test(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir,
+                home_dir,
+                Duration::from_millis(600),
+            )),
+            Some(Duration::from_secs(60)),
+        );
+
+        let status = cache.get_status(&root, false, true).await;
+        assert!(status.ready);
+        let claude = status
+            .checks
+            .iter()
+            .find(|c| c.id == "claude")
+            .expect("claude");
+        assert_eq!(claude.state, "warning");
+        assert!(claude.detail.as_deref().unwrap_or("").contains("초과"));
+        let codex = status
+            .checks
+            .iter()
+            .find(|c| c.id == "codex")
+            .expect("codex");
+        assert_eq!(codex.state, "ok");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_commands_omit_non_shell_guidance_on_linux() {
+        assert_eq!(gh_install_command("macos"), Some("brew install gh"));
+        assert_eq!(
+            gh_install_command("windows"),
+            Some("winget install --id GitHub.cli")
+        );
+        assert_eq!(gh_install_command("linux"), None);
+
+        assert_eq!(git_install_command("macos"), Some("xcode-select --install"));
+        assert_eq!(
+            git_install_command("windows"),
+            Some("winget install --id Git.Git")
+        );
+        assert_eq!(git_install_command("linux"), None);
+    }
+
+    #[tokio::test]
+    async fn node_check_reports_detail_on_broken_or_timed_out_binary_without_prose_fix_command() {
+        let root = temp_dir("node-diagnostics");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let env = SetupProbeEnv::for_isolated_path(
+            bin_dir.clone(),
+            home_dir,
+            Duration::from_millis(400),
+        );
+
+        let missing = check_node(&env).await;
+        assert_eq!(missing.state, "missing");
+        assert!(!missing.installed);
+        assert_eq!(missing.fix, None);
+        assert!(missing.message.contains("https://nodejs.org"));
+
+        write_fake_bin(&bin_dir, "node", "#!/bin/sh\necho 'v20.11.0'\n");
+        let outdated = check_node(&env).await;
+        assert_eq!(outdated.state, "missing");
+        assert!(outdated.installed);
+        assert_eq!(outdated.version.as_deref(), Some("20.11.0"));
+        assert_eq!(outdated.fix, None);
+        assert!(outdated.message.contains("https://nodejs.org"));
+
+        write_fake_bin(
+            &bin_dir,
+            "node",
+            "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 134\n",
+        );
+        let broken = check_node(&env).await;
+        assert_eq!(broken.state, "missing");
+        assert!(!broken.installed);
+        assert_eq!(broken.fix, None);
+        assert!(broken.executable_path.is_some());
+        let broken_detail = broken.detail.as_deref().unwrap_or("");
+        assert!(broken_detail.contains("134"), "detail: {broken_detail}");
+        assert!(
+            broken_detail.contains("dyld: Library not loaded"),
+            "detail: {broken_detail}"
+        );
+
+        write_fake_bin(&bin_dir, "node", "#!/bin/sh\nexec /bin/sleep 5\n");
+        let timed_out = check_node(&env).await;
+        assert_eq!(timed_out.state, "warning");
+        assert!(timed_out.installed);
+        assert_eq!(timed_out.fix, None);
+        assert!(
+            timed_out.detail.as_deref().unwrap_or("").contains("초과"),
+            "detail: {:?}",
+            timed_out.detail
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

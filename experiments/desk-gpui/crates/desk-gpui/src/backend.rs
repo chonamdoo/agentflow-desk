@@ -37,7 +37,8 @@ use desk_protocol::{
     RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SendExecuteRequest, SendRoomMessageRequest,
     ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, StartSessionOutcome,
+    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
+    SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome,
     StartSessionRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
     TailscaleVpnProbe, ToolCallItemFields, TurnStatus,
     UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
@@ -466,6 +467,18 @@ pub enum BackendMsg {
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
     DismissAccountLoginCommand(u64, u64),
+    SetupStatusLoaded(u64, u64, Result<SetupStatusResponse, String>),
+    SetupCompleted(u64, Result<SetupCompleteResponse, String>),
+    SetupLoginCommandLoaded {
+        generation: u64,
+        tool: String,
+        fallback_command: String,
+        result: Result<SetupLoginCommandResponse, String>,
+    },
+    OpenSetupView,
+    SetupUiAction(crate::setup_view::SetupAction),
+    CopyProviderLoginCommand(String),
+    OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
     OpenAddAccountModal(u64),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
@@ -595,6 +608,9 @@ impl BackendMsg {
             | Self::ServerReady { generation, .. } | Self::SessionModelPatched { connection: generation, .. }
             | Self::SessionModelPatchFailed { connection: generation, .. }
             | Self::AccountLoginCommandLoaded(generation, ..) | Self::ConnectionSnapshotUpdated(generation, _)
+            | Self::SetupStatusLoaded(generation, ..)
+            | Self::SetupCompleted(generation, _)
+            | Self::SetupLoginCommandLoaded { generation, .. }
             | Self::ProvidersUpdated { connection: generation, .. }
             | Self::AfCompositionsUpdated { connection: generation, .. }
             | Self::AfCompositionsLoaded { connection: generation, .. }
@@ -634,6 +650,7 @@ struct QuotaRequests {
     refresh: AtomicU64,
     action: AtomicU64,
     login: AtomicU64,
+    setup: AtomicU64,
 }
 
 impl QuotaRequests {
@@ -644,6 +661,7 @@ impl QuotaRequests {
             BackendMsg::UsageServerLimitsLoaded(_, request, _) => (&self.report, request),
             BackendMsg::UsageRefreshFinished(_, request, _) => (&self.refresh, request),
             BackendMsg::AccountLoginCommandLoaded(_, request, _) | BackendMsg::DismissAccountLoginCommand(_, request) => (&self.login, request),
+            BackendMsg::SetupStatusLoaded(_, request, _) => (&self.setup, request),
             _ => return false,
         };
         latest.load(Ordering::Acquire) != *request
@@ -1957,6 +1975,59 @@ impl BackendController {
         if let Some((request, _)) = self.quota_request(generation, &self.quota_requests.login) {
             let _ = self.ui_tx.try_send(BackendMsg::DismissAccountLoginCommand(generation, request));
         }
+    }
+
+    pub fn fetch_setup_status(&self, generation: u64, refresh: bool) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.setup) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_setup_status(refresh)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SetupStatusLoaded(generation, request, res))
+                .await;
+        });
+    }
+
+    pub fn complete_setup(&self, generation: u64) {
+        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.complete_setup().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::SetupCompleted(generation, res)).await;
+        });
+    }
+
+    pub fn fetch_setup_login_command(
+        &self,
+        generation: u64,
+        tool: String,
+        fallback_command: String,
+    ) {
+        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.login) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .setup_login_command(&tool)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SetupLoginCommandLoaded {
+                    generation,
+                    tool,
+                    fallback_command,
+                    result: res,
+                })
+                .await;
+        });
     }
 
     pub fn patch_provider_settings(&self, generation: u64, patch: serde_json::Value) {

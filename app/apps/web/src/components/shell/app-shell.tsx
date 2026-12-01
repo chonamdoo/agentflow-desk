@@ -9,6 +9,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
+import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
@@ -38,12 +39,11 @@ export function useCurrentSessionId(): string | undefined {
   return undefined;
 }
 
-/** Send a fresh install to the first-run checklist (§14) once, from the home route. */
 function useFirstRunRedirect() {
   const { data } = useSnapshot();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const pending = data ? !data.settings.setup.completed : false;
+  const pending = data ? !isSetupCompleted(data.settings) : false;
   useEffect(() => {
     if (pending && pathname === "/") void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);

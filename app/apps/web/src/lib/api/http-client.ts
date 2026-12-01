@@ -6,7 +6,6 @@ import {
   AfStartReceipt,
   type AfState,
   ArchivedSessionsPage,
-  ClaudeSdkStatus,
   CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
@@ -25,7 +24,6 @@ import {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
-  LoginCommandResponse,
   Project,
   ProjectChecksResponse,
   PromoteSessionResponse,
@@ -47,7 +45,6 @@ import {
   SessionSnapshot,
   SessionTranscriptExport,
   Settings,
-  SetupStatus,
   SlashCommandList,
   Snapshot,
   SpeechSummaryResponse,
@@ -59,6 +56,12 @@ import {
 } from "@codeden/contracts";
 import { ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
+import {
+  parseClaudeSdkStatus,
+  parseLoginCommandResponse,
+  parseSetupCompleteResponse,
+  parseSetupStatus,
+} from "@/lib/setup-compat";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
@@ -258,9 +261,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     network: httpNetworkApi(http),
     auth: httpAuthApi(origin),
 
-    getSetupStatus: (o) =>
-      get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, (v) => SetupStatus.parse(v)),
-    loginCommand: (tool) => post(`/setup/login/${tool}`, {}, (v) => LoginCommandResponse.parse(v)),
+    getSetupStatus: (o) => get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, parseSetupStatus),
+    loginCommand: (tool) => post(`/setup/login/${tool}`, {}, parseLoginCommandResponse),
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
@@ -273,13 +275,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/providers/${encodeURIComponent(providerId)}/history/hide`, { confirm: true }, (v) =>
         HideProviderHistoryResponse.parse(v),
       ),
-    getClaudeSdkStatus: () => get("/setup/claude-sdk", (v) => ClaudeSdkStatus.parse(v)),
-    installClaudeSdk: () => post("/setup/claude-sdk/install", {}, (v) => ClaudeSdkStatus.parse(v)),
+    getClaudeSdkStatus: () => get("/setup/claude-sdk", parseClaudeSdkStatus),
+    installClaudeSdk: () => post("/setup/claude-sdk/install", {}, parseClaudeSdkStatus),
     getUpdates: (o) =>
       get(`/updates${o?.refresh ? "?refresh=1" : ""}`, (v) => UpdateStatus.parse(v)),
     updates: httpUpdatesApi(http, origin),
     async completeSetup() {
-      await post("/setup/complete");
+      await post("/setup/complete", {}, parseSetupCompleteResponse);
     },
     listDirectory(path, o) {
       const params = new URLSearchParams();

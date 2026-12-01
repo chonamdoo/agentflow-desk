@@ -33,8 +33,8 @@ pub use write_usage::{
 pub use rusqlite;
 pub use settings::{
     KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,
-    normalize_provider_id, read_disabled_providers, read_settings_json, resolve_enabled_provider,
-    resolve_session_body_with_enabled_provider,
+    is_setup_completed, normalize_provider_id, read_disabled_providers, read_settings_json,
+    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
 };
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, bound_max_concurrent_jobs, build_utf8_safe_snippet,
