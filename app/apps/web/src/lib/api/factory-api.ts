@@ -17,15 +17,18 @@ import {
   FactoryStatus,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
+  GlobalKillSwitchSettings,
+  type GlobalStopSetting,
   type KillSwitchMode,
   type KillSwitchRequestInit,
   KillSwitchResponse,
+  ProjectStopSetting,
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
   VisionResponse,
 } from "@codeden/contracts";
-import type { Fetcher } from "./http";
+import { ApiRequestError, type Fetcher } from "./http";
 
 /**
  * `/api/projects/:id/{autonomy,vision,kill-switch,factory/*}` and `/api/factory/kill-switch`
@@ -54,10 +57,11 @@ export interface FactoryApi {
     scope: { projectId: string },
     on: boolean,
     opts?: { mode?: KillSwitchMode; drainLimitMin?: number | null },
-  ): Promise<KillSwitchResponse>;
-  setGlobalKillSwitch(command: GlobalKillSwitchRequest | { on: false }): Promise<boolean>;
+  ): Promise<KillSwitchResponse | ProjectStopSetting>;
+  getGlobalKillSwitch(): Promise<GlobalStopSetting>;
+  setGlobalKillSwitch(command: GlobalKillSwitchRequest | { on: false }): Promise<GlobalStopSetting>;
   /** Clear a pause and the failure count, and cancel a drain. */
-  resume(projectId: string): Promise<FactoryLoop>;
+  resume(projectId: string): Promise<FactoryLoop | ProjectStopSetting>;
   /** Run one loop step now ("Check now"); returns the fresh status. */
   tick(projectId: string): Promise<FactoryStatus>;
   /**
@@ -127,10 +131,33 @@ export interface FactoryApi {
 
 const enc = encodeURIComponent;
 
+const globalStopSetting = GlobalKillSwitchResponse.transform(({ killSwitch, revision }) => ({
+  killSwitch,
+  killSwitchRevision: revision,
+}));
+
 export function httpFactoryApi(http: Fetcher): FactoryApi {
   const { get, post, call } = http;
   const p = (id: string) => `/projects/${enc(id)}`;
   const item = (v: unknown) => FactoryItemResponse.parse(v).item;
+  const getGlobalKillSwitch = async (): Promise<GlobalStopSetting> => {
+    try {
+      return globalStopSetting.parse(await get("/factory/kill-switch"));
+    } catch (error) {
+      if (!(error instanceof ApiRequestError) || (error.status !== 404 && error.status !== 405)) {
+        throw error;
+      }
+      const { killSwitch } = GlobalKillSwitchSettings.parse(await get("/settings")).factory;
+      return { killSwitch };
+    }
+  };
+  const parseProjectSwitch = (v: unknown, id: string, on: boolean) => {
+    const result = ProjectStopSetting.parse(v);
+    if (result.projectId !== id || result.state !== (on ? "stopped" : "running")) {
+      throw new Error("The server acknowledged a different project stop setting");
+    }
+    return result;
+  };
   return {
     status: (id) => get(`${p(id)}/factory`, (v) => FactoryStatus.parse(v)),
     item: (id, itemId) =>
@@ -142,22 +169,33 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     vision: (id) => get(`${p(id)}/vision`, (v) => VisionResponse.parse(v)),
     saveVision: (id, contents) =>
       call("PUT", `${p(id)}/vision`, { contents }, (v) => VisionResponse.parse(v)),
-    killSwitch: (scope, on, opts = {}) =>
-      post(
-        `${p(scope.projectId)}/kill-switch`,
+    killSwitch: async ({ projectId }, on, opts = {}) => {
+      if (!on && (await getGlobalKillSwitch()).killSwitchRevision !== undefined) {
+        const ack = await post<unknown>(`${p(projectId)}/factory/resume`, {});
+        return parseProjectSwitch(ack, projectId, false);
+      }
+      const ack = await post<unknown>(
+        `${p(projectId)}/kill-switch`,
         { on, ...opts } satisfies KillSwitchRequestInit,
-        (v) => KillSwitchResponse.parse(v),
-      ),
-    setGlobalKillSwitch: (command) =>
-      post(
+      );
+      const legacy = KillSwitchResponse.safeParse(ack);
+      return legacy.success ? legacy.data : parseProjectSwitch(ack, projectId, on);
+    },
+    getGlobalKillSwitch,
+    setGlobalKillSwitch: async (command) => {
+      const ack = await post<unknown>(
         "/factory/kill-switch",
         "active" in command && command.active ? { active: true, on: true } : command,
-        (v) => {
-          const result = GlobalKillSwitchResponse.safeParse(v);
-          return result.success ? result.data.killSwitch : KillSwitchResponse.parse(v).on;
-        },
-      ),
-    resume: (id) => post(`${p(id)}/factory/resume`, {}, (v) => FactoryLoop.parse(v)),
+      );
+      if ("expectedRevision" in command) return globalStopSetting.parse(ack);
+      const result = globalStopSetting.safeParse(ack);
+      return result.success ? result.data : { killSwitch: KillSwitchResponse.parse(ack).on };
+    },
+    resume: async (id) => {
+      const ack = await post<unknown>(`${p(id)}/factory/resume`, {});
+      const legacy = FactoryLoop.safeParse(ack);
+      return legacy.success ? legacy.data : parseProjectSwitch(ack, id, false);
+    },
     tick: (id) => post(`${p(id)}/factory/tick`, {}, (v) => FactoryStatus.parse(v)),
     runScout: (id) => post(`${p(id)}/factory/scout`, {}, (v) => FactoryStatus.parse(v)),
     digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),

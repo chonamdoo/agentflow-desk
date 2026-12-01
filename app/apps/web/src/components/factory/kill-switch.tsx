@@ -1,4 +1,10 @@
-import type { FactoryDrainStatus, KillSwitchMode, KillSwitchResponse } from "@codeden/contracts";
+import type {
+  FactoryDrainStatus,
+  GlobalStopSetting,
+  KillSwitchMode,
+  KillSwitchResponse,
+  ProjectStopSetting,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Play, Power } from "lucide-react";
 import { type ReactNode, useState } from "react";
@@ -28,7 +34,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
-import { factoryKeys } from "@/lib/factory";
+import { factoryKeys, latestGlobalStopSetting } from "@/lib/factory";
 import { snapshotKey } from "@/lib/queries";
 
 type Scope = { projectId: string } | "global";
@@ -113,11 +119,22 @@ export function KillSwitchButton({
   const client = useClient();
   const queryClient = useQueryClient();
   const global = scope === "global";
-  const [prompt, setPrompt] = useState<{ action: Confirm; revision?: number; client: typeof client } | null>(null);
-  const confirm = prompt?.client === client ? prompt.action : null;
+  const projectId = scope === "global" ? null : scope.projectId;
+  const [prompt, setPrompt] = useState<{
+    action: Confirm;
+    revision?: number;
+    client: typeof client;
+    projectId: string | null;
+  } | null>(null);
+  const confirm = prompt?.client === client && prompt.projectId === projectId ? prompt.action : null;
   const [limit, setLimit] = useState<string>("none");
   const kill = useMutation({
-    mutationFn: (req: { on: boolean; revision?: number; mode?: KillSwitchMode; drainLimitMin?: number | null }): Promise<boolean | KillSwitchResponse> => {
+    mutationFn: (req: {
+      on: boolean;
+      revision?: number;
+      mode?: KillSwitchMode;
+      drainLimitMin?: number | null;
+    }): Promise<GlobalStopSetting | ProjectStopSetting | KillSwitchResponse> => {
       if (scope === "global") {
         if (req.on) return client.factory.setGlobalKillSwitch({ active: true });
         return client.factory.setGlobalKillSwitch(req.revision === undefined
@@ -129,9 +146,15 @@ export function KillSwitchButton({
         drainLimitMin: req.drainLimitMin,
       });
     },
-    onSuccess: (res, req) => {
-      if (typeof res === "boolean") {
-        toast.success(res ? "Global stop setting is on" : "Global stop setting is off");
+    onSuccess: async (res, req) => {
+      if ("killSwitch" in res) {
+        await queryClient.cancelQueries({ queryKey: factoryKeys.globalSwitch });
+        queryClient.setQueryData<GlobalStopSetting>(factoryKeys.globalSwitch, (previous) =>
+          latestGlobalStopSetting(previous, res),
+        );
+        toast.success(res.killSwitch ? "Global stop setting is on" : "Global stop setting is off");
+      } else if ("state" in res) {
+        toast.success(res.state === "stopped" ? "Project stop setting is on" : "Project stop setting is off");
       } else toastResult(res, req.on ? (req.mode ?? "now") : "off");
     },
     onError: (e) => toast.error(global ? "Check the global stop setting" : "Couldn't change the kill switch", { description: e.message }),
@@ -156,7 +179,7 @@ export function KillSwitchButton({
   };
   const ask = (which: Confirm) => {
     if (which === "drain") setLimit("none");
-    setPrompt({ action: which, revision, client });
+    setPrompt({ action: which, revision, client, projectId });
   };
 
   let controls: ReactNode;

@@ -430,6 +430,10 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
       return { path, exists: true, contents, parsed: parseVision(contents) };
     },
+    async getGlobalKillSwitch() {
+      const { killSwitch, killSwitchRevision } = world.snapshot.settings.factory;
+      return { killSwitch, killSwitchRevision };
+    },
     async setGlobalKillSwitch(command) {
       const factory = world.snapshot.settings.factory;
       const revision = factory.killSwitchRevision;
@@ -443,7 +447,7 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       };
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       world.factory.clear();
-      return on;
+      return { killSwitch: on, killSwitchRevision: settings.factory.killSwitchRevision };
     },
     async killSwitch(scope, on, opts = {}) {
       const s = status(scope.projectId);

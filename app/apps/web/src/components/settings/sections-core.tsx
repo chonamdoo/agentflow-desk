@@ -9,6 +9,7 @@ import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Switch } from "@/components/ui/switch";
+import { useGlobalStopSetting } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
 import { useEnabledProviders, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -23,6 +24,22 @@ import { ProviderHistorySettings } from "./provider-history";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { TokenSaverSettingsSection } from "./token-saver";
 import { UpdateModeSetting } from "./update-mode";
+
+function GlobalStopSettingRow() {
+  const { data: state } = useGlobalStopSetting();
+  const { t } = useI18n();
+  return (
+    <SettingRow
+      label={t("settings.general.killSwitch")}
+      help={t(
+        !state ? "settings.general.killSwitchUnknownHelp" :
+          state.killSwitch ? "settings.general.killSwitchOnHelp" : "settings.general.killSwitchOffHelp",
+      )}
+    >
+      <KillSwitchButton scope="global" on={state?.killSwitch === true} revision={state?.killSwitchRevision} size="xs" />
+    </SettingRow>
+  );
+}
 
 export function GeneralSettings() {
   const { settings, update } = useSettings();
@@ -120,16 +137,7 @@ export function GeneralSettings() {
             onCheckedChange={(v) => update({ automations: { enabled: v } })}
           />
         </SettingRow>
-        <SettingRow
-          label={t("settings.general.killSwitch")}
-          help={
-            settings.factory.killSwitch
-              ? t("settings.general.killSwitchOnHelp")
-              : t("settings.general.killSwitchOffHelp")
-          }
-        >
-          <KillSwitchButton scope="global" on={settings.factory.killSwitch} revision={settings.factory.killSwitchRevision} size="xs" />
-        </SettingRow>
+        <GlobalStopSettingRow />
         <UpdateModeSetting />
       </SettingsSection>
       <SettingsSection

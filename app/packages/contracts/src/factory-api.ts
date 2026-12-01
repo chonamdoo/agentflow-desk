@@ -724,6 +724,20 @@ export const GlobalKillSwitchResponse = z.object({
 });
 export type GlobalKillSwitchResponse = z.infer<typeof GlobalKillSwitchResponse>;
 
+export const GlobalKillSwitchSettings = z.object({
+  factory: z.object({
+    killSwitch: z.boolean(),
+    killSwitchRevision: z.int().nonnegative().optional(),
+  }),
+});
+export type GlobalStopSetting = z.infer<typeof GlobalKillSwitchSettings>["factory"];
+
+export const ProjectStopSetting = z.object({
+  projectId: Id,
+  state: z.enum(["stopped", "running"]),
+});
+export type ProjectStopSetting = z.infer<typeof ProjectStopSetting>;
+
 export const KillSwitchResponse = z.object({
   /** Whether the switch is on now (a drain turns it on only once it has finished). */
   on: z.boolean(),

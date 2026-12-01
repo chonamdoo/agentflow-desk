@@ -2,6 +2,7 @@ import type {
   EventEnvelope,
   FactoryItemStage,
   FactoryStatus,
+  GlobalStopSetting,
   ScorecardDays,
 } from "@codeden/contracts";
 import { type QueryClient, useQuery } from "@tanstack/react-query";
@@ -11,12 +12,35 @@ import { ApiRequestError } from "./api/http";
 /** Query keys of the factory views (§10.1); all start with `factory`. */
 export const factoryKeys = {
   all: ["factory"] as const,
+  globalSwitch: ["factory", "global-switch"] as const,
   status: (projectId: string) => ["factory", "status", projectId] as const,
   item: (projectId: string, itemId: string) => ["factory", "item", projectId, itemId] as const,
   vision: (projectId: string) => ["factory", "vision", projectId] as const,
   scorecard: (projectId: string, days: ScorecardDays) =>
     ["factory", "scorecard", projectId, days] as const,
 };
+
+export function latestGlobalStopSetting(
+  previous: GlobalStopSetting | undefined,
+  next: GlobalStopSetting,
+) {
+  if (
+    previous?.killSwitchRevision !== undefined &&
+    (next.killSwitchRevision === undefined || previous.killSwitchRevision > next.killSwitchRevision)
+  ) return previous;
+  return next;
+}
+
+export function useGlobalStopSetting() {
+  const client = useClient();
+  return useQuery({
+    queryKey: factoryKeys.globalSwitch,
+    queryFn: () => client.factory.getGlobalKillSwitch(),
+    structuralSharing: (previous, next) =>
+      latestGlobalStopSetting(previous as GlobalStopSetting | undefined, next as GlobalStopSetting),
+    refetchOnWindowFocus: true,
+  });
+}
 
 const FACTORY_EVENTS = new Set<string>([
   "factory.loop.updated",
@@ -29,6 +53,9 @@ const FACTORY_EVENTS = new Set<string>([
 
 /** Refetch factory views when the loop, its items, the project or the kill switches change. */
 export function invalidateFactory(queryClient: QueryClient, env: EventEnvelope): void {
+  if (env.type === "settings.updated") {
+    void queryClient.invalidateQueries({ queryKey: factoryKeys.globalSwitch });
+  }
   if (FACTORY_EVENTS.has(env.type)) {
     void queryClient.invalidateQueries({ queryKey: ["factory", "status"] });
     void queryClient.invalidateQueries({ queryKey: ["factory", "item"] });

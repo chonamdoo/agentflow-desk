@@ -7,9 +7,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
-import { factoryKeys, useFactoryStatus } from "@/lib/factory";
+import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
-import { useSnapshotData } from "@/lib/queries";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
@@ -87,7 +86,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { data: f } = useFactoryStatus(projectId);
-  const globalFactory = useSnapshotData((s) => s.settings.factory, undefined);
+  const { data: globalFactory } = useGlobalStopSetting();
   // `#spot-checks`: opened from the inbox's spot-check item.
   const hash = useLocation({ select: (l) => l.hash });
   const [limitsOpen, setLimitsOpen] = useState(false);
@@ -113,7 +112,8 @@ export function FactoryPanel({ project }: { project: Project }) {
   });
 
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
-  const stopped = f.killSwitch || f.globalKillSwitch || f.loopState === "stopped";
+  const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
+  const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
   const readyCount = f.inProgress.filter(
     (w) => w.step === "merge" && w.stage === "verifying",
   ).length;
@@ -178,17 +178,17 @@ export function FactoryPanel({ project }: { project: Project }) {
       </div>
 
       <div className="space-y-4 px-4 py-4">
-        {(f.globalKillSwitch || f.pausedReason || !f.visionExists) && (
+        {(globalStopped || f.pausedReason || !f.visionExists) && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs">
             <AlertTriangle className="size-3.5 text-status-waiting" />
             <span className="min-w-0 flex-1">
-              {f.globalKillSwitch
+              {globalStopped
                 ? "The global stop setting is on."
                 : !f.visionExists
                   ? "The vision file is missing; the loop will not start work without it."
                   : `Paused: ${f.pausedReason}`}
             </span>
-            {f.globalKillSwitch && globalFactory?.killSwitch && (
+            {globalFactory?.killSwitch && (
               <KillSwitchButton scope="global" on revision={globalFactory.killSwitchRevision} size="xs" />
             )}
           </div>
