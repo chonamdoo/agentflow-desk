@@ -2281,7 +2281,6 @@ pub fn evict_global_on_write_exit(
     let _ = write_meta(&dir_fd, &meta, deadline);
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamDiagnostics {
     pub events: Vec<Value>,
@@ -2293,7 +2292,6 @@ pub struct StreamDiagnostics {
     pub gap_range: Option<[u64; 2]>,
 }
 
-#[cfg(test)]
 pub fn read_stream_diagnostics(common: &Path, stream: &str) -> StreamDiagnostics {
     let Ok(rel) = stream_rel_path(stream) else {
         return StreamDiagnostics::default();

@@ -3392,6 +3392,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
     let (mut watch, mut events, mut summary, mut board, mut all) =
         (false, false, false, false, false);
+    let mut diagnostics = false;
     let (mut after, mut since, mut max, mut timeout) = (None, None, None, None);
     let mut cursor: Option<String> = None;
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
@@ -3420,6 +3421,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
             "--watch" if !watch => watch = true,
             "--summary" if !summary => summary = true,
             "--board" if !board => board = true,
+            "--diagnostics" if !diagnostics => diagnostics = true,
             "--events" if !events => events = true,
             "--after-seq" if after.is_none() => {
                 after = Some(number(args.get(i + 1), 0, u64::MAX)?);
@@ -3447,6 +3449,9 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
+    if diagnostics && (all || summary || board || watch) {
+        return None;
+    }
     if all && (s.run.is_some() || s.worktree.is_some() || summary) {
         return None;
     }
@@ -3472,6 +3477,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         select: s,
         summary,
         board,
+        diagnostics,
         all,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
@@ -3493,7 +3499,24 @@ pub struct StatusOpts {
     pub summary: bool,
     /// `--board`: machine-readable `af-board/1` snapshot (CONTRACTS.md §3.7).
     pub board: bool,
+    pub diagnostics: bool,
     pub all: bool,
+}
+
+pub fn diagnostics_cmd(opts: &StatusOpts) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let selected = resolve(&w, &views, &opts.select, false)?;
+    if let Some(run) = &selected {
+        refuse_foreign(&w, &views, run)?;
+        if opts.select.run.is_some() && !views.iter().any(|v| v.run == *run) {
+            return Err((format!("no such run: {run}"), 2));
+        }
+    }
+    Ok((
+        crate::line(&crate::diag_read::show(&w.common, selected.as_deref())),
+        0,
+    ))
 }
 
 /// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
@@ -4031,6 +4054,10 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
             };
             if let Some(view) = views.iter().find(|v| v.run == id) {
                 row_projection(row, view, &w, now);
+                let live = view.records.as_deref().is_some_and(|r| !runsel::ended(r));
+                if live || selected.as_deref() == Some(id.as_str()) {
+                    row["hook_diagnostics"] = crate::diag_read::run_summary(&w.common, &id);
+                }
             }
         }
     }

@@ -39,6 +39,7 @@ mod control;
 mod cost;
 mod decl;
 mod diag;
+mod diag_read;
 mod diag_state;
 mod diag_store;
 #[cfg(test)]
@@ -1383,6 +1384,7 @@ fn run(
         Command::Tools(cmd) => tools::run(cmd),
         Command::ProjectSet(opts) => capacity::run_project_set(opts),
         Command::Reconcile(args) => reconcile::run_cmd(args, global_all),
+        Command::Status(sel) if sel.diagnostics => lifecycle::diagnostics_cmd(sel),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
