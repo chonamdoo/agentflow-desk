@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::SkillBundleError;
 use crate::tree::compute_desk_body_v1;
+use crate::yaml_scalar::{contains_forbidden_unicode, unquote_scalar};
 
 pub const MAX_SKILL_NAME_BYTES: usize = 64;
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 240;
@@ -26,19 +27,6 @@ pub struct ParsedDeskSkillMd {
     pub body_bytes: usize,
 }
 
-fn contains_forbidden_unicode(text: &str) -> bool {
-    text.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{007F}'
-        ) || (ch.is_control() && ch != '\n')
-    })
-}
-
 /// Returns true when `name` matches canonical `^[a-z0-9][a-z0-9-]*$` within 64 bytes.
 pub fn is_valid_skill_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -52,19 +40,6 @@ pub fn is_valid_skill_name(name: &str) -> bool {
     bytes
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn unquote_yaml_scalar(raw: &str) -> Result<String, SkillBundleError> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        serde_json::from_str::<String>(trimmed).map_err(|err| {
-            SkillBundleError::rejected("invalid_frontmatter", format!("Bad quoted scalar: {err}"))
-        })
-    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"))
-    } else {
-        Ok(trimmed.to_string())
-    }
 }
 
 fn contains_dynamic_body_syntax(body: &str) -> Option<&'static str> {
@@ -198,7 +173,7 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
                     "Nested or empty metadata entry is not allowed",
                 ));
             }
-            let val = unquote_yaml_scalar(val_raw)?;
+            let val = unquote_scalar(val_raw)?;
             if metadata.insert(key.to_string(), val).is_some() {
                 return Err(SkillBundleError::rejected(
                     "duplicate_frontmatter_key",
@@ -245,7 +220,7 @@ pub fn parse_desk_skill_md(raw_bytes: &[u8]) -> Result<ParsedDeskSkillMd, SkillB
             in_metadata = true;
             continue;
         }
-        let val = unquote_yaml_scalar(val_raw)?;
+        let val = unquote_scalar(val_raw)?;
         if top_scalars.insert(key.to_string(), val.clone()).is_some() {
             return Err(SkillBundleError::rejected(
                 "duplicate_frontmatter_key",

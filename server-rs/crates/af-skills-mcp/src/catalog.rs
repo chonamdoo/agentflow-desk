@@ -10,6 +10,7 @@ use crate::publish::load_embedded_publish_config;
 #[derive(Debug, Clone)]
 pub struct PublishedSkillEntry {
     pub uri: String,
+    pub native_uri: String,
     pub id: String,
     pub version: String,
     pub name: String,
@@ -37,6 +38,35 @@ pub type RpcErr = (i64, String);
 /// Builds the canonical immutable URI for a reviewed desk skill release.
 pub fn canonical_skill_uri(id: &str, version: &str) -> String {
     format!("skill://desk/{id}/{version}/SKILL.md")
+}
+
+/// Builds the SEP-2640 native URI of one file of a release.
+pub fn native_resource_uri(version: &str, name: &str, rel_path: &str) -> String {
+    format!("skill://desk/releases/{version}/{name}/{rel_path}")
+}
+
+/// Builds the SEP-2640 native `SKILL.md` URI whose last skill-path segment equals the skill name.
+pub fn native_skill_uri(version: &str, name: &str) -> String {
+    native_resource_uri(version, name, "SKILL.md")
+}
+
+/// Resolves a list cursor into `(start, end, next_cursor)` bounds over `len` items.
+pub fn page_bounds(
+    len: usize,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<(usize, usize, Option<String>), RpcErr> {
+    let start = match cursor {
+        None => 0usize,
+        Some(c) => c
+            .parse::<usize>()
+            .map_err(|_| (-32602, format!("Invalid cursor '{c}'")))?,
+    };
+    if start > len {
+        return Err((-32602, "Cursor out of range".to_string()));
+    }
+    let end = start.saturating_add(page_size).min(len);
+    Ok((start, end, (end < len).then(|| end.to_string())))
 }
 
 impl SkillCatalog {
@@ -83,8 +113,10 @@ impl SkillCatalog {
                 .to_string();
             let uri = canonical_skill_uri(&found.id, &found.release.version);
             let digest = format!("sha256:{}", found.release.files[0].sha256);
+            let native_uri = native_skill_uri(&found.release.version, &parsed.name);
             let entry = PublishedSkillEntry {
                 uri: uri.clone(),
+                native_uri,
                 id: found.id.clone(),
                 version: found.release.version.clone(),
                 name: parsed.name.clone(),
@@ -110,6 +142,23 @@ impl SkillCatalog {
         })
     }
 
+    /// Builds a catalog from already verified entries; an empty catalog is allowed.
+    pub fn from_entries(entries: Vec<PublishedSkillEntry>, page_size: usize) -> Self {
+        let mut allowlist_by_uri = BTreeMap::new();
+        let mut ordered_uris = Vec::new();
+        for entry in entries {
+            let uri = entry.uri.clone();
+            if allowlist_by_uri.insert(uri.clone(), entry).is_none() {
+                ordered_uris.push(uri);
+            }
+        }
+        Self {
+            allowlist_by_uri,
+            ordered_uris,
+            page_size: page_size.max(1),
+        }
+    }
+
     /// Sets pagination page size (minimum 1).
     pub fn with_page_size(mut self, page_size: usize) -> Self {
         self.page_size = page_size.max(1);
@@ -123,19 +172,8 @@ impl SkillCatalog {
 
     /// Returns one page of entries and an optional next cursor.
     pub fn paginate(&self, cursor: Option<&str>) -> Result<SkillPage<'_>, RpcErr> {
-        let start = match cursor {
-            None => 0usize,
-            Some(c) => c
-                .parse::<usize>()
-                .map_err(|_| (-32602, format!("Invalid cursor '{c}'")))?,
-        };
-        if start > self.ordered_uris.len() {
-            return Err((-32602, "Cursor out of range".to_string()));
-        }
-        let end = start
-            .saturating_add(self.page_size)
-            .min(self.ordered_uris.len());
-        let next_cursor = (end < self.ordered_uris.len()).then(|| end.to_string());
+        let (start, end, next_cursor) =
+            page_bounds(self.ordered_uris.len(), self.page_size, cursor)?;
         let entries = self.ordered_uris[start..end]
             .iter()
             .filter_map(|uri| self.allowlist_by_uri.get(uri))
@@ -146,6 +184,13 @@ impl SkillCatalog {
     /// Looks up a skill strictly by its exact canonical URI.
     pub fn get_by_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
         self.allowlist_by_uri.get(uri)
+    }
+
+    /// Looks up a skill strictly by its exact native SEP-2640 URI.
+    pub fn get_by_native_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
+        self.allowlist_by_uri
+            .values()
+            .find(|entry| entry.native_uri == uri)
     }
 
     /// Looks up a skill by ID and optional version, failing closed on missing or ambiguous matches.

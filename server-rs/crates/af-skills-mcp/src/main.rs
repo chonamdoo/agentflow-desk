@@ -4,12 +4,29 @@ use std::env;
 use std::io;
 use std::process::ExitCode;
 
+use af_skills_mcp::admin::{AdminError, is_admin_command, run_admin};
 use af_skills_mcp::publish::{parse_cli_args, render_client_config};
 use af_skills_mcp::transport::serve_stdio;
 use af_skills_mcp::wire::SkillsWireState;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_admin_command(&args) {
+        return match run_admin(&args) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(AdminError::Usage(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+            Err(AdminError::Failed(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let opts = match parse_cli_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -18,7 +35,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let wire = match SkillsWireState::from_embedded_with_mode(opts.only_id.as_deref(), opts.mode) {
+    let built = match (&opts.store, &opts.channel) {
+        (Some(store), Some(channel)) => {
+            SkillsWireState::from_store(store, channel, opts.only_id.as_deref(), opts.mode)
+        }
+        _ => SkillsWireState::from_embedded_with_mode(opts.only_id.as_deref(), opts.mode),
+    };
+    let wire = match built {
         Ok(w) => w,
         Err(err) => {
             eprintln!("{err}");
@@ -33,6 +56,17 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "desk-skills".to_string());
         println!("{}", render_client_config(target, &bin_path, &opts));
         return ExitCode::SUCCESS;
+    }
+
+    #[cfg(feature = "sep2640-beta")]
+    if let Some(addr) = opts.listen_local {
+        return match af_skills_mcp::http::run_local(&wire, addr) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     let stdin = io::stdin();

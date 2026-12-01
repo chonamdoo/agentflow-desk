@@ -19,6 +19,8 @@ use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use serde_json::{Value, json};
 
 const QA_SUMMARY_URI: &str = "skill://desk/qa-summary/1.0.0/SKILL.md";
+#[cfg(feature = "sep2640-beta")]
+const QA_SUMMARY_NATIVE_URI: &str = "skill://desk/releases/1.0.0/qa-summary/SKILL.md";
 const QA_SUMMARY_DIGEST: &str =
     "sha256:71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382";
 
@@ -252,7 +254,17 @@ fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
             &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","_meta":{"k":"v"}}),
         )
         .expect("discover");
-    assert_eq!(disc["result"]["serverInfo"]["name"], "desk-skills");
+    assert_eq!(disc["result"]["resultType"], "complete");
+    assert_eq!(
+        disc["result"]["supportedVersions"],
+        json!([BETA_PROTOCOL_VERSION])
+    );
+    assert_eq!(
+        disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "desk-skills"
+    );
+    assert_eq!(disc["result"]["cacheScope"], "public");
+    assert!(disc["result"]["ttlMs"].is_u64());
     assert!(disc["result"]["capabilities"]["resources"].is_object());
     assert!(disc["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY].is_object());
     assert!(
@@ -274,18 +286,28 @@ fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
         .expect("skills/list");
     let skills = list["result"]["skills"].as_array().expect("skills array");
     assert_eq!(skills.len(), 1);
-    assert_eq!(skills[0]["uri"], QA_SUMMARY_URI);
-    assert_eq!(skills[0]["files"][0]["digest"], QA_SUMMARY_DIGEST);
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert_eq!(skills[0]["uri"], QA_SUMMARY_NATIVE_URI);
+    assert_eq!(skills[0]["resources"][0]["digest"], QA_SUMMARY_DIGEST);
 
     let got = wire
-        .dispatch_request(
-            &json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":QA_SUMMARY_URI}}),
-        )
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0","id":4,"method":"skills/get",
+            "params":{"uri":QA_SUMMARY_NATIVE_URI}
+        }))
         .expect("skills/get");
-    assert_eq!(got["result"]["resultType"], "inline");
+    assert_eq!(got["result"]["resultType"], "complete");
     assert_eq!(got["result"]["ttlMs"], 300_000);
-    assert_eq!(got["result"]["cacheScope"], "session");
-    assert_eq!(got["result"]["skill"]["manifest"]["name"], "qa-summary");
+    assert_eq!(got["result"]["cacheScope"], "public");
+    assert_eq!(got["result"]["skill"]["frontmatter"]["name"], "qa-summary");
+
+    let legacy_uri_get = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0","id":5,"method":"skills/get",
+            "params":{"uri":QA_SUMMARY_URI}
+        }))
+        .expect("legacy uri");
+    assert_eq!(legacy_uri_get["error"]["code"], -32602);
 
     let bad_alias = wire
         .dispatch_request(&json!({
@@ -468,13 +490,22 @@ fn unified_mode_gives_claude_codex_and_agy_identical_verified_skills() {
                 "jsonrpc":"2.0",
                 "id":9,
                 "method":"skills/get",
-                "params":{"uri": QA_SUMMARY_URI}
+                "params":{"uri": QA_SUMMARY_NATIVE_URI}
             }))
             .expect("sep2640 skills/get");
         assert_eq!(
-            beta_get["result"],
-            get_by_uri["result"]["structuredContent"]
+            beta_get["result"]["skill"]["resources"][0]["digest"],
+            get_by_uri["result"]["structuredContent"]["skill"]["files"][0]["digest"]
         );
+        let beta_read = wire
+            .dispatch_request(&json!({
+                "jsonrpc":"2.0",
+                "id":11,
+                "method":"resources/read",
+                "params":{"uri": QA_SUMMARY_NATIVE_URI}
+            }))
+            .expect("native resources/read");
+        assert_eq!(beta_read["result"]["contents"][0]["text"], md_from_tool);
     }
 
     let prompt_with_task = wire
@@ -635,8 +666,14 @@ fn pagination_works_uniformly_across_standard_and_beta_endpoints() {
                 &json!({"jsonrpc":"2.0","id":8,"method":"skills/list","params":{"cursor":beta_cursor}}),
             )
             .expect("beta p2");
-        assert_eq!(beta_p1["result"]["skills"][0]["name"], "qa-summary");
-        assert_eq!(beta_p2["result"]["skills"][0]["name"], "qa-audit");
+        assert_eq!(
+            beta_p1["result"]["skills"][0]["frontmatter"]["name"],
+            "qa-summary"
+        );
+        assert_eq!(
+            beta_p2["result"]["skills"][0]["frontmatter"]["name"],
+            "qa-audit"
+        );
         assert!(beta_p2["result"].get("nextCursor").is_none());
     }
 }
@@ -910,6 +947,7 @@ fn beta_sep2640_and_dependency_boundaries_are_strictly_isolated() {
     let src_dir = manifest_dir.join("src");
     for file in [
         "catalog.rs",
+        "http.rs",
         "mcp_standard.rs",
         "wire.rs",
         "publish.rs",
@@ -956,4 +994,39 @@ fn beta_sep2640_and_dependency_boundaries_are_strictly_isolated() {
             }
         }
     }
+}
+
+#[cfg(feature = "sep2640-beta")]
+#[test]
+fn native_uris_keep_each_published_version_readable_with_its_own_bytes() {
+    let wire = multi_version_wire(ProtocolMode::Unified);
+    let mut texts = Vec::new();
+    for uri in [
+        "skill://desk/releases/1.0.0/qa-summary/SKILL.md",
+        "skill://desk/releases/2.0.0/qa-summary/SKILL.md",
+    ] {
+        let got = wire
+            .dispatch_request(
+                &json!({"jsonrpc":"2.0","id":2,"method":"skills/get","params":{"uri":uri}}),
+            )
+            .expect("get");
+        let skill = &got["result"]["skill"];
+        assert_eq!(skill["uri"], uri);
+        let read = wire
+            .dispatch_request(
+                &json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":uri}}),
+            )
+            .expect("read");
+        let text = read["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert_eq!(
+            skill["resources"][0]["digest"],
+            format!("sha256:{}", sha256_lower_hex(text.as_bytes()))
+        );
+        assert_eq!(skill["resources"][0]["size"], text.len());
+        texts.push(text.to_string());
+    }
+    assert_ne!(texts[0], texts[1]);
+    assert!(texts[1].contains("QA Summary v2"));
 }

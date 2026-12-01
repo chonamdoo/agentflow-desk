@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use af_skill_bundle::registry::ReviewedRelease;
 use serde_json::{Value, json};
 
@@ -5,6 +7,9 @@ use serde_json::{Value, json};
 use crate::beta_sep2640;
 use crate::catalog::{RpcErr, SkillCatalog};
 use crate::mcp_standard;
+#[cfg(feature = "sep2640-beta")]
+use crate::store_native;
+use crate::store_source::StoreSource;
 
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,10 +53,24 @@ pub fn validate_mode_supported(mode: ProtocolMode) -> Result<(), String> {
     Ok(())
 }
 
-/// In-memory read-only MCP wire dispatcher backed by the immutable `SkillCatalog`.
+#[derive(Debug, Clone)]
+enum Source {
+    Embedded(SkillCatalog),
+    Store(StoreSource),
+}
+
+const SKILL_READING_METHODS: &[&str] = &[
+    "resources/list",
+    "resources/read",
+    "tools/call",
+    "prompts/list",
+    "prompts/get",
+];
+
+/// Read-only MCP wire dispatcher backed by the embedded catalog or a release store channel.
 #[derive(Debug, Clone)]
 pub struct SkillsWireState {
-    catalog: SkillCatalog,
+    source: Source,
     mode: ProtocolMode,
 }
 
@@ -68,7 +87,25 @@ impl SkillsWireState {
     ) -> Result<Self, String> {
         validate_mode_supported(mode)?;
         let catalog = SkillCatalog::from_embedded(only_id)?;
-        Ok(Self { catalog, mode })
+        Ok(Self {
+            source: Source::Embedded(catalog),
+            mode,
+        })
+    }
+
+    /// Builds a dispatcher that serves a release store channel, re-reading the channel on every request.
+    pub fn from_store(
+        dir: &Path,
+        channel: &str,
+        only_id: Option<&str>,
+        mode: ProtocolMode,
+    ) -> Result<Self, String> {
+        validate_mode_supported(mode)?;
+        let store = StoreSource::open(dir, channel, only_id)?;
+        Ok(Self {
+            source: Source::Store(store),
+            mode,
+        })
     }
 
     /// Builds a verified dispatcher from caller-supplied releases in the compile-default mode.
@@ -97,12 +134,18 @@ impl SkillsWireState {
     ) -> Result<Self, String> {
         validate_mode_supported(mode)?;
         let catalog = SkillCatalog::from_releases(releases, publish_specs, only_id, page_size)?;
-        Ok(Self { catalog, mode })
+        Ok(Self {
+            source: Source::Embedded(catalog),
+            mode,
+        })
     }
 
     /// Sets pagination page size.
     pub fn with_page_size(mut self, page_size: usize) -> Self {
-        self.catalog = self.catalog.with_page_size(page_size);
+        self.source = match self.source {
+            Source::Embedded(catalog) => Source::Embedded(catalog.with_page_size(page_size)),
+            Source::Store(store) => Source::Store(store.with_page_size(page_size)),
+        };
         self
     }
 
@@ -118,9 +161,12 @@ impl SkillsWireState {
         self.mode
     }
 
-    /// Returns ordered canonical URIs served by this instance.
-    pub fn uris(&self) -> &[String] {
-        self.catalog.uris()
+    /// Returns ordered canonical URIs currently served by this instance.
+    pub fn uris(&self) -> Result<Vec<String>, RpcErr> {
+        match &self.source {
+            Source::Embedded(catalog) => Ok(catalog.uris().to_vec()),
+            Source::Store(store) => Ok(store.snapshot()?.legacy_catalog().uris().to_vec()),
+        }
     }
 
     /// Dispatches one JSON-RPC 2.0 request object, returning `None` for notifications.
@@ -177,29 +223,91 @@ impl SkillsWireState {
     }
 
     fn dispatch_method(&self, method: &str, params: &Value) -> Result<Value, RpcErr> {
+        let result = match &self.source {
+            Source::Embedded(catalog) => self.dispatch_core(catalog, method, params)?,
+            Source::Store(store) => self.dispatch_store(store, method, params)?,
+        };
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled() && beta_sep2640::declares_native_protocol(params) {
+            return Ok(beta_sep2640::finalize_native_result(method, result));
+        }
+        Ok(result)
+    }
+
+    #[cfg(feature = "sep2640-beta")]
+    fn native_enabled(&self) -> bool {
+        self.mode != ProtocolMode::StandardOnly
+    }
+
+    fn dispatch_store(
+        &self,
+        store: &StoreSource,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RpcErr> {
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled()
+            && let Some(native) = store_native_dispatch(store, method, params)
+        {
+            return native;
+        }
+        let catalog = if SKILL_READING_METHODS.contains(&method) {
+            store.snapshot()?.legacy_catalog()
+        } else {
+            SkillCatalog::from_entries(Vec::new(), store.page_size())
+        };
+        self.dispatch_core(&catalog, method, params)
+    }
+
+    fn resources_list(&self, catalog: &SkillCatalog, params: &Value) -> Result<Value, RpcErr> {
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled()
+            && let Some(native) = beta_sep2640::try_resources_list(catalog, params)
+        {
+            return native;
+        }
+        mcp_standard::handle_resources_list(catalog, params)
+    }
+
+    fn resources_read(&self, catalog: &SkillCatalog, params: &Value) -> Result<Value, RpcErr> {
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled()
+            && let Some(native) = beta_sep2640::try_resources_read(catalog, params)
+        {
+            return native;
+        }
+        mcp_standard::handle_resources_read(catalog, params)
+    }
+
+    fn dispatch_core(
+        &self,
+        catalog: &SkillCatalog,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RpcErr> {
         let expose_tools_and_prompts = self.mode != ProtocolMode::Sep2640Only;
 
         match method {
             "ping" => Ok(json!({})),
             "initialize" => Ok(self.build_initialize_payload(params, expose_tools_and_prompts)),
-            "resources/list" => mcp_standard::handle_resources_list(&self.catalog, params),
+            "resources/list" => self.resources_list(catalog, params),
             "resources/templates/list" => Ok(mcp_standard::handle_resources_templates_list()),
-            "resources/read" => mcp_standard::handle_resources_read(&self.catalog, params),
+            "resources/read" => self.resources_read(catalog, params),
             "tools/list" if expose_tools_and_prompts => Ok(mcp_standard::handle_tools_list()),
             "tools/call" if expose_tools_and_prompts => {
-                mcp_standard::handle_tools_call(&self.catalog, params)
+                mcp_standard::handle_tools_call(catalog, params)
             }
             "prompts/list" if expose_tools_and_prompts => {
-                mcp_standard::handle_prompts_list(&self.catalog, params)
+                mcp_standard::handle_prompts_list(catalog, params)
             }
             "prompts/get" if expose_tools_and_prompts => {
-                mcp_standard::handle_prompts_get(&self.catalog, params)
+                mcp_standard::handle_prompts_get(catalog, params)
             }
             _ => {
                 #[cfg(feature = "sep2640-beta")]
-                if self.mode != ProtocolMode::StandardOnly
+                if self.native_enabled()
                     && let Some(beta_result) = beta_sep2640::try_dispatch(
-                        &self.catalog,
+                        catalog,
                         method,
                         params,
                         SERVER_NAME,
@@ -251,6 +359,26 @@ impl SkillsWireState {
             default_version,
             inject_beta,
         )
+    }
+}
+
+#[cfg(feature = "sep2640-beta")]
+fn store_native_dispatch(
+    store: &StoreSource,
+    method: &str,
+    params: &Value,
+) -> Option<Result<Value, RpcErr>> {
+    match method {
+        "skills/list" => Some(store_native::skills_list(store, params)),
+        "skills/get" => Some(store_native::skills_get(store, params)),
+        "resources/list" if beta_sep2640::declares_native_protocol(params) => {
+            Some(store_native::resources_list(store, params))
+        }
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str)?;
+            store_native::is_native_uri(uri).then(|| store_native::resources_read(store, uri))
+        }
+        _ => None,
     }
 }
 
