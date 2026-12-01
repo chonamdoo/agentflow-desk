@@ -49,6 +49,8 @@ mod qa_state;
 mod remote_attach;
 #[path = "../src/schedule_pane.rs"]
 mod schedule_pane;
+#[path = "support/send_recovery_layout.rs"]
+mod send_recovery_layout;
 #[path = "../src/selectable_text.rs"]
 mod selectable_text;
 #[path = "../src/surface_state.rs"]
@@ -1695,6 +1697,10 @@ fn measure_qa_marketplace_media_accounts_banners(
 
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
+    if std::env::args().skip(1).any(|arg| arg == "send_recovery") {
+        send_recovery_layout::measure(window, cx);
+        return failures;
+    }
     measure_turn_diff(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
         return failures;
