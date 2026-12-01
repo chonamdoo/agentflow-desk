@@ -80,10 +80,6 @@ impl SyncConfig {
         }
     }
 
-    pub fn state_key(&self) -> String {
-        format!("{}|{}", self.server_id(), self.channel)
-    }
-
     pub fn parse(bytes: &[u8]) -> Result<Self, SyncError> {
         let raw: RawConfig = serde_json::from_slice(bytes)
             .map_err(|err| SyncError::Config(format!("skills-sync.json is invalid: {err}")))?;
@@ -169,11 +165,9 @@ fn parse_loopback_url(url: &str) -> Result<HttpTarget, SyncError> {
         None => (rest, DEFAULT_MCP_PATH),
     };
     let (host, port) = split_authority(authority)?;
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
+    if !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         return Err(SyncError::Config(format!(
-            "url host \"{host}\" is not a loopback address"
+            "url host \"{host}\" is not a loopback IP literal"
         )));
     }
     if path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -281,14 +275,23 @@ mod tests {
     }
 
     #[test]
-    fn loopback_hosts_include_localhost_and_ipv6() {
+    fn loopback_hosts_are_ip_literals_only() {
         for ok in [
-            "http://localhost:9/mcp",
             "http://[::1]:9/mcp",
             "http://127.0.0.2:9",
+            "http://127.0.0.1:9/mcp",
         ] {
             let target = parse_loopback_url(ok).expect(ok);
             assert!(target.url().starts_with("http://"));
+        }
+        for bad in [
+            "http://localhost:9/mcp",
+            "http://LOCALHOST:9/mcp",
+            "http://10.0.0.1:9/mcp",
+            "http://[2001:db8::1]:9/mcp",
+            "http://0.0.0.0:9/mcp",
+        ] {
+            assert!(parse_loopback_url(bad).is_err(), "{bad}");
         }
     }
 }

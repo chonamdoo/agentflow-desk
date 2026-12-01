@@ -217,6 +217,41 @@ impl Fixture {
         ok_cli(&args);
     }
 
+    pub fn prune(&self, keep_latest: u32, expect_revision: u64) {
+        ok_cli(&[
+            "channel",
+            "prune",
+            "--store",
+            path_str(&self.store),
+            "--channel",
+            CHANNEL,
+            "--keep-latest",
+            &keep_latest.to_string(),
+            "--expect-revision",
+            &expect_revision.to_string(),
+            "--key",
+            path_str(&self.private_key),
+        ]);
+    }
+
+    pub fn signing_key(&self) -> af_skill_bundle::store::keys::SigningKey {
+        af_skill_bundle::store::keys::SigningKey::read(&self.private_key).expect("signing key")
+    }
+
+    pub fn write_stdio_config_for_store(&self, store_spelling: &str) {
+        let config = json!({
+            "transport": "stdio",
+            "command": path_str(desk_skills()),
+            "args": ["--store", store_spelling, "--channel", CHANNEL],
+            "channel": CHANNEL,
+        });
+        fs::write(
+            self.data_dir.join("skills-sync.json"),
+            serde_json::to_vec(&config).expect("config"),
+        )
+        .expect("write config");
+    }
+
     pub fn wipe_store(&self) {
         fs::remove_dir_all(&self.store).expect("wipe store");
     }
@@ -492,4 +527,46 @@ pub fn skill_md(name: &str, version: &str, body: &str) -> String {
     format!(
         "---\nname: {name}\ndescription: Skill {name} for sync tests\n---\n# {name} {version}\n{body}\n"
     )
+}
+
+pub fn forged_channel_reply(
+    fixture: &Fixture,
+    revision: u64,
+    active: &[&str],
+    retained: &[&str],
+    revoked: &[&str],
+) -> Value {
+    use af_skill_bundle::store::signing::ChannelEnvelope;
+    use af_skill_bundle::store::{CHANNEL_SCHEMA, ChannelState, RetainedRelease, RevokedRelease};
+    let split = |spec: &&str| {
+        let (name, version) = spec.split_once('@').expect("name@version");
+        (name.to_string(), version.to_string())
+    };
+    let state = ChannelState {
+        schema: CHANNEL_SCHEMA,
+        revision,
+        active: active.iter().map(split).collect(),
+        retained: retained
+            .iter()
+            .map(|release| RetainedRelease {
+                release: (*release).to_string(),
+                manifest_sha256: "0".repeat(64),
+            })
+            .collect(),
+        revoked: revoked
+            .iter()
+            .map(|release| RevokedRelease {
+                release: (*release).to_string(),
+                reason: "leaked".to_string(),
+            })
+            .collect(),
+    };
+    let envelope = ChannelEnvelope::sign(&fixture.signing_key(), CHANNEL, &state).expect("sign");
+    serde_json::to_value(envelope).expect("envelope json")
+}
+
+pub fn replace_channel(result: &mut Value, revision: u64, envelope: &Value) {
+    result["_meta"]["com.agentflow.skills/revision"] = json!(revision);
+    result["_meta"]["com.agentflow.skills/channelSignature"] = json!("signed");
+    result["_meta"]["com.agentflow.skills/channel"] = envelope.clone();
 }

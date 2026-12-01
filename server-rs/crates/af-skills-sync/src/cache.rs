@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use af_skill_bundle::store::ReleaseFileEntry;
+use af_skill_bundle::store::signing::ReleaseEnvelope;
 use af_skill_bundle::tree::sha256_lower_hex;
 
 use crate::error::SyncError;
@@ -120,4 +121,57 @@ fn remove_tree(path: &Path) -> Result<(), SyncError> {
 
 pub fn read_cached_envelope(paths: &CachePaths, name: &str, version: &str) -> Option<Vec<u8>> {
     fs::read(paths.release_envelope(name, version)).ok()
+}
+
+pub fn cached_releases(paths: &CachePaths) -> Result<Vec<(String, String)>, SyncError> {
+    let releases = paths.root().join("releases");
+    let mut found = BTreeSet::new();
+    let names = match fs::read_dir(&releases) {
+        Ok(names) => names,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    for name in names {
+        let name = name?;
+        let skill = name.file_name().to_string_lossy().into_owned();
+        for entry in fs::read_dir(name.path())? {
+            let entry = entry?;
+            let leaf = entry.file_name().to_string_lossy().into_owned();
+            let version = leaf.strip_suffix(".json").unwrap_or(&leaf).to_string();
+            found.insert((skill.clone(), version));
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+fn referenced_blobs(paths: &CachePaths) -> Result<BTreeSet<String>, SyncError> {
+    let mut referenced = BTreeSet::new();
+    for (name, version) in cached_releases(paths)? {
+        let Some(bytes) = read_cached_envelope(paths, &name, &version) else {
+            continue;
+        };
+        if let Ok(envelope) = ReleaseEnvelope::parse(&bytes) {
+            referenced.extend(envelope.manifest.files.into_iter().map(|file| file.sha256));
+        }
+    }
+    Ok(referenced)
+}
+
+pub fn prune_blobs(paths: &CachePaths) -> Result<usize, SyncError> {
+    let referenced = referenced_blobs(paths)?;
+    let directory = paths.cas_file("");
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !referenced.contains(entry.file_name().to_string_lossy().as_ref()) {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }

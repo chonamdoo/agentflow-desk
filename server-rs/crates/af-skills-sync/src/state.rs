@@ -8,7 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::SyncError;
 use crate::paths::CachePaths;
 
-pub const STATE_SCHEMA: u32 = 1;
+pub const STATE_SCHEMA: u32 = 2;
+const LEGACY_SCHEMA: u32 = 1;
+
+pub fn identity_key(channel: &str, signer: &str) -> String {
+    format!("{channel}|{signer}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -18,6 +23,8 @@ pub struct AcceptedChannel {
     pub signer: String,
     pub active: BTreeMap<String, String>,
     pub revoked: Vec<String>,
+    #[serde(default)]
+    pub revoked_ever: Vec<String>,
     pub accepted_at_ms: u64,
 }
 
@@ -51,6 +58,8 @@ pub struct SyncState {
     pub channels: BTreeMap<String, AcceptedChannel>,
     pub applied: BTreeMap<String, AppliedRelease>,
     pub rejected: Vec<RejectedRelease>,
+    #[serde(default)]
+    pub revocations_done: Vec<String>,
     pub last_error: Option<ErrorRecord>,
     pub last_sync_at_ms: Option<u64>,
     pub last_ok_at_ms: Option<u64>,
@@ -64,6 +73,7 @@ impl Default for SyncState {
             channels: BTreeMap::new(),
             applied: BTreeMap::new(),
             rejected: Vec::new(),
+            revocations_done: Vec::new(),
             last_error: None,
             last_sync_at_ms: None,
             last_ok_at_ms: None,
@@ -81,14 +91,50 @@ impl SyncState {
             Err(err) => return Err(unreadable(&file, err)),
         };
         let state: Self = serde_json::from_slice(&bytes).map_err(|err| unreadable(&file, err))?;
-        if state.schema != STATE_SCHEMA {
-            return Err(SyncError::State(format!(
-                "{} has schema {}, this build reads schema {STATE_SCHEMA}",
-                file.display(),
-                state.schema
-            )));
+        match state.schema {
+            STATE_SCHEMA => Ok(state),
+            LEGACY_SCHEMA => Ok(state.migrated_from_legacy()),
+            other => Err(SyncError::State(format!(
+                "{} has schema {other}, this build reads schema {STATE_SCHEMA}",
+                file.display()
+            ))),
         }
-        Ok(state)
+    }
+
+    fn migrated_from_legacy(mut self) -> Self {
+        let legacy = std::mem::take(&mut self.channels);
+        for (old_key, mut entry) in legacy {
+            let channel = old_key.rsplit('|').next().unwrap_or_default();
+            entry.revoked_ever = entry.revoked.clone();
+            let key = identity_key(channel, &entry.signer);
+            match self.channels.get_mut(&key) {
+                Some(kept) if kept.revision >= entry.revision => {
+                    kept.revoked_ever.extend(entry.revoked_ever);
+                    kept.revoked_ever.sort();
+                    kept.revoked_ever.dedup();
+                }
+                Some(kept) => {
+                    entry.revoked_ever.extend(kept.revoked_ever.clone());
+                    entry.revoked_ever.sort();
+                    entry.revoked_ever.dedup();
+                    *kept = entry;
+                }
+                None => {
+                    self.channels.insert(key, entry);
+                }
+            }
+        }
+        self.schema = STATE_SCHEMA;
+        self
+    }
+
+    pub fn accepted_for_channel(&self, channel: &str) -> Option<&AcceptedChannel> {
+        let prefix = format!("{channel}|");
+        self.channels
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, accepted)| accepted)
+            .max_by_key(|accepted| accepted.revision)
     }
 
     pub fn save(&self, paths: &CachePaths) -> Result<(), SyncError> {

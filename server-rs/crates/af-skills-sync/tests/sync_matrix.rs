@@ -388,7 +388,7 @@ fn a_revoked_release_that_is_applied_is_removed_through_af() {
 }
 
 #[test]
-fn a_revocation_of_something_never_applied_makes_no_af_call() {
+fn a_revocation_of_something_never_applied_is_still_removed_once() {
     let fixture = Fixture::new("revoke-unapplied");
     fixture.publish_signed("alpha", "1.0.0", "a", &[]);
     fixture.publish_signed("alpha", "1.1.0", "a2", &[]);
@@ -399,7 +399,11 @@ fn a_revocation_of_something_never_applied_makes_no_af_call() {
 
     service.run_once().expect("run");
 
-    assert_eq!(af.calls(), ["put alpha"]);
+    assert_eq!(
+        af.calls(),
+        ["remove alpha", "put alpha"],
+        "core may hold a revoked release the state does not know about"
+    );
     assert_eq!(
         status_json(&service)["applied"][0]["release"],
         "alpha@1.1.0"

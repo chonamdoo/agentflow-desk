@@ -92,6 +92,12 @@ impl HttpTransport {
             .map_err(|err| SyncError::Transport(format!("cannot resolve {authority}: {err}")))?
             .next()
             .ok_or_else(|| SyncError::Transport(format!("{authority} has no address")))?;
+        if !addr.ip().is_loopback() {
+            return Err(SyncError::Transport(format!(
+                "{authority} resolves to {}, which is not a loopback address",
+                addr.ip()
+            )));
+        }
         let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|err| SyncError::Transport(format!("cannot connect to {authority}: {err}")))?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -169,6 +175,15 @@ fn parse_http_reply(raw: &[u8]) -> Result<Value, SyncError> {
         .map_err(|err| SyncError::Protocol(format!("the reply body is not JSON: {err}")))
 }
 
+const STDIO_ENV_ALLOWLIST: [&str; 2] = ["PATH", "HOME"];
+
+fn inherited_env() -> Vec<(&'static str, std::ffi::OsString)> {
+    STDIO_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
+        .collect()
+}
+
 pub struct StdioTransport {
     child: Child,
     stdin: ChildStdin,
@@ -180,6 +195,8 @@ impl StdioTransport {
     pub fn spawn(command: &str, args: &[String]) -> Result<Self, SyncError> {
         let mut child = Command::new(command)
             .args(args)
+            .env_clear()
+            .envs(inherited_env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -292,6 +309,65 @@ mod tests {
             json!({"a":1})
         );
         assert!(unwrap_reply(json!({})).is_err());
+    }
+
+    #[test]
+    fn a_non_loopback_target_is_refused_before_any_connection() {
+        let target = HttpTarget {
+            host: "10.255.255.1".to_string(),
+            port: 9,
+            path: "/mcp".to_string(),
+        };
+        let mut transport = HttpTransport::new(target, "token".to_string()).expect("transport");
+        let started = std::time::Instant::now();
+        let error = transport
+            .call("ping", json!({}), None)
+            .expect_err("refused");
+        assert!(
+            error.to_string().contains("not a loopback address"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_stdio_child_sees_only_path_and_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("af-sync-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("dump-env.sh");
+        std::fs::write(&script, "#!/bin/sh\nenv > \"$1\"\ncat > /dev/null\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let dump = dir.join("env.txt");
+        let transport = StdioTransport::spawn(
+            script.to_str().expect("utf-8"),
+            &[dump.to_str().expect("utf-8").to_string()],
+        )
+        .expect("spawn");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::metadata(&dump).map(|meta| meta.len()).unwrap_or(0) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never dumped its environment"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(transport);
+        let seen = std::fs::read_to_string(&dump).expect("dump");
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .filter(|name| !matches!(*name, "PATH" | "HOME" | "PWD" | "SHLVL" | "_" | "OLDPWD"))
+            .collect();
+        assert!(
+            names.is_empty(),
+            "unexpected variables reached the child: {names:?}"
+        );
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "the parent has variables the child must not get"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

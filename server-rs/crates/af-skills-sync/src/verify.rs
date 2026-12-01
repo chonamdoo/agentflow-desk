@@ -15,6 +15,7 @@ pub struct VerifiedChannel {
     pub signer: String,
     pub active: BTreeMap<String, String>,
     pub revoked: BTreeSet<String>,
+    pub retained: BTreeSet<String>,
 }
 
 pub fn verify_channel(
@@ -72,6 +73,12 @@ pub fn verify_channel(
         revoked: envelope
             .channel
             .revoked
+            .iter()
+            .map(|entry| entry.release.clone())
+            .collect(),
+        retained: envelope
+            .channel
+            .retained
             .iter()
             .map(|entry| entry.release.clone())
             .collect(),

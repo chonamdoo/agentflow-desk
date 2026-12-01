@@ -18,7 +18,7 @@ use crate::state::{RejectedRelease, SyncState};
 use crate::transport::{self, McpTransport};
 
 pub const MIN_PERIOD: Duration = Duration::from_secs(60);
-pub const MAX_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub fn clamp_period(ttl_ms: u64) -> Duration {
     Duration::from_millis(ttl_ms).clamp(MIN_PERIOD, MAX_PERIOD)
@@ -221,8 +221,7 @@ impl SkillsSync {
             }
         };
         view.last_accepted_revision = state
-            .channels
-            .get(&config.state_key())
+            .accepted_for_channel(&config.channel)
             .map(|accepted| accepted.revision);
         if let Some(refusal) = self.anchors.refusal() {
             view.state = "error";
@@ -247,7 +246,7 @@ impl SkillsSync {
         let Ok(state) = SyncState::load(&self.paths) else {
             return Vec::new();
         };
-        let Some(accepted) = state.channels.get(&config.state_key()) else {
+        let Some(accepted) = state.accepted_for_channel(&config.channel) else {
             return Vec::new();
         };
         accepted
@@ -255,7 +254,7 @@ impl SkillsSync {
             .iter()
             .filter(|(name, version)| {
                 let release = format!("{name}@{version}");
-                !accepted.revoked.contains(&release) && self.cached_and_signed(name, version)
+                !accepted.revoked_ever.contains(&release) && self.cached_and_signed(name, version)
             })
             .map(|(name, version)| (name.clone(), version.clone()))
             .collect()
@@ -353,6 +352,14 @@ mod tests {
         assert_eq!(clamp_period(0), MIN_PERIOD);
         assert_eq!(clamp_period(300_000), Duration::from_secs(300));
         assert_eq!(clamp_period(u64::MAX / 4), MAX_PERIOD);
+        assert_eq!(
+            clamp_period(7 * 60 * 60 * 1000),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(
+            clamp_period(5 * 60 * 60 * 1000),
+            Duration::from_secs(5 * 60 * 60)
+        );
     }
 
     #[test]

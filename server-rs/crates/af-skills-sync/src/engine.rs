@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,7 +12,9 @@ use crate::clock::now_ms;
 use crate::config::SyncConfig;
 use crate::error::SyncError;
 use crate::paths::CachePaths;
-use crate::state::{AcceptedChannel, AppliedRelease, ErrorRecord, RejectedRelease, SyncState};
+use crate::state::{
+    AcceptedChannel, AppliedRelease, ErrorRecord, RejectedRelease, SyncState, identity_key,
+};
 use crate::transport::McpTransport;
 use crate::verify::{
     self, VerifiedChannel, VerifiedRelease, check_bytes, check_files_match_manifest,
@@ -140,58 +142,112 @@ impl SyncEngine {
             return Err(SyncError::rejected("no_trusted_key", reason));
         }
         let snapshot = client::list_all(transport)?;
-        state.ttl_ms = Some(snapshot.ttl_ms);
         let channel = verify::verify_channel(&snapshot, &self.anchors, &config.channel)?;
-        accept_revision(state, &config.state_key(), &channel)?;
+        state.ttl_ms = Some(snapshot.ttl_ms);
+        let revoked_ever = accept_revision(state, &config.channel, &channel)?;
         report.revision = Some(channel.revision);
-        self.apply_revocations(state, &channel, report);
+        self.apply_revocations(state, &revoked_ever, report);
         let baseline = report.rejected.len();
-        let wanted = self.wanted(state, &channel, &snapshot, report);
+        let wanted = self.wanted(state, &channel, &revoked_ever, &snapshot, report);
         let prepared = self.prepare_all(transport, &channel, wanted, report);
-        if report.rejected.len() > baseline {
-            return Ok(());
+        if report.rejected.len() == baseline {
+            for release in prepared {
+                self.put(config, state, &release, report);
+            }
         }
-        for release in prepared {
-            self.put(config, state, &release, report);
-        }
+        self.collect_garbage(state, &channel, &revoked_ever, report);
         Ok(())
     }
 
     fn apply_revocations(
         &self,
         state: &mut SyncState,
-        channel: &VerifiedChannel,
+        revoked_ever: &BTreeSet<String>,
         report: &mut CycleReport,
     ) {
-        for release in &channel.revoked {
-            let Some((name, version)) = split_release(release) else {
+        for release in revoked_ever {
+            if state.revocations_done.contains(release) {
+                continue;
+            }
+            let Some((name, _)) = split_release(release) else {
                 continue;
             };
-            let applied_from_it = state
+            let applied_from = state
                 .applied
                 .get(name)
-                .is_some_and(|applied| applied.release == *release);
-            if applied_from_it {
-                match self.applier.remove(name) {
-                    Ok(outcome) if outcome.succeeded_with(&["removed", "absent"]) => {
-                        state.applied.remove(name);
-                        report.removed.push(release.clone());
-                    }
-                    Ok(outcome) => report.rejected.push(rejection(
-                        release,
-                        format!("revoked, but removal failed: {}", outcome.failure_reason()),
-                    )),
-                    Err(reason) => report.rejected.push(rejection(
-                        release,
-                        format!("revoked, but removal failed: {reason}"),
-                    )),
+                .map(|applied| applied.release.clone());
+            match applied_from {
+                Some(other) if other != *release => {
+                    state.revocations_done.push(release.clone());
+                }
+                Some(_) => self.remove_revoked(state, release, name, true, report),
+                None => self.remove_revoked(state, release, name, false, report),
+            }
+        }
+    }
+
+    fn remove_revoked(
+        &self,
+        state: &mut SyncState,
+        release: &str,
+        name: &str,
+        recorded: bool,
+        report: &mut CycleReport,
+    ) {
+        let outcome = self.applier.remove(name);
+        let removed = matches!(
+            &outcome,
+            Ok(done) if done.succeeded_with(&["removed", "absent"])
+        );
+        if removed {
+            state.applied.remove(name);
+            report.removed.push(release.to_string());
+        } else {
+            let reason = match outcome {
+                Ok(done) => done.failure_reason(),
+                Err(reason) => reason,
+            };
+            report.rejected.push(rejection(
+                release,
+                format!("revoked, but removal failed: {reason}"),
+            ));
+        }
+        if removed || !recorded {
+            state.revocations_done.push(release.to_string());
+        }
+    }
+
+    fn collect_garbage(
+        &self,
+        state: &SyncState,
+        channel: &VerifiedChannel,
+        revoked_ever: &BTreeSet<String>,
+        report: &mut CycleReport,
+    ) {
+        let keep = |release: &str| {
+            !revoked_ever.contains(release)
+                && (channel.retained.contains(release)
+                    || channel
+                        .active
+                        .iter()
+                        .any(|(name, version)| format!("{name}@{version}") == release)
+                    || state
+                        .applied
+                        .values()
+                        .any(|applied| applied.release == release))
+        };
+        let outcome = cache::cached_releases(&self.paths).and_then(|cached| {
+            for (name, version) in cached {
+                if !keep(&format!("{name}@{version}")) {
+                    cache::remove_release(&self.paths, &name, &version)?;
                 }
             }
-            if let Err(err) = cache::remove_release(&self.paths, name, version) {
-                report
-                    .rejected
-                    .push(rejection(release, format!("cache cleanup failed: {err}")));
-            }
+            cache::prune_blobs(&self.paths).map(|_| ())
+        });
+        if let Err(err) = outcome {
+            report
+                .rejected
+                .push(rejection("cache", format!("cleanup failed: {err}")));
         }
     }
 
@@ -199,6 +255,7 @@ impl SyncEngine {
         &self,
         state: &SyncState,
         channel: &VerifiedChannel,
+        revoked_ever: &BTreeSet<String>,
         snapshot: &client::ListSnapshot,
         report: &mut CycleReport,
     ) -> Vec<(String, String, SkillEntry)> {
@@ -210,10 +267,10 @@ impl SyncEngine {
         let mut wanted = Vec::new();
         for (name, version) in &channel.active {
             let release = format!("{name}@{version}");
-            if channel.revoked.contains(&release) {
+            if revoked_ever.contains(&release) {
                 report.rejected.push(rejection(
                     &release,
-                    "the channel lists this release as both active and revoked",
+                    "this release is revoked and is never applied again",
                 ));
                 continue;
             }
@@ -390,10 +447,13 @@ fn not_served_reason(release: &str, excluded: &[Value]) -> String {
 
 fn accept_revision(
     state: &mut SyncState,
-    key: &str,
+    channel_name: &str,
     channel: &VerifiedChannel,
-) -> Result<(), SyncError> {
-    if let Some(accepted) = state.channels.get(key) {
+) -> Result<BTreeSet<String>, SyncError> {
+    let key = identity_key(channel_name, &channel.signer);
+    let mut revoked_ever: BTreeSet<String> = BTreeSet::new();
+    if let Some(accepted) = state.channels.get(&key) {
+        revoked_ever.extend(accepted.revoked_ever.iter().cloned());
         if channel.revision < accepted.revision {
             return Err(SyncError::rejected(
                 "rollback",
@@ -413,19 +473,21 @@ fn accept_revision(
                     ),
                 ));
             }
-            return Ok(());
+            return Ok(revoked_ever);
         }
     }
+    revoked_ever.extend(channel.revoked.iter().cloned());
     state.channels.insert(
-        key.to_string(),
+        key,
         AcceptedChannel {
             revision: channel.revision,
             state_digest: channel.state_digest.clone(),
             signer: channel.signer.clone(),
             active: channel.active.clone(),
             revoked: channel.revoked.iter().cloned().collect(),
+            revoked_ever: revoked_ever.iter().cloned().collect(),
             accepted_at_ms: now_ms(),
         },
     );
-    Ok(())
+    Ok(revoked_ever)
 }
