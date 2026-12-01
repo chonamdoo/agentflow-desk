@@ -61,7 +61,7 @@ af-desk-server 전체 실행의 기존 실패 9건은 main에서도 실패한다
 평가 저장소(`desk-qa-summary/rust`):
 ```
 cargo test --locked
-DESK_SKILLS_BIN=<desk-skills> QA_SKILL_SRC=<desk>/server-rs/crates/af-skill-bundle/skills/desk/qa-summary/1.0.0 cargo test --locked --test transport -- --ignored
+DESK_SKILLS_BIN=<desk-skills> QA_SKILL_SRC=<desk>/skills/desk/qa-summary/1.0.0 cargo test --locked --test transport -- --ignored
 ```
 
 ## 5. 절대 규칙 (어기면 작업 무효)
