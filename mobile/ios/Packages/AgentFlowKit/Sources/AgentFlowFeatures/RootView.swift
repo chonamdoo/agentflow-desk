@@ -30,6 +30,7 @@ public struct RootView: View {
                             board: stores.board,
                             orchestrator: stores.orchestrator,
                             connection: stores.connection,
+                            modelRepository: stores.composerModelRepository,
                             unreadCount: stores.notifications.state.unreadCount,
                             qaPendingCount: stores.qa.state.awaitingApprovalCount,
                             estopActive: stores.halt.state.estop.active,
@@ -188,6 +189,12 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
             stores.syncSessionScope()
+        }
+        .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
+            stores.orchestrator.send(.resetForConnectionChange)
+            if nextProfileId != nil {
+                stores.orchestrator.send(.load)
+            }
         }
         .task(id: scenePhase == .active && stores.shouldPoll) {
             guard scenePhase == .active, stores.shouldPoll else { return }

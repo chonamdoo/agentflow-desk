@@ -937,20 +937,42 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return DtoMapper.mapIssues(dto)
     }
 
-    public func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage {
+    public func resolveOrchestratorSession() async throws -> ProjectSessionSummary {
         let (profile, token) = try await activeContext()
+        let dto: OrchestratorSessionResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/orchestrator",
+            bearerToken: token
+        )
+        guard let sessionDto = dto.session else {
+            throw DomainError.serverRefused(code: "invalid_response", message: "홈 대화 세션을 찾지 못했습니다.")
+        }
+        return DtoMapper.mapProjectSession(sessionDto)
+    }
+
+    public func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel? = nil) async throws -> OrchestratorPromptReceipt {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
+        }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DomainError.invalidInput("메시지를 입력하세요.")
+        }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/orchestration/orchestrator/messages",
-            body: OrchestratorMessageRequestDTO(input: OrchestratorInput(text: prompt), whenBusy: "queue"),
+            body: OrchestratorMessageRequestDTO(
+                input: OrchestratorInput(text: trimmed),
+                whenBusy: "queue",
+                model: model
+            ),
             bearerToken: token
         )
-        let status = response.status ?? "sent"
-        return OrchestratorMessage(
-            id: response.sessionId ?? UUID().uuidString,
-            role: .orchestrator,
-            text: status == "sent" ? "접수했습니다." : "접수했습니다 (\(status)).",
-            timestamp: Date()
+        return OrchestratorPromptReceipt(
+            sessionId: response.sessionId,
+            turnId: response.turnId,
+            status: response.status ?? "sent"
         )
     }
 

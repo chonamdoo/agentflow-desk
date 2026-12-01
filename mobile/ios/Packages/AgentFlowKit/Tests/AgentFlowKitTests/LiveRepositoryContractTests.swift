@@ -1560,4 +1560,43 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(active, existing)
         XCTAssertEqual(tokens, [existing.id: "cds_existing"])
     }
+
+    func testHomeSessionResolutionMessagesFetchAndModelForwarding() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/orchestration/orchestrator" {
+                let json = #"{"session":{"id":"orch-live-1","projectId":null,"title":"홈","status":"idle","role":"orchestrator","provider":"claude","model":"claude-sonnet"},"seq":10}"#
+                return (try self.response(url), Data(json.utf8))
+            }
+            if request.httpMethod == "GET" && url.path == "/api/sessions/orch-live-1" {
+                let json = #"{"session":{"id":"orch-live-1","projectId":null,"title":"홈","status":"idle","role":"orchestrator","provider":"codex","model":"gpt-5"},"items":[{"sessionId":"orch-live-1","turnId":"t1","position":1,"item":{"id":"i1","kind":"user_message","input":{"text":"오늘 할 일"}}},{"sessionId":"orch-live-1","turnId":"t1","position":2,"item":{"id":"i2","kind":"assistant_message","text":"2건이 대기 중입니다."}}]}"#
+                return (try self.response(url), Data(json.utf8))
+            }
+            if request.httpMethod == "POST" && url.path == "/api/orchestration/orchestrator/messages" {
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual((body["input"] as? [String: String])?["text"], "오늘 할 일")
+                XCTAssertEqual(body["whenBusy"] as? String, "queue")
+                XCTAssertEqual(body["modelSelection"] as? [String: String], ["accountId": "sub-codex", "model": "gpt-5"])
+                let json = #"{"ok":true,"sessionId":"orch-live-1","turnId":"turn-99","status":"running"}"#
+                return (try self.response(url), Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let resolved = try await repo.resolveOrchestratorSession()
+        XCTAssertEqual(resolved.id, "orch-live-1")
+        XCTAssertEqual(resolved.model, "claude-sonnet")
+
+        let selectedModel = ComposerModel(accountId: "sub-codex", provider: "codex", model: "gpt-5", label: "GPT-5")
+        let receipt = try await repo.sendOrchestratorPrompt("오늘 할 일", model: selectedModel)
+        XCTAssertEqual(receipt.sessionId, "orch-live-1")
+        XCTAssertEqual(receipt.turnId, "turn-99")
+        XCTAssertEqual(receipt.status, "running")
+
+        let detail = try await repo.fetchSessionDetail(sessionId: resolved.id)
+        XCTAssertEqual(detail.session.model, "gpt-5")
+        XCTAssertEqual(detail.messages.map(\.role), [.user, .assistant])
+        XCTAssertEqual(detail.messages.map(\.content), ["오늘 할 일", "2건이 대기 중입니다."])
+    }
 }

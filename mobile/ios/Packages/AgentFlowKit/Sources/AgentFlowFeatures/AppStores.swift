@@ -486,12 +486,37 @@ public final class AppStores {
         self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, dispatch in
             Task {
                 switch effect {
-                case .sendPrompt(let prompt):
+                case .fetchSession(let knownSessionId, let resolveSession, let generation):
                     do {
-                        dispatch(.responseReceived(try await projectRepo.sendOrchestratorPrompt(prompt)))
+                        let targetSessionId: String
+                        if resolveSession || knownSessionId?.isEmpty != false {
+                            targetSessionId = try await projectRepo.resolveOrchestratorSession().id
+                        } else if let knownSessionId {
+                            targetSessionId = knownSessionId
+                        } else {
+                            return
+                        }
+                        do {
+                            let detail = try await projectRepo.fetchSessionDetail(sessionId: targetSessionId)
+                            dispatch(.sessionLoaded(detail, generation: generation))
+                        } catch DomainError.serverRefused(let code, _) where code == "http_404" && !resolveSession {
+                            let fallbackId = try await projectRepo.resolveOrchestratorSession().id
+                            let detail = try await projectRepo.fetchSessionDetail(sessionId: fallbackId)
+                            dispatch(.sessionLoaded(detail, generation: generation))
+                        }
+                    } catch DomainError.noActiveProfile {
+                        dispatch(.resetForConnectionChange)
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                    }
+                case .sendPrompt(let text, let model, let sendToken):
+                    do {
+                        let receipt = try await projectRepo.sendOrchestratorPrompt(text, model: model)
+                        dispatch(.promptAccepted(sessionId: receipt.sessionId, status: receipt.status, sentText: text, sendToken: sendToken))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(message: Self.errorMessage(error), sentText: text, sendToken: sendToken))
                     }
                 }
             }
@@ -689,6 +714,7 @@ public final class AppStores {
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
+        orchestrator.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
         hostMode.send(.load)
@@ -926,6 +952,7 @@ extension AppStores {
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
+        orchestrator.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
         hostMode.send(.load)

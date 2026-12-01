@@ -4,6 +4,7 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
+import SwiftUI
 import XCTest
 
 private final class ParityV024MockURLProtocol: URLProtocol, @unchecked Sendable {
@@ -1004,5 +1005,82 @@ final class MobileParityV024Tests: XCTestCase {
         _ = prose
         _ = liveView
         _ = roomView
+    }
+
+    @MainActor
+    func testUnifiedChatComposerAndModelPickerConstructCleanlyAcrossTargets() {
+        struct StubComposerModelRepo: ComposerModelRepository {
+            func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
+                [ComposerModel(accountId: "sub-1", provider: "claude", model: "claude-sonnet", label: "Claude Sonnet")]
+            }
+        }
+
+        let repo = StubComposerModelRepo()
+        var text = "테스트 입력"
+        var selected: ComposerModel?
+        @FocusState var focused: Bool
+
+        let homeComposer = UnifiedChatComposer(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: HomeComposerStateHelper.placeholder,
+            isSending: false,
+            canSend: true,
+            isFocused: $focused,
+            quickActions: HomeComposerStateHelper.quickActions(isConnected: true),
+            onQuickAction: { _ in },
+            modelConfig: UnifiedComposerModelConfig(
+                repository: repo,
+                target: .session("orch-1"),
+                currentModel: "claude-sonnet",
+                selection: Binding(get: { selected }, set: { selected = $0 })
+            ),
+            textFieldIdentifier: "home-composer-field",
+            sendButtonIdentifier: "home-composer-send",
+            onSubmit: {}
+        )
+        let projectComposer = UnifiedChatComposer(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: "프로젝트 대화에 메시지 보내기",
+            isSending: false,
+            canSend: true,
+            isFocused: $focused,
+            modelConfig: UnifiedComposerModelConfig(
+                repository: repo,
+                target: .session("sess-1"),
+                currentModel: nil,
+                selection: Binding(get: { selected }, set: { selected = $0 })
+            ),
+            textFieldIdentifier: "project-composer-field",
+            sendButtonIdentifier: "project-composer-send",
+            onSubmit: {}
+        )
+        let botComposer = UnifiedChatComposer(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: "리서처에게 말하기",
+            isSending: true,
+            canSend: false,
+            isFocused: $focused,
+            modelConfig: UnifiedComposerModelConfig(
+                repository: repo,
+                target: .bot("bot-1"),
+                currentModel: "gpt-5",
+                selection: Binding(get: { selected }, set: { selected = $0 }),
+                isDisabled: true
+            ),
+            textFieldIdentifier: "bot-composer-field",
+            sendButtonIdentifier: "bot-composer-send",
+            onSubmit: {}
+        )
+        let picker = ComposerModelPicker(
+            repository: repo,
+            target: .session("orch-1"),
+            currentModel: nil,
+            selection: Binding(get: { selected }, set: { selected = $0 })
+        )
+
+        XCTAssertNotNil(homeComposer.body)
+        XCTAssertNotNil(projectComposer.body)
+        XCTAssertNotNil(botComposer.body)
+        XCTAssertNotNil(picker.body)
     }
 }

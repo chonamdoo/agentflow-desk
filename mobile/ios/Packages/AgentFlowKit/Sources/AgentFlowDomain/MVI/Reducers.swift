@@ -850,34 +850,100 @@ public struct BotsReducer: MviReducer {
     }
 }
 
+public struct PendingOrchestratorPrompt: Sendable, Equatable {
+    public let sendToken: Int
+    public let baselineCount: Int
+    public let message: OrchestratorMessage
+
+    public init(sendToken: Int, baselineCount: Int, message: OrchestratorMessage) {
+        self.sendToken = sendToken
+        self.baselineCount = baselineCount
+        self.message = message
+    }
+}
+
 public struct OrchestratorState: Sendable, Equatable {
+    public var sessionId: String?
+    public var sessionStatus: String?
+    public var currentModel: String?
+    public var selectedModel: ComposerModel?
     public var messages: [OrchestratorMessage]
+    public var persistedMessages: [OrchestratorMessage]
+    public var pendingMessages: [PendingOrchestratorPrompt]
     public var composerText: String
+    public var isLoading: Bool
+    public var isFetching: Bool
+    public var loadGeneration: Int
     public var isSending: Bool
+    public var isAwaitingReply: Bool
+    public var activeSendToken: Int?
+    public var nextSendToken: Int
     public var errorMessage: String?
 
     public init(
+        sessionId: String? = nil,
+        sessionStatus: String? = nil,
+        currentModel: String? = nil,
+        selectedModel: ComposerModel? = nil,
         messages: [OrchestratorMessage] = [],
+        persistedMessages: [OrchestratorMessage]? = nil,
+        pendingMessages: [PendingOrchestratorPrompt] = [],
         composerText: String = "",
+        isLoading: Bool = false,
+        isFetching: Bool = false,
+        loadGeneration: Int = 0,
         isSending: Bool = false,
+        isAwaitingReply: Bool = false,
+        activeSendToken: Int? = nil,
+        nextSendToken: Int = 0,
         errorMessage: String? = nil
     ) {
+        self.sessionId = sessionId
+        self.sessionStatus = sessionStatus
+        self.currentModel = currentModel
+        self.selectedModel = selectedModel
         self.messages = messages
+        self.persistedMessages = persistedMessages ?? messages
+        self.pendingMessages = pendingMessages
         self.composerText = composerText
+        self.isLoading = isLoading
+        self.isFetching = isFetching
+        self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.isAwaitingReply = isAwaitingReply
+        self.activeSendToken = activeSendToken
+        self.nextSendToken = nextSendToken
         self.errorMessage = errorMessage
+    }
+
+    public var isActiveTurn: Bool {
+        guard let normalized = sessionStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return normalized == "running" || normalized == "starting" || normalized == "queued"
+    }
+
+    public var showsThinkingIndicator: Bool {
+        isSending || isAwaitingReply || isActiveTurn
     }
 }
 
 public enum OrchestratorIntent: Sendable, Equatable {
+    case load
+    case refresh
+    case sessionLoaded(ProjectSessionDetail, generation: Int)
+    case loadFailed(String, generation: Int)
+    case selectModel(ComposerModel?)
     case updateComposer(String)
     case submitPrompt
-    case responseReceived(OrchestratorMessage)
-    case sendFailed(String)
+    case promptAccepted(sessionId: String?, status: String?, sentText: String, sendToken: Int)
+    case sendFailed(message: String, sentText: String, sendToken: Int)
+    case resetForConnectionChange
 }
 
 public enum OrchestratorEffect: Sendable, Equatable {
-    case sendPrompt(String)
+    case fetchSession(knownSessionId: String?, resolveSession: Bool, generation: Int)
+    case sendPrompt(text: String, model: ComposerModel?, sendToken: Int)
 }
 
 public struct OrchestratorReducer: MviReducer {
@@ -889,6 +955,68 @@ public struct OrchestratorReducer: MviReducer {
     ) -> ReduceResult<OrchestratorState, OrchestratorEffect> {
         var next = state
         switch intent {
+        case .load:
+            next.loadGeneration += 1
+            next.isFetching = true
+            next.isLoading = next.messages.isEmpty
+            next.errorMessage = nil
+            return ReduceResult(
+                state: next,
+                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: true, generation: next.loadGeneration)]
+            )
+
+        case .refresh:
+            guard !next.isFetching else { return ReduceResult(state: next) }
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(
+                state: next,
+                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: next.sessionId == nil, generation: next.loadGeneration)]
+            )
+
+        case .sessionLoaded(let detail, let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
+            next.isFetching = false
+            next.isLoading = false
+            next.errorMessage = nil
+            next.sessionId = detail.session.id
+            next.sessionStatus = detail.session.status
+            next.currentModel = detail.session.model
+
+            let persisted = detail.messages.map { message in
+                let role: OrchestratorMessage.Role
+                switch message.role {
+                case .user: role = .user
+                case .assistant: role = .orchestrator
+                case .system, .tool: role = .system
+                }
+                return OrchestratorMessage(
+                    id: message.id,
+                    role: role,
+                    text: message.content,
+                    timestamp: message.createdAt ?? Date.distantPast,
+                    isError: message.isError
+                )
+            }
+            next.persistedMessages = persisted
+            next.pendingMessages = Self.unresolvedPending(next.pendingMessages, persisted: persisted)
+            next.messages = persisted + next.pendingMessages.map(\.message)
+            if !next.isSending && !next.isActiveTurn && next.pendingMessages.isEmpty {
+                next.isAwaitingReply = false
+            }
+            return ReduceResult(state: next)
+
+        case .loadFailed(let message, let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
+            next.isFetching = false
+            next.isLoading = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .selectModel(let model):
+            next.selectedModel = model
+            return ReduceResult(state: next)
+
         case .updateComposer(let value):
             next.composerText = value
             return ReduceResult(state: next)
@@ -896,28 +1024,82 @@ public struct OrchestratorReducer: MviReducer {
         case .submitPrompt:
             let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !next.isSending else { return ReduceResult(state: next) }
-            next.messages.append(
-                OrchestratorMessage(
-                    id: UUID().uuidString,
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
+            let pending = PendingOrchestratorPrompt(
+                sendToken: token,
+                baselineCount: next.persistedMessages.count,
+                message: OrchestratorMessage(
+                    id: "pending-\(token)",
                     role: .user,
                     text: trimmed,
                     timestamp: Date()
                 )
             )
+            next.pendingMessages.append(pending)
+            next.messages = next.persistedMessages + next.pendingMessages.map(\.message)
             next.composerText = ""
             next.isSending = true
+            next.isAwaitingReply = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.sendPrompt(trimmed)])
+            return ReduceResult(state: next, effects: [.sendPrompt(text: trimmed, model: next.selectedModel, sendToken: token)])
 
-        case .responseReceived(let message):
+        case .promptAccepted(let sessionId, let status, _, let sendToken):
+            guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
+            next.activeSendToken = nil
             next.isSending = false
-            next.messages.append(message)
-            return ReduceResult(state: next)
+            next.errorMessage = nil
+            if let sessionId, !sessionId.isEmpty {
+                next.sessionId = sessionId
+            }
+            if let status, !status.isEmpty {
+                next.sessionStatus = status
+            }
+            next.loadGeneration += 1
+            next.isFetching = true
+            next.isAwaitingReply = true
+            return ReduceResult(
+                state: next,
+                effects: [.fetchSession(knownSessionId: next.sessionId, resolveSession: next.sessionId == nil, generation: next.loadGeneration)]
+            )
 
-        case .sendFailed(let message):
+        case .sendFailed(let message, let sentText, let sendToken):
+            guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
+            next.activeSendToken = nil
             next.isSending = false
+            next.pendingMessages.removeAll { $0.sendToken == sendToken }
+            next.messages = next.persistedMessages + next.pendingMessages.map(\.message)
+            if next.pendingMessages.isEmpty && !next.isActiveTurn {
+                next.isAwaitingReply = false
+            }
+            if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                next.composerText = sentText
+            }
             next.errorMessage = message
             return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            return ReduceResult(state: OrchestratorState())
+        }
+    }
+
+    private static func unresolvedPending(
+        _ pending: [PendingOrchestratorPrompt],
+        persisted: [OrchestratorMessage]
+    ) -> [PendingOrchestratorPrompt] {
+        var matchedIndices = Set<Int>()
+        return pending.filter { item in
+            let target = item.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let startIndex = min(item.baselineCount, persisted.count)
+            for idx in startIndex..<persisted.count where !matchedIndices.contains(idx) {
+                let candidate = persisted[idx]
+                if candidate.role == .user && candidate.text.trimmingCharacters(in: .whitespacesAndNewlines) == target {
+                    matchedIndices.insert(idx)
+                    return false
+                }
+            }
+            return true
         }
     }
 }

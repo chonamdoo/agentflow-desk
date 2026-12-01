@@ -115,7 +115,10 @@ public struct ProjectSessionView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            .padding(.bottom, AgentFlowSpace.u4)
+            #if os(iOS)
+            .background(ChatBottomAnchor())
+            #endif
         }
         .refreshable {
             store.send(.refresh)
@@ -213,83 +216,53 @@ public struct ProjectSessionView: View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.isSending && !trimmed.isEmpty
 
-        VStack(spacing: 0) {
-            Rectangle().fill(palette.line2).frame(height: 0.5)
-            if !canCompose {
-                let notice = estopActive
-                    ? "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
-                    : (hostMode == .quarantine || hostMode == .adopting
-                        ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                        : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+        if !canCompose {
+            let notice = estopActive
+                ? "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
+                : (hostMode == .quarantine || hostMode == .adopting
+                    ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+            VStack(spacing: 0) {
+                Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.vertical, AgentFlowSpace.u3)
-            } else {
-                if let modelRepository {
-                    let session = state.session ?? cachedSession
-                    ComposerModelPicker(repository: modelRepository,
-                                        target: .session(sessionId),
-                                        currentModel: session?.model,
-                                        selection: Binding(get: { store.state.selectedModel },
-                                                           set: { store.send(.selectModel($0)) }))
-                    .disabled(state.isSending)
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                }
-                HStack(spacing: AgentFlowSpace.u2) {
-                    TextField(
-                        "프로젝트 대화에 메시지 보내기",
-                        text: Binding(
-                            get: { state.composerText },
-                            set: { store.send(.updateComposer($0)) }
-                        )
-                    )
-                    .focused($composerFocused)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .fill(palette.sunk)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: 1)
-                    )
-                    Button {
-                        guard canSend else { return }
-                        store.send(.sendMessage)
-                        composerFocused = false
-                    } label: {
-                        Group {
-                            if state.isSending {
-                                ProgressView()
-                                    .tint(palette.actionInk)
-                            } else {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(palette.actionInk)
-                            }
-                        }
-                        .frame(width: 44, height: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .fill(palette.action)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(canSend ? 1.0 : 0.36)
-                    .disabled(!canSend)
-                    .accessibilityLabel("보내기")
-                }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u2)
-                .padding(.bottom, AgentFlowSpace.u3)
             }
+            .background(palette.s2, ignoresSafeAreaEdges: .bottom)
+        } else {
+            let session = state.session ?? cachedSession
+            UnifiedChatComposer(
+                text: Binding(
+                    get: { state.composerText },
+                    set: { store.send(.updateComposer($0)) }
+                ),
+                placeholder: "프로젝트 대화에 메시지 보내기",
+                isSending: state.isSending,
+                canSend: canSend,
+                isFocused: $composerFocused,
+                modelConfig: modelRepository.map { repo in
+                    UnifiedComposerModelConfig(
+                        repository: repo,
+                        target: .session(sessionId),
+                        currentModel: session?.model,
+                        selection: Binding(
+                            get: { store.state.selectedModel },
+                            set: { store.send(.selectModel($0)) }
+                        ),
+                        isDisabled: state.isSending
+                    )
+                },
+                textFieldIdentifier: "project-composer-field",
+                sendButtonIdentifier: "project-composer-send",
+                onSubmit: {
+                    guard canSend else { return }
+                    store.send(.sendMessage)
+                    composerFocused = false
+                }
+            )
         }
-        .background(palette.s2, ignoresSafeAreaEdges: .bottom)
     }
 }

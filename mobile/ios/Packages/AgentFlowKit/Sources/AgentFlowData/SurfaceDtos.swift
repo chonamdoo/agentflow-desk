@@ -480,15 +480,36 @@ public struct SnapshotSessionsDTO: Decodable, Sendable {
 
 public struct OrchestratorInput: Encodable, Sendable {
     public let text: String
+
+    public init(text: String) {
+        self.text = text
+    }
+}
+
+public struct OrchestratorSessionResponseDTO: Decodable, Sendable {
+    public let session: SnapshotResponseDTO.SessionDTO?
+    public let seq: Int?
 }
 
 public struct OrchestratorMessageRequestDTO: Encodable, Sendable {
     public let input: OrchestratorInput
     public let whenBusy: String
+    let modelSelection: ComposerSelectionDTO?
+
+    public init(
+        input: OrchestratorInput,
+        whenBusy: String = "queue",
+        model: ComposerModel? = nil
+    ) {
+        self.input = input
+        self.whenBusy = whenBusy
+        self.modelSelection = model.map(ComposerSelectionDTO.init)
+    }
 }
 
 public struct OrchestratorMessageResponseDTO: Decodable, Sendable {
     public let sessionId: String?
+    public let turnId: String?
     public let status: String?
 }
 

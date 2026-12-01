@@ -5,9 +5,11 @@ import SwiftUI
 public struct BriefingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
     private let connection: ConnectionStore
+    private let modelRepository: (any ComposerModelRepository)?
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
@@ -29,6 +31,7 @@ public struct BriefingView: View {
         board: BoardStore,
         orchestrator: OrchestratorStore,
         connection: ConnectionStore,
+        modelRepository: (any ComposerModelRepository)? = nil,
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
@@ -44,6 +47,7 @@ public struct BriefingView: View {
         self.board = board
         self.orchestrator = orchestrator
         self.connection = connection
+        self.modelRepository = modelRepository
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
@@ -68,34 +72,30 @@ public struct BriefingView: View {
         )
 
         GeometryReader { proxy in
-            ScrollViewReader { scrollProxy in
-                ScrollView {
-                    if state.messages.isEmpty {
-                        idleCanvas(
-                            minHeight: max(260, proxy.size.height - AgentFlowSpace.u3),
-                            boardState: boardState,
-                            orchestratorState: state,
-                            isConnected: isConnected
-                        )
-                    } else {
-                        conversationCanvas(
-                            boardState: boardState,
-                            orchestratorState: state,
-                            isConnected: isConnected
-                        )
-                    }
+            ScrollView {
+                if state.messages.isEmpty {
+                    idleCanvas(
+                        minHeight: max(260, proxy.size.height - AgentFlowSpace.u3),
+                        boardState: boardState,
+                        orchestratorState: state,
+                        isConnected: isConnected
+                    )
+                } else {
+                    conversationCanvas(
+                        boardState: boardState,
+                        orchestratorState: state,
+                        isConnected: isConnected
+                    )
+                    #if os(iOS)
+                    .background(ChatBottomAnchor())
+                    #endif
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .refreshable { board.send(.load) }
-                .onChange(of: state.messages.count) { _, _ in
-                    scrollToLatestMessage(state: state, proxy: scrollProxy)
-                }
-                .onChange(of: state.isSending) { _, isSending in
-                    if isSending {
-                        withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
-                            scrollProxy.scrollTo("home-thinking-row", anchor: .bottom)
-                        }
-                    }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                board.send(.load)
+                if isConnected {
+                    orchestrator.send(.load)
                 }
             }
         }
@@ -113,17 +113,54 @@ public struct BriefingView: View {
             )
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HomeFloatingComposer(
+            UnifiedChatComposer(
                 text: Binding(
                     get: { state.composerText },
                     set: { orchestrator.send(.updateComposer($0)) }
                 ),
+                placeholder: HomeComposerStateHelper.placeholder,
                 isSending: state.isSending,
-                isConnected: isConnected,
+                canSend: HomeComposerStateHelper.canSend(
+                    text: state.composerText,
+                    isConnected: isConnected,
+                    isSending: state.isSending
+                ),
                 isFocused: $composerFocused,
-                onSubmit: submitPrompt,
-                onQuickAction: handleComposerQuickAction
+                quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected),
+                onQuickAction: handleComposerQuickAction,
+                modelConfig: modelRepository.map { repo in
+                    let target: ComposerModelTarget? = state.sessionId.flatMap { id in
+                        id.isEmpty ? nil : .session(id)
+                    }
+                    return UnifiedComposerModelConfig(
+                        repository: repo,
+                        target: target,
+                        currentModel: state.currentModel,
+                        selection: Binding(
+                            get: { orchestrator.state.selectedModel },
+                            set: { orchestrator.send(.selectModel($0)) }
+                        ),
+                        isDisabled: !isConnected || state.isSending
+                    )
+                },
+                textFieldIdentifier: "home-composer-field",
+                sendButtonIdentifier: "home-composer-send",
+                onSubmit: submitPrompt
             )
+        }
+        .onAppear {
+            if isConnected && (state.sessionId == nil || state.messages.isEmpty) && !state.isFetching {
+                orchestrator.send(.load)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && isConnected {
+                orchestrator.send(.load)
+            }
+        }
+        .task(id: "\(isConnected)-\(scenePhase == .active)-\(state.sessionId ?? "")") {
+            guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
+            await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
         .sheet(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
             HomeQuickAccessSheet(
@@ -212,7 +249,9 @@ public struct BriefingView: View {
 
             ForEach(orchestratorState.messages) { message in
                 Group {
-                    if message.role == .user {
+                    if message.isError {
+                        RefusalNoticeBanner(title: "실행 오류", detail: message.text)
+                    } else if message.role == .user {
                         HomeUserBubble(text: message.text)
                     } else {
                         HomeAssistantProse(text: message.text)
@@ -221,7 +260,7 @@ public struct BriefingView: View {
                 .id(message.id)
             }
 
-            if orchestratorState.isSending {
+            if orchestratorState.showsThinkingIndicator {
                 HomeAssistantThinkingRow()
                     .id("home-thinking-row")
             }
@@ -307,10 +346,32 @@ public struct BriefingView: View {
         }
     }
 
-    private func scrollToLatestMessage(state: OrchestratorState, proxy: ScrollViewProxy) {
-        guard let lastId = state.messages.last?.id else { return }
-        withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
-            proxy.scrollTo(lastId, anchor: .bottom)
+    @MainActor
+    public static func runSyncLoop(
+        sessionId: String,
+        store: OrchestratorStore,
+        policy: ProjectSessionPollPolicy = .default,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        }
+    ) async {
+        var activePolls = 0
+        while !Task.isCancelled {
+            let step = policy.nextStep(
+                isActiveTurn: store.state.showsThinkingIndicator,
+                activePolls: activePolls
+            )
+            activePolls = step.nextActivePolls
+            do {
+                try await sleep(step.delaySeconds)
+            } catch {
+                break
+            }
+            if Task.isCancelled { break }
+            guard store.state.sessionId == sessionId else { break }
+            if !store.state.isFetching {
+                store.send(.refresh)
+            }
         }
     }
 }
