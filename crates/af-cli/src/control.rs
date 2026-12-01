@@ -6011,6 +6011,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_provider_set_is_closed_to_claude_and_codex_while_agy_spawn_is_off() {
+        assert!(valid_provider("claude") && valid_provider("codex"));
+        for other in ["agy", "omp", "pi", "generic", "", "Claude", "claude "] {
+            assert!(!valid_provider(other), "{other:?}");
+        }
+        assert!(!af_host::agy::AGY_SPAWN_ENABLED);
+    }
+
+    #[test]
     fn global_control_verifies_genesis_and_chain() {
         let (genesis, hash) = seal_control_line(
             1,

@@ -852,6 +852,23 @@ mod tests {
     }
 
     #[test]
+    fn every_host_config_name_including_agy_state_conflicts_with_a_link_into_the_writable_set() {
+        assert!(HOST_CONFIG_NAMES.contains(&".gemini"));
+        assert!(HOST_CONFIG_NAMES.contains(&".agents"));
+        for name in HOST_CONFIG_NAMES {
+            let tree = Tree::new(&format!("each-{}", name.trim_start_matches('.')));
+            let home = tree.0.join("home");
+            let scratch = tree.0.join("scratch");
+            let writable = [open(&scratch)];
+            let parents = std::slice::from_ref(&home);
+            symlink(scratch.join("state"), home.join(name)).unwrap();
+            let found = check(parents, &writable).unwrap_err();
+            assert_eq!(found.name, home.join(name), "{name}");
+            assert_eq!(found.reason, Reason::InsideWritable, "{name}");
+        }
+    }
+
+    #[test]
     fn dot_dot_is_applied_after_symlink_expansion() {
         let tree = Tree::new("dotdot");
         let scratch = tree.0.join("scratch");
