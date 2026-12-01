@@ -488,6 +488,20 @@ def _stop(rp: bh.Repo, ws: Path, session: str, *, active: bool | None = False, p
     return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(), result.stderr.decode())
 
 
+DIAGNOSTICS = "diagnostics"
+
+
+def _state_root(rp: bh.Repo) -> dict:
+    """The state root as the stop-gate leaves it, minus the §37.4 diagnostics store.
+
+    The detached diagnostics writer (§37.4 (2)) may still be creating
+    `diagnostics/.meta.json`, `.lock` and their tmp files after the hook has
+    returned; that subtree is the one place a hook is allowed to write, and it
+    is pruned before it is listed. Everything else must be unchanged.
+    """
+    return ih.tree_state(rp.common / "agent-flow", skip=(DIAGNOSTICS,))
+
+
 def _answer(result: subprocess.CompletedProcess[str]) -> dict:
     """The stop-gate's one JSON line (exit 0, stderr empty)."""
     assert result.returncode == 0 and result.stderr == "", (result.returncode, result.stderr)
@@ -554,11 +568,11 @@ def _ledger(rp: bh.Repo, run: str) -> bytes:
 
 
 def test_stop_gate_blocks_once_when_the_controller_has_a_pending_step(af_bin, tmp_path: Path):
-    """원장 #228 — 유지(Stop hook은 ledger fact만 읽는다) — 설계 §32.x `feat/1b-hooks-3` 판정표·상한: owner 세션의 Stop에 제어기 단계(verify)가 남아 있으면 `{"decision": "block", "reason"}`로 한 번 막아 `af continue --worktree <ws>`를 시키고(§17 Stage C 하네스 정리의 제품판), 같은 연쇄의 다음 Stop(`stop_hook_active: true`)이나 그 필드가 없는 payload는 막지 않는다; 어느 경우에도 ledger·binding·spool에 쓰지 않는다."""
+    """원장 #228 — 유지(Stop hook은 ledger fact만 읽는다) — 설계 §32.x `feat/1b-hooks-3` 판정표·상한: owner 세션의 Stop에 제어기 단계(verify)가 남아 있으면 `{"decision": "block", "reason"}`로 한 번 막아 `af continue --worktree <ws>`를 시키고(§17 Stage C 하네스 정리의 제품판), 같은 연쇄의 다음 Stop(`stop_hook_active: true`)이나 그 필드가 없는 payload는 막지 않는다; 어느 경우에도 ledger·binding·spool에 쓰지 않는다(§37.4 진단 저장소 `agent-flow/diagnostics/**`만 예외 — 분리 진단 writer가 쓰는 유일한 곳)."""
     rp = bh.setup_repo(af_bin, tmp_path)
     run = _pending_verify(rp)
     ledger = bh.ledger_bytes(rp, run)
-    state = ih.tree_state(rp.common / "agent-flow")
+    state = _state_root(rp)
     scratch = ih.tree_state(run.path / ".agent-flow-scratch")
     reason = _blocks(_stop(rp, run.path, bh.SESSION))
     assert f"af continue --worktree {run.ws}" in reason and "verify" in reason
@@ -566,7 +580,7 @@ def test_stop_gate_blocks_once_when_the_controller_has_a_pending_step(af_bin, tm
         note = _notes(_stop(rp, run.path, bh.SESSION, active=active))
         assert "not blocking again" in note and f"af continue --worktree {run.ws}" in note
     assert bh.ledger_bytes(rp, run) == ledger
-    assert ih.tree_state(rp.common / "agent-flow") == state
+    assert _state_root(rp) == state
     assert ih.tree_state(run.path / ".agent-flow-scratch") == scratch
 
 
@@ -676,7 +690,7 @@ def test_stop_gate_cap_records_blocked_without_eval_status(af_bin, tmp_path: Pat
 
 
 def test_stop_gate_respects_time_cap_and_discards_partial_output(af_bin, tmp_path: Path):
-    """원장 #228 — 유지(Stop hook은 시간 상한 안에서 부분 출력을 버린다 — v1 `test_stop_guidance_times_out_and_kills_stalled_git_helper`·`…_discards_partial_worker_output`) — 설계 §32.x `feat/1b-hooks-3`: stop-gate는 프로세스를 띄우지 않으므로 PATH의 멈춘 `git`과 무관하게 끝나고, 출력은 판정 뒤 한 번에 쓰는 JSON 한 줄이며, 상태 루트·ws spool에 쓰지 않는다."""
+    """원장 #228 — 유지(Stop hook은 시간 상한 안에서 부분 출력을 버린다 — v1 `test_stop_guidance_times_out_and_kills_stalled_git_helper`·`…_discards_partial_worker_output`) — 설계 §32.x `feat/1b-hooks-3`: stop-gate는 프로세스를 띄우지 않으므로 PATH의 멈춘 `git`과 무관하게 끝나고, 출력은 판정 뒤 한 번에 쓰는 JSON 한 줄이며, 상태 루트·ws spool에 쓰지 않는다(§37.4 진단 저장소 `agent-flow/diagnostics/**` 제외)."""
     rp = bh.setup_repo(af_bin, tmp_path)
     run = _pending_verify(rp)
     fake = tmp_path / "bin"
@@ -684,17 +698,37 @@ def test_stop_gate_respects_time_cap_and_discards_partial_output(af_bin, tmp_pat
     marker = tmp_path / "git-ran"
     (fake / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexec sleep 600\n")
     (fake / "git").chmod(0o755)
-    state = ih.tree_state(rp.common / "agent-flow")
+    state = _state_root(rp)
     started = time.monotonic()
     result = _stop(rp, run.path, bh.SESSION, path=f"{fake}:/usr/bin:/bin", timeout=20)
     assert time.monotonic() - started < 8
     assert not marker.exists()
     assert result.stdout.count("\n") == 1
     _blocks(result)
-    assert ih.tree_state(rp.common / "agent-flow") == state
+    assert _state_root(rp) == state
     huge = b'{"hook_event_name": "Stop", "session_id": "' + b"x" * (9 * 1024 * 1024) + b'"}'
     _silent_or_note = _stop(rp, run.path, bh.SESSION, raw=huge)
     assert _silent_or_note.returncode == 0 and _silent_or_note.stdout == ""
+
+
+def test_the_stop_gate_snapshot_prunes_only_the_diagnostics_store(af_bin, tmp_path: Path):
+    """원장 #228 — 유지(훅은 진단 저장소 밖 상태 루트에 쓰지 않는다) — 설계 §37.4 (2): 분리 진단 writer가 쓰는 `agent-flow/diagnostics/**`만 스냅숏에서 빠지고, 그 밖의 어떤 쓰기(파일·디렉터리·내용 변경)도 스냅숏을 바꾼다."""
+    rp = bh.setup_repo(af_bin, tmp_path)
+    root = rp.common / "agent-flow"
+    before = _state_root(rp)
+    store = root / DIAGNOSTICS
+    store.mkdir(exist_ok=True)
+    (store / ".meta.json").write_text("{}")
+    (store / "..meta.json.tmp.1").write_text("{}")
+    assert _state_root(rp) == before
+    (store / "..meta.json.tmp.1").unlink()
+    assert _state_root(rp) == before
+    for stray in (root / "runs-stray", root / "diagnostics-other"):
+        stray.write_text("x")
+        assert _state_root(rp) != before, stray
+        stray.unlink()
+    (root / "stray-dir").mkdir()
+    assert _state_root(rp) != before
 
 
 def test_codex_stop_gate_uses_the_json_channel(af_bin, tmp_path: Path):

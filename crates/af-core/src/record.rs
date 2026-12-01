@@ -1947,6 +1947,7 @@ pub struct RenderSubmitted {
     pub generation: Option<u64>,
     /// Which part was handed over (§33.13): the whole render, the whole
     /// render with the rework reasons' review bodies elided (§34 r1 7), the
+    /// whole prefix with the criteria bodies elided too (#238), the
     /// variable suffix behind a render pointer, or the pointer alone; or
     /// one reference line to a render the session already holds in this
     /// context generation (§32.x `feat/1b-hooks-3`, R14).
@@ -1961,6 +1962,7 @@ pub enum SubmitScope {
     #[default]
     Full,
     ReasonsElided,
+    SpecElided,
     Suffix,
     Pointer,
     Reference,

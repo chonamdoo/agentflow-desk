@@ -1217,7 +1217,10 @@ fn collect_submissions_with_diag(
         let scope = match v.get("scope") {
             None => "full",
             Some(s) => match s.as_str() {
-                Some(s @ ("full" | "reasons_elided" | "suffix" | "pointer" | "reference")) => s,
+                Some(
+                    s @ ("full" | "reasons_elided" | "spec_elided" | "suffix" | "pointer"
+                    | "reference"),
+                ) => s,
                 _ => {
                     push_collector_diag_full(
                         &mut diag_out,
