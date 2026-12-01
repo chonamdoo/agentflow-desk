@@ -1,0 +1,1239 @@
+#![forbid(unsafe_code)]
+#![allow(dead_code, unused_imports)]
+
+#[path = "../src/banners.rs"]
+mod banners;
+#[path = "../src/bot_avatars.rs"]
+mod bot_avatars;
+#[path = "../src/bots_pane.rs"]
+mod bots_pane;
+#[path = "../src/channels_ops_view.rs"]
+mod channels_ops_view;
+#[path = "../src/cli.rs"]
+mod cli;
+#[path = "../src/composer.rs"]
+mod composer;
+#[path = "../src/connections_pane.rs"]
+mod connections_pane;
+#[path = "../src/diff_pane.rs"]
+mod diff_pane;
+#[path = "../src/genui_view.rs"]
+mod genui_view;
+#[path = "../src/icons.rs"]
+mod icons;
+#[path = "../src/ime.rs"]
+mod ime;
+#[path = "../src/inbox_pane.rs"]
+mod inbox_pane;
+#[path = "../src/mcp_marketplace_pane.rs"]
+mod mcp_marketplace_pane;
+#[path = "../src/media_preview.rs"]
+mod media_preview;
+#[path = "../src/mobile_pairing_view.rs"]
+mod mobile_pairing_view;
+#[path = "../src/model_picker.rs"]
+mod model_picker;
+#[path = "../src/provider_accounts_view.rs"]
+mod provider_accounts_view;
+#[path = "../src/qa_browser_backend.rs"]
+mod qa_browser_backend;
+#[path = "../src/qa_browser_field.rs"]
+mod qa_browser_field;
+#[path = "../src/qa_browser_frame.rs"]
+mod qa_browser_frame;
+#[path = "../src/qa_browser_panel.rs"]
+mod qa_browser_panel;
+#[path = "../src/qa_pane.rs"]
+mod qa_pane;
+#[path = "../src/qa_state.rs"]
+mod qa_state;
+#[path = "../src/remote_attach.rs"]
+mod remote_attach;
+#[path = "../src/schedule_pane.rs"]
+mod schedule_pane;
+#[path = "../src/selectable_text.rs"]
+mod selectable_text;
+#[path = "../src/settings_pane.rs"]
+mod settings_pane;
+#[path = "../src/surface_state.rs"]
+mod surface_state;
+#[path = "../src/task_pane.rs"]
+mod task_pane;
+#[path = "../src/theme.rs"]
+mod theme;
+#[path = "../src/thread_pane.rs"]
+mod thread_pane;
+#[path = "../src/ui_components.rs"]
+mod ui_components;
+#[path = "../src/workbench_git_pane.rs"]
+mod workbench_git_pane;
+#[path = "../src/workflow_progress.rs"]
+mod workflow_progress;
+#[path = "../src/working_card.rs"]
+mod working_card;
+
+mod backend {
+    #[derive(Debug, Clone)]
+    pub enum BackendMsg {
+        RemoteTunnelExited { reason: String },
+    }
+
+    #[derive(Debug, Default)]
+    pub struct BotChatSettings {
+        pub execution_mode: Option<String>,
+        pub instructions_md: Option<String>,
+    }
+
+    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && (trimmed.starts_with("http://127.0.0.1:")
+                || trimmed.starts_with("http://localhost:"))
+    }
+}
+
+mod add_bot_modal {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotRunEntry {
+        pub title: String,
+        pub state_label: String,
+        pub running: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotMessageEntry {
+        pub preview: String,
+        pub timestamp_label: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PickerBotEntry {
+        pub bot_id: String,
+        pub slug: String,
+        pub name: String,
+        pub role: String,
+        pub avatar_seed: Option<String>,
+        pub origin_template_id: Option<String>,
+        pub state: String,
+        pub autonomy_level: u8,
+        pub exec_host_id: Option<String>,
+        pub provider_badge: Option<String>,
+        pub active_runs: Vec<PickerBotRunEntry>,
+        pub last_message: Option<PickerBotMessageEntry>,
+    }
+}
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use desk_protocol::{
+    AccountAuthState, AccountQuotaSnapshot, AutoFailoverScopes, BotApprovalCard, HostCompatibility,
+    HostDeploymentKind, NetworkAddress, NetworkAddressKind, NetworkListeningMode, NetworkStatus,
+    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+    ProviderAccountWithStatus, RemoteDevice,
+};
+use gpui::{
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, FontWeight,
+    IntoElement, ParentElement, Pixels, Render, SharedString, Styled, TextRun, Window,
+    WindowBounds, WindowOptions, canvas, div, point, px, rgb, rgba, size,
+};
+
+use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks};
+use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::mobile_pairing_view::{
+    MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
+};
+use crate::provider_accounts_view::{
+    ProviderAccountsViewState, render_provider_accounts_settings_observed,
+};
+use crate::selectable_text::{
+    ChatTextSelection, SelectableText, SharedChatTextSelection, make_block_id,
+};
+use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks};
+use crate::theme::{MONO_FONT_FAMILY, ThemeMode, ThemePalette, radius};
+use crate::thread_pane::{
+    MessageBlock, ThreadPane, parse_streaming_message_blocks, render_inline_markdown,
+};
+use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::{
+    explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
+    render_approval_reason_callout, render_modal_scrim,
+};
+
+const EPS: f32 = 1.5;
+
+fn px_f(v: Pixels) -> f32 {
+    f32::from(v)
+}
+
+fn right_of(b: Bounds<Pixels>) -> f32 {
+    px_f(b.origin.x) + px_f(b.size.width)
+}
+
+fn bottom_of(b: Bounds<Pixels>) -> f32 {
+    px_f(b.origin.y) + px_f(b.size.height)
+}
+
+fn prepaint_sized(element: AnyElement, width: f32, height: f32, window: &mut Window, cx: &mut App) {
+    let mut root = div()
+        .w(px(width))
+        .h(px(height))
+        .child(element)
+        .into_any_element();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::Definite(px(height)),
+        ),
+        window,
+        cx,
+    );
+}
+
+fn check_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<String>) {
+    let w = px_f(b.size.width);
+    let h = px_f(b.size.height);
+    if w < 28.0 && h > 44.0 {
+        failures.push(format!(
+            "{label}: vertical crush detected w={w:.1} (<28.0) h={h:.1} (>44.0)"
+        ));
+    }
+}
+
+fn check_symmetric_padding(
+    label: &str,
+    outer: Bounds<Pixels>,
+    children: &[Bounds<Pixels>],
+    failures: &mut Vec<String>,
+) -> (f32, f32, f32) {
+    if children.is_empty() {
+        failures.push(format!("{label}: missing children for padding check"));
+        return (0.0, 0.0, 0.0);
+    }
+    let min_top = children
+        .iter()
+        .map(|c| px_f(c.top()))
+        .fold(f32::INFINITY, f32::min);
+    let max_bottom = children
+        .iter()
+        .map(|c| px_f(c.bottom()))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let top_pad = min_top - px_f(outer.top());
+    let bottom_pad = px_f(outer.bottom()) - max_bottom;
+    let delta = (top_pad - bottom_pad).abs();
+    if top_pad < -0.5 || bottom_pad < -0.5 {
+        failures.push(format!(
+            "{label}: negative padding top={top_pad:.2} bottom={bottom_pad:.2}"
+        ));
+    }
+    if delta > EPS {
+        failures.push(format!(
+            "{label}: asymmetric padding |top - bottom|={delta:.2} (> {EPS:.1}) top={top_pad:.2} bottom={bottom_pad:.2}"
+        ));
+    }
+    (top_pad, bottom_pad, delta)
+}
+
+fn prepaint_measured(
+    el: AnyElement,
+    outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    width: f32,
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    let outer_cap = Rc::clone(&outer_slot);
+    let mut root = div()
+        .w(px(width))
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(first) = children.first().copied() {
+                *outer_cap.borrow_mut() = Some(first);
+            }
+        })
+        .child(el)
+        .into_any_element();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::Definite(px(height)),
+        ),
+        window,
+        cx,
+    );
+    outer_slot.borrow().unwrap_or_default()
+}
+
+fn sample_devices(count: usize) -> Vec<RemoteDevice> {
+    let templates = [
+        (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) AppleWebKit/605.1.15 Safari/605.1.15",
+            Some("mobile:standard"),
+            true,
+            true,
+        ),
+        (
+            "Mozilla/5.0 (Linux; Android 15; Pixel 9 Mobile) Chrome/131.0.0.0",
+            Some("mobile:readonly"),
+            false,
+            false,
+        ),
+        (
+            "내 안드로이드 태블릿 — 한국어 기기 이름이 길어져도 줄바꿈 시 찌그러지지 않아야 함",
+            Some("qa:node"),
+            false,
+            true,
+        ),
+        (
+            "맥북 프로 원격 터미널",
+            Some("desktop:attach"),
+            false,
+            false,
+        ),
+    ];
+    (0..count)
+        .map(|ix| {
+            let (label, scope, current, bio) = templates[ix % templates.len()];
+            RemoteDevice {
+                id: format!("dev-{ix}"),
+                label: if ix >= templates.len() {
+                    format!("{label} #{ix}")
+                } else {
+                    label.to_string()
+                },
+                platform: Some("mobile".to_string()),
+                scope: scope.map(ToString::to_string),
+                bound_host: Some("100.64.0.12:4317".to_string()),
+                address: Some(format!("192.168.1.{}", 20 + ix)),
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-01T00:05:00Z".to_string(),
+                expires_at: "2026-12-28T10:00:00.000Z".to_string(),
+                biometric_key_registered: bio,
+                current,
+            }
+        })
+        .collect()
+}
+
+fn measure_connected_devices(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default()));
+
+    for count in [0usize, 2, 10] {
+        pane.update(cx, |p, cx| {
+            p.connected_devices = sample_devices(count);
+            cx.notify();
+        });
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for width in [380.0_f32, 760.0] {
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let children_cap = Rc::clone(&children_slot);
+                let card = pane
+                    .update(cx, |p, cx| p.render_connected_devices_card(palette, cx))
+                    .on_children_prepainted(move |kids, _, _| {
+                        *children_cap.borrow_mut() = kids;
+                    })
+                    .into_any_element();
+                let outer = prepaint_measured(card, outer_slot, width, 1200.0, window, cx);
+                let children = children_slot.borrow().clone();
+                let tag = format!("connected_devices({count})/{mode:?}@{width:.0}");
+                let (top_p, bot_p, delta) =
+                    check_symmetric_padding(&tag, outer, &children, failures);
+                let mut min_w = f32::MAX;
+                let mut max_h = 0.0_f32;
+                for (ix, child) in children.iter().enumerate() {
+                    check_vertical_crush(&format!("{tag}#child{ix}"), *child, failures);
+                    min_w = min_w.min(px_f(child.size.width));
+                    max_h = max_h.max(px_f(child.size.height));
+                    if px_f(child.right()) > px_f(outer.right()) + EPS {
+                        failures.push(format!("{tag}: child#{ix} overflow right"));
+                    }
+                }
+                println!(
+                    "MEASURED|connected_devices|n={count}|{mode:?}|{width:.0}|{:.1}x{:.1}|{top_p:.2}|{bot_p:.2}|{delta:.2}|{min_w:.1}|{max_h:.1}",
+                    px_f(outer.size.width),
+                    px_f(outer.size.height)
+                );
+            }
+        }
+    }
+}
+
+fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let inbox_reason = explain_inbox_approval_reason_ko(
+        "approval",
+        "외부 저장소 수정 및 셸 명령 실행 승인",
+        "Supervised mode: every edit and command needs approval\n$ cargo test --workspace",
+    );
+    let bot_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+        "cardId": "needs_you:run_layout",
+        "approvalId": "needs_you:run_layout",
+        "kind": "approval",
+        "botId": "bot-1",
+        "botName": "코딩 봇",
+        "runId": "run_layout",
+        "descriptor": {
+            "tool": "send_slack_message",
+            "actionClass": "external_send",
+            "target": "#ops-alerts"
+        },
+        "payloadSha256": "a".repeat(64),
+        "policyEpoch": 1,
+        "source": "needs_you_run"
+    }))
+    .expect("bot card");
+    let bot_reason = explain_bot_approval_reason_ko(&bot_card);
+
+    for (kind, reason) in [
+        ("inbox_reason", inbox_reason.as_str()),
+        ("bot_reason", bot_reason.as_str()),
+    ] {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for width in [340.0_f32, 760.0] {
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let children_cap = Rc::clone(&children_slot);
+                let el = render_approval_reason_callout(palette, reason)
+                    .on_children_prepainted(move |kids, _, _| {
+                        *children_cap.borrow_mut() = kids;
+                    })
+                    .into_any_element();
+                let outer = prepaint_measured(el, outer_slot, width, 400.0, window, cx);
+                let children = children_slot.borrow().clone();
+                let tag = format!("{kind}/{mode:?}@{width:.0}");
+                let (top_p, bot_p, delta) =
+                    check_symmetric_padding(&tag, outer, &children, failures);
+                let mut min_w = f32::MAX;
+                let mut max_h = 0.0_f32;
+                for (ix, child) in children.iter().enumerate() {
+                    check_vertical_crush(&format!("{tag}#child{ix}"), *child, failures);
+                    min_w = min_w.min(px_f(child.size.width));
+                    max_h = max_h.max(px_f(child.size.height));
+                    if px_f(child.right()) > px_f(outer.right()) + EPS {
+                        failures.push(format!("{tag}: child#{ix} overflow right"));
+                    }
+                }
+                if let Some(pill) = children.first()
+                    && (px_f(pill.size.width) < 28.0 || px_f(pill.size.height) > 44.0)
+                {
+                    failures.push(format!("{tag}: pill wrapped unexpectedly {pill:?}"));
+                }
+                println!(
+                    "MEASURED|approval_callout|{kind}|{mode:?}|{width:.0}|{:.1}x{:.1}|{top_p:.2}|{bot_p:.2}|{delta:.2}|{min_w:.1}|{max_h:.1}",
+                    px_f(outer.size.width),
+                    px_f(outer.size.height)
+                );
+            }
+        }
+    }
+
+    let inbox_probe = Arc::new(Mutex::new(BTreeMap::new()));
+    let inbox_pane = cx.new(|cx| {
+        let mut p = InboxPane::new(
+            cx,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+        );
+        p.layout_probe = Some(Arc::clone(&inbox_probe));
+        p.set_items(vec![InboxItemView {
+            id: "apr-1".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "파일 수정 및 테스트 실행 승인 요청".to_string(),
+            body: "Supervised mode: every edit and command needs approval".to_string(),
+            project_id: Some("p-1".to_string()),
+            session_id: Some("s-1".to_string()),
+            request_id: Some("req-1".to_string()),
+        }]);
+        p.set_bot_approvals(vec![bot_card.clone()]);
+        p.selected_item_id = Some("apr-1".to_string());
+        p
+    });
+    let thread_pane = cx.new(|cx| {
+        let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        p.pending_approvals = vec![InboxItemView {
+            id: "apr-thread-1".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "외부 파일 수정 확인".to_string(),
+            body: "Writing files outside the workspace requires approval".to_string(),
+            project_id: Some("p-1".to_string()),
+            session_id: Some("s-1".to_string()),
+            request_id: Some("req-t1".to_string()),
+        }];
+        p
+    });
+    let bots_pane = cx.new(|cx| {
+        let mut p = BotsPane::new(
+            cx,
+            BotsPaneCallbacks {
+                on_run_prompt: Arc::new(|_, _| {}),
+                on_toggle_state: Arc::new(|_, _| {}),
+                on_set_approval_mode: Arc::new(|_, _, _| {}),
+                on_toggle_estop: Arc::new(|_| {}),
+                on_refresh: Arc::new(|| {}),
+                on_resync_bot: Arc::new(|_| {}),
+                on_open_web_bots: Arc::new(|| {}),
+                on_open_confirm: Arc::new(|| {}),
+                on_open_new_session: Arc::new(|| {}),
+                on_submit_genui: Arc::new(|_, _, _| {}),
+                on_set_browser_capabilities: Arc::new(|_, _, _| {}),
+                on_resolve_browser_wall: Arc::new(|_, _, _| {}),
+                on_open_mcp_settings: Arc::new(|| {}),
+                on_open_routine_modal: Arc::new(|_, _| {}),
+                on_toggle_routine_paused: Arc::new(|_, _, _| {}),
+                on_delete_routine: Arc::new(|_, _| {}),
+                on_dry_run_routine: Arc::new(|_, _| {}),
+                on_open_workflow_modal: Arc::new(|_, _| {}),
+                on_dry_run_workflow: Arc::new(|_, _| {}),
+                on_run_workflow: Arc::new(|_, _| {}),
+                on_delete_workflow: Arc::new(|_, _| {}),
+                on_inspect_workflow_run: Arc::new(|_| {}),
+                on_cancel_workflow_run: Arc::new(|_, _| {}),
+                on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+                on_upsert_binding: Arc::new(|_, _, _, _| {}),
+                on_delete_binding: Arc::new(|_, _| {}),
+                on_approve_send_preview: Arc::new(|_| {}),
+                on_decide_bot_approval: Arc::new(|_, _| {}),
+                on_deny_bot_approval: Arc::new(|_| {}),
+                on_update_execution_mode: Arc::new(|_, _| {}),
+                on_edit_bot_instructions: Arc::new(|_, _| {}),
+                on_update_bot_avatar: Arc::new(|_, _| {}),
+                on_update_bot_model: Arc::new(|_, _, _| {}),
+                on_delete_bot: Arc::new(|_| {}),
+                on_open_connections: Arc::new(|| {}),
+                on_approve_qa_request: Arc::new(|_, _| {}),
+                on_discard_qa_request: Arc::new(|_| {}),
+                on_rerun_qa_job: Arc::new(|_, _| {}),
+                on_open_task_qa: Arc::new(|_| {}),
+                on_send_room_message: Arc::new(|_, _, _| {}),
+                on_advance_room: Arc::new(|_, _| {}),
+                on_halt_room: Arc::new(|_| {}),
+                on_update_room: Arc::new(|_, _| {}),
+                on_archive_room: Arc::new(|_| {}),
+                on_open_image_preview: Arc::new(|_, _| {}),
+                on_open_loopback_url: Arc::new(|_| {}),
+            },
+        );
+        let bot = BotListItemView {
+            bot_id: "bot-1".to_string(),
+            slug: "coding".to_string(),
+            execution_mode: None,
+            name: "코딩".to_string(),
+            role: "코딩".to_string(),
+            avatar_seed: None,
+            origin_template_id: None,
+            state: "waiting".to_string(),
+            autonomy_level: 0,
+            approval_mode: Some("ask_every_time".to_string()),
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            is_primary: true,
+        };
+        p.set_bots(vec![bot], None, cx);
+        p.set_bot_approval_cards(vec![bot_card], cx);
+        p
+    });
+    for (name, view) in [
+        ("inbox_pane", inbox_pane.into_any_element()),
+        ("thread_pane", thread_pane.into_any_element()),
+        ("bots_pane", bots_pane.into_any_element()),
+    ] {
+        prepaint_sized(view, 900.0, 720.0, window, cx);
+        let map = inbox_probe.lock().expect("probe");
+        for (k, b) in map.iter() {
+            check_vertical_crush(&format!("{name}:{k}"), *b, failures);
+        }
+    }
+}
+
+fn render_streaming_markdown_preview(
+    markdown: &str,
+    palette: &'static ThemePalette,
+    selection: SharedChatTextSelection,
+    focus_handle: gpui::FocusHandle,
+) -> gpui::Div {
+    let blocks = parse_streaming_message_blocks(markdown);
+    let mut content = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+    for (b_ix, block) in blocks.into_iter().enumerate() {
+        match block {
+            MessageBlock::Prose(prose) => {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(14.0))
+                        .line_height(px(24.0))
+                        .text_color(rgb(palette.fg))
+                        .child(SelectableText::new(
+                            make_block_id(0, 1, b_ix),
+                            render_inline_markdown(
+                                &prose,
+                                palette,
+                                rgb(palette.fg),
+                                palette.tint_bg(palette.ember),
+                            ),
+                            Rc::clone(&selection),
+                            focus_handle.clone(),
+                            palette.mode,
+                        )),
+                );
+            }
+            MessageBlock::Code {
+                lang,
+                content: code,
+                closed: _,
+            } => {
+                let mut code_box = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .overflow_hidden();
+                if let Some(language) = lang {
+                    code_box = code_box.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .bg(rgb(palette.s1))
+                            .border_b_1()
+                            .border_color(rgba(palette.line))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg4))
+                            .child(language),
+                    );
+                }
+                let display_code = if code.is_empty() {
+                    " ".to_string()
+                } else {
+                    code
+                };
+                code_box = code_box.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.0))
+                        .py(px(12.0))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(12.0))
+                        .line_height(px(19.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(SelectableText::new(
+                            make_block_id(0, 2, b_ix),
+                            gpui::StyledText::new(display_code),
+                            Rc::clone(&selection),
+                            focus_handle.clone(),
+                            palette.mode,
+                        )),
+                );
+                content = content.child(code_box);
+            }
+        }
+    }
+    content
+}
+
+fn measure_streaming_markdown(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let selection = ChatTextSelection::shared();
+    let focus_handle = cx.focus_handle();
+    let step_a = "완료된 한국어 설명 문단입니다. 스트리밍 중에도 앞선 블록 높이가 흔들리지 않아야 합니다.\n\n```rust\nfn stable_head() -> usize {\n    42\n}\n```\n진행 중인 **굵은 텍스트 `인라인코드";
+    let step_b = "완료된 한국어 설명 문단입니다. 스트리밍 중에도 앞선 블록 높이가 흔들리지 않아야 합니다.\n\n```rust\nfn stable_head() -> usize {\n    42\n}\n```\n진행 중인 **굵은 텍스트 `인라인코드` 마무리**\n\n```ts\nconst streaming = true;";
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [340.0_f32, 780.0] {
+            let outer_a_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let kids_a_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let kids_a_cap = Rc::clone(&kids_a_slot);
+            let el_a = div()
+                .w_full()
+                .py(px(12.0))
+                .child(
+                    render_streaming_markdown_preview(
+                        step_a,
+                        palette,
+                        Rc::clone(&selection),
+                        focus_handle.clone(),
+                    )
+                    .on_children_prepainted(move |kids, _, _| {
+                        *kids_a_cap.borrow_mut() = kids;
+                    }),
+                )
+                .into_any_element();
+            let _outer_a = prepaint_measured(el_a, outer_a_slot, width, 900.0, window, cx);
+            let kids_a = kids_a_slot.borrow().clone();
+
+            let outer_b_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let kids_b_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let kids_b_cap = Rc::clone(&kids_b_slot);
+            let el_b = div()
+                .w_full()
+                .py(px(12.0))
+                .child(
+                    render_streaming_markdown_preview(
+                        step_b,
+                        palette,
+                        Rc::clone(&selection),
+                        focus_handle.clone(),
+                    )
+                    .on_children_prepainted(move |kids, _, _| {
+                        *kids_b_cap.borrow_mut() = kids;
+                    }),
+                )
+                .into_any_element();
+            let outer_b = prepaint_measured(el_b, outer_b_slot, width, 900.0, window, cx);
+            let kids_b = kids_b_slot.borrow().clone();
+
+            let tag = format!("streaming_md/{mode:?}@{width:.0}");
+            let (top_p, bot_p, delta) = check_symmetric_padding(&tag, outer_b, &kids_b, failures);
+            if kids_a.len() >= 2 && kids_b.len() >= 2 {
+                let head_h_diff = (px_f(kids_a[0].size.height) - px_f(kids_b[0].size.height)).abs()
+                    + (px_f(kids_a[1].size.height) - px_f(kids_b[1].size.height)).abs();
+                if head_h_diff > EPS {
+                    failures.push(format!(
+                        "{tag}: head block height jumped by {head_h_diff:.2}px"
+                    ));
+                }
+            }
+            let mut min_w = f32::MAX;
+            let mut max_h = 0.0_f32;
+            for (ix, child) in kids_b.iter().enumerate() {
+                check_vertical_crush(&format!("{tag}#block{ix}"), *child, failures);
+                min_w = min_w.min(px_f(child.size.width));
+                max_h = max_h.max(px_f(child.size.height));
+                if px_f(child.right()) > px_f(outer_b.right()) + EPS {
+                    failures.push(format!("{tag}: block#{ix} overflow right"));
+                }
+            }
+            println!(
+                "MEASURED|streaming_md|multi_block|{mode:?}|{width:.0}|{:.1}x{:.1}|{top_p:.2}|{bot_p:.2}|{delta:.2}|{min_w:.1}|{max_h:.1}",
+                px_f(outer_b.size.width),
+                px_f(outer_b.size.height)
+            );
+        }
+    }
+}
+
+fn coretext_single_line_width(text: &str, font_size: f32, window: &mut Window) -> f32 {
+    let display: SharedString = text.to_string().into();
+    let runs = [TextRun {
+        len: display.len(),
+        font: window.text_style().font(),
+        color: rgb(0xffffff).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let shaped = window
+        .text_system()
+        .shape_line(display, px(font_size), &runs, None);
+    px_f(shaped.width)
+}
+
+fn measure_mobile_pairing_modal_and_devices(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let callbacks = MobilePairingCallbacks {
+        on_refresh: Arc::new(|| {}),
+        on_issue_mobile_pair: Arc::new(|_| {}),
+        on_toggle_tailscale: Arc::new(|_| {}),
+        on_issue_tailscale_pair: Arc::new(|_| {}),
+        on_revoke_device: Arc::new(|_| {}),
+        on_revoke_all_devices: Arc::new(|| {}),
+        on_close: Arc::new(|| {}),
+    };
+
+    for count in [0usize, 2, 10] {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for (vp_w, vp_h) in [(420.0_f32, 640.0), (560.0, 640.0), (900.0, 640.0), (1280.0, 800.0)]
+            {
+                let measured_slot: Rc<RefCell<Option<MobilePairingMeasuredBounds>>> =
+                    Rc::new(RefCell::new(None));
+                let cap = Rc::clone(&measured_slot);
+                let devices: Vec<RemoteDevice> = sample_devices(count)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, mut d)| {
+                        if ix == 0 {
+                            d.address = None;
+                            d.bound_host = None;
+                        } else if ix == 1 {
+                            d.address = None;
+                            d.bound_host = Some("macbookpro-office.tail64535c.ts.net".to_string());
+                            d.last_seen_at = "2026-11-30T23:43:20.000Z".to_string();
+                            d.created_at = "2026-11-25T23:58:20.000Z".to_string();
+                        }
+                        d
+                    })
+                    .collect();
+
+                let view = cx.new(|cx| {
+                    let mut v = MobilePairingView::new(cx, callbacks.clone());
+                    v.theme_mode = mode;
+                    v.now_override_secs = Some(1_796_083_100);
+                    v.network = NetworkStatus {
+                        enabled: true,
+                        password_set: true,
+                        password_set_at: Some("2026-11-29T00:00:00.000Z".to_string()),
+                        remote: false,
+                        listening: NetworkListeningMode::Loopback,
+                        port: 4317,
+                        addresses: vec![NetworkAddress {
+                            label: "이 컴퓨터".to_string(),
+                            interface_name: None,
+                            host: "127.0.0.1".to_string(),
+                            url: "http://127.0.0.1:4317".to_string(),
+                            kind: NetworkAddressKind::Local,
+                        }],
+                        candidates: Vec::new(),
+                        devices,
+                    };
+                    v.layout_observer = Some(Rc::new(move |snap| {
+                        *cap.borrow_mut() = Some(snap);
+                    }));
+                    v
+                });
+
+                let scrim = render_modal_scrim(palette, view.clone()).into_any_element();
+                prepaint_sized(scrim, vp_w, vp_h, window, cx);
+
+                let snap = measured_slot.borrow().clone().unwrap_or_default();
+                let tag = format!("mobile_pairing_modal(n={count})/{mode:?}@{vp_w:.0}x{vp_h:.0}");
+                for (dev_ix, meta_b) in snap.device_meta_bounds.iter().take(2).enumerate() {
+                    let meta_text = snap
+                        .device_meta_texts
+                        .get(dev_ix)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let shaped_w = coretext_single_line_width(meta_text, 11.0, window);
+                    let rendered_w = px_f(meta_b.size.width);
+                    let rendered_h = px_f(meta_b.size.height);
+                    check_vertical_crush(&format!("{tag}:meta{dev_ix}"), *meta_b, failures);
+                    if rendered_w < 160.0 {
+                        failures.push(format!(
+                            "{tag}: meta{dev_ix} collapsed rendered_w={rendered_w:.1} (<160.0) h={rendered_h:.1}"
+                        ));
+                    }
+                    if rendered_w + 1.0 < shaped_w && rendered_h < 28.0 {
+                        failures.push(format!(
+                            "{tag}: meta{dev_ix} truncated instead of wrapping rendered={rendered_w:.1}x{rendered_h:.1} coretext_w={shaped_w:.1} text={meta_text:?}"
+                        ));
+                    }
+                    if vp_w >= 900.0 && rendered_w + 1.0 < shaped_w {
+                        failures.push(format!(
+                            "{tag}: meta{dev_ix} unexpectedly clipped at wide viewport rendered_w={rendered_w:.1} < coretext_w={shaped_w:.1}"
+                        ));
+                    }
+                    if let Some(row_kids) = snap.device_row_children.get(dev_ix) {
+                        for (k_ix, kid) in row_kids.iter().enumerate() {
+                            check_vertical_crush(
+                                &format!("{tag}:row{dev_ix}#kid{k_ix}"),
+                                *kid,
+                                failures,
+                            );
+                        }
+                    }
+                    println!(
+                        "MEASURED|mobile_device_meta|n={count}|dev={dev_ix}|{mode:?}|{vp_w:.0}x{vp_h:.0}|{rendered_w:.1}x{rendered_h:.1}|coretext={shaped_w:.1}"
+                    );
+                }
+
+                if count == 10 && vp_h <= 640.0 {
+                    let (max_off, bounds) = view.read_with(cx, |v, _| {
+                        (v.scroll.max_offset(), v.scroll.bounds())
+                    });
+                    if px_f(max_off.height) <= 1.0 {
+                        failures.push(format!(
+                            "{tag}: expected overflow scroll max_offset.height > 1.0, got {:.1}",
+                            px_f(max_off.height)
+                        ));
+                    } else {
+                        view.update(cx, |v, _| {
+                            v.scroll.set_offset(point(px(0.0), -max_off.height));
+                        });
+                        let scrim_bottom =
+                            render_modal_scrim(palette, view.clone()).into_any_element();
+                        prepaint_sized(scrim_bottom, vp_w, vp_h, window, cx);
+                        let snap_bottom = measured_slot.borrow().clone().unwrap_or_default();
+                        let last_sec_bottom = snap_bottom
+                            .body_sections
+                            .last()
+                            .map(|b| px_f(b.bottom()))
+                            .unwrap_or(f32::MAX);
+                        let vp_bottom = px_f(bounds.bottom());
+                        if last_sec_bottom > vp_bottom + 24.0 {
+                            failures.push(format!(
+                                "{tag}: bottom device section unreachable after max scroll last_bottom={last_sec_bottom:.1} > vp_bottom={vp_bottom:.1}"
+                            ));
+                        }
+                        println!(
+                            "MEASURED|scroll_reachability|mobile_pairing_modal|n={count}|{mode:?}|{vp_w:.0}x{vp_h:.0}|vp_h={:.1}|max_scroll_y={:.1}|last_bottom={last_sec_bottom:.1}|vp_bottom={vp_bottom:.1}",
+                            px_f(bounds.size.height),
+                            px_f(max_off.height),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn measure_fixed_height_scroll_containers(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let make_approval = |ix: usize| InboxItemView {
+        id: format!("apr-thread-{ix}"),
+        kind: "approval".to_string(),
+        status: "open".to_string(),
+        priority: "high".to_string(),
+        title: format!("외부 파일 수정 및 명령 실행 승인 #{ix}"),
+        body: "Supervised mode: every edit and command needs approval before writing outside the workspace".to_string(),
+        project_id: Some("p-1".to_string()),
+        session_id: Some("s-1".to_string()),
+        request_id: Some(format!("req-t{ix}")),
+    };
+
+    for count in [1usize, 4] {
+        let thread_pane = cx.new(|cx| {
+            let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+            p.pending_approvals = (0..count).map(make_approval).collect();
+            p
+        });
+        prepaint_sized(thread_pane.clone().into_any_element(), 760.0, 640.0, window, cx);
+        let (max_off, bounds) = thread_pane.read_with(cx, |p, _| {
+            (
+                p.approvals_scroll_handle.max_offset(),
+                p.approvals_scroll_handle.bounds(),
+            )
+        });
+        if px_f(bounds.size.height) > 221.5 {
+            failures.push(format!(
+                "thread_pending_approvals(n={count}): viewport height {:.1} exceeded max_h 220",
+                px_f(bounds.size.height)
+            ));
+        }
+        if count == 4 && px_f(max_off.height) <= 1.0 {
+            failures.push(format!(
+                "thread_pending_approvals(n=4): expected scrollable overflow max_offset.height > 1.0, got {:.1}",
+                px_f(max_off.height)
+            ));
+        }
+        if count == 4 {
+            thread_pane.update(cx, |p, _| {
+                p.approvals_scroll_handle
+                    .set_offset(point(px(0.0), -max_off.height));
+            });
+            prepaint_sized(thread_pane.clone().into_any_element(), 760.0, 640.0, window, cx);
+            let scrolled_off = thread_pane.read_with(cx, |p, _| p.approvals_scroll_handle.offset());
+            if px_f(scrolled_off.y).abs() + 1.0 < px_f(max_off.height) {
+                failures.push(format!(
+                    "thread_pending_approvals(n=4): scroll offset clamped unexpectedly y={:.1} vs max={:.1}",
+                    px_f(scrolled_off.y),
+                    px_f(max_off.height)
+                ));
+            }
+        }
+        println!(
+            "MEASURED|scroll_reachability|thread_pending_approvals|n={count}|Dark|760x640|vp_h={:.1}|max_scroll_y={:.1}",
+            px_f(bounds.size.height),
+            px_f(max_off.height),
+        );
+    }
+
+    let long_body = (0..18)
+        .map(|i| format!("단계 #{i}: 원격 작업 디렉터리 외부 경로 접근과 테스트 실행에 대한 상세 사유 설명입니다."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let inbox_pane = cx.new(|cx| {
+        let mut p = InboxPane::new(
+            cx,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+        );
+        p.set_items(vec![InboxItemView {
+            id: "apr-long-detail".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "긴 상세 사유가 포함된 승인 요청".to_string(),
+            body: long_body,
+            project_id: Some("p-1".to_string()),
+            session_id: Some("s-1".to_string()),
+            request_id: Some("req-long".to_string()),
+        }]);
+        p.selected_item_id = Some("apr-long-detail".to_string());
+        p
+    });
+    prepaint_sized(inbox_pane.clone().into_any_element(), 900.0, 420.0, window, cx);
+    let (inbox_max_off, inbox_vp_bounds) = inbox_pane.read_with(cx, |p, _| {
+        (p.detail_scroll_handle.max_offset(), p.detail_scroll_handle.bounds())
+    });
+    if px_f(inbox_max_off.height) <= 1.0 {
+        failures.push(format!(
+            "inbox_detail_scroll(420h): expected overflow scroll max_offset.height > 1.0, got {:.1}",
+            px_f(inbox_max_off.height)
+        ));
+    }
+    println!(
+        "MEASURED|scroll_reachability|inbox_detail_scroll|long|Dark|900x420|vp_h={:.1}|max_scroll_y={:.1}",
+        px_f(inbox_vp_bounds.size.height),
+        px_f(inbox_max_off.height),
+    );
+}
+
+fn measure_manual_refresh_account_card(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let state = ProviderAccountsViewState {
+        accounts: vec![
+            ProviderAccountWithStatus {
+                account: ProviderAccount {
+                    id: "default:agy".to_string(),
+                    provider_kind: "agy".to_string(),
+                    label: "Antigravity (기본) 수동 새로고침 테스트".to_string(),
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: ProfileIsolation::HostDefault,
+                    profile_dir: None,
+                    vault_secret_ref: None,
+                    endpoint_url: None,
+                    enabled: true,
+                    priority: 0,
+                    default_model: None,
+                    default_effort: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    archived_at: None,
+                },
+                status: ProviderAccountStatus {
+                    account_id: "default:agy".to_string(),
+                    auth_state: AccountAuthState::Ready,
+                    account_email: Some("desk-user@example.com".to_string()),
+                    login_expires_at: None,
+                    quota_snapshot: AccountQuotaSnapshot::default(),
+                    cooldown_until: None,
+                    last_checked_at: None,
+                    host_compatibility: HostCompatibility::LocalOnly,
+                    error_message: None,
+                },
+            },
+            ProviderAccountWithStatus {
+                account: ProviderAccount {
+                    id: "default:codex".to_string(),
+                    provider_kind: "codex".to_string(),
+                    label: "Codex (기본)".to_string(),
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: ProfileIsolation::HostDefault,
+                    profile_dir: None,
+                    vault_secret_ref: None,
+                    endpoint_url: None,
+                    enabled: true,
+                    priority: 1,
+                    default_model: None,
+                    default_effort: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    archived_at: None,
+                },
+                status: ProviderAccountStatus {
+                    account_id: "default:codex".to_string(),
+                    auth_state: AccountAuthState::Ready,
+                    account_email: None,
+                    login_expires_at: None,
+                    quota_snapshot: AccountQuotaSnapshot::default(),
+                    cooldown_until: None,
+                    last_checked_at: None,
+                    host_compatibility: HostCompatibility::LocalAndCloud,
+                    error_message: None,
+                },
+            },
+        ],
+        host_kind: HostDeploymentKind::LocalMac,
+        is_b_off: false,
+        windows: Vec::new(),
+        auto_switch_on_limit: true,
+        return_on_reset: true,
+        scopes: AutoFailoverScopes::default(),
+        failover_chain: Vec::new(),
+        busy: false,
+        error_message: None,
+        probing_account_id: None,
+        login_command: None,
+        ..Default::default()
+    };
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(mode);
+        for width in [380.0_f32, 760.0] {
+            let probe = Arc::new(Mutex::new(BTreeMap::new()));
+            let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let card_bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+            let card_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let children_cap = Rc::clone(&children_slot);
+            let card_cap = Rc::clone(&card_bounds_slot);
+            let card_kids_cap = Rc::clone(&card_kids_slot);
+            let el = render_provider_accounts_settings_observed(
+                &state,
+                palette,
+                |_| {},
+                Some(Arc::clone(&probe)),
+            )
+            .on_children_prepainted(move |kids, _, _| {
+                if let Some(accounts_card) = kids.get(1).copied() {
+                    *card_cap.borrow_mut() = Some(accounts_card);
+                }
+                *children_cap.borrow_mut() = kids;
+            })
+            .into_any_element();
+            let outer = prepaint_measured(el, outer_slot, width, 1200.0, window, cx);
+            let children = children_slot.borrow().clone();
+            let tag = format!("manual_refresh_acct/{mode:?}@{width:.0}");
+            let map = probe.lock().expect("probe").clone();
+            let info = map.get("acct-row-0-info").copied().unwrap_or_default();
+            let acts = map.get("acct-row-0-actions").copied().unwrap_or_default();
+            if let Some(card_b) = *card_bounds_slot.borrow() {
+                let kids_for_card: Vec<Bounds<Pixels>> = [
+                    map.get("accounts-card-first").copied(),
+                    map.get("accounts-card-last").copied(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !kids_for_card.is_empty() {
+                    let (card_top, card_bot, card_delta) = check_symmetric_padding(
+                        &format!("{tag}:accounts_card"),
+                        card_b,
+                        &kids_for_card,
+                        failures,
+                    );
+                    println!(
+                        "MEASURED|accounts_card_inner|agy_card|{mode:?}|{width:.0}|{:.1}x{:.1}|{card_top:.2}|{card_bot:.2}|{card_delta:.2}",
+                        px_f(card_b.size.width),
+                        px_f(card_b.size.height)
+                    );
+                }
+                let _ = card_kids_cap;
+            }
+            let agy_label_w = coretext_single_line_width(
+                "Antigravity (기본) 수동 새로고침 테스트",
+                12.5,
+                window,
+            );
+            if width >= 760.0 && px_f(info.size.width) + 1.0 < agy_label_w {
+                failures.push(format!(
+                    "{tag}: agy account info width {:.1} < label CoreText width {:.1}",
+                    px_f(info.size.width),
+                    agy_label_w
+                ));
+            }
+            check_vertical_crush(&format!("{tag}:info"), info, failures);
+            check_vertical_crush(&format!("{tag}:actions"), acts, failures);
+            if px_f(acts.right()) > px_f(outer.right()) + EPS {
+                failures.push(format!(
+                    "{tag}: actions right {:.1} > outer right {:.1}",
+                    px_f(acts.right()),
+                    px_f(outer.right())
+                ));
+            }
+            if px_f(info.size.width) < 160.0 {
+                failures.push(format!(
+                    "{tag}: info column too narrow {:.1}px",
+                    px_f(info.size.width)
+                ));
+            }
+            let (top_p, bot_p, delta) = check_symmetric_padding(&tag, outer, &children, failures);
+            let min_w = px_f(info.size.width).min(px_f(acts.size.width));
+            let max_h = px_f(info.size.height).max(px_f(acts.size.height));
+            println!(
+                "MEASURED|manual_refresh_acct|agy_card|{mode:?}|{width:.0}|{:.1}x{:.1}|{top_p:.2}|{bot_p:.2}|{delta:.2}|{min_w:.1}|{max_h:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            );
+        }
+    }
+}
+
+struct AuditRoot;
+
+impl Render for AuditRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        canvas(
+            move |_, window, cx| {
+                let mut failures = Vec::new();
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    measure_connected_devices(window, cx, &mut failures);
+                    measure_mobile_pairing_modal_and_devices(window, cx, &mut failures);
+                    measure_approval_reason_callouts(window, cx, &mut failures);
+                    measure_fixed_height_scroll_containers(window, cx, &mut failures);
+                    measure_streaming_markdown(window, cx, &mut failures);
+                    measure_manual_refresh_account_card(window, cx, &mut failures);
+                }));
+                if outcome.is_err() {
+                    eprintln!("FAIL: panic during ux_reliability_layout measurement");
+                    std::process::exit(1);
+                }
+                if !failures.is_empty() {
+                    for f in &failures {
+                        eprintln!("FAIL: {f}");
+                    }
+                    std::process::exit(1);
+                }
+                println!("ux_reliability_layout: all CoreText+Taffy checks passed");
+                std::process::exit(0);
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+fn main() {
+    Application::new().run(move |cx: &mut App| {
+        let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(900.0)));
+        if let Err(err) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| AuditRoot),
+        ) {
+            eprintln!("FAIL: failed to open hidden layout window: {err}");
+            std::process::exit(1);
+        }
+    });
+}

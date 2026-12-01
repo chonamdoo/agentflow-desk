@@ -10,11 +10,15 @@ use gpui::{
 use crate::bots_pane::format_bot_approval_prompt;
 use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
-use crate::thread_pane::humanize_approval_reason_ko;
 use crate::theme::{
     MONO_FONT_FAMILY, StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
     badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, status_badge,
     status_pill,
+};
+use crate::thread_pane::humanize_approval_reason_ko;
+use crate::ui_components::{
+    explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
+    render_approval_reason_callout,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,7 +134,7 @@ pub struct InboxPane {
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
     scroll_handle: ScrollHandle,
-    detail_scroll_handle: ScrollHandle,
+    pub(crate) detail_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
@@ -885,6 +889,19 @@ fn render_inbox_detail(
                         )),
                 ),
         )
+        .when(
+            !af_managed
+                && matches!(
+                    item.kind.trim().to_ascii_lowercase().as_str(),
+                    "approval" | "spec_approval" | "question"
+                ),
+            |d| {
+                d.child(render_approval_reason_callout(
+                    palette,
+                    explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
+                ))
+            },
+        )
         .child(question_and_preview)
         .child(context_section)
         .child(
@@ -1334,6 +1351,23 @@ fn render_inbox_row(
                                         }),
                                 ),
                         )
+                        .when(
+                            !af_managed
+                                && matches!(
+                                    item.kind.trim().to_ascii_lowercase().as_str(),
+                                    "approval" | "spec_approval" | "question"
+                                ),
+                            |d| {
+                                d.child(render_approval_reason_callout(
+                                    palette,
+                                    explain_inbox_approval_reason_ko(
+                                        &item.kind,
+                                        &item.title,
+                                        &item.body,
+                                    ),
+                                ))
+                            },
+                        )
                         .child(
                             div()
                                 .w_full()
@@ -1514,7 +1548,11 @@ fn render_bot_approval_inbox_card(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .child(question_text),
-        );
+        )
+        .child(render_approval_reason_callout(
+            palette,
+            explain_bot_approval_reason_ko(&card),
+        ));
 
     if has_context_panel {
         let mut context_panel = div()

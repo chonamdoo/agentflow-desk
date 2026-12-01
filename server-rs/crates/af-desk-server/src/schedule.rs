@@ -1870,4 +1870,127 @@ mod tests {
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_routine_run_rejects_unexpected_permissions_without_blocking() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use af_desk_db::DeskDb;
+
+        use super::{BotChatRuntime, dispatch_bot_routine_run};
+        use crate::routes_batch3::Batch3State;
+        use crate::routes_batch4::Batch4State;
+
+        let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+
+        let log = dir.join("sched-agy.log");
+        let cli = dir.join("sched-agy-cli.sh");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 LOG='{}'\n\
+                 while IFS= read -r line; do\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/^{{\"jsonrpc\":\"2.0\",\"id\":\\([0-9]*\\),.*/\\1/p')\n\
+                   case \"$line\" in\n\
+                     *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"close\":{{}}}}}}}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"sched-acp-1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/prompt\"'*)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":801,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"sched-acp-1\",\"toolCall\":{{\"toolCallId\":\"exec_1\",\"kind\":\"execute\"}},\"options\":[{{\"optionId\":\"allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"deny\",\"kind\":\"reject_once\"}}]}}}}\\n'\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":802,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"sched-acp-1\",\"toolCall\":{{\"toolCallId\":\"interaction_confirm\",\"kind\":\"other\"}},\"options\":[{{\"optionId\":\"always\",\"kind\":\"allow_always\"}}]}}}}\\n'\n\
+                       IFS= read -r r1\n\
+                       IFS= read -r r2\n\
+                       printf 'PERM1 %s\\nPERM2 %s\\n' \"$r1\" \"$r2\" >> \"$LOG\"\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"sched-acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"scheduled audit ok\"}}}}}}}}\\n'\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                     *'\"method\":\"session/close\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ; exit 0 ;;\n\
+                   esac\n\
+                 done\n",
+                log.display()
+            ),
+        )
+        .expect("write cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        let bot = db
+            .create_bot(&json!({
+                "displayName": "Unattended Guard Bot",
+                "role": "ops",
+                "agentHarness": "agy",
+                "executionMode": "single_pass"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "rt-perm-guard",
+                "title": "Nightly Guard",
+                "scheduleMode": "interval",
+                "intervalMinutes": 15,
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "Check telemetry only"
+            }),
+        )
+        .expect("create routine");
+
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-perm-guard".to_string(),
+            None,
+        )
+        .await
+        .expect("dispatch routine run");
+        let run_id = run["runId"].as_str().expect("runId").to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = db.list_bot_runs(&bot_id).expect("list runs");
+            if let Some(found) = runs.iter().find(|r| r["runId"] == run_id) {
+                if found["state"] == "DONE" {
+                    break;
+                }
+                if found["state"] == "FAILED" {
+                    panic!("scheduled routine run failed unexpectedly: {found}");
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "scheduled routine run hung on unexpected permission request: {:?}",
+                runs
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let transcript = fs::read_to_string(&log).expect("read transcript");
+        assert!(transcript.contains(r#""optionId":"deny""#), "{transcript}");
+        assert!(transcript.contains(r#""outcome":"cancelled""#), "{transcript}");
+        assert!(!transcript.contains(r#""optionId":"allow""#), "{transcript}");
+        assert!(!transcript.contains(r#""optionId":"always""#), "{transcript}");
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 }

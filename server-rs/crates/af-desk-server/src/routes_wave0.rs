@@ -14,7 +14,7 @@ use hyper::Response;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
-use crate::auth::with_csp_header;
+use crate::auth::{enforce_cors_credentials_guard, with_csp_header};
 use crate::config::HostMode;
 
 const RESUME_WAIT_BUDGET: Duration = Duration::from_millis(14_500);
@@ -426,7 +426,7 @@ pub fn json_response_opts<T: Serialize>(
         .body(Full::new(Bytes::from(encoded)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
     if skip_csp {
-        resp
+        enforce_cors_credentials_guard(resp)
     } else {
         with_csp_header(resp, csp_host)
     }

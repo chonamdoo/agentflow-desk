@@ -68,17 +68,17 @@ use crate::theme::{
     dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
 };
 use crate::thread_pane::{
-    MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_composer_stop_button,
-    render_inline_markdown,
+    MessageBlock, StreamingMarkdownCache, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks,
+    parse_streaming_message_blocks, render_composer_stop_button, render_inline_markdown,
 };
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
     BotMentionCandidate, MentionSegment, UserMessageBubbleStyle, apply_at_mention,
-    extract_at_mention_query, filter_mention_candidates, format_bot_model_badge,
-    format_provider_display_name, parse_bot_call_events, parse_mention_segments,
-    render_bot_call_row, render_bot_mention_popup, render_bot_model_badge,
-    render_mcp_preview_tray, render_user_message_bubble, render_user_message_with_mentions,
-    truncate_utf8_chars,
+    explain_bot_approval_reason_ko, extract_at_mention_query, filter_mention_candidates,
+    format_bot_model_badge, format_provider_display_name, parse_bot_call_events,
+    parse_mention_segments, render_approval_reason_callout, render_bot_call_row,
+    render_bot_mention_popup, render_bot_model_badge, render_mcp_preview_tray,
+    render_user_message_bubble, render_user_message_with_mentions, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -1315,6 +1315,7 @@ pub struct BotsPane {
     callbacks: BotsPaneCallbacks,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
 }
 
@@ -1441,6 +1442,7 @@ impl BotsPane {
             callbacks,
             on_refresh_models: None,
             on_save_subagent_config: None,
+            streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
     }
@@ -5765,6 +5767,7 @@ impl BotsPane {
                     &self.inline_a2ui_tx,
                     &self.callbacks.on_open_image_preview,
                     &self.callbacks.on_open_loopback_url,
+                    &self.streaming_md_cache,
                     cx,
                 ));
             }
@@ -5891,6 +5894,10 @@ impl BotsPane {
                                     )),
                             ),
                     )
+                    .child(render_approval_reason_callout(
+                        palette,
+                        explain_bot_approval_reason_ko(card),
+                    ))
                     .child(
                         div()
                             .w_full()
@@ -6092,6 +6099,10 @@ impl BotsPane {
                                 StatusTone::Refusal,
                             ))),
                     )
+                    .child(render_approval_reason_callout(
+                        palette,
+                        explain_bot_approval_reason_ko(&card),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -11255,8 +11266,16 @@ fn render_bot_assistant_markdown_blocks(
     submitted_a2ui_labels: &HashMap<String, String>,
     toggle_overrides: &HashMap<String, HashMap<String, bool>>,
     a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
+    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
 ) -> gpui::Div {
-    let blocks = parse_message_blocks(content);
+    let blocks = if is_streaming_msg {
+        streaming_md_cache
+            .lock()
+            .map(|mut cache| cache.parse_streaming_blocks(message_id, content))
+            .unwrap_or_else(|_| parse_streaming_message_blocks(content))
+    } else {
+        parse_message_blocks(content)
+    };
     let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
 
     if blocks.is_empty() {
@@ -12154,6 +12173,7 @@ fn render_chat_message_bubble(
     inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
+    streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
@@ -12355,6 +12375,7 @@ fn render_chat_message_bubble(
                 submitted_inline_a2ui_labels,
                 inline_a2ui_toggle_overrides,
                 inline_a2ui_tx,
+                streaming_md_cache,
             );
             d.child(
                 div()

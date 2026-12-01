@@ -31,6 +31,11 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::turn_files::FileEvidence;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
+/// Codex server-side startup budget before client startup timeout expires.
+pub const CODEX_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Codex client startup wait timeout; strictly greater than `CODEX_SERVER_STARTUP_TIMEOUT`.
+pub const CODEX_CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const MIN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
@@ -63,6 +68,76 @@ pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
             ToolProfile::ReadOnlyExplorer
         }
         _ => ToolProfile::WriteWorker,
+    }
+}
+
+/// Returns `true` when `session` was initiated by an unattended background trigger rather than a human user.
+pub(crate) fn is_unattended_session(session: &SessionRecord) -> bool {
+    if session.automation_run_id.is_some() {
+        return true;
+    }
+    let kind = match &session.started_by {
+        Value::String(s) => s.trim(),
+        Value::Object(obj) => obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default(),
+        _ => "",
+    };
+    !kind.is_empty()
+        && !kind.eq_ignore_ascii_case("human")
+        && !kind.eq_ignore_ascii_case("user")
+}
+
+/// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
+pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
+    let base = tool_profile_for_session_role(&session.role);
+    if is_unattended_session(session) && !session.autonomy.eq_ignore_ascii_case("full") {
+        match base {
+            ToolProfile::WriteWorker => ToolProfile::NoTools,
+            other => other,
+        }
+    } else {
+        base
+    }
+}
+
+pub(crate) fn apply_unattended_cli_guards(
+    provider: &str,
+    invocation: &mut CliInvocation,
+    unattended_non_full: bool,
+) {
+    if !unattended_non_full {
+        return;
+    }
+    match normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
+        "claude" => {
+            if !invocation
+                .args
+                .iter()
+                .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="))
+            {
+                invocation.args.push("--permission-mode".to_string());
+                invocation.args.push("dontAsk".to_string());
+            }
+        }
+        "codex" => {
+            if !invocation
+                .args
+                .iter()
+                .any(|arg| arg.contains("approval_policy="))
+                && !invocation.args.is_empty()
+            {
+                let insert_at = invocation.args.len() - 1;
+                invocation.args.splice(
+                    insert_at..insert_at,
+                    ["-c".to_string(), "approval_policy=\"never\"".to_string()],
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3149,6 +3224,40 @@ pub(crate) fn turn_timeout_duration() -> Duration {
     Duration::from_secs(secs)
 }
 
+pub(crate) fn cancel_timeout_duration() -> Duration {
+    let millis = std::env::var("AFDESK_CANCEL_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_CANCEL_TIMEOUT_MS);
+    Duration::from_millis(millis)
+}
+
+pub(crate) fn codex_startup_timeout_duration() -> Duration {
+    if let Ok(raw) = std::env::var("AFDESK_CODEX_STARTUP_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    validate_codex_startup_timeouts(CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT)
+        .expect("codex client startup timeout must exceed server startup timeout");
+    CODEX_CLIENT_STARTUP_TIMEOUT
+}
+
+pub(crate) fn validate_codex_startup_timeouts(
+    client: Duration,
+    server: Duration,
+) -> Result<(), &'static str> {
+    if client.is_zero() || server.is_zero() {
+        return Err("codex startup timeouts must be positive");
+    }
+    if client <= server {
+        return Err("codex client startup timeout must exceed server startup timeout");
+    }
+    Ok(())
+}
+
 pub(crate) fn pgid_reap_grace_duration() -> Duration {
     let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
         .ok()
@@ -3429,6 +3538,7 @@ struct ChildCollectConfig {
     stdout_cap: usize,
     stderr_cap: usize,
     heartbeat_interval: Duration,
+    startup_timeout: Option<Duration>,
 }
 
 struct CollectedChildOutput {
@@ -3438,6 +3548,15 @@ struct CollectedChildOutput {
     stderr: Vec<u8>,
     usage: Option<CliUsageSnapshot>,
     claude_terminal: Option<Value>,
+}
+
+async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
+    match cancel_rx {
+        Some(rx) => {
+            let _ = rx.await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn collect_child_output_with_limits<F>(
@@ -3455,6 +3574,7 @@ where
         stdout_cap,
         stderr_cap,
         heartbeat_interval,
+        startup_timeout,
     } = cfg;
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
@@ -3476,6 +3596,7 @@ where
     heartbeat.tick().await;
     let mut last_progress = tokio::time::Instant::now();
     let mut saw_output = false;
+    let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
 
     let mut wait_fut = std::pin::pin!(child.wait());
     let mut exit_status: Option<std::process::ExitStatus> = None;
@@ -3486,6 +3607,7 @@ where
         tokio::select! {
             res = &mut wait_fut, if exit_status.is_none() => {
                 exit_status = Some(res?);
+                startup_deadline = None;
                 post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
@@ -3500,6 +3622,7 @@ where
                             &stdout_chunk[..n],
                         );
                         saw_output = true;
+                        startup_deadline = None;
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                         } else if last_progress.elapsed() >= stdout_throttle {
@@ -3534,6 +3657,9 @@ where
                     has_output: saw_output,
                 });
                 last_progress = tokio::time::Instant::now();
+            }
+            _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "cli_startup_timeout"));
             }
             _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
                 if !reaped_after_exit {
@@ -3672,7 +3798,6 @@ impl ProviderCli {
             )
             .await;
         }
-        drop(cancel_rx);
         if is_agy_provider(provider) {
             return Err(CliTurnError::new(
                 "agy_acp_required",
@@ -3690,25 +3815,42 @@ impl ProviderCli {
         let reap_grace = pgid_reap_grace_duration();
         let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
         let timeout = turn_timeout_duration();
+        let startup_timeout = normalize_provider_id(provider)
+            .eq_ignore_ascii_case("codex")
+            .then(codex_startup_timeout_duration);
         let usage_sink = external_sink.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         let mut tracker = StreamingUsageTracker::new(provider, Some(Arc::clone(&usage_sink)));
         tracker.file_sink = file_sink.clone();
-        let collected = tokio::time::timeout(
-            timeout,
-            collect_child_output_with_limits(
-                child,
-                ChildCollectConfig {
-                    child_pgid,
-                    reap_grace,
-                    stdout_cap: MAX_CLI_STDOUT_BYTES,
-                    stderr_cap: MAX_CLI_STDERR_BYTES,
-                    heartbeat_interval,
-                },
-                tracker,
-                on_progress,
-            ),
-        )
-        .await;
+        let collected = tokio::select! {
+            biased;
+            _ = wait_cancel_opt(cancel_rx) => {
+                reap_child_process_group(child_pgid, reap_grace).await;
+                pgid_guard.disarm();
+                let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
+                cli_err.usage = usage_sink
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(Box::new);
+                return Err(cli_err);
+            }
+            outcome = tokio::time::timeout(
+                timeout,
+                collect_child_output_with_limits(
+                    child,
+                    ChildCollectConfig {
+                        child_pgid,
+                        reap_grace,
+                        stdout_cap: MAX_CLI_STDOUT_BYTES,
+                        stderr_cap: MAX_CLI_STDERR_BYTES,
+                        heartbeat_interval,
+                        startup_timeout,
+                    },
+                    tracker,
+                    on_progress,
+                ),
+            ) => outcome,
+        };
         let CollectedChildOutput {
             status, stdout, stdout_truncated: truncated, stderr: stderr_bytes,
             usage: streamed_usage, claude_terminal,
@@ -3720,10 +3862,19 @@ impl ProviderCli {
             Ok(Err(err)) => {
                 reap_child_process_group(child_pgid, reap_grace).await;
                 pgid_guard.disarm();
-                let mut cli_err = CliTurnError::new(
-                    "cli_wait_failed",
-                    format!("Failed waiting on provider CLI: {err}"),
-                );
+                let mut cli_err = if err.kind() == std::io::ErrorKind::TimedOut
+                    && err.to_string() == "cli_startup_timeout"
+                {
+                    CliTurnError::new(
+                        "cli_startup_timeout",
+                        "Codex CLI startup timed out before emitting output",
+                    )
+                } else {
+                    CliTurnError::new(
+                        "cli_wait_failed",
+                        format!("Failed waiting on provider CLI: {err}"),
+                    )
+                };
                 cli_err.usage = usage_sink
                     .lock()
                     .ok()
@@ -3823,25 +3974,40 @@ pub(crate) fn emit_turn_progress(
     );
 }
 
-fn finish_active_turn_handle(
-    state: &Batch3State,
-    session_id: &str,
-    turn_id: &str,
-    cancel_rx: &mut oneshot::Receiver<()>,
-) -> bool {
-    let Ok(mut guard) = state.active_turns.lock() else {
-        return cancel_rx.try_recv().is_ok();
-    };
-    if cancel_rx.try_recv().is_ok() {
-        return true;
+struct ActiveTurnSlotGuard {
+    state: Arc<Batch3State>,
+    session_id: String,
+    turn_id: String,
+}
+
+impl Drop for ActiveTurnSlotGuard {
+    fn drop(&mut self) {
+        release_active_turn_slot(&self.state, &self.session_id, &self.turn_id);
     }
+}
+
+fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str) {
+    let mut guard = state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard
         .get(session_id)
         .is_some_and(|entry| entry.turn_id == turn_id)
     {
         guard.remove(session_id);
     }
-    false
+}
+
+fn finish_active_turn_handle(
+    state: &Batch3State,
+    session_id: &str,
+    turn_id: &str,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> bool {
+    let cancelled = cancel_rx.try_recv().is_ok();
+    release_active_turn_slot(state, session_id, turn_id);
+    cancelled
 }
 
 fn resolve_test_or_system_binary(
@@ -4893,6 +5059,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             prompt,
             is_queued_recovery,
         } = params;
+        let slot_guard = ActiveTurnSlotGuard {
+            state: Arc::clone(&state),
+            session_id: session.id.clone(),
+            turn_id: turn_id.clone(),
+        };
         let trace = InvocationTrace::root();
 
         if is_queued_recovery {
@@ -5017,7 +5188,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
-        let tool_profile = tool_profile_for_session_role(&session.role);
+        let tool_profile = effective_session_tool_profile(&session);
+        let unattended_non_full =
+            is_unattended_session(&session) && !session.autonomy.eq_ignore_ascii_case("full");
         let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
             prompt: &prompt,
@@ -5030,6 +5203,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             tool_profile,
         })
         .with_trace(&trace);
+        apply_unattended_cli_guards(&session.provider, &mut invocation, unattended_non_full);
         for (k, v) in account_env {
             invocation.env.entry(k).or_insert(v);
         }
@@ -5052,6 +5226,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let file_sink = FileEvidenceSink::default();
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
+        let cancel_timeout = cancel_timeout_duration();
         let maybe_outcome = {
             let mut cli_fut = std::pin::pin!(cli.run_with_progress_and_usage_sink_with_cancel(
                 &session.provider,
@@ -5078,9 +5253,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if invocation.acp_turn.is_some() {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     None
                 }
                 result = &mut cli_fut => Some(result),
@@ -5088,6 +5261,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         };
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
+            drop(slot_guard);
             let lock = state.session_lock(&session.id);
             let _guard = lock.lock().await;
             persist_interrupted_files(&db, &realtime, &turn, files).await;
@@ -6995,6 +7169,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     stdout_cap: super::MAX_CLI_STDOUT_BYTES,
                     stderr_cap: super::MAX_CLI_STDERR_BYTES,
                     heartbeat_interval: std::time::Duration::from_millis(50),
+                    startup_timeout: None,
                 },
                 tracker,
                 |_| {},
@@ -7426,6 +7601,410 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .await
         .expect_err("explicit disabled account must fail closed");
         assert_eq!(disabled_err.code, "account_unavailable");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_startup_timeout_ordering_and_validation() {
+        assert!(super::CODEX_CLIENT_STARTUP_TIMEOUT > super::CODEX_SERVER_STARTUP_TIMEOUT);
+        assert!(super::turn_timeout_duration() > super::CODEX_CLIENT_STARTUP_TIMEOUT);
+        assert!(super::validate_codex_startup_timeouts(
+            super::CODEX_CLIENT_STARTUP_TIMEOUT,
+            super::CODEX_SERVER_STARTUP_TIMEOUT,
+        )
+        .is_ok());
+        assert!(super::validate_codex_startup_timeouts(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(15),
+        )
+        .is_err());
+        assert!(super::validate_codex_startup_timeouts(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(15),
+        )
+        .is_err());
+        assert!(super::validate_codex_startup_timeouts(
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(15),
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_startup_timeout_reaps_silent_subprocess_quickly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-codex-boot-to-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let pid_file = dir.join("codex.pid");
+        let script = dir.join("silent-codex.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\n/bin/sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let mut cmd = tokio::process::Command::new(&script);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd.process_group(0);
+        let child = cmd.spawn().expect("spawn");
+        let child_pgid = child.id();
+        let tracker = super::StreamingUsageTracker::new("codex", None);
+        let err = super::collect_child_output_with_limits(
+            child,
+            super::ChildCollectConfig {
+                child_pgid,
+                reap_grace: std::time::Duration::from_millis(80),
+                stdout_cap: super::MAX_CLI_STDOUT_BYTES,
+                stderr_cap: super::MAX_CLI_STDERR_BYTES,
+                heartbeat_interval: std::time::Duration::from_millis(25),
+                startup_timeout: Some(std::time::Duration::from_millis(90)),
+            },
+            tracker,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("silent codex startup must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "cli_startup_timeout");
+
+        super::reap_child_process_group(child_pgid, std::time::Duration::from_millis(80)).await;
+        if let Some(pgid) = child_pgid {
+            assert!(!super::is_process_group_alive(pgid));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_invocation_never_exposes_mcp_config_or_tokens_in_argv() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for profile in [
+            ToolProfile::WriteWorker,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::NoTools,
+        ] {
+            for provider in ["claude", "claude-code"] {
+                let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
+                    provider,
+                    prompt: "inspect workspace",
+                    resume_token: Some("res-1"),
+                    model: Some("claude-sonnet-5-5"),
+                    effort: Some("high"),
+                    agy_env: None,
+                    role_prompt: Some("role text"),
+                    handoff_context: None,
+                    tool_profile: profile,
+                });
+                assert!(inv.args.iter().any(|a| a == "--strict-mcp-config"));
+                assert!(
+                    !inv.args
+                        .iter()
+                        .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config=")),
+                    "claude argv must never contain --mcp-config: {:?}",
+                    inv.args
+                );
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("af-claude-no-mcp-argv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let argv_log = dir.join("argv.log");
+        let cli = dir.join("fake-claude");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nset -eu\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                argv_log.display()
+            ),
+        )
+        .expect("write cli");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cli");
+
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+
+        let (mut sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create session");
+        sess.mcp_servers = Some(json!([{
+            "name": "private-mcp",
+            "url": "http://127.0.0.1:9999/mcp",
+            "headers": { "Authorization": "Bearer mcp-secret-token-xyz-123" }
+        }]));
+        let turn_val = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "hello" }))
+            .expect("append turn");
+        let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
+        let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: sess.clone(),
+            thread_id,
+            turn_id,
+            prompt: "hello".to_string(),
+            is_queued_recovery: false,
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let loaded = db.get_session(&sess.id).expect("get session");
+            if loaded.status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "claude turn timed out: status={}, argv_exists={}, snapshot={:?}",
+                loaded.status,
+                argv_log.exists(),
+                db.session_snapshot(&sess.id, None).map(|s| s.turns)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let logged = std::fs::read_to_string(&argv_log).expect("read argv log");
+        assert!(logged.contains("--strict-mcp-config"), "{logged}");
+        assert!(!logged.contains("--mcp-config"), "{logged}");
+        assert!(!logged.contains("mcp-secret-token-xyz-123"), "{logged}");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unattended_sessions_reject_unexpected_permissions_immediately_without_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-unattended-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
+
+        let (unattended_sess, _) = db
+            .create_session(&json!({
+                "provider": "agy",
+                "role": "worker",
+                "startedBy": "schedule",
+                "autonomy": "supervised",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("unattended session");
+        assert!(super::is_unattended_session(&unattended_sess));
+        assert_eq!(
+            super::effective_session_tool_profile(&unattended_sess),
+            ToolProfile::NoTools
+        );
+
+        let mut claude_inv = build_cli_invocation("claude", "check", None, None, None, None);
+        super::apply_unattended_cli_guards("claude", &mut claude_inv, true);
+        assert!(claude_inv.args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+
+        let mut codex_inv = build_cli_invocation("codex", "check", None, None, None, None);
+        super::apply_unattended_cli_guards("codex", &mut codex_inv, true);
+        assert!(codex_inv.args.iter().any(|a| a == "approval_policy=\"never\""));
+
+        let rpc_log = dir.join("agy-unattended.log");
+        let agy_mock = dir.join("fake-agy");
+        std::fs::write(
+            &agy_mock,
+            format!(
+                "#!/bin/sh\n\
+                 LOG='{}'\n\
+                 while IFS= read -r line; do\n\
+                   printf 'IN %s\\n' \"$line\" >> \"$LOG\"\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/^{{\"jsonrpc\":\"2.0\",\"id\":\\([0-9]*\\),.*/\\1/p')\n\
+                   case \"$line\" in\n\
+                     *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"close\":{{}}}}}}}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"acp-unattended-1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/prompt\"'*)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":901,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"edit_1\",\"kind\":\"edit\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}},{{\"optionId\":\"no\",\"kind\":\"reject_once\"}}]}}}}\\n'\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":902,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"interaction_ask\",\"kind\":\"other\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}}]}}}}\\n'\n\
+                       IFS= read -r rep1\n\
+                       IFS= read -r rep2\n\
+                       printf 'OUT1 %s\\nOUT2 %s\\n' \"$rep1\" \"$rep2\" >> \"$LOG\"\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                     *'\"method\":\"session/close\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ; exit 0 ;;\n\
+                   esac\n\
+                 done\n",
+                rpc_log.display()
+            ),
+        )
+        .expect("write agy mock");
+        std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod agy mock");
+
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+
+        let turn_val = db
+            .append_session_turn_message(&unattended_sess.id, "messages", &json!({ "text": "run nightly" }))
+            .expect("append turn");
+        let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
+        let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: unattended_sess.clone(),
+            thread_id,
+            turn_id,
+            prompt: "run nightly".to_string(),
+            is_queued_recovery: false,
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let loaded = db.get_session(&unattended_sess.id).expect("get session");
+            if loaded.status == "idle" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "unattended turn hung");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let transcript = std::fs::read_to_string(&rpc_log).expect("read rpc log");
+        assert!(transcript.contains(r#""optionId":"no""#), "{transcript}");
+        assert!(transcript.contains(r#""outcome":"cancelled""#), "{transcript}");
+        assert!(!transcript.contains(r#""optionId":"yes""#), "{transcript}");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_timeout_releases_active_turn_slot_and_terminates_unresponsive_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-cancel-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
+
+        let pid_file = dir.join("unresponsive.pid");
+        let prompt_started = dir.join("prompt.started");
+        let agy_mock = dir.join("unresponsive-agy");
+        std::fs::write(
+            &agy_mock,
+            format!(
+                "#!/bin/sh\n\
+                 trap '' TERM\n\
+                 printf '%s' \"$$\" > \"{}\"\n\
+                 while IFS= read -r line; do\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/^{{\"jsonrpc\":\"2.0\",\"id\":\\([0-9]*\\),.*/\\1/p')\n\
+                   case \"$line\" in\n\
+                     *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"hang-1\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/prompt\"'*)\n\
+                       touch \"{}\"\n\
+                       /bin/sleep 30\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                pid_file.display(),
+                prompt_started.display()
+            ),
+        )
+        .expect("write agy mock");
+        std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod agy mock");
+
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "agy",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("create session");
+        let turn_val = db
+            .append_session_turn_message(&sess.id, "messages", &json!({ "text": "hang forever" }))
+            .expect("append turn");
+        let thread_id = turn_val["threadId"].as_str().expect("tid").to_string();
+        let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
+
+        super::spawn_session_turn(super::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: sess.clone(),
+            thread_id,
+            turn_id,
+            prompt: "hang forever".to_string(),
+            is_queued_recovery: false,
+        });
+
+        let wait_started = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !prompt_started.exists() || !pid_file.exists() {
+            assert!(tokio::time::Instant::now() < wait_started, "mock did not reach prompt");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+
+        super::cancel_active_turn(&state, &sess.id);
+        assert!(
+            !state
+                .active_turns
+                .lock()
+                .expect("active turns lock")
+                .contains_key(&sess.id),
+            "active turn slot must be released on cancel"
+        );
+
+        let wait_killed = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::is_process_group_alive(pid) {
+            assert!(
+                tokio::time::Instant::now() < wait_killed,
+                "unresponsive child process group {pid} was not killed after cancel timeout"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

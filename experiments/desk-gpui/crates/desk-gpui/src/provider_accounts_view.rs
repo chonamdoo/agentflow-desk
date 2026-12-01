@@ -416,7 +416,9 @@ impl ProviderAccountsViewState {
                 continue;
             }
             let (status, warning) = status_bar_auth_copy(item.status.auth_state);
-            let fallback = if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
+            let fallback = if is_manual_refresh_only_provider(&a.provider_kind) && connected {
+                "수동 새로고침"
+            } else if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 "주간 한도 미확인"
             } else {
                 status
@@ -487,6 +489,10 @@ impl ProviderAccountsViewState {
         }
         next
     }
+}
+
+pub fn is_manual_refresh_only_provider(kind: &str) -> bool {
+    desk_protocol::provider_accounts::is_manual_refresh_only_provider(kind, "")
 }
 
 pub fn display_provider_name(kind: &str) -> &str {
@@ -579,10 +585,25 @@ fn build_account_meter(account: &str, provider: &str, label: &str, raw: &[&RateL
 }
 
 fn account_quota_detail(raw: &[&RateLimitWindow], subscribed: bool, now: i64) -> String {
-    let mut rows: Vec<_> = raw.iter().map(|w| (quota_period_name(&w.window_id), *w)).collect();
+    account_quota_detail_with_mode(raw, subscribed, false, now)
+}
+
+pub(crate) fn account_quota_detail_with_mode(
+    raw: &[&RateLimitWindow],
+    subscribed: bool,
+    manual_refresh_only: bool,
+    now: i64,
+) -> String {
+    let mut rows: Vec<_> = raw
+        .iter()
+        .map(|w| (quota_period_name(&w.window_id), *w))
+        .collect();
     rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if manual_refresh_only && rows.is_empty() {
+        return "자동 조회 안 함 · 새로고침을 눌러 사용량 확인".to_string();
+    }
     let mut parts = Vec::new();
-    if subscribed && rows.first().is_none_or(|((rank, _), _)| *rank != 0) {
+    if subscribed && !manual_refresh_only && rows.first().is_none_or(|((rank, _), _)| *rank != 0) {
         parts.push("주간 한도 미확인".to_string());
     }
     for ((_, period), w) in rows {
@@ -597,7 +618,13 @@ fn account_quota_detail(raw: &[&RateLimitWindow], subscribed: bool, now: i64) ->
         }
         parts.push(text);
     }
-    if parts.is_empty() { "한도 미확인".to_string() } else { parts.join(" · ") }
+    if parts.is_empty() {
+        "한도 미확인".to_string()
+    } else if manual_refresh_only {
+        format!("{} · 수동 새로고침 전용", parts.join(" · "))
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
@@ -953,10 +980,16 @@ fn render_provider_accounts_settings_observed_internal(
             let acct = &item.account;
             let status = &item.status;
             let is_active_account = active_ids.contains(acct.id.as_str());
+            let is_manual_only = is_manual_refresh_only_provider(&acct.provider_kind);
             let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
-            let windows = quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
-            let quota_copy = account_quota_detail(windows.map(Vec::as_slice).unwrap_or_default(),
-                acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli, now);
+            let windows =
+                quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
+            let quota_copy = account_quota_detail_with_mode(
+                windows.map(Vec::as_slice).unwrap_or_default(),
+                acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli,
+                is_manual_only,
+                now,
+            );
             let mut row = div()
                 .when(visible_pos == 0, |el| {
                     el.when_some(probe.clone(), |el, probe| {
@@ -1009,8 +1042,8 @@ fn render_provider_accounts_settings_observed_internal(
                                     div()
                                         .min_w(px(120.0))
                                         .max_w_full()
-                                        .truncate()
                                         .text_size(px(12.5))
+                                        .line_height(px(17.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
                                         .child(acct.label.clone()),
@@ -1032,6 +1065,14 @@ fn render_provider_accounts_settings_observed_internal(
                                         )),
                                 )
                                 .child(status_pill(palette, "●", badge_label, badge_tone))
+                                .when(is_manual_only, |badges| {
+                                    badges.child(status_pill(
+                                        palette,
+                                        "↻",
+                                        "수동 새로고침",
+                                        StatusTone::Idle,
+                                    ))
+                                })
                                 .when(is_active_account, |badges| {
                                     badges.child(status_pill(
                                         palette,
@@ -1096,10 +1137,12 @@ fn render_provider_accounts_settings_observed_internal(
             {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
-                let probe_txt = if state.probing_account_id.as_deref() == Some(acct.id.as_str()) {
-                    "확인 중"
-                } else {
-                    "점검"
+                let probing = state.probing_account_id.as_deref() == Some(acct.id.as_str());
+                let probe_txt = match (is_manual_only, probing) {
+                    (true, true) => "새로고침 중",
+                    (true, false) => "새로고침",
+                    (false, true) => "확인 중",
+                    (false, false) => "점검",
                 };
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -1178,6 +1221,19 @@ fn render_provider_accounts_settings_observed_internal(
                 ),
         );
     }
+
+    let accounts_card = accounts_card.when_some(probe.clone(), |card, probe| {
+        card.on_children_prepainted(move |children, _, _| {
+            if let Ok(mut map) = probe.lock() {
+                if let Some(first) = children.first().copied() {
+                    map.insert("accounts-card-first", first);
+                }
+                if let Some(last) = children.last().copied() {
+                    map.insert("accounts-card-last", last);
+                }
+            }
+        })
+    });
 
     let mut failover_card = div()
         .relative()
@@ -2404,5 +2460,64 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn agy_accounts_use_manual_refresh_copy_without_auto_polling_wording() {
+        let state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct(
+                    "default:agy",
+                    "agy",
+                    "Antigravity (기본)",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "default:codex",
+                    "codex",
+                    "Codex (기본)",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+
+        assert!(is_manual_refresh_only_provider("agy"));
+        assert!(is_manual_refresh_only_provider("Antigravity"));
+        assert!(!is_manual_refresh_only_provider("codex"));
+
+        let meters = state.status_bar_meters();
+        assert_eq!(meters.len(), 2);
+        assert_eq!(meters[0].account_key, "default:agy");
+        assert_eq!(meters[0].status_label_ko.as_deref(), Some("수동 새로고침"));
+        assert_eq!(meters[1].account_key, "default:codex");
+        assert_eq!(
+            meters[1].status_label_ko.as_deref(),
+            Some("주간 한도 미확인")
+        );
+
+        let empty_detail = account_quota_detail_with_mode(&[], true, true, 0);
+        assert_eq!(
+            empty_detail,
+            "자동 조회 안 함 · 새로고침을 눌러 사용량 확인"
+        );
+
+        let sample_win = RateLimitWindow {
+            provider: "agy".to_string(),
+            account_id: Some("default:agy".to_string()),
+            account_label: Some("Antigravity (기본)".to_string()),
+            window_id: "5h".to_string(),
+            status: "ok".to_string(),
+            used_percent: Some(20.0),
+            resets_at: None,
+            observed_at: "2026-12-01T00:00:00Z".to_string(),
+            label: "5h".to_string(),
+            stale: false,
+        };
+        let with_win_detail = account_quota_detail_with_mode(&[&sample_win], true, true, 0);
+        assert!(with_win_detail.contains("80% 남음"));
+        assert!(with_win_detail.contains("수동 새로고침 전용"));
     }
 }

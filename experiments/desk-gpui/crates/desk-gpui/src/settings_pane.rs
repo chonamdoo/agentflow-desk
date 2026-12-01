@@ -5,7 +5,7 @@ use std::sync::Arc;
 use desk_protocol::{
     AfState, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
     NetworkPutRequest, NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch,
-    ProviderInfo, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
+    ProviderInfo, RemoteDevice, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
     UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
     validate_network_password, validate_secret_key,
 };
@@ -27,6 +27,9 @@ use crate::theme::{
     primary_action_style, radius, status_pill,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::{
+    device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
+};
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -107,6 +110,9 @@ pub struct SettingsPaneCallbacks {
     pub on_refresh_github: Arc<dyn Fn() + Send + Sync>,
     pub on_set_network_password: Arc<dyn Fn(String) + Send + Sync>,
     pub on_update_network: Arc<dyn Fn(NetworkPutRequest) + Send + Sync>,
+    pub on_refresh_network_devices: Arc<dyn Fn() + Send + Sync>,
+    pub on_revoke_network_device: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_revoke_all_network_devices: Arc<dyn Fn() + Send + Sync>,
     pub on_open_af_workflow: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -132,6 +138,9 @@ impl Default for SettingsPaneCallbacks {
             on_refresh_github: Arc::new(|| {}),
             on_set_network_password: Arc::new(|_| {}),
             on_update_network: Arc::new(|_| {}),
+            on_refresh_network_devices: Arc::new(|| {}),
+            on_revoke_network_device: Arc::new(|_| {}),
+            on_revoke_all_network_devices: Arc::new(|| {}),
             on_open_af_workflow: Arc::new(|_| {}),
         }
     }
@@ -367,6 +376,7 @@ pub struct SettingsPane {
     pub voices: Option<VoiceInventoryResponse>,
     pub github_connection: Option<GitHubConnectionResponse>,
     pub network_status: Option<NetworkSettingsResponse>,
+    pub connected_devices: Vec<RemoteDevice>,
     pub shortcuts_preview_mac: bool,
     pub busy: bool,
     pub notice: Option<(String, bool)>,
@@ -415,6 +425,7 @@ impl SettingsPane {
             voices: None,
             github_connection: None,
             network_status: None,
+            connected_devices: Vec::new(),
             shortcuts_preview_mac: IS_MACOS,
             busy: false,
             notice: None,
@@ -3350,7 +3361,7 @@ impl SettingsPane {
         let mut net_card = Self::render_section_card(
             palette,
             "원격 접속 네트워크 · 비밀번호",
-            Some("원격 접속 허용 설정(`PUT /api/network`)과 접속 비밀번호(`POST /api/network/password`)를 관리합니다."),
+            Some("원격 접속 허용 여부와 접속 비밀번호를 관리합니다."),
         );
         net_card = net_card
             .child(Self::render_setting_row(
@@ -3421,8 +3432,221 @@ impl SettingsPane {
                     )),
             );
         col = col.child(net_card);
+        col = col.child(self.render_connected_devices_card(palette, cx));
 
         col
+    }
+
+    pub fn effective_connected_devices(&self) -> Vec<RemoteDevice> {
+        if !self.connected_devices.is_empty() {
+            return self.connected_devices.clone();
+        }
+        self.network_status
+            .as_ref()
+            .map(|status| {
+                status
+                    .devices
+                    .iter()
+                    .filter_map(|raw| serde_json::from_value::<RemoteDevice>(raw.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn render_connected_devices_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let devices = self.effective_connected_devices();
+        let count = devices.len();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let mut card = Self::render_section_card(
+            palette,
+            "연결된 기기 · 권한 범위",
+            Some("모바일이나 원격에서 연결된 기기와 허용된 권한 범위를 확인하고 해제합니다."),
+        );
+
+        let mut toolbar = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(status_pill(
+                palette,
+                if count > 0 { "●" } else { "○" },
+                SharedString::from(format!("연결 기기 {count}대")),
+                if count > 0 {
+                    StatusTone::Done
+                } else {
+                    StatusTone::Idle
+                },
+            ));
+
+        let mut actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(Self::render_action_button(
+                "settings-net-devices-refresh",
+                "새로고침",
+                false,
+                palette,
+                |this, _, _| (this.callbacks.on_refresh_network_devices)(),
+                cx,
+            ));
+
+        if count > 0 {
+            actions = actions.child(
+                div()
+                    .id("settings-net-devices-revoke-all")
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(danger_fg)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        (this.callbacks.on_revoke_all_network_devices)();
+                    }))
+                    .child("모두 해제"),
+            );
+        }
+        toolbar = toolbar.child(actions);
+        card = card.child(toolbar);
+
+        if devices.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .line_height(px(17.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("연결된 원격 기기가 없습니다. 모바일 연결 화면에서 QR로 기기를 연결할 수 있습니다."),
+            );
+            return card;
+        }
+
+        let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+        for (ix, device) in devices.iter().enumerate() {
+            let display_name = format_remote_device_name(&device.label);
+            let scope_summary = device_scope_summary_ko(device.scope.as_deref());
+            let host_meta = device
+                .address
+                .as_deref()
+                .or(device.bound_host.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let subtitle = match host_meta {
+                Some(host) => format!("{scope_summary} · {host}"),
+                None => scope_summary.to_string(),
+            };
+            let revoke_id = device.id.clone();
+
+            let row = div()
+                .id(("settings-connected-device", ix))
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .min_w(px(120.0))
+                                        .max_w_full()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(display_name),
+                                )
+                                .child(render_device_scope_pill(palette, device.scope.as_deref()))
+                                .when(device.current, |r| {
+                                    r.child(status_pill(
+                                        palette,
+                                        "●",
+                                        "현재 기기",
+                                        StatusTone::Done,
+                                    ))
+                                })
+                                .when(device.biometric_key_registered, |r| {
+                                    r.child(status_pill(palette, "✓", "생체인증", StatusTone::Done))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .line_height(px(16.5))
+                                .text_color(rgb(palette.fg3))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("settings-revoke-device", ix))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::MD))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            (this.callbacks.on_revoke_network_device)(revoke_id.clone());
+                        }))
+                        .child("연결 해제"),
+                );
+            list = list.child(row);
+        }
+        card.child(list)
     }
 
     fn render_shortcuts_tab(

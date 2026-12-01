@@ -224,7 +224,15 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         [&now],
     )?;
     let sessions_changed = conn.execute(
-        "UPDATE sessions SET status = 'idle', updated_at = ?1 \
+        "UPDATE sessions SET \
+         status = CASE \
+             WHEN EXISTS ( \
+                 SELECT 1 FROM turns \
+                 WHERE turns.session_id = sessions.id AND turns.status = 'queued' \
+             ) THEN 'queued' \
+             ELSE 'idle' \
+         END, \
+         updated_at = ?1 \
          WHERE archived_at IS NULL AND status IN ('running', 'starting')",
         [&now],
     )?;
@@ -339,6 +347,58 @@ fn extract_message_attachments(body: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
+    let Some(raw) = body
+        .get("clientMessageId")
+        .or_else(|| body.get("client_message_id"))
+        .or_else(|| body.get("input").and_then(|v| v.get("clientMessageId")))
+        .or_else(|| body.get("input").and_then(|v| v.get("client_message_id")))
+    else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() > 256 {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_client_message_id",
+                    message: "clientMessageId must be at most 256 characters".to_string(),
+                });
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_client_message_id",
+            message: "clientMessageId must be a string".to_string(),
+        }),
+    }
+}
+
+fn find_turn_by_client_message_id_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    client_message_id: &str,
+) -> Result<Option<(String, String, String, String)>, DbError> {
+    tx.query_row(
+        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed') \
+         FROM items i \
+         LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
+         WHERE i.session_id = ?1 \
+           AND i.kind = 'user_message' \
+           AND json_extract(i.data, '$.clientMessageId') = ?2 \
+         ORDER BY i.position ASC, i.rowid ASC \
+         LIMIT 1",
+        params![session_id, client_message_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
@@ -366,7 +426,7 @@ pub(crate) fn create_session_on_conn(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let started_by = match input.get("startedBy") {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => serde_json::to_string(&Value::String(s.clone()))?,
         Some(v) if !v.is_null() => serde_json::to_string(v)?,
         _ => "human".to_string(),
     };
@@ -669,6 +729,62 @@ impl DeskDb {
         Ok((self.get_session(id)?, seq))
     }
 
+    /// Marks a session's linked worktree as removed on disk.
+    pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
+        let sid = id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
+                     updated_at = ?2 WHERE id = ?1",
+                    params![sid, now],
+                )?;
+                if changed == 0 {
+                    return Err(DbError::NotFound {
+                        code: "session_not_found",
+                        message: format!("Session {sid} not found"),
+                    });
+                }
+                let updated = get_session_on_conn(tx, &sid)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
+                )?;
+                Ok(updated)
+            })
+        })
+    }
+
+    /// Returns `true` when another non-archived session still references `worktree_path`.
+    pub fn has_other_live_session_in_worktree(
+        &self,
+        session_id: &str,
+        worktree_path: &str,
+    ) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        let wt = worktree_path.trim().to_string();
+        if wt.is_empty() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            let shared: bool = conn.query_row(
+                "SELECT EXISTS( \
+                 SELECT 1 FROM sessions \
+                 WHERE id != ?1 \
+                   AND archived_at IS NULL \
+                   AND worktree_removed_at IS NULL \
+                   AND TRIM(COALESCE(worktree_path, '')) = ?2 \
+                 )",
+                params![sid, wt],
+                |r| r.get(0),
+            )?;
+            Ok(shared)
+        })
+    }
+
     pub fn append_session_turn_message(
         &self,
         session_id: &str,
@@ -833,6 +949,28 @@ impl DeskDb {
                         message: "Message text or attachment is required".to_string(),
                     });
                 }
+                let client_message_id = extract_client_message_id(&payload)?;
+                if let Some(cmid) = client_message_id.as_deref()
+                    && let Some((existing_item_id, existing_thread_id, existing_turn_id, existing_status)) =
+                        find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
+                {
+                    let last_seq: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    return Ok(json!({
+                        "ok": true,
+                        "duplicate": true,
+                        "seq": last_seq,
+                        "sessionId": sid,
+                        "threadId": existing_thread_id,
+                        "turnId": existing_turn_id,
+                        "itemId": existing_item_id,
+                        "clientMessageId": cmid,
+                        "status": existing_status
+                    }));
+                }
 
                 let (should_queue, interrupt_queued) = if act == "messages" {
                     let when_busy = payload
@@ -904,6 +1042,9 @@ impl DeskDb {
                         "attachments": attachments
                     }
                 });
+                if let Some(cmid) = client_message_id.as_deref() {
+                    item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {
@@ -980,7 +1121,7 @@ impl DeskDb {
                     "session.updated",
                     &json!({ "session": updated }),
                 )?;
-                Ok(json!({
+                let mut response = json!({
                     "ok": true,
                     "seq": seq,
                     "sessionId": sid,
@@ -988,7 +1129,11 @@ impl DeskDb {
                     "turnId": turn_id,
                     "itemId": item_id,
                     "status": turn_status
-                }))
+                });
+                if let Some(cmid) = client_message_id {
+                    response["clientMessageId"] = Value::String(cmid);
+                }
+                Ok(response)
             })
         })
     }
@@ -1592,6 +1737,7 @@ impl DeskDb {
         sender: Option<&str>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
+        let client_message_id = extract_client_message_id(input)?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
         let qid = new_uuid();
@@ -1599,6 +1745,25 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let _ = ensure_session_mutable(tx, &sid)?;
+                if let Some(cmid) = client_message_id.as_deref() {
+                    let existing_id: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM queued_messages \
+                             WHERE session_id = ?1 \
+                               AND (json_extract(input, '$.clientMessageId') = ?2 \
+                                    OR json_extract(input, '$.client_message_id') = ?2) \
+                             ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                            params![sid, cmid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(dup_id) = existing_id {
+                        let all = load_queued_messages_on_conn(tx, &sid)?;
+                        if let Some(existing) = all.iter().find(|m| m.id == dup_id).cloned() {
+                            return Ok((existing, all));
+                        }
+                    }
+                }
                 tx.execute(
                     "INSERT INTO queued_messages (id, session_id, input, sender, created_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1630,6 +1795,7 @@ impl DeskDb {
         message_id: &str,
         input: &Value,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        let _ = extract_client_message_id(input)?;
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         let input_json = serde_json::to_string(input)?;
@@ -2825,5 +2991,189 @@ mod tests {
                 (tc_id.as_str(), "user_message"),
             ]
         );
+    }
+
+    #[test]
+    fn session_turn_and_queue_enforce_client_message_id_idempotency() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .expect("create session");
+
+        let first = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "deploy check", "clientMessageId": "retry-1" }),
+            )
+            .expect("first send");
+        assert_eq!(first["status"], "running");
+        assert_eq!(first["clientMessageId"], "retry-1");
+        assert!(first.get("duplicate").is_none());
+
+        let dup_reject = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({
+                    "text": "deploy check",
+                    "clientMessageId": "retry-1",
+                    "whenBusy": "reject"
+                }),
+            )
+            .expect("duplicate retry must not fail with turn_running");
+        assert_eq!(dup_reject["duplicate"], true);
+        assert_eq!(dup_reject["turnId"], first["turnId"]);
+        assert_eq!(dup_reject["itemId"], first["itemId"]);
+        assert_eq!(dup_reject["status"], "running");
+
+        let queued = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "input": { "text": "follow up", "clientMessageId": "retry-2" } }),
+            )
+            .expect("queued send");
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["clientMessageId"], "retry-2");
+
+        let queued_dup = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({
+                    "text": "follow up",
+                    "clientMessageId": "retry-2",
+                    "whenBusy": "interrupt"
+                }),
+            )
+            .expect("duplicate queued retry must not interrupt active turn");
+        assert_eq!(queued_dup["duplicate"], true);
+        assert_eq!(queued_dup["turnId"], queued["turnId"]);
+        assert_eq!(queued_dup["status"], "queued");
+
+        let snap = db.session_snapshot(&sess.id, None).expect("snapshot");
+        assert_eq!(snap.turns.len(), 2);
+        assert_eq!(snap.turns[0].status, "running");
+        assert_eq!(snap.turns[1].status, "queued");
+        assert_eq!(snap.items.len(), 2);
+
+        let invalid = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "bad", "clientMessageId": 12345 }),
+            )
+            .expect_err("non-string clientMessageId must fail fast");
+        assert!(matches!(
+            invalid,
+            crate::DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                ..
+            }
+        ));
+
+        let (q1, all1) = db
+            .enqueue_session_message(
+                &sess.id,
+                &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
+                Some("human"),
+            )
+            .expect("enqueue first");
+        assert_eq!(all1.len(), 1);
+        let (q2, all2) = db
+            .enqueue_session_message(
+                &sess.id,
+                &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
+                Some("human"),
+            )
+            .expect("enqueue duplicate");
+        assert_eq!(q1.id, q2.id);
+        assert_eq!(all2.len(), 1);
+
+        let bad_patch = db
+            .update_queued_message(
+                &sess.id,
+                &q1.id,
+                &json!({ "text": "edited", "clientMessageId": "x".repeat(257) }),
+            )
+            .expect_err("oversized clientMessageId on queue patch must fail fast");
+        assert!(matches!(
+            bad_patch,
+            crate::DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shared_worktree_check_detects_other_live_sessions_only() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (s1, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "cwd": "/tmp/wt-shared"
+            }))
+            .expect("create s1");
+        let (s2, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "cwd": "/tmp/wt-shared"
+            }))
+            .expect("create s2");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET worktree_path = '/tmp/wt-shared' WHERE id IN (?1, ?2)",
+                rusqlite::params![s1.id, s2.id],
+            )?;
+            Ok(())
+        })
+        .expect("set worktree_path");
+
+        assert!(
+            db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
+                .expect("shared check")
+        );
+        db.set_session_archived(&s2.id, true).expect("archive s2");
+        assert!(
+            !db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
+                .expect("archived peer should not block removal")
+        );
+    }
+
+    #[test]
+    fn repair_orphaned_running_turns_preserves_queued_session_status_on_restart() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (sess_with_queue, _) = db
+            .create_session(&json!({ "provider": "codex", "cwd": "/tmp" }))
+            .expect("session with queue");
+        let (sess_without_queue, _) = db
+            .create_session(&json!({ "provider": "codex", "cwd": "/tmp" }))
+            .expect("session without queue");
+
+        db.append_session_turn_message(&sess_with_queue.id, "messages", &json!({ "text": "t1" }))
+            .expect("t1");
+        db.append_session_turn_message(&sess_with_queue.id, "messages", &json!({ "text": "t2" }))
+            .expect("t2 queued");
+        db.append_session_turn_message(&sess_without_queue.id, "messages", &json!({ "text": "s1" }))
+            .expect("s1");
+
+        db.with_conn(|conn| {
+            super::repair_orphaned_running_turns_on_conn(conn)?;
+            Ok(())
+        })
+        .expect("repair orphaned running turns");
+
+        let after_with_queue = db.get_session(&sess_with_queue.id).expect("load queued");
+        assert_eq!(after_with_queue.status, "queued");
+        let next_q = db
+            .next_queued_session_turn(&sess_with_queue.id)
+            .expect("next queued")
+            .expect("queued turn survives restart");
+        assert_eq!(next_q.2, "t2");
+
+        let after_without_queue = db.get_session(&sess_without_queue.id).expect("load idle");
+        assert_eq!(after_without_queue.status, "idle");
     }
 }
