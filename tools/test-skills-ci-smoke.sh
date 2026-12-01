@@ -11,8 +11,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
+STUB_BIN="${TMP_DIR}/stub-bin"
+STUB_LOG="${TMP_DIR}/skillevaluator-calls.log"
+mkdir -p "${STUB_BIN}"
+
+cat > "${STUB_BIN}/skillevaluator" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG_FILE="${AF_SKILLEVALUATOR_STUB_LOG:?AF_SKILLEVALUATOR_STUB_LOG must be set}"
+CMD="${1:-}"
+TARGET="${2:-}"
+
+versions=""
+if [[ -n "${TARGET}" && -d "${TARGET}" ]]; then
+  versions="$(python3 - "${TARGET}" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+found = []
+for md in sorted(root.rglob("SKILL.md")):
+    text = md.read_text(encoding="utf-8")
+    name_m = re.search(r'^name:\s*(\S+)', text, re.MULTILINE)
+    ver_m = re.search(r'^\s+version:\s*"([^"]+)"', text, re.MULTILINE)
+    name = name_m.group(1) if name_m else md.parent.name
+    ver = ver_m.group(1) if ver_m else "unknown"
+    found.append(f"{name}@{ver}")
+print(",".join(found))
+PY
+)"
+fi
+
+echo "${CMD}|${versions}|$*" >> "${LOG_FILE}"
+
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[$i]}" == "--save-catalog" && $((i + 1)) -lt ${#args[@]} ]]; then
+    printf '{"catalog":"stub"}\n' > "${args[$((i + 1))]}"
+  fi
+done
+exit 0
+EOF
+chmod +x "${STUB_BIN}/skillevaluator"
+
 CLEAN_ROOT="${TMP_DIR}/clean-skills"
-mkdir -p "${CLEAN_ROOT}/alpha-check/1.9.0" "${CLEAN_ROOT}/alpha-check/1.10.0"
+mkdir -p \
+  "${CLEAN_ROOT}/alpha-check/1.9.0" \
+  "${CLEAN_ROOT}/alpha-check/1.10.0" \
+  "${CLEAN_ROOT}/beta-check/1.0.0"
 
 cat > "${CLEAN_ROOT}/alpha-check/1.9.0/SKILL.md" <<'EOF'
 ---
@@ -42,9 +90,76 @@ metadata:
 Inspect deployment replica counts, readiness probes, and pod disruption budgets.
 EOF
 
-echo "==> [smoke 1/3] Clean multi-version fixture passes (even with dummy OPENAI_API_KEY set)"
-OPENAI_API_KEY="sk-dummy-must-never-trigger-tier2" \
-  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --skip-cargo-tests
+cat > "${CLEAN_ROOT}/beta-check/1.0.0/SKILL.md" <<'EOF'
+---
+name: beta-check
+description: Audit PostgreSQL migration files for locking table rewrites.
+license: MIT
+metadata:
+  version: "1.0.0"
+---
+
+# Beta Check 1.0.0
+
+Verify ALTER TABLE statements avoid full table locks.
+EOF
+
+echo "==> [smoke 1/4] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
+: > "${STUB_LOG}"
+OUT_1="${TMP_DIR}/smoke1.out"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  OPENAI_API_KEY="sk-dummy-must-never-trigger-tier2" \
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --require-skillevaluator --skip-cargo-tests \
+  | tee "${OUT_1}"
+
+grep -q "tier2: disabled by default" "${OUT_1}" || {
+  echo "ERROR: expected 'tier2: disabled by default' in smoke 1 output" >&2
+  exit 1
+}
+grep -q "^tier1|alpha-check@1.9.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to run on alpha-check@1.9.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+grep -q "^tier1|alpha-check@1.10.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to run on alpha-check@1.10.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+grep -q "^tier1|beta-check@1.0.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to run on beta-check@1.0.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+if grep -qE "^(doctor|similarity-check)\|" "${STUB_LOG}"; then
+  echo "ERROR: tier2 doctor/similarity-check must NOT run without --enable-tier2-embeddings; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+fi
+
+echo "==> [smoke 2/4] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
+: > "${STUB_LOG}"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  SKILL_EVAL_EMBEDDING_PROVIDER="openai-compatible" \
+  SKILL_EVAL_EMBEDDING_BASE_URL="http://127.0.0.1:11434/v1" \
+  bash "${CI_SCRIPT}" \
+    --skills-root "${CLEAN_ROOT}" \
+    --require-skillevaluator \
+    --enable-tier2-embeddings \
+    --skip-cargo-tests
+
+grep -q "^similarity-check|alpha-check@1.10.0,beta-check@1.0.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected similarity-check collection to contain alpha-check@1.10.0 and beta-check@1.0.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+if grep -q "^similarity-check|.*alpha-check@1.9.0" "${STUB_LOG}"; then
+  echo "ERROR: similarity-check must NOT include superseded alpha-check@1.9.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+fi
 
 DUP_ROOT="${TMP_DIR}/dup-skills"
 cp -R "${CLEAN_ROOT}" "${DUP_ROOT}"
@@ -52,9 +167,11 @@ mkdir -p "${DUP_ROOT}/alpha-copy/1.0.0"
 sed 's/^name: alpha-check$/name: alpha-copy/' "${CLEAN_ROOT}/alpha-check/1.10.0/SKILL.md" \
   > "${DUP_ROOT}/alpha-copy/1.0.0/SKILL.md"
 
-echo "==> [smoke 2/3] Duplicate/overlapping skill fixture must fail with exit 1"
+echo "==> [smoke 3/4] Duplicate/overlapping skill fixture must fail with exit 1"
 set +e
-bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --skip-cargo-tests
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --require-skillevaluator --skip-cargo-tests
 DUP_EC=$?
 set -e
 if [[ "${DUP_EC}" -ne 1 ]]; then
@@ -79,9 +196,11 @@ cat > "${BAD_MCP}" <<'EOF'
 }
 EOF
 
-echo "==> [smoke 3/3] Colliding MCP server tool fixture must fail with exit 1"
+echo "==> [smoke 4/4] Colliding MCP server tool fixture must fail with exit 1"
 set +e
-bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --skip-cargo-tests
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --require-skillevaluator --skip-cargo-tests
 MCP_EC=$?
 set -e
 if [[ "${MCP_EC}" -ne 1 ]]; then

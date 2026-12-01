@@ -177,6 +177,16 @@ impl Default for OverlapConfig {
     }
 }
 
+/// Release metadata emitted by `check_overlap` for downstream CI stages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReleaseRef {
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub source_path: String,
+}
+
 /// Full deterministic report produced by `check_overlap`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,6 +195,8 @@ pub struct OverlapReport {
     pub threshold: f64,
     pub skills_checked: usize,
     pub mcp_tools_checked: usize,
+    pub all_releases: Vec<SkillReleaseRef>,
+    pub latest_releases: Vec<SkillReleaseRef>,
     pub violations: Vec<OverlapFinding>,
     pub allowlisted: Vec<AllowlistedFinding>,
 }
@@ -597,14 +609,35 @@ pub fn check_overlap(
         }
     }
 
+    let mut all_sorted: Vec<&SkillRecord> = skills.iter().collect();
+    all_sorted.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| compare_semver(&a.version, &b.version))
+            .then_with(|| a.source_path.cmp(&b.source_path))
+    });
+    let all_releases: Vec<SkillReleaseRef> = all_sorted.into_iter().map(to_release_ref).collect();
+    let latest_releases: Vec<SkillReleaseRef> =
+        active_skills.iter().copied().map(to_release_ref).collect();
+
     Ok(OverlapReport {
         passed: violations.is_empty(),
         threshold: config.threshold,
         skills_checked: active_skills.len(),
         mcp_tools_checked: mcp_tools.len(),
+        all_releases,
+        latest_releases,
         violations,
         allowlisted,
     })
+}
+
+fn to_release_ref(skill: &SkillRecord) -> SkillReleaseRef {
+    SkillReleaseRef {
+        id: skill.id.clone(),
+        version: skill.version.clone(),
+        name: skill.name.clone(),
+        source_path: skill.source_path.clone(),
+    }
 }
 
 /// Formats an `OverlapReport` as a concise human-readable report.

@@ -450,6 +450,18 @@ fn semver_multi_version_selects_highest_version_over_lexicographic() {
     let report = check_overlap(&skills, &tools, &OverlapConfig::default()).expect("check overlap");
     assert!(!report.passed, "1.10.0 must be selected over 1.9.0");
     assert_eq!(report.skills_checked, 1);
+    let all_versions: Vec<&str> = report
+        .all_releases
+        .iter()
+        .map(|r| r.version.as_str())
+        .collect();
+    assert_eq!(all_versions, vec!["1.9.0", "1.10.0"]);
+    let latest_versions: Vec<&str> = report
+        .latest_releases
+        .iter()
+        .map(|r| r.version.as_str())
+        .collect();
+    assert_eq!(latest_versions, vec!["1.10.0"]);
     let finding = report
         .violations
         .iter()

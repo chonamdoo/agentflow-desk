@@ -131,11 +131,67 @@ for extra_cat in ${EXTRA_MCP_CATALOGS[@]+"${EXTRA_MCP_CATALOGS[@]}"}; do
   MCP_CATALOG_ARGS+=(--mcp-catalog "${extra_cat}")
 done
 
+OVERLAP_REPORT_JSON="${TMP_DIR}/overlap-report.json"
+set +e
 "${DESK_SKILLS_BIN}" check-overlap \
   --skills-root "${SKILLS_ROOT}" \
   --threshold "${THRESHOLD}" \
   "${MCP_CATALOG_ARGS[@]}" \
-  ${ALLOWLIST_ARGS[@]+"${ALLOWLIST_ARGS[@]}"}
+  ${ALLOWLIST_ARGS[@]+"${ALLOWLIST_ARGS[@]}"} \
+  --format json > "${OVERLAP_REPORT_JSON}"
+OVERLAP_EC=$?
+set -e
+
+if [[ ! -s "${OVERLAP_REPORT_JSON}" ]]; then
+  exit "${OVERLAP_EC:-1}"
+fi
+
+ALL_RELEASES_TSV="${TMP_DIR}/all-releases.tsv"
+LATEST_RELEASES_TSV="${TMP_DIR}/latest-releases.tsv"
+
+python3 - "${OVERLAP_REPORT_JSON}" "${SKILLS_ROOT}" "${ALL_RELEASES_TSV}" "${LATEST_RELEASES_TSV}" <<'PY'
+import json
+import pathlib
+import sys
+
+report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+skills_root = pathlib.Path(sys.argv[2])
+all_out = pathlib.Path(sys.argv[3])
+latest_out = pathlib.Path(sys.argv[4])
+
+status = "PASS" if report.get("passed") else "FAIL"
+print(
+    f"[{status}] Catalog overlap check "
+    f"(skills={report['skillsChecked']}, releases={len(report['allReleases'])}, "
+    f"mcp_tools={report['mcpToolsChecked']}, threshold={report['threshold']:.2f}, "
+    f"violations={len(report['violations'])}, allowlisted={len(report['allowlisted'])})"
+)
+
+for idx, item in enumerate(report.get("violations", []), start=1):
+    score_part = ""
+    if item.get("score") is not None:
+        score_part = f" (score={item['score']:.4f})"
+    shared = item.get("sharedTriggers") or []
+    shared_part = f" [shared: {', '.join(shared)}]" if shared else ""
+    print(
+        f"  {idx}. [{item['kind']}] {item['left']} <-> {item['right']}: "
+        f"{item['detail']}{score_part}{shared_part}"
+    )
+
+def write_tsv(entries, dest: pathlib.Path) -> None:
+    lines = []
+    for entry in entries:
+        release_dir = (skills_root / entry["sourcePath"]).parent
+        lines.append(f"{entry['id']}\t{entry['version']}\t{release_dir}")
+    dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+write_tsv(report.get("allReleases", []), all_out)
+write_tsv(report.get("latestReleases", []), latest_out)
+PY
+
+if [[ "${OVERLAP_EC}" -ne 0 ]]; then
+  exit "${OVERLAP_EC}"
+fi
 
 SKILLEVALUATOR_BIN=""
 if command -v skillevaluator >/dev/null 2>&1; then
@@ -155,80 +211,24 @@ if [[ -z "${SKILLEVALUATOR_BIN}" ]]; then
   exit 0
 fi
 
-echo "==> [3/4] Selecting highest SemVer release per skill and running skillevaluator tier1 (--no-llm)"
-STAGED_COLLECTION_ROOT="${TMP_DIR}/staged-collection/skills"
-mkdir -p "${STAGED_COLLECTION_ROOT}"
+if [[ ! -s "${ALL_RELEASES_TSV}" ]]; then
+  echo "ERROR: No SKILL.md releases reported under ${SKILLS_ROOT}" >&2
+  exit 1
+fi
 
-SELECTED_RELEASES_FILE="${TMP_DIR}/selected-releases.tsv"
-python3 - "${SKILLS_ROOT}" "${SELECTED_RELEASES_FILE}" <<'PY'
-import pathlib
-import re
-import sys
-
-skills_root = pathlib.Path(sys.argv[1])
-out_file = pathlib.Path(sys.argv[2])
-
-SEMVER_RE = re.compile(
-    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
-)
-
-
-def semver_key(version: str):
-    match = SEMVER_RE.match(version)
-    if not match:
-        return (0, 0, 0, 0, 0, (), version)
-    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
-    pre_raw = match.group(4)
-    if pre_raw is None:
-        return (1, major, minor, patch, 1, (), version)
-    pre_parts = []
-    for part in pre_raw.split("."):
-        if part.isdigit():
-            pre_parts.append((0, int(part), ""))
-        else:
-            pre_parts.append((1, 0, part))
-    return (1, major, minor, patch, 0, tuple(pre_parts), version)
-
-
-best_by_id = {}
-for skill_md in sorted(skills_root.rglob("SKILL.md")):
-    if skill_md.is_symlink():
-        raise SystemExit(f"Symlink is not allowed inside skills root: {skill_md}")
-    rel_parts = skill_md.relative_to(skills_root).parts
-    if len(rel_parts) >= 3:
-        skill_id, version = rel_parts[0], rel_parts[1]
-    elif len(rel_parts) == 2:
-        skill_id, version = rel_parts[0], "0.0.0"
-    else:
-        skill_id, version = skill_md.parent.name, "0.0.0"
-    release_dir = skill_md.parent
-    candidate = (semver_key(version), version, str(release_dir))
-    current = best_by_id.get(skill_id)
-    if current is None or candidate[0] > current[0]:
-        best_by_id[skill_id] = candidate
-
-if not best_by_id:
-    raise SystemExit(f"No SKILL.md files found under {skills_root}")
-
-lines = [
-    f"{skill_id}\t{entry[1]}\t{entry[2]}"
-    for skill_id, entry in sorted(best_by_id.items())
-]
-out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-PY
-
-STAGED_SKILLS=()
+echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every release from Rust catalog SSOT"
+RELEASE_INDEX=0
 while IFS=$'\t' read -r skill_id skill_ver release_dir; do
   [[ -n "${skill_id}" ]] || continue
-  staged_dir="${STAGED_COLLECTION_ROOT}/${skill_id}"
-  report_dir="${TMP_DIR}/tier1-reports/${skill_id}-${skill_ver}"
-  mkdir -p "${staged_dir}" "${report_dir}"
-  cp -R "${release_dir}/." "${staged_dir}/"
-  STAGED_SKILLS+=("${staged_dir}")
+  RELEASE_INDEX=$((RELEASE_INDEX + 1))
+  staged_release_dir="${TMP_DIR}/staged-tier1/${RELEASE_INDEX}/skills/${skill_id}"
+  report_dir="${TMP_DIR}/tier1-reports/${RELEASE_INDEX}-${skill_id}-${skill_ver}"
+  mkdir -p "${staged_release_dir}" "${report_dir}"
+  cp -R "${release_dir}/." "${staged_release_dir}/"
 
   echo "    tier1: ${skill_id}@${skill_ver}"
-  "${SKILLEVALUATOR_BIN}" tier1 "${staged_dir}" --no-llm -r cli -o "${report_dir}"
-done < "${SELECTED_RELEASES_FILE}"
+  "${SKILLEVALUATOR_BIN}" tier1 "${staged_release_dir}" --no-llm -r cli -o "${report_dir}"
+done < "${ALL_RELEASES_TSV}"
 
 echo "==> [4/4] Checking skillevaluator tier2 embedding deduplication"
 if [[ "${ENABLE_TIER2_EMBEDDINGS}" -eq 0 ]]; then
@@ -236,6 +236,17 @@ if [[ "${ENABLE_TIER2_EMBEDDINGS}" -eq 0 ]]; then
   echo "PASS: All Skills & MCP overlap CI checks succeeded."
   exit 0
 fi
+
+STAGED_COLLECTION_ROOT="${TMP_DIR}/staged-collection/skills"
+mkdir -p "${STAGED_COLLECTION_ROOT}"
+STAGED_SKILLS=()
+while IFS=$'\t' read -r skill_id _skill_ver release_dir; do
+  [[ -n "${skill_id}" ]] || continue
+  staged_dir="${STAGED_COLLECTION_ROOT}/${skill_id}"
+  mkdir -p "${staged_dir}"
+  cp -R "${release_dir}/." "${staged_dir}/"
+  STAGED_SKILLS+=("${staged_dir}")
+done < "${LATEST_RELEASES_TSV}"
 
 HAS_EMBEDDING_CONFIG=0
 if [[ -n "${SKILL_EVAL_EMBEDDING_PROVIDER:-}" || -n "${SKILL_EVAL_EMBEDDING_BASE_URL:-}" || -n "${NVIDIA_API_KEY:-}" || -n "${OPENAI_API_KEY:-}" ]]; then
