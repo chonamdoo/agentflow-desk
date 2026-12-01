@@ -1,0 +1,400 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use af_desk_server::setup_status::SetupProbeEnv;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "setup-onboarding-test-token-0123456789abcdef0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-setup-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn write_fake_bin(dir: &Path, name: &str, script: &str) {
+    let path = dir.join(name);
+    fs::write(&path, script).expect("write fake bin");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+}
+
+fn disable_live_discovery_in_settings(data_dir: &Path) {
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": {
+                "disabled": ["claude", "codex", "cursor", "gemini"]
+            }
+        }))
+        .expect("serialize settings"),
+    )
+    .expect("write settings");
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.0.0-test".to_string(),
+        data_dir: Some(data_dir),
+        migrations_dir: Some(migrations_dir()),
+        web_dir: None,
+        lock_home: lock_dir,
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        instance_id: "inst-setup-test".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    }
+}
+
+#[tokio::test]
+async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() {
+    let root = unique_temp_dir("e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&bin_dir).expect("bin");
+    fs::create_dir_all(&home_dir).expect("home");
+    disable_live_discovery_in_settings(&data_dir);
+
+    let agy_spawned_marker = root.join("agy-spawned");
+    let claude_counter = root.join("claude.count");
+    let codex_state = root.join("codex.state");
+    fs::write(&codex_state, "out").expect("codex out");
+
+    write_fake_bin(
+        &bin_dir,
+        "claude",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho 1 >> '{}'\necho '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"owner@example.com\"}}'\n",
+            claude_counter.display()
+        ),
+    );
+    write_fake_bin(
+        &bin_dir,
+        "codex",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\nread -r st < '{}'\nif [ \"$st\" = \"in\" ]; then\n  echo 'Logged in using ChatGPT'\n  exit 0\nfi\necho 'Not logged in'\nexit 1\n",
+            codex_state.display()
+        ),
+    );
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        &format!(
+            "#!/bin/sh\necho spawned > '{}'\nexit 1\n",
+            agy_spawned_marker.display()
+        ),
+    );
+    write_fake_bin(
+        &bin_dir,
+        "gh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'gh version 2.60.0'\n  exit 0\nfi\necho '{\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"login\":\"desk-dev\"}]}}'\n",
+    );
+    write_fake_bin(
+        &bin_dir,
+        "git",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'git version 2.45.0'\n  exit 0\nfi\nif [ \"$3\" = \"user.name\" ]; then\n  echo 'Desk Dev'\n  exit 0\nfi\nif [ \"$3\" = \"user.email\" ]; then\n  echo 'desk@example.com'\n  exit 0\nfi\nexit 1\n",
+    );
+    write_fake_bin(&bin_dir, "node", "#!/bin/sh\necho 'v24.1.0'\n");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            bin_dir,
+            home_dir,
+            Duration::from_secs(2),
+        )),
+        Some(Duration::from_secs(60)),
+    );
+    let port = srv.port();
+    let mut events_rx = srv.subscribe_realtime_events();
+
+    let (st, initial) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(initial["setupCompleted"], json!(false));
+    assert_eq!(initial["ready"], json!(true));
+    assert_eq!(initial["warnings"], json!([]));
+    assert!(!agy_spawned_marker.exists());
+
+    let checks = initial["checks"].as_array().expect("checks array");
+    assert_eq!(checks.len(), 6);
+
+    let claude = checks.iter().find(|c| c["id"] == "claude").expect("claude");
+    assert_eq!(claude["state"], "ok");
+    assert_eq!(claude["installed"], json!(true));
+    assert_eq!(claude["loggedIn"], json!(true));
+    assert_eq!(claude["account"], "owner@example.com");
+
+    let codex = checks.iter().find(|c| c["id"] == "codex").expect("codex");
+    assert_eq!(codex["state"], "missing");
+    assert_eq!(codex["installed"], json!(true));
+    assert_eq!(codex["loggedIn"], json!(false));
+    assert_eq!(codex["fix"]["command"], "codex login");
+
+    let agy = checks.iter().find(|c| c["id"] == "agy").expect("agy");
+    assert_eq!(agy["state"], "unknown");
+    assert_eq!(agy["installed"], json!(true));
+    assert_eq!(agy["loggedIn"], Value::Null);
+    assert_eq!(agy["message"], "세션 시작 시 확인");
+    assert_eq!(agy["fix"]["command"], "agy acp --login");
+
+    fs::write(&codex_state, "in").expect("codex in");
+    let (st, cached) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cached_codex = cached["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "codex")
+        .expect("codex");
+    assert_eq!(cached_codex["state"], "missing");
+    assert_eq!(
+        fs::read_to_string(&claude_counter)
+            .expect("hits")
+            .lines()
+            .count(),
+        1
+    );
+
+    let (st, refreshed) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!agy_spawned_marker.exists());
+    let refreshed_codex = refreshed["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "codex")
+        .expect("codex");
+    assert_eq!(refreshed_codex["state"], "ok");
+    assert_eq!(refreshed_codex["loggedIn"], json!(true));
+    assert_eq!(refreshed_codex["authMethod"], "ChatGPT");
+    assert_eq!(
+        fs::read_to_string(&claude_counter)
+            .expect("hits")
+            .lines()
+            .count(),
+        2
+    );
+
+    for (tool, expected_cmd, expected_args) in [
+        ("claude", "claude login", json!(["login"])),
+        ("codex", "codex login", json!(["login"])),
+        ("agy", "agy acp --login", json!(["acp", "--login"])),
+        ("gh", "gh auth login", json!(["auth", "login"])),
+    ] {
+        let (st, payload) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/setup/login/{tool}"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(payload["tool"], tool);
+        assert_eq!(payload["command"], expected_cmd);
+        assert_eq!(payload["args"], expected_args);
+    }
+
+    let (st, bad_tool) = http_req(
+        port,
+        Method::POST,
+        "/api/setup/login/unknown",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_tool["error"]["code"], "unknown_tool");
+
+    let (st, completed) =
+        http_req(port, Method::POST, "/api/setup/complete", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(completed["setupCompleted"], json!(true));
+    assert_eq!(completed["setup"]["completed"], json!(true));
+    assert!(completed["setup"]["completedAt"].as_str().is_some());
+
+    let realtime_event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events_rx.recv().await {
+                Ok(ev) if ev.event_type == "settings.updated" => return ev,
+                Ok(_) => continue,
+                Err(err) => panic!("realtime stream closed before settings.updated: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("settings.updated broadcast within 2s");
+    assert_eq!(
+        realtime_event.payload["settings"]["setupCompleted"],
+        json!(true)
+    );
+    assert_eq!(
+        realtime_event.payload["settings"]["setup"]["completed"],
+        json!(true)
+    );
+
+    let (st, after_complete) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_complete["setupCompleted"], json!(true));
+
+    let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap["settings"]["setupCompleted"], json!(true));
+    assert_eq!(snap["settings"]["setup"]["completed"], json!(true));
+    if let Some(agy_snap) = snap["runner"]["providers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["id"] == "agy"))
+    {
+        assert_eq!(agy_snap["capabilities"]["discoveryStatus"], "pending");
+    }
+
+    let (st, reset) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "setup": { "completed": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reset["setupCompleted"], json!(false));
+    assert_eq!(reset["setup"]["completed"], json!(false));
+
+    let (st, after_reset) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_reset["setupCompleted"], json!(false));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn setup_status_reports_not_ready_when_no_provider_is_installed_and_ready_for_agy_only() {
+    let root = unique_temp_dir("ready-modes");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&bin_dir).expect("bin");
+    fs::create_dir_all(&home_dir).expect("home");
+    disable_live_discovery_in_settings(&data_dir);
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            bin_dir.clone(),
+            home_dir,
+            Duration::from_secs(2),
+        )),
+        Some(Duration::from_secs(60)),
+    );
+    let port = srv.port();
+
+    let (st, empty_status) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(empty_status["ready"], json!(false));
+
+    let agy_marker = root.join("agy-called");
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        &format!("#!/bin/sh\necho called > '{}'\n", agy_marker.display()),
+    );
+
+    let (st, agy_only) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(agy_only["ready"], json!(true));
+    assert_eq!(agy_only["warnings"], json!([]));
+    assert!(!agy_marker.exists());
+
+    let agy = agy_only["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "agy")
+        .expect("agy");
+    assert_eq!(agy["state"], "unknown");
+    assert_eq!(agy["installed"], json!(true));
+    assert_eq!(agy["message"], "세션 시작 시 확인");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

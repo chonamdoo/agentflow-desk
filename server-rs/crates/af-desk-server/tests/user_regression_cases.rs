@@ -1151,7 +1151,7 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
                 seen.insert(p.to_string());
             }
         }
-        seen.contains("claude") && seen.contains("codex") && seen.contains("agy")
+        seen.contains("claude") && seen.contains("codex")
     })
     .await;
 
@@ -1172,7 +1172,14 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
     };
     assert_eq!(find_model_ids("claude"), vec!["claude-opus-future-1"]);
     assert_eq!(find_model_ids("codex"), vec!["gpt-99-codex-alpha"]);
-    assert_eq!(find_model_ids("agy"), vec!["gemini-4-neon-high"]);
+    assert!(find_model_ids("agy").is_empty());
+    assert_eq!(
+        providers
+            .iter()
+            .find(|p| p["id"].as_str() == Some("agy"))
+            .expect("agy provider")["capabilities"]["discoveryStatus"],
+        "pending"
+    );
 
     let claude_efforts = providers
         .iter()
@@ -1324,18 +1331,23 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
             .filter(|e| e.status == "live")
             .map(|e| e.provider.clone())
             .collect();
-        if done_provs.contains("claude")
-            && done_provs.contains("codex")
-            && done_provs.contains("agy")
-        {
+        if done_provs.contains("claude") && done_provs.contains("codex") {
             break;
         }
         assert!(
             tokio::time::Instant::now() < swr_deadline,
-            "SWR background refresh did not notify all 3 providers"
+            "SWR background refresh did not notify claude and codex"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    let agy_notified_in_bg = notified
+        .lock()
+        .expect("lock notified")
+        .iter()
+        .any(|e| e.provider == "agy");
+    assert!(!agy_notified_in_bg);
+    let manual_agy_swr = swr_cache.refresh_provider(&swr_data_dir, "agy", &[]).await;
+    assert_eq!(manual_agy_swr.status, "live");
 
     let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
     let mut persisted: Value = serde_json::from_str(
@@ -1373,20 +1385,33 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
 
     let ttl_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let snap_after = ttl_cache.snapshot_providers(&swr_data_dir, &[]);
-        let agy_id = snap_after
+        let done_provs: std::collections::HashSet<String> = ttl_notified
+            .lock()
+            .expect("lock ttl notified")
             .iter()
-            .find(|p| p["id"].as_str() == Some("agy"))
-            .and_then(|p| p["models"][0]["id"].as_str());
-        if agy_id == Some("gemini-7-pulsar-high") {
+            .filter(|e| e.status == "live")
+            .map(|e| e.provider.clone())
+            .collect();
+        if done_provs.contains("claude") && done_provs.contains("codex") {
             break;
         }
         assert!(
             tokio::time::Instant::now() < ttl_deadline,
-            "SWR TTL refresh did not pick up gemini-7-pulsar-high"
+            "SWR TTL refresh did not notify claude and codex"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    let snap_before_manual_agy = ttl_cache.snapshot_providers(&swr_data_dir, &[]);
+    assert_eq!(
+        snap_before_manual_agy
+            .iter()
+            .find(|p| p["id"].as_str() == Some("agy"))
+            .and_then(|p| p["models"][0]["id"].as_str()),
+        Some("gemini-6-quasar-high")
+    );
+    let manual_agy_ttl = ttl_cache.refresh_provider(&swr_data_dir, "agy", &[]).await;
+    assert_eq!(manual_agy_ttl.status, "live");
+    assert_eq!(manual_agy_ttl.models[0]["id"], "gemini-7-pulsar-high");
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);

@@ -806,8 +806,7 @@ export type SetupCommand = z.infer<typeof SetupCommand>;
 export const SetupCheck = z.object({
   id: SetupToolId,
   label: z.string(),
-  /** `ok`: ready; `warning`: usable but needs attention; `missing`: not usable. */
-  state: z.enum(["ok", "warning", "missing", "error"]),
+  state: z.enum(["ok", "warning", "missing", "error", "unknown"]),
   installed: z.boolean(),
   version: z.string().nullable(),
   executablePath: z.string().nullable(),

@@ -40,6 +40,35 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
             message: "Change the global stop setting through /api/factory/kill-switch".into(),
         });
     }
+    if patch.get("setupCompleted").is_some_and(|v| !v.is_boolean()) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "setupCompleted must be a boolean".into(),
+        });
+    }
+    if let Some(setup) = patch.get("setup") {
+        let Some(setup_obj) = setup.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "setup must be an object".into(),
+            });
+        };
+        if setup_obj.get("completed").is_some_and(|v| !v.is_boolean()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "setup.completed must be a boolean".into(),
+            });
+        }
+        if setup_obj
+            .get("completedAt")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "setup.completedAt must be a string or null".into(),
+            });
+        }
+    }
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -285,6 +314,10 @@ pub fn default_settings_json() -> Value {
     json!({
         "version": 1,
         "setupCompleted": false,
+        "setup": {
+            "completed": false,
+            "completedAt": null
+        },
         "theme": "system",
         "locale": "ko",
         "providers": {
@@ -303,6 +336,64 @@ pub fn default_settings_json() -> Value {
         },
         "projects": {}
     })
+}
+
+pub fn is_setup_completed(settings: &Value) -> bool {
+    let nested = settings
+        .get("setup")
+        .and_then(|setup| setup.get("completed"))
+        .and_then(Value::as_bool);
+    let flat = settings.get("setupCompleted").and_then(Value::as_bool);
+    nested.unwrap_or(false) || flat.unwrap_or(false)
+}
+
+pub fn sync_setup_completion_fields(
+    settings: &mut Value,
+    source_patch: Option<&Value>,
+    fill_completed_at: bool,
+) {
+    let patch_nested = source_patch
+        .and_then(|p| p.get("setup"))
+        .and_then(|s| s.get("completed"))
+        .and_then(Value::as_bool);
+    let patch_flat = source_patch
+        .and_then(|p| p.get("setupCompleted"))
+        .and_then(Value::as_bool);
+    let patch_has_completed_at = source_patch
+        .and_then(|p| p.get("setup"))
+        .and_then(|s| s.get("completedAt"))
+        .is_some();
+
+    let completed = patch_nested
+        .or(patch_flat)
+        .unwrap_or_else(|| is_setup_completed(settings));
+
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    root.insert("setupCompleted".to_string(), Value::Bool(completed));
+    if !root.get("setup").is_some_and(Value::is_object) {
+        root.insert("setup".to_string(), json!({}));
+    }
+    if let Some(setup_obj) = root.get_mut("setup").and_then(Value::as_object_mut) {
+        setup_obj.insert("completed".to_string(), Value::Bool(completed));
+        if completed {
+            let has_timestamp = setup_obj
+                .get("completedAt")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_timestamp {
+                let value = if fill_completed_at {
+                    Value::String(crate::write::now_iso())
+                } else {
+                    Value::Null
+                };
+                setup_obj.insert("completedAt".to_string(), value);
+            }
+        } else if !patch_has_completed_at {
+            setup_obj.insert("completedAt".to_string(), Value::Null);
+        }
+    }
 }
 
 pub fn read_settings_json(data_dir: &Path) -> Value {
@@ -325,6 +416,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid persisted factory settings").into());
     }
     deep_merge_in_place(&mut base, parsed);
+    sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }
 
@@ -709,6 +801,108 @@ mod tests {
             explicit_err,
             DbError::InvalidInput {
                 code: "unknown_provider",
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn syncs_setup_completed_flat_and_nested_keys_on_read_and_patch() {
+        let dir = temp_dir("setup-sync");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let defaults = read_settings_json(&dir);
+        assert_eq!(defaults["setupCompleted"], json!(false));
+        assert_eq!(defaults["setup"]["completed"], json!(false));
+        assert_eq!(defaults["setup"]["completedAt"], Value::Null);
+        assert!(!is_setup_completed(&defaults));
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"setupCompleted": true}"#,
+        )
+        .expect("write legacy flat");
+        let from_flat = read_settings_json(&dir);
+        assert_eq!(from_flat["setupCompleted"], json!(true));
+        assert_eq!(from_flat["setup"]["completed"], json!(true));
+        assert!(is_setup_completed(&from_flat));
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"setup": {"completed": true, "completedAt": "2026-11-30T10:00:00.000Z"}}"#,
+        )
+        .expect("write legacy nested");
+        let from_nested = read_settings_json(&dir);
+        assert_eq!(from_nested["setupCompleted"], json!(true));
+        assert_eq!(from_nested["setup"]["completed"], json!(true));
+        assert_eq!(
+            from_nested["setup"]["completedAt"],
+            json!("2026-11-30T10:00:00.000Z")
+        );
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"setup": {"completed": false}, "setupCompleted": true}"#,
+        )
+        .expect("write mixed false nested true flat");
+        let mixed_flat_true = read_settings_json(&dir);
+        assert_eq!(mixed_flat_true["setupCompleted"], json!(true));
+        assert_eq!(mixed_flat_true["setup"]["completed"], json!(true));
+        assert!(is_setup_completed(&mixed_flat_true));
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"setup": {"completed": true}, "setupCompleted": false}"#,
+        )
+        .expect("write mixed true nested false flat");
+        let mixed_nested_true = read_settings_json(&dir);
+        assert_eq!(mixed_nested_true["setupCompleted"], json!(true));
+        assert_eq!(mixed_nested_true["setup"]["completed"], json!(true));
+        assert!(is_setup_completed(&mixed_nested_true));
+
+        let cleared = db
+            .patch_settings_json(&dir, &json!({ "setup": { "completed": false } }))
+            .expect("clear via nested");
+        assert_eq!(cleared["setupCompleted"], json!(false));
+        assert_eq!(cleared["setup"]["completed"], json!(false));
+        assert_eq!(cleared["setup"]["completedAt"], Value::Null);
+        assert!(!is_setup_completed(&read_settings_json(&dir)));
+
+        let completed = db
+            .patch_settings_json(&dir, &json!({ "setupCompleted": true }))
+            .expect("complete via flat");
+        assert_eq!(completed["setupCompleted"], json!(true));
+        assert_eq!(completed["setup"]["completed"], json!(true));
+        assert!(completed["setup"]["completedAt"].as_str().is_some());
+
+        let events = db.list_events_after(0, 20).expect("events");
+        let last_ev = events.last().expect("settings.updated event");
+        assert_eq!(last_ev.event_type, "settings.updated");
+        assert_eq!(last_ev.payload["settings"]["setupCompleted"], json!(true));
+        assert_eq!(
+            last_ev.payload["settings"]["setup"]["completed"],
+            json!(true)
+        );
+
+        let bad_flat = db
+            .patch_settings_json(&dir, &json!({ "setupCompleted": "yes" }))
+            .expect_err("non-bool setupCompleted");
+        assert!(matches!(
+            bad_flat,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+        let bad_nested = db
+            .patch_settings_json(&dir, &json!({ "setup": { "completed": 1 } }))
+            .expect_err("non-bool setup.completed");
+        assert!(matches!(
+            bad_nested,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
                 ..
             }
         ));

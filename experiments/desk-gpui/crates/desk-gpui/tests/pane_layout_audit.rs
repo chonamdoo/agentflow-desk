@@ -1521,6 +1521,7 @@ fn measure_qa_marketplace_media_accounts_banners(
         error_message: None,
         probing_account_id: None,
         login_command: None,
+        login_command_notice: None,
     };
     let acct_el = render_provider_accounts_settings_observed(
         &acct_state,

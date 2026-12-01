@@ -1,0 +1,1233 @@
+use std::collections::{BTreeMap, HashSet};
+use std::process::Command;
+
+use desk_protocol::{
+    SetupCheck, SetupCheckState, SetupCommand, SetupStatusResponse,
+};
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, div,
+    prelude::*, px, rgb, rgba,
+};
+
+use crate::bots_pane::LayoutProbe;
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, card_surface, danger_pill_colors,
+    primary_action_style, radius, status_pill, type_scale, well_surface,
+};
+use crate::ui_components::render_centered_block_scroll_viewport;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimarySetupToolSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub default_login_command: &'static str,
+    pub subtitle: &'static str,
+}
+
+pub const PRIMARY_SETUP_TOOLS: [PrimarySetupToolSpec; 3] = [
+    PrimarySetupToolSpec {
+        id: "claude",
+        display_name: "Claude Code",
+        default_login_command: "claude login",
+        subtitle: "Anthropic 구독 CLI",
+    },
+    PrimarySetupToolSpec {
+        id: "codex",
+        display_name: "Codex",
+        default_login_command: "codex login",
+        subtitle: "OpenAI 구독 CLI",
+    },
+    PrimarySetupToolSpec {
+        id: "agy",
+        display_name: "Antigravity (agy)",
+        default_login_command: "agy acp --login",
+        subtitle: "Antigravity 구독 CLI",
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupAction {
+    Refresh,
+    CopyCommand {
+        tool_id: String,
+        command: String,
+    },
+    OpenInTerminal {
+        tool_id: String,
+        fallback_command: String,
+        use_login_api: bool,
+    },
+    ToggleDetails(String),
+    Complete,
+    Skip,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SetupViewState {
+    pub status: Option<SetupStatusResponse>,
+    pub loading: bool,
+    pub completing: bool,
+    pub opening_terminal_tool: Option<String>,
+    pub error_message: Option<String>,
+    pub notice_message: Option<String>,
+    pub expanded_details: HashSet<String>,
+    pub auto_entry_evaluated: bool,
+    pub settings_setup_completed: bool,
+}
+
+impl SetupViewState {
+    pub fn reset_for_new_connection(&mut self) {
+        self.status = None;
+        self.loading = false;
+        self.completing = false;
+        self.opening_terminal_tool = None;
+        self.error_message = None;
+        self.notice_message = None;
+        self.expanded_details.clear();
+        self.auto_entry_evaluated = false;
+        self.settings_setup_completed = false;
+    }
+
+    pub fn toggle_details(&mut self, tool_id: &str) {
+        if !self.expanded_details.remove(tool_id) {
+            self.expanded_details.insert(tool_id.to_string());
+        }
+    }
+
+    pub fn ready_provider_count(&self) -> usize {
+        self.status
+            .as_ref()
+            .map(SetupStatusResponse::ready_primary_provider_count)
+            .unwrap_or(0)
+    }
+
+    pub fn has_installed_neutral_agy(&self) -> bool {
+        self.status
+            .as_ref()
+            .and_then(|s| s.check_by_id("agy"))
+            .is_some_and(SetupCheck::is_neutral_unverified)
+    }
+}
+
+pub fn should_auto_enter_setup(
+    status: &SetupStatusResponse,
+    settings_setup_completed: bool,
+    already_evaluated: bool,
+    user_navigated_away: bool,
+) -> bool {
+    if already_evaluated
+        || user_navigated_away
+        || settings_setup_completed
+        || status.is_completed()
+        || status.ready
+    {
+        return false;
+    }
+    status.ready_primary_provider_count() == 0
+}
+
+pub fn setup_row_badge(
+    tool_id: &str,
+    check: Option<&SetupCheck>,
+    loading: bool,
+) -> (&'static str, &'static str, StatusTone) {
+    if loading && check.is_none() {
+        return ("◌", "확인 중", StatusTone::Idle);
+    }
+    let Some(c) = check else {
+        if tool_id == "agy" {
+            return ("◌", "세션 시작 시 확인", StatusTone::Idle);
+        }
+        return ("○", "미확인", StatusTone::Idle);
+    };
+    if tool_id == "agy" {
+        if !c.installed {
+            return ("○", "미설치", StatusTone::Idle);
+        }
+        if c.state == SetupCheckState::Error {
+            return ("✕", "오류", StatusTone::Failed);
+        }
+        if c.state == SetupCheckState::Ok && c.logged_in == Some(true) {
+            return ("✓", "준비됨", StatusTone::Done);
+        }
+        if c.logged_in == Some(false) {
+            return ("●", "로그인 필요", StatusTone::Needs);
+        }
+        return ("◌", "세션 시작 시 확인", StatusTone::Idle);
+    }
+    if !c.installed {
+        return ("○", "미설치", StatusTone::Idle);
+    }
+    if c.is_provider_ready() {
+        return ("✓", "준비됨", StatusTone::Done);
+    }
+    if c.state == SetupCheckState::Error {
+        return ("✕", "오류", StatusTone::Failed);
+    }
+    if c.logged_in == Some(false) || c.state == SetupCheckState::Missing {
+        return ("●", "로그인 필요", StatusTone::Needs);
+    }
+    if c.state == SetupCheckState::Warning {
+        return ("!", "확인 필요", StatusTone::Needs);
+    }
+    ("◌", "확인 필요", StatusTone::Idle)
+}
+
+pub fn format_setup_command(fix: &SetupCommand) -> String {
+    let base = fix.command.trim();
+    if fix.args.is_empty() || base.split_whitespace().count() > 1 {
+        return base.to_string();
+    }
+    let mut parts = Vec::with_capacity(1 + fix.args.len());
+    parts.push(base);
+    for arg in &fix.args {
+        let trimmed = arg.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts.join(" ")
+}
+
+pub fn resolve_tool_command(spec: &PrimarySetupToolSpec, check: Option<&SetupCheck>) -> (String, bool) {
+    if let Some(c) = check
+        && let Some(fix) = &c.fix
+    {
+        let formatted = format_setup_command(fix);
+        if !formatted.is_empty() {
+            let use_login_api = fix.kind == "login";
+            return (formatted, use_login_api);
+        }
+    }
+    let use_login_api = check.map(|c| c.installed).unwrap_or(true);
+    (spec.default_login_command.to_string(), use_login_api)
+}
+
+fn resolve_tool_message(spec: &PrimarySetupToolSpec, check: Option<&SetupCheck>, loading: bool) -> String {
+    if loading && check.is_none() {
+        return "설치 및 로그인 상태를 확인하고 있습니다.".to_string();
+    }
+    if let Some(c) = check {
+        let trimmed = c.message.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        if spec.id == "agy" && c.installed && c.logged_in.is_none() {
+            return "세션 시작 시 로그인 상태를 확인합니다.".to_string();
+        }
+        if !c.installed {
+            return "CLI가 설치되어 있지 않습니다. 설치 후 로그인 명령을 실행해 주세요.".to_string();
+        }
+        if c.is_provider_ready() {
+            return "바로 사용할 수 있습니다.".to_string();
+        }
+    }
+    if spec.id == "agy" {
+        return "세션 시작 시 로그인 상태를 확인합니다.".to_string();
+    }
+    "터미널에서 로그인 명령을 실행한 뒤 다시 확인을 눌러 주세요.".to_string()
+}
+
+pub fn shell_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn build_terminal_shell_line(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("실행할 명령이 비어 있습니다.".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("안전하지 않은 제어 문자가 포함된 명령은 실행할 수 없습니다.".to_string());
+    }
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        if dir.contains('\0') || dir.contains('\n') || dir.contains('\r') {
+            return Err("작업 경로에 허용되지 않은 문자가 포함되어 있습니다.".to_string());
+        }
+        segments.push(format!("cd {} &&", shell_single_quote(dir)));
+    }
+    for (k, v) in env {
+        if !is_valid_env_key(k) {
+            return Err(format!("올바르지 않은 환경 변수 이름입니다: {k}"));
+        }
+        if v.contains('\0') || v.contains('\n') || v.contains('\r') {
+            return Err(format!("환경 변수 값에 허용되지 않은 문자가 포함되어 있습니다: {k}"));
+        }
+        segments.push(format!("{k}={}", shell_single_quote(v)));
+    }
+    segments.push(trimmed.to_string());
+    Ok(segments.join(" "))
+}
+
+pub fn open_command_in_external_terminal(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> Result<(), String> {
+    let shell_line = build_terminal_shell_line(command, env, cwd)?;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("osascript")
+            .arg("-e")
+            .arg("on run argv")
+            .arg("-e")
+            .arg("tell application \"Terminal\"")
+            .arg("-e")
+            .arg("activate")
+            .arg("-e")
+            .arg("do script (item 1 of argv)")
+            .arg("-e")
+            .arg("end tell")
+            .arg("-e")
+            .arg("end run")
+            .arg(&shell_line)
+            .spawn()
+            .map_err(|err| format!("Terminal.app을 열지 못했습니다: {err}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates: [(&str, &[&str]); 6] = [
+            ("x-terminal-emulator", &["-e", "sh", "-lc"]),
+            ("gnome-terminal", &["--", "sh", "-lc"]),
+            ("konsole", &["-e", "sh", "-lc"]),
+            ("alacritty", &["-e", "sh", "-lc"]),
+            ("kitty", &["sh", "-lc"]),
+            ("xterm", &["-e", "sh", "-lc"]),
+        ];
+        for (bin, prefix) in candidates {
+            if let Ok(_) = Command::new(bin)
+                .args(prefix)
+                .arg(format!("{shell_line}; exec ${{SHELL:-sh}}"))
+                .spawn()
+            {
+                return Ok(());
+            }
+        }
+        Err("외부 터미널을 찾지 못했습니다. 복사한 명령을 터미널에 붙여 넣어 실행해 주세요.".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", "cmd", "/K", &shell_line])
+            .spawn()
+            .map_err(|err| format!("터미널을 열지 못했습니다: {err}"))?;
+        Ok(())
+    }
+}
+
+fn secondary_btn(
+    palette: &'static ThemePalette,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    disabled: bool,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.surface_elevated))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if disabled {
+            palette.text_disabled
+        } else {
+            palette.text_primary
+        }))
+        .when(!disabled, |btn| {
+            btn.cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.surface_popover)))
+                .on_click(move |_, _, _| on_click())
+        })
+        .child(label.into())
+}
+
+fn render_setup_tool_row(
+    idx: usize,
+    spec: &PrimarySetupToolSpec,
+    check: Option<&SetupCheck>,
+    state: &SetupViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<LayoutProbe>,
+) -> Div {
+    let (badge_glyph, badge_label, badge_tone) = setup_row_badge(spec.id, check, state.loading);
+    let message = resolve_tool_message(spec, check, state.loading);
+    let (command, use_login_api) = resolve_tool_command(spec, check);
+    let is_opening = state.opening_terminal_tool.as_deref() == Some(spec.id);
+    let has_details = check.is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
+    let details_open = state.expanded_details.contains(spec.id);
+
+    let meta_chip = check.and_then(|c| {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(account) = c.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(account.to_string());
+        }
+        if let Some(ver) = c.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(ver.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    });
+
+    let meta_chip_key: &'static str = match idx {
+        0 => "setup-row-0-meta-chip",
+        1 => "setup-row-1-meta-chip",
+        _ => "setup-row-2-meta-chip",
+    };
+    let message_key: &'static str = match idx {
+        0 => "setup-row-0-message",
+        1 => "setup-row-1-message",
+        _ => "setup-row-2-message",
+    };
+    let details_key: &'static str = match idx {
+        0 => "setup-row-0-details",
+        1 => "setup-row-1-details",
+        _ => "setup-row-2-details",
+    };
+    let details_first_key: &'static str = match idx {
+        0 => "setup-row-0-details-first",
+        1 => "setup-row-1-details-first",
+        _ => "setup-row-2-details-first",
+    };
+    let details_last_key: &'static str = match idx {
+        0 => "setup-row-0-details-last",
+        1 => "setup-row-1-details-last",
+        _ => "setup-row-2-details-last",
+    };
+    let title_key: &'static str = match idx {
+        0 => "setup-row-0-title",
+        1 => "setup-row-1-title",
+        _ => "setup-row-2-title",
+    };
+    let badge_key: &'static str = match idx {
+        0 => "setup-row-0-badge",
+        1 => "setup-row-1-badge",
+        _ => "setup-row-2-badge",
+    };
+    let cmd_key: &'static str = match idx {
+        0 => "setup-row-0-cmd",
+        1 => "setup-row-1-cmd",
+        _ => "setup-row-2-cmd",
+    };
+    let actions_key: &'static str = match idx {
+        0 => "setup-row-0-actions",
+        1 => "setup-row-1-actions",
+        _ => "setup-row-2-actions",
+    };
+
+    let header_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert(title_key, b);
+                    }
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert(badge_key, b);
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .min_w(px(160.0))
+                .max_w_full()
+                .flex_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(13.5))
+                        .line_height(px(19.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(spec.display_name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(spec.subtitle),
+                ),
+        )
+        .child(status_pill(palette, badge_glyph, badge_label, badge_tone));
+
+    let mut header_section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(header_row);
+    if let Some(meta) = meta_chip {
+        header_section = header_section.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .when_some(probe.clone(), |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock()
+                            && let Some(chip) = children.first().copied()
+                        {
+                            map.insert(meta_chip_key, chip);
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s3))
+                        .text_size(px(type_scale::XS3))
+                        .line_height(px(type_scale::LH_XS3))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(meta),
+                ),
+        );
+    }
+
+    let copy_cb = on_action.clone();
+    let copy_tool = spec.id.to_string();
+    let copy_cmd = command.clone();
+    let term_cb = on_action.clone();
+    let term_tool = spec.id.to_string();
+    let term_cmd = command.clone();
+
+    let cmd_well = well_surface(palette)
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert(cmd_key, b);
+                    }
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert(actions_key, b);
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .min_w(px(140.0))
+                .flex_1()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(rgb(palette.fg))
+                .child(command),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(secondary_btn(
+                    palette,
+                    ("setup-copy-cmd", idx),
+                    "명령 복사",
+                    false,
+                    move || {
+                        copy_cb(SetupAction::CopyCommand {
+                            tool_id: copy_tool.clone(),
+                            command: copy_cmd.clone(),
+                        });
+                    },
+                ))
+                .child(secondary_btn(
+                    palette,
+                    ("setup-open-term", idx),
+                    if is_opening {
+                        "열고 있음…"
+                    } else {
+                        "터미널에서 열기"
+                    },
+                    is_opening,
+                    move || {
+                        term_cb(SetupAction::OpenInTerminal {
+                            tool_id: term_tool.clone(),
+                            fallback_command: term_cmd.clone(),
+                            use_login_api,
+                        });
+                    },
+                )),
+        );
+
+    let show_details = has_details && check.is_some() && details_open;
+    let mut row = div()
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(msg) = children.get(1).copied() {
+                        map.insert(message_key, msg);
+                    }
+                    if show_details && let Some(details) = children.get(4).copied() {
+                        map.insert(details_key, details);
+                    }
+                }
+            })
+        })
+        .child(header_section)
+        .child(
+            div()
+                .w_full()
+                .min_w(px(180.0))
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.text_secondary))
+                .child(message),
+        )
+        .child(cmd_well);
+
+    if has_details && let Some(c) = check {
+        let toggle_cb = on_action.clone();
+        let toggle_id = spec.id.to_string();
+        row = row.child(
+            div()
+                .id(("setup-details-toggle", idx))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.text_tertiary))
+                .hover(|s| s.text_color(rgb(palette.text_secondary)))
+                .on_click(move |_, _, _| {
+                    toggle_cb(SetupAction::ToggleDetails(toggle_id.clone()));
+                })
+                .child(icon_svg(
+                    if details_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    12.0,
+                    Hsla::from(rgb(palette.text_tertiary)),
+                ))
+                .child("문제 해결 정보"),
+        );
+
+        if details_open {
+            let mut details_col = well_surface(palette)
+                .w_full()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when_some(probe, |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock() {
+                            if let Some(first) = children.first().copied() {
+                                map.insert(details_first_key, first);
+                            }
+                            if let Some(last) = children.last().copied() {
+                                map.insert(details_last_key, last);
+                            }
+                        }
+                    })
+                });
+            for broken in &c.broken {
+                let line = match &broken.target {
+                    Some(target) => format!("{} — {} ({})", broken.path, broken.reason, target),
+                    None => format!("{} — {}", broken.path, broken.reason),
+                };
+                details_col = details_col.child(
+                    div()
+                        .w_full()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(line),
+                );
+            }
+            if let Some(detail) = c.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                details_col = details_col.child(
+                    div()
+                        .w_full()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(detail.to_string()),
+                );
+            }
+            row = row.child(details_col);
+        }
+    }
+
+    row
+}
+
+pub fn render_setup_body(
+    state: &SetupViewState,
+    scroll_handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+) -> Div {
+    render_setup_body_observed(state, scroll_handle, palette, on_action, None)
+}
+
+pub fn render_setup_body_observed(
+    state: &SetupViewState,
+    scroll_handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<LayoutProbe>,
+) -> Div {
+    let (primary_bg, primary_fg) = primary_action_style(palette, !state.completing);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let ready_count = state.ready_provider_count();
+    let agy_neutral = state.has_installed_neutral_agy();
+
+    let footer_summary = if state.loading && state.status.is_none() {
+        "설치된 CLI 상태를 확인하고 있습니다. 지금 건너뛰고 나중에 설정해도 됩니다.".to_string()
+    } else if ready_count > 0 {
+        format!(
+            "준비된 프로바이더 {ready_count}개 · 바로 시작하거나 추가 CLI에 로그인할 수 있습니다."
+        )
+    } else if agy_neutral {
+        "Antigravity (agy)가 감지되었습니다. 로그인 상태는 첫 세션 시작 시 확인합니다."
+            .to_string()
+    } else {
+        "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다."
+            .to_string()
+    };
+
+    let refresh_cb = on_action.clone();
+    let header = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("setup-header-copy", b);
+                    }
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert("setup-header-refresh", b);
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .min_w(px(220.0))
+                .max_w_full()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon_svg(
+                            IconName::Terminal,
+                            16.0,
+                            Hsla::from(rgb(palette.ember)),
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(type_scale::H2))
+                                .line_height(px(type_scale::LH_H2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("CLI 프로바이더 시작하기"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(200.0))
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(
+                            "사용할 구독 CLI에 로그인하면 바로 작업을 시작할 수 있습니다. 지금 건너뛰고 나중에 설정에서 다시 열어도 됩니다.",
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("setup-refresh-btn")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.surface_elevated))
+                .border_1()
+                .border_color(rgba(palette.border_strong))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if state.loading {
+                    palette.text_disabled
+                } else {
+                    palette.text_primary
+                }))
+                .when(!state.loading, |btn| {
+                    btn.cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.surface_popover)))
+                        .on_click(move |_, _, _| refresh_cb(SetupAction::Refresh))
+                })
+                .child(icon_svg(
+                    IconName::Refresh,
+                    12.5,
+                    Hsla::from(rgb(if state.loading {
+                        palette.text_disabled
+                    } else {
+                        palette.text_secondary
+                    })),
+                ))
+                .child(if state.loading {
+                    "확인 중…"
+                } else {
+                    "다시 확인"
+                }),
+        );
+
+    let has_err = state.error_message.is_some();
+    let has_notice = state.notice_message.is_some();
+    let mut card = card_surface(palette)
+        .w_full()
+        .p(px(20.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(first) = children.first().copied() {
+                        map.insert("setup-card-first-child", first);
+                    }
+                    if has_err && let Some(err_b) = children.get(1).copied() {
+                        map.insert("setup-error-banner", err_b);
+                    }
+                    if has_notice && let Some(notice_b) = children.get(1 + usize::from(has_err)).copied() {
+                        map.insert("setup-notice-banner", notice_b);
+                    }
+                    if let Some(last) = children.last().copied() {
+                        map.insert("setup-card-last-child", last);
+                    }
+                }
+            })
+        })
+        .child(header);
+
+    if let Some(err) = &state.error_message {
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(danger_fg)
+                .child(err.clone()),
+        );
+    }
+
+    if let Some(notice) = &state.notice_message {
+        let (fg, bg, border) = palette.badge_colors(StatusTone::Running);
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(fg)
+                .child(notice.clone()),
+        );
+    }
+
+    let mut list = div().w_full().flex().flex_col().gap(px(10.0));
+    for (idx, spec) in PRIMARY_SETUP_TOOLS.iter().enumerate() {
+        let check = state
+            .status
+            .as_ref()
+            .and_then(|s| s.check_by_id(spec.id));
+        list = list.child(render_setup_tool_row(
+            idx,
+            spec,
+            check,
+            state,
+            palette,
+            on_action.clone(),
+            probe.clone(),
+        ));
+    }
+    card = card.child(list);
+
+    let skip_cb = on_action.clone();
+    let complete_cb = on_action;
+    let footer = div()
+        .w_full()
+        .pt(px(6.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .when_some(probe.clone(), |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("setup-footer-summary", b);
+                    }
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert("setup-footer-actions", b);
+                    }
+                }
+            })
+        })
+        .child(
+            div()
+                .min_w(px(180.0))
+                .flex_1()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.text_tertiary))
+                .child(footer_summary),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    palette,
+                    "setup-skip-btn",
+                    "나중에 설정하기",
+                    state.completing,
+                    move || skip_cb(SetupAction::Skip),
+                ))
+                .child(
+                    div()
+                        .id("setup-start-btn")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(primary_bg)
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(primary_fg)
+                        .when(!state.completing, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .on_click(move |_, _, _| complete_cb(SetupAction::Complete))
+                        })
+                        .child(if state.completing {
+                            "이동 중…"
+                        } else {
+                            "시작하기"
+                        }),
+                ),
+        );
+
+    card = card.child(footer);
+
+    let measured_card = div()
+        .w_full()
+        .min_w_0()
+        .max_w(px(680.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .when_some(probe, |el, p| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = p.lock()
+                    && let Some(b) = children.first().copied()
+                {
+                    map.insert("setup-card-outer", b);
+                }
+            })
+        })
+        .child(card);
+
+    let scroll = render_centered_block_scroll_viewport(
+        "setup-onboarding-scroll",
+        scroll_handle,
+        24.0,
+        24.0,
+        24.0,
+        measured_card,
+    );
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(rgb(palette.bg))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeMode;
+
+    fn make_check(
+        id: &str,
+        state: SetupCheckState,
+        installed: bool,
+        logged_in: Option<bool>,
+        message: &str,
+    ) -> SetupCheck {
+        SetupCheck {
+            id: id.to_string(),
+            label: id.to_string(),
+            state,
+            installed,
+            version: None,
+            executable_path: installed.then(|| format!("/usr/local/bin/{id}")),
+            logged_in,
+            auth_method: None,
+            account: None,
+            login_expires_at: None,
+            message: message.to_string(),
+            detail: None,
+            broken: Vec::new(),
+            fix: None,
+            duration_ms: 10,
+        }
+    }
+
+    #[test]
+    fn auto_entry_triggers_only_when_incomplete_and_zero_providers_ready() {
+        let none_ready = SetupStatusResponse {
+            checked_at: None,
+            setup_completed: false,
+            setup: None,
+            ready: false,
+            checks: vec![
+                make_check("claude", SetupCheckState::Missing, true, Some(false), "로그인 필요"),
+                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("agy", SetupCheckState::Missing, false, None, "미설치"),
+            ],
+            warnings: Vec::new(),
+        };
+        assert!(should_auto_enter_setup(&none_ready, false, false, false));
+        assert!(!should_auto_enter_setup(&none_ready, true, false, false));
+        assert!(!should_auto_enter_setup(&none_ready, false, true, false));
+        assert!(!should_auto_enter_setup(&none_ready, false, false, true));
+
+        let completed = SetupStatusResponse {
+            setup_completed: true,
+            ..none_ready.clone()
+        };
+        assert!(!should_auto_enter_setup(&completed, false, false, false));
+
+        let claude_ready = SetupStatusResponse {
+            ready: true,
+            checks: vec![
+                make_check("claude", SetupCheckState::Ok, true, Some(true), "준비됨"),
+                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("agy", SetupCheckState::Missing, false, None, "미설치"),
+            ],
+            ..none_ready.clone()
+        };
+        assert!(!should_auto_enter_setup(&claude_ready, false, false, false));
+
+        let agy_installed_neutral = SetupStatusResponse {
+            ready: true,
+            checks: vec![
+                make_check("claude", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("agy", SetupCheckState::Unknown, true, None, "세션 시작 시 확인"),
+            ],
+            ..none_ready
+        };
+        assert!(!should_auto_enter_setup(&agy_installed_neutral, false, false, false));
+    }
+
+    #[test]
+    fn badge_mapping_treats_unverified_agy_as_neutral_not_error() {
+        let agy_unknown = make_check(
+            "agy",
+            SetupCheckState::Unknown,
+            true,
+            None,
+            "세션 시작 시 확인",
+        );
+        let (_, label, tone) = setup_row_badge("agy", Some(&agy_unknown), false);
+        assert_eq!(label, "세션 시작 시 확인");
+        assert_eq!(tone, StatusTone::Idle);
+
+        let claude_ok = make_check("claude", SetupCheckState::Ok, true, Some(true), "준비됨");
+        assert_eq!(
+            setup_row_badge("claude", Some(&claude_ok), false).2,
+            StatusTone::Done
+        );
+
+        let codex_login =
+            make_check("codex", SetupCheckState::Missing, true, Some(false), "로그인 필요");
+        let (_, label, tone) = setup_row_badge("codex", Some(&codex_login), false);
+        assert_eq!(label, "로그인 필요");
+        assert_eq!(tone, StatusTone::Needs);
+
+        let missing = make_check("claude", SetupCheckState::Missing, false, None, "미설치");
+        let (_, label, tone) = setup_row_badge("claude", Some(&missing), false);
+        assert_eq!(label, "미설치");
+        assert_eq!(tone, StatusTone::Idle);
+    }
+
+    #[test]
+    fn terminal_shell_line_escapes_env_and_rejects_control_chars() {
+        let mut env = BTreeMap::new();
+        env.insert("CLAUDE_CONFIG_DIR".to_string(), "/tmp/user's profile".to_string());
+        env.insert("AGY_HOME".to_string(), "/tmp/agy home".to_string());
+        let line = build_terminal_shell_line("claude login", &env, Some("/tmp/my repo"))
+            .expect("valid line");
+        assert_eq!(
+            line,
+            "cd '/tmp/my repo' && AGY_HOME='/tmp/agy home' CLAUDE_CONFIG_DIR='/tmp/user'\\''s profile' claude login"
+        );
+
+        assert!(build_terminal_shell_line("", &env, None).is_err());
+        assert!(build_terminal_shell_line("claude login\nrm -rf /", &env, None).is_err());
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("BAD;KEY".to_string(), "/tmp/x".to_string());
+        assert!(build_terminal_shell_line("claude login", &bad_env, None).is_err());
+    }
+
+    #[test]
+    fn setup_view_uses_ssot_tokens_only_and_contains_no_forbidden_references() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let scroll = ScrollHandle::new();
+            let state = SetupViewState::default();
+            let _ = render_setup_body(&state, &scroll, palette, |_| {});
+        }
+        let prod_source = include_str!("setup_view.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let forbidden = [
+            concat!("or", "ca"),
+            concat!("open", "bot"),
+            concat!("code", "den"),
+            concat!("t3", "code"),
+            concat!("open", "design"),
+        ];
+        for token in forbidden {
+            assert!(
+                !prod_source.contains(token),
+                "forbidden external brand token found in setup_view.rs"
+            );
+        }
+        assert!(!prod_source.contains(concat!("rgb", "(0x")));
+        assert!(!prod_source.contains(concat!("rgba", "(0x")));
+        assert!(!prod_source.contains("//"));
+    }
+}

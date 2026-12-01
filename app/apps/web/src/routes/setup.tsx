@@ -1,4 +1,4 @@
-import type { Snapshot } from "@codeden/contracts";
+import type { SetupStatus, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowRight, Check, Loader2, Mic, Volume2 } from "lucide-react";
@@ -12,11 +12,11 @@ import { LocalWhisperCard } from "@/components/setup/local-whisper-card";
 import { NotificationsRow } from "@/components/setup/notifications-row";
 import { FirstRunAfBanner } from "@/components/shell/first-run-af-banner";
 import { Logo } from "@/components/shell/logo";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { snapshotKey } from "@/lib/queries";
+import { setupKey, snapshotKey } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { stt, tts } from "@/lib/voice/engines";
@@ -84,7 +84,6 @@ function Extras() {
   );
 }
 
-/** First-run setup (§14): from `npx codeden` to a first session in under a minute. */
 export function SetupPage() {
   const client = useClient();
   const { t } = useI18n();
@@ -93,7 +92,6 @@ export function SetupPage() {
   const [step, setStep] = useState(0);
   const status = useSetupStatus();
   const ready = status.data?.ready ?? false;
-  // Claude Code support installs when the user continues with Claude Code detected (§14).
   const claudeInstalled = status.data?.checks.some((c) => c.id === "claude" && c.installed);
   const sdk = useClaudeSdkStatus(claudeInstalled === true).data;
   const installSdk = useInstallClaudeSdk();
@@ -118,14 +116,14 @@ export function SetupPage() {
   };
   const finish = async (projectId?: string) => {
     const completedAt = new Date().toISOString();
-    // Mirror it right away so "/" doesn't bounce back here while the server catches up.
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s ? { ...s, settings: { ...s.settings, setup: { completed: true, completedAt } } } : s,
     );
+    queryClient.setQueryData<SetupStatus>(setupKey, (prev) =>
+      prev ? { ...prev, setupCompleted: true } : prev,
+    );
     try {
       await client.completeSetup();
-      // `/setup/complete` saves without a live event; the settings PATCH broadcasts
-      // `settings.updated`, so every open tab (and a later snapshot) agrees.
       const settings = await client.updateSettings({ setup: { completed: true, completedAt } });
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings } : s));
     } catch (error) {
@@ -133,7 +131,6 @@ export function SetupPage() {
         description: error instanceof Error ? error.message : String(error),
       });
     }
-    // A first project leads straight into its first session: the New session view (§14).
     void navigate(
       projectId ? { to: "/projects/$projectId/new", params: { projectId } } : { to: "/" },
     );

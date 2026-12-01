@@ -46,6 +46,7 @@ pub mod schedule;
 pub mod search;
 pub mod sessions;
 pub mod settings_ext;
+pub mod setup;
 pub mod state;
 pub mod tool_search;
 pub mod transcript;
@@ -261,6 +262,11 @@ pub use settings_ext::{
     UpdateStatusResponse, UtilityJobsSettings, UtilityModelSettings, VoiceEntry,
     VoiceInventoryResponse, VoiceSettings, WorktreeSettings, is_valid_http_endpoint_host,
     validate_network_password, validate_secret_key,
+};
+pub use setup::{
+    BrokenExecutable, PRIMARY_SETUP_PROVIDER_IDS, SetupCheck, SetupCheckState, SetupCommand,
+    SetupCompleteResponse, SetupLoginCommandResponse, SetupSettings, SetupStatusResponse,
+    SetupWarning, is_setup_completed_in_settings,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{

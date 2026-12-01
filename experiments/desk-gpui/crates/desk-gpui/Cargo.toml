@@ -66,3 +66,7 @@ harness = false
 [[test]]
 name = "ux_reliability_layout"
 harness = false
+
+[[test]]
+name = "setup_onboarding_layout"
+harness = false

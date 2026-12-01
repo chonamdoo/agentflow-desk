@@ -4,8 +4,8 @@ use std::path::Path;
 
 use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
 use af_desk_db::{
-    DbError, KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, normalize_provider_id,
-    read_disabled_providers, read_settings_json,
+    DbError, KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, is_setup_completed,
+    normalize_provider_id, read_disabled_providers, read_settings_json,
 };
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
@@ -442,11 +442,21 @@ pub async fn handle(
     }
 
     if path == "/setup/status" && *method == Method::GET {
+        let query = parse_query_map(ctx.raw_query);
+        let refresh = matches!(
+            query.get("refresh").map(String::as_str),
+            Some("1" | "true")
+        );
         let settings = read_settings_json(ctx.data_dir);
-        let setup_completed = settings["setupCompleted"].as_bool().unwrap_or(false);
+        let setup_completed = is_setup_completed(&settings);
+        let status = ctx
+            .state
+            .setup_status_cache
+            .get_status(ctx.data_dir, setup_completed, refresh)
+            .await;
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "setupCompleted": setup_completed, "tools": [] }),
+            &status,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -455,7 +465,7 @@ pub async fn handle(
     if let Some(tool) = path.strip_prefix("/setup/login/")
         && *method == Method::POST
     {
-        if !matches!(tool, "claude" | "codex" | "agy" | "gh") {
+        let Some((command, args)) = crate::setup_status::login_command_spec(tool) else {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "unknown_tool",
@@ -463,16 +473,10 @@ pub async fn handle(
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
-        let command = match tool {
-            "claude" => "claude login",
-            "codex" => "codex login",
-            "agy" => "agy acp --login",
-            _ => "gh auth login",
         };
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "tool": tool, "command": command }),
+            &json!({ "tool": tool, "command": command, "args": args }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -498,15 +502,22 @@ pub async fn handle(
 
     if path == "/setup/complete" && *method == Method::POST {
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| {
-            let _ = db.patch_settings_json(&data_dir, &json!({ "setupCompleted": true }))?;
-            Ok(())
-        })
-        .await;
+        let completed_at = now_iso();
+        let patch = json!({
+            "setupCompleted": true,
+            "setup": {
+                "completed": true,
+                "completedAt": completed_at,
+            }
+        });
+        let res = run_db(ctx.db, move |db| db.patch_settings_json(&data_dir, &patch)).await;
         return Some(match res {
-            Ok(()) => json_response_opts(
+            Ok(updated) => json_response_opts(
                 StatusCode::OK,
-                &json!({ "setupCompleted": true }),
+                &json!({
+                    "setupCompleted": is_setup_completed(&updated),
+                    "setup": updated["setup"],
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ),

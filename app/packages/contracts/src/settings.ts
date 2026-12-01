@@ -168,7 +168,46 @@ export type HttpEndpointHost = z.infer<typeof HttpEndpointHostSchema>;
  * keychain). Every field has a default, so `Settings.parse({})` yields a complete object and
  * older files keep working as fields are added.
  */
-export const Settings = z.object({
+function normalizeSettingsTimestamp(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return value;
+  return new Date(parsed).toISOString();
+}
+
+function normalizeSetupSettings(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  const flatCompleted =
+    typeof record.setupCompleted === "boolean" ? record.setupCompleted : undefined;
+  const setupObj =
+    typeof record.setup === "object" && record.setup !== null && !Array.isArray(record.setup)
+      ? (record.setup as Record<string, unknown>)
+      : undefined;
+  const nestedCompleted = typeof setupObj?.completed === "boolean" ? setupObj.completed : undefined;
+  const hasCompletedAt = setupObj !== undefined && typeof setupObj.completedAt === "string";
+
+  if (flatCompleted === undefined && !hasCompletedAt) {
+    return value;
+  }
+
+  const nextSetup: Record<string, unknown> = { ...(setupObj ?? {}) };
+  if (flatCompleted !== undefined) {
+    nextSetup.completed =
+      nestedCompleted !== undefined ? nestedCompleted || flatCompleted : flatCompleted;
+  }
+  if (hasCompletedAt) {
+    nextSetup.completedAt = normalizeSettingsTimestamp(setupObj.completedAt);
+  }
+  return {
+    ...record,
+    setup: nextSetup,
+  };
+}
+
+const SettingsObject = z.object({
   schemaVersion: z.literal(1).default(1),
   appearance: z
     .object({
@@ -447,9 +486,9 @@ export const Settings = z.object({
     })
     .prefault({}),
 });
-export type Settings = z.infer<typeof Settings>;
-/** Settings as accepted on input: any subset, defaults fill the rest. */
-export type SettingsInput = z.input<typeof Settings>;
+export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
+export type Settings = z.infer<typeof SettingsObject>;
+export type SettingsInput = z.input<typeof SettingsObject>;
 
 /** Recursive partial used for `PATCH /api/settings`; validated by re-parsing the merged result. */
 export type DeepPartial<T> = T extends readonly unknown[]

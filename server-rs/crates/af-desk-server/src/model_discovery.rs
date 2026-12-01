@@ -28,6 +28,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const LIVE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
+pub const BACKGROUND_STALE_REFRESH_PROVIDERS: &[&str] = &["claude", "codex"];
 const ALL_DISCOVERY_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 const CODEX_MAX_PAGES: usize = 10;
 
@@ -273,27 +274,17 @@ impl ModelDiscoveryCache {
         }
     }
 
-    /// Warms up installed and enabled live discovery providers in parallel without blocking snapshot reads.
+    /// Warms up installed and enabled background live discovery providers without blocking snapshot reads.
     pub async fn warmup(&self, data_dir: &Path, accounts: &[Value]) {
-        let _ = tokio::join!(
-            self.warmup_single(data_dir, "claude", accounts),
-            self.warmup_single(data_dir, "codex", accounts),
-            self.warmup_single(data_dir, "agy", accounts),
-        );
+        self.refresh_stale_providers(data_dir, accounts).await;
     }
 
-    async fn warmup_single(&self, data_dir: &Path, provider: &str, accounts: &[Value]) {
-        self.refresh_stale_single(data_dir, provider, accounts)
-            .await;
-    }
-
-    /// Revalidates all installed and enabled providers whose cache entry is missing, mismatched, or stale.
+    /// Revalidates installed and enabled periodic-refresh providers whose cache entry is missing, mismatched, or stale.
     pub async fn refresh_stale_providers(&self, data_dir: &Path, accounts: &[Value]) {
-        let _ = tokio::join!(
-            self.refresh_stale_single(data_dir, "claude", accounts),
-            self.refresh_stale_single(data_dir, "codex", accounts),
-            self.refresh_stale_single(data_dir, "agy", accounts),
-        );
+        let futures = BACKGROUND_STALE_REFRESH_PROVIDERS
+            .iter()
+            .map(|provider| self.refresh_stale_single(data_dir, provider, accounts));
+        let _ = join_all(futures).await;
     }
 
     async fn refresh_stale_single(&self, data_dir: &Path, provider: &str, accounts: &[Value]) {
@@ -354,7 +345,7 @@ impl ModelDiscoveryCache {
             .await;
     }
 
-    /// Spawns deduplicated non-blocking background refreshes for any installed provider whose cache is missing or stale.
+    /// Spawns deduplicated non-blocking background refreshes for any installed periodic-refresh provider whose cache is missing or stale.
     pub fn trigger_background_refresh_if_needed(
         self: &Arc<Self>,
         data_dir: &Path,
@@ -368,7 +359,7 @@ impl ModelDiscoveryCache {
         let now_utc = chrono::Utc::now();
         let now_instant = Instant::now();
 
-        for &provider in LIVE_PROVIDERS {
+        for &provider in BACKGROUND_STALE_REFRESH_PROVIDERS {
             if is_provider_disabled(provider, &disabled) {
                 continue;
             }
@@ -1615,6 +1606,9 @@ mod tests {
         assert_eq!(agy_before["capabilities"]["reasoningEffort"], false);
 
         cache.warmup(&data_dir, &[]).await;
+        assert!(!agy_count.exists());
+        let manual_agy = cache.refresh_provider(&data_dir, "agy", &[]).await;
+        assert_eq!(manual_agy.status, "live");
         let persisted_raw =
             fs::read_to_string(data_dir.join(CACHE_FILE_NAME)).expect("read v2 cache");
         let mut persisted_val: Value = serde_json::from_str(&persisted_raw).expect("parse v2");
@@ -1655,11 +1649,6 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let snap = aged_cache.snapshot_providers(&data_dir, &[]);
-            let agy_updated = snap
-                .iter()
-                .find(|p| p["id"] == "agy")
-                .and_then(|p| p["models"][0]["id"].as_str())
-                == Some("gemini-5-pro-xhigh");
             let claude_updated = snap
                 .iter()
                 .find(|p| p["id"] == "claude")
@@ -1670,15 +1659,19 @@ mod tests {
                 .find(|p| p["id"] == "codex")
                 .and_then(|p| p["models"][0]["id"].as_str())
                 == Some("gpt-6.0");
-            if agy_updated && claude_updated && codex_updated {
+            if claude_updated && codex_updated {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for SWR background refresh across all three providers"
+                "timed out waiting for SWR background refresh across claude and codex"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(!agy_count.exists());
+        let manual_agy_v2 = aged_cache.refresh_provider(&data_dir, "agy", &[]).await;
+        assert_eq!(manual_agy_v2.status, "live");
+        assert_eq!(manual_agy_v2.models[0]["id"], "gemini-5-pro-xhigh");
         let agy_invocations = fs::read_to_string(&agy_count)
             .expect("agy count")
             .lines()
@@ -1783,7 +1776,18 @@ mod tests {
         assert_eq!(codex_live["models"].as_array().expect("models").len(), 2);
         assert_eq!(codex_live["models"][1]["id"], "gpt-live-2");
 
-        let agy_live = snap.iter().find(|p| p["id"] == "agy").expect("agy live");
+        let agy_pending = snap.iter().find(|p| p["id"] == "agy").expect("agy pending");
+        assert_eq!(agy_pending["capabilities"]["discoveryStatus"], "pending");
+
+        let manual_agy = reloaded.refresh_provider(&data_dir, "agy", &[]).await;
+        assert_eq!(manual_agy.status, "live");
+        assert_eq!(manual_agy.models[0]["id"], "agy-live-1");
+
+        let snap_after_manual = reloaded.snapshot_providers(&data_dir, &[]);
+        let agy_live = snap_after_manual
+            .iter()
+            .find(|p| p["id"] == "agy")
+            .expect("agy live");
         assert_eq!(agy_live["capabilities"]["discoveryStatus"], "live");
         assert_eq!(agy_live["models"][0]["id"], "agy-live-1");
 
@@ -1806,6 +1810,122 @@ mod tests {
             .expect("agy failed");
         assert_eq!(agy_failed["capabilities"]["discoveryStatus"], "failed");
         assert_eq!(agy_failed["models"], json!([]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn background_stale_refresh_excludes_agy_while_on_demand_refresh_keeps_agy() {
+        assert!(super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"claude"));
+        assert!(super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"codex"));
+        assert!(!super::BACKGROUND_STALE_REFRESH_PROVIDERS.contains(&"agy"));
+
+        let root = temp_dir("stale-excludes-agy");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let claude_log = root.join("claude.count");
+        let codex_log = root.join("codex.count");
+        let agy_log = root.join("agy.count");
+
+        write_exec(
+            &bin_dir.join("claude"),
+            &format!(
+                "#!/bin/sh\necho 1 >> '{}'\nread -r line\necho '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{{\"models\":[{{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Claude Live 1\",\"supportedEffortLevels\":[\"medium\"]}}]}}}}}}'\n",
+                claude_log.display()
+            ),
+        );
+        write_exec(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\necho 1 >> '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"codex-mock\"}}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-live-1\",\"displayName\":\"GPT Live 1\",\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"medium\"}}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
+                codex_log.display()
+            ),
+        );
+        write_exec(
+            &bin_dir.join("agy"),
+            &format!(
+                "#!/bin/sh\necho 1 >> '{}'\nprintf 'agy-live-1\\tAGY Live One\\n'\n",
+                agy_log.display()
+            ),
+        );
+
+        let cache = Arc::new(ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir.clone()),
+            Some(bin_dir.display().to_string()),
+        ));
+        cache.warmup(&data_dir, &[]).await;
+        assert_eq!(
+            fs::read_to_string(&claude_log).expect("claude log").lines().count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&codex_log).expect("codex log").lines().count(),
+            1
+        );
+        assert!(!agy_log.exists());
+
+        cache.refresh_stale_providers(&data_dir, &[]).await;
+        assert!(!agy_log.exists());
+
+        let old_ts = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+        let mut persisted_val: Value = serde_json::from_str(
+            &fs::read_to_string(data_dir.join(CACHE_FILE_NAME)).expect("read cache"),
+        )
+        .expect("parse cache");
+        for pid in ["claude", "codex"] {
+            persisted_val["providers"][pid]["fetchedAt"] = Value::String(old_ts.clone());
+        }
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_string(&persisted_val).expect("serialize stale cache"),
+        )
+        .expect("write stale cache");
+
+        let stale_cache = Arc::new(ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+        ));
+        stale_cache.trigger_background_refresh_if_needed(&data_dir, &[]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let claude_runs = fs::read_to_string(&claude_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            let codex_runs = fs::read_to_string(&codex_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if claude_runs >= 2 && codex_runs >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for trigger_background_refresh_if_needed"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!agy_log.exists());
+
+        let snap_after_bg = stale_cache.snapshot_providers(&data_dir, &[]);
+        let agy_pending = snap_after_bg
+            .iter()
+            .find(|p| p["id"] == "agy")
+            .expect("agy entry");
+        assert_eq!(agy_pending["capabilities"]["discoveryStatus"], "pending");
+
+        let on_demand = stale_cache.refresh_provider(&data_dir, "agy", &[]).await;
+        assert_eq!(on_demand.status, "live");
+        assert_eq!(on_demand.models.len(), 1);
+        assert_eq!(on_demand.models[0]["id"], "agy-live-1");
+        assert_eq!(
+            fs::read_to_string(&agy_log).expect("agy log").lines().count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -181,7 +181,14 @@ export function providerAvailability(
   checks: readonly SetupCheck[] | undefined,
 ): Availability {
   const check = checks?.find((c) => c.id === providerId);
-  if (!check || check.state === "ok" || check.state === "warning") return READY;
+  if (
+    !check ||
+    check.state === "ok" ||
+    check.state === "warning" ||
+    (check.state === "unknown" && check.installed)
+  ) {
+    return READY;
+  }
   const reason = !check.installed
     ? check.broken?.length
       ? "Installed but broken"
