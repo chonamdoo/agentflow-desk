@@ -34,8 +34,8 @@
 - 가림: 팀 선언 이름은 항상 팀이 이긴다(managed 사본은 V23이 아니라 무시 + W-S9). 미선언 kit 이름을 managed가 대체하면 기존 규칙대로 `eval_status: custom`이고 status·records에 드러난다.
 - pin: `source{kind: user, path, origin: managed, release, digest(af-skill-tree/1), signer}`.
 - 불변: 코어는 아무것도 가져오지 않는다(기본 원격 URL 없음, `start` 네트워크 0). 새 실행 파일 없음. 새 ledger 레코드 타입·lifecycle 면제·사전 차단 규칙 없음. 의존성은 추가하지 않는다 — 검증 crate는 `ed25519-compact =2.6.1`(`default-features = false`)이 `deny.toml`을 통과한다(`ed25519-dalek`은 BSD-3-Clause라 허용 목록 밖).
-- 중단 수렴(검토 1라운드 차단 해소): `put`은 `pending`을 먼저 기록하고 교체 뒤 올린다 — 어느 지점에서 죽어도 같은 verb 재실행이나 아무 일 없이 수렴하고 팀 선언 이름이 V23에 걸리지 않는다. pristine managed는 서명자와 무관하다(`trust-key remove` 뒤에도 `remove` 가능). 서명 정규 바이트는 3-1~3-9로 확정했다(봉투 64 KiB 상한이 정하는 파일 수 한도: 최대 616개·path 30자 기준 약 498개, 단 동반 텍스트 64개 한도가 더 좁다).
-- guard 계획은 §32.x 14(`tests/test_skill_user.py` 25건 + unit). 구현은 이 PR 밖이고 설계 병합 뒤 별도 PR이다.
+- 중단 수렴(검토 1·2라운드 해소 — 모든 쓰기 verb가 잠금 직후 `pending`을 롤포워드·정리하므로 연속 중단도 수렴): `put`은 `pending`을 먼저 기록하고 교체 뒤 올린다 — 어느 지점에서 죽어도 같은 verb 재실행이나 아무 일 없이 수렴하고 팀 선언 이름이 V23에 걸리지 않는다. pristine managed는 서명자와 무관하다(`trust-key remove` 뒤에도 `remove` 가능). 서명 정규 바이트는 3-1~3-9로 확정했다(봉투 64 KiB 상한이 정하는 파일 수 한도: 최대 616개·path 30자 기준 약 498개, 단 동반 텍스트 64개 한도가 더 좁다).
+- guard 계획은 §32.x 14(`tests/test_skill_user.py` 28건 + unit). 구현은 이 PR 밖이고 설계 병합 뒤 별도 PR이다.
 
 ## 회귀 원장 (`LEDGER.md` 참조)
 
@@ -81,7 +81,7 @@
 10. **재주입(rollback) 방어.** 코어는 버전 단조를 강제하지 않는다(ADR §2.1이 롤백을 허용). 사람이 아닌 주체가 옛 서명 릴리스를 다시 `put`하는 것은 Desk의 채널 revision 검사가 막아야 하고 코어는 철회 목록을 모른다(§32.x 15 넘긴 것).
 11. **의존성 검증.** `cargo-deny`가 이 환경에 없어 crates.io 메타데이터로만 판정했다(`[추정]`). 구현 PR이 `cargo deny check`·musl 정적 빌드·`tests/test_package.py`로 확인해야 한다.
 12. **신규 비활성화 스위치.** Desk M0 `CONTRACTS.md` §13의 30개 열거를 늘리지 않기 위해 새 `AF_TEST_DISABLE` 장치를 만들지 않았다. 구현 중 필요해지면 멈추고 묻는다.
-13. **출처 불명(`lost`) 사본과 INV-9.** 기록 파일이 손상돼 쓰는 verb가 옮겨 둔 뒤에는 그때 있던 디렉터리 이름이 `lost`로 남고, 팀 선언·`lock` 이름이면 제외, 아니면 placement(둘 다 W-S10 `record_unreadable`)이며 V23은 없다. 같은 바이트의 `put`(입양) 또는 **사람의** `remove`로 치운다 — 사람이 파일을 고치는 단계는 없다. 사람이 손으로 둔·고친 사본(a)(c)의 V23은 기존 규칙 그대로이고 그 해소(사본 제거)는 사용자 몫이다(user tier는 INV-9가 열거한 `.agent-flow/`·runtime root·중앙 ws 루트·`.git/` 밖의 사용자 소유 배치). 이 해석에 이의가 있으면 알려 달라.
+13. **출처 불명(`lost`) 사본·V23과 INV-9 — 소유자가 검토자 권고를 수용해 결정됨.** 손으로 두거나 고친 user tier 사본의 V23은 의도된 genesis 전 `start` 거부이고 user tier는 INV-9가 열거한 경로 밖이다(§32.x 1). V23 메시지는 출구("edit/remove `<state root>/skills/<name>`, or `shadowable: true`")를 적고, 사람의 `remove`도 손 편집된 디렉터리를 지우지 않는다(#106·#157). 기록 손상 뒤 `lost` 이름은 V23 없이 제외/placement + W-S10이며 같은 바이트의 `put`(입양) 또는 사람의 `remove`로 치운다.
 14. **보조 문서.** `docs/design/proposals/skill-sources.md`의 W-S 표(§16.3)에 W-S9·W-S10 행을 미러링할지(정본은 설계 본문이므로 이 PR에서는 건드리지 않았다). Desk `CONTRACTS.md` §5.3·§7.6 개정은 agentflow-desk 쪽 PR이다.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
