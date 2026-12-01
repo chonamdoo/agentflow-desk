@@ -9,7 +9,9 @@ stack verdict exactly like a command gate. Nothing here imports the implementati
 from __future__ import annotations
 
 import json
+import re
 import stat
+from collections import Counter
 from pathlib import Path
 
 import start_helpers as sh
@@ -122,15 +124,15 @@ def test_diff_check_runs_only_the_declared_rules_and_exclude_globs_drop_paths(af
 def test_size_limits_report_each_declared_limit_and_never_an_undeclared_one(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/kit-lint-gates` 3: `size-limits`는 파일당 추가 줄·총 추가 줄·파일 줄 수·줄 길이를 선언된 것만 판정한다."""
     lint = ("lint:\n  size-limits:\n    max_added_lines_per_file: 3\n    max_added_lines_total: 5\n"
-            "    max_file_lines: 4\n    max_line_length: 10\n")
-    commit = {"big.txt": "a\nb\nc\nd\ne\n", "wide.txt": "x" * 11 + "\n", "ok.txt": "short\n"}
+            "    max_file_lines: 4\n    max_line_length: 45\n")
+    commit = {"big.txt": "a\nb\nc\nd\ne\n", "wide.txt": "x" * 46 + "\n", "ok.txt": "short\n"}
     rp, body, _ = _verify(af_bin, tmp_path, lint, commit)
     gate = _gate(rp, body, "lint.size-limits")
     got = {(p, line, rule) for p, line, rule in _findings(gate)}
     assert got == {("big.txt", None, "added_lines_per_file"), ("big.txt", None, "file_lines"),
                    ("wide.txt", 1, "line_length"), (None, None, "added_lines_total")}
     assert gate["outcome"] == "fail"
-    only = "lint:\n  size-limits:\n    max_line_length: 10\n"
+    only = "lint:\n  size-limits:\n    max_line_length: 45\n"
     rp, body, _ = _verify(af_bin, tmp_path, only, commit, sub="only")
     assert _findings(_gate(rp, body, "lint.size-limits")) == [("wide.txt", 1, "line_length")]
 
@@ -196,16 +198,16 @@ def test_observe_mode_records_the_finding_but_never_blocks(af_bin, tmp_path: Pat
 
 def test_the_declared_parameters_are_pinned_at_start_and_a_later_edit_does_not_change_the_run(af_bin, tmp_path: Path):
     """원장 #96 유지·#236 변경(기존 처분 그대로) — 설계 §32.x `feat/kit-lint-gates` 6, §7.1·INV-2: lint 매개변수는 `start`가 bundle 사본으로 pin한다 — leader의 profile을 나중에 완화하거나 worker가 profile 파일을 커밋해도 이 run의 gate와 receipt `params`는 그대로다."""
-    strict = "lint:\n  size-limits:\n    max_line_length: 10\n"
+    strict = "lint:\n  size-limits:\n    max_line_length: 45\n"
     rp, body = _setup(af_bin, tmp_path, strict)
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
              vh.profile_yaml(GATES, judge_inputs=["gate.py"], extra="lint:\n  size-limits:\n    max_line_length: 999\n"))
-    vh.work(rp, body, {"wide.txt": "x" * 11 + "\n",
+    vh.work(rp, body, {"wide.txt": "x" * 46 + "\n",
                        ".agent-flow/profiles/fixture.yaml": "id: fixture\n"})
     vh.cont(rp, body)
     gate = _gate(rp, body, "lint.size-limits")
     assert (gate["outcome"], _findings(gate)) == ("fail", [("wide.txt", 1, "line_length")])
-    assert gate["params"] == {"required": True, "exclude": [], "max_line_length": 10}
+    assert gate["params"] == {"required": True, "exclude": [], "max_line_length": 45}
 
 
 def test_a_profile_with_unknown_lint_keys_is_refused_before_a_run_exists(af_bin, tmp_path: Path):
@@ -265,14 +267,16 @@ def test_the_gates_read_one_pinned_git_diff_and_never_run_git_diff_check(af_bin,
         runs[sub] = (rp, body, [c["argv"] for c in sh.git_log(log)])
     rp, body, calls = runs["declared"]
     assert not [c for c in calls if "--check" in c.split()], calls
-    created = sh.one(rp, body["run"], "run.created")
 
-    def reads(argv: list[str]) -> list[str]:
-        return [c for c in argv if " diff " in f" {c} " and "-U0" in c.split()]
+    def reads(argv: list[str]) -> Counter:
+        shape = [re.sub(r"[0-9a-f]{40}", "OID", c.split(" diff ", 1)[-1]) for c in argv
+                 if " diff " in f" {c} " and "-U0" in c.split()]
+        return Counter(shape)
 
-    lint_reads = [c for c in reads(calls) if created["integration_base_oid"] in c]
-    assert len(reads(calls)) - len(reads(runs["plain"][2])) == 3, (reads(calls), reads(runs["plain"][2]))
-    assert all("--no-ext-diff" in c and "--no-textconv" in c and "--no-renames" in c for c in lint_reads)
+    extra = reads(calls) - reads(runs["plain"][2])
+    assert sum(extra.values()) == 3 and len(extra) == 1, extra
+    [shape] = extra
+    assert shape == "-U0 --no-color --no-ext-diff --no-textconv --no-renames --ignore-submodules=none OID OID", shape
 
 
 def test_an_unreadable_diff_is_an_error_with_a_fixed_reason_and_never_a_pass(af_bin, tmp_path: Path):
