@@ -24,6 +24,38 @@ env:
   UV_VERSION: 0.11.32
 
 jobs:
+  lint-static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - name: Static diff lint
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then
+            base="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" > /dev/null 2>&1; then
+            base="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 > /dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            base=""
+          fi
+          if [ -n "$base" ]; then
+            mb=$(git merge-base "$base" HEAD)
+            sh tools/lint-diff.sh --repo . "${mb}..HEAD"
+          fi
+      - name: Static lint gate self-tests
+        run: uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py
+
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -41,6 +73,8 @@ jobs:
           cargo deny check
       - run: cargo test --workspace --locked
       - run: cargo test -p af-cli --locked --features test-seams
+      - name: Regression guard suites (non-zero, non-ignored)
+        run: sh tools/check-regression-guards.sh
 
   build-linux-x64:
     runs-on: ubuntu-24.04
@@ -134,6 +168,10 @@ jobs:
       - run: cargo build --release --locked --target "$DARWIN_TARGET"
       - name: Workspace tests on macOS (Seatbelt confinement included)
         run: cargo test --workspace --locked --target "$DARWIN_TARGET"
+      - name: Test-seams tests on macOS
+        run: cargo test -p af-cli --locked --target "$DARWIN_TARGET" --features test-seams
+      - name: Regression guard suites on macOS (non-zero, non-ignored)
+        run: sh tools/check-regression-guards.sh --target "$DARWIN_TARGET"
       - name: Sandbox probe (Seatbelt expected)
         run: |
           out="$(sh tools/sandbox-probe-fixture.sh "target/$DARWIN_TARGET/release/af")"

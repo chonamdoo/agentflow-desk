@@ -643,10 +643,32 @@ impl World {
     }
 
     fn kit_surface(&self) -> Vec<PathBuf> {
-        vec![
+        let mut paths = vec![
             self.record.binary_path(),
             self.common.join("agent-flow").join("kit").join("kit.json"),
-        ]
+        ];
+        if let Some(regs) = self.record.value["host_registrations"].as_object() {
+            for reg in regs.values() {
+                let Some(file) = reg.get("file").and_then(Value::as_str) else {
+                    continue;
+                };
+                if file.is_empty() || snapshot::SURFACE.contains(&file) {
+                    continue;
+                }
+                let rel = Path::new(file);
+                if !rel
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    continue;
+                }
+                let full = self.leader.join(rel);
+                if !paths.contains(&full) {
+                    paths.push(full);
+                }
+            }
+        }
+        paths
     }
 
     fn snapshot(&self) -> snapshot::Snapshot {
