@@ -43,6 +43,10 @@ use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
+use crate::publish_credential::{
+    PublishCredentialHandle, PublishCredentialOptions, collect_db_forbidden_roots,
+    collect_projection_forbidden_roots, load_publish_credential,
+};
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
@@ -84,6 +88,7 @@ pub struct ServerState {
     pub batch4_state: Arc<Batch4State>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
     pub tailscale_serve: Arc<TailscaleServeManager>,
+    pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -111,7 +116,33 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(config, bound_port, resume_handler, trust_anchors, None).await
+        Self::from_config_inner(
+            config,
+            bound_port,
+            resume_handler,
+            trust_anchors,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Initializes `ServerState` with explicit publish credential options (for isolated tests or custom data volume roots).
+    pub async fn from_config_with_publish_credential(
+        config: Config,
+        bound_port: u16,
+        resume_handler: Option<ResumeHandler>,
+        publish_credential: Option<PublishCredentialOptions>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_config_inner(
+            config,
+            bound_port,
+            resume_handler,
+            af_skills_sync::TrustAnchors::compiled(),
+            None,
+            publish_credential,
+        )
+        .await
     }
 
     async fn from_config_inner(
@@ -120,6 +151,7 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
         isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+        publish_credential_override: Option<PublishCredentialOptions>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -128,6 +160,13 @@ impl ServerState {
                 crate::config::ConfigError::ResumeCmdWithLegacyUpstream,
             ));
         }
+        let mut cred_opts = publish_credential_override.unwrap_or_default();
+        cred_opts.forbidden_roots.push(config.lock_home.clone());
+        if let Some(dir) = config.data_dir.as_ref() {
+            cred_opts.forbidden_roots.push(dir.clone());
+            cred_opts.forbidden_roots.push(dir.join("worktrees"));
+        }
+        let publish_credential = load_publish_credential(&cred_opts)?;
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
@@ -137,6 +176,25 @@ impl ServerState {
             }
             None => (None, None),
         };
+        if let Some(ref cred) = publish_credential {
+            let validation = (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
+                let mut runtime_roots = Vec::new();
+                if let Some(ref opened_db) = db {
+                    runtime_roots.extend(collect_db_forbidden_roots(opened_db)?);
+                }
+                if let Some(ref dir) = data_dir {
+                    runtime_roots.extend(collect_projection_forbidden_roots(dir)?);
+                }
+                cred.assert_paths_allowed(&runtime_roots)
+            })();
+            if let Err(err) = validation {
+                if let Some(ref opened_db) = db {
+                    let _ = opened_db.close();
+                }
+                return Err(Box::new(err));
+            }
+        }
+        let publish_credential = publish_credential.map(Arc::new);
         let web_dir = config.web_dir.clone();
         let lock = Some(if config.legacy_upstream.is_some() {
             DeskServerLock::acquire_dedicated(&config.lock_home)?
@@ -280,6 +338,7 @@ impl ServerState {
             batch4_state,
             model_discovery,
             tailscale_serve,
+            publish_credential,
             skills_sync,
             qa_browser,
             shutdown_tx,
@@ -531,6 +590,39 @@ pub async fn spawn_server_with_trust_anchors(
     })
 }
 
+/// Spawns a server with explicit publish credential options.
+pub async fn spawn_server_with_publish_credential(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    publish_credential: Option<PublishCredentialOptions>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = bind_listener(&config.host, config.port).await?;
+    let local_addr = listener.local_addr()?;
+    let state = Arc::new(
+        ServerState::from_config_with_publish_credential(
+            config,
+            local_addr.port(),
+            resume_handler,
+            publish_credential,
+        )
+        .await?,
+    );
+    let server_state = Arc::clone(&state);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        serve_with_shutdown(listener, server_state, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    Ok(RunningServer {
+        local_addr,
+        state,
+        shutdown_tx: Some(shutdown_tx),
+        task,
+    })
+}
+
 /// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
 pub async fn spawn_server_with_isolated_discovery(
     config: Config,
@@ -547,6 +639,7 @@ pub async fn spawn_server_with_isolated_discovery(
             None,
             af_skills_sync::TrustAnchors::compiled(),
             Some((home, bin_dir, disable_live_discovery)),
+            None,
         )
         .await?,
     );

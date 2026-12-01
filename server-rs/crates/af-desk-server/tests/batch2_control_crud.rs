@@ -691,6 +691,7 @@ async fn batch2_af_state_root_tools_lock_resolution_without_home_lock() {
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
+            publish_credential: None,
         },
         None,
         Some(&discovered),

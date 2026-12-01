@@ -118,7 +118,9 @@ pub fn command_resume_handler_with_budgets(
             let wait_deadline = start + wait_budget;
             let hard_deadline = wait_deadline + kill_budget;
 
-            let mut child = tokio::process::Command::new("/bin/sh")
+            let mut command = tokio::process::Command::new("/bin/sh");
+            crate::publish_credential::strip_publish_credential_env(&mut command);
+            let mut child = command
                 .args(["-c", &cmd])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

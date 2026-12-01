@@ -1019,8 +1019,14 @@ impl WorktreeRemovalOutcome {
     }
 }
 
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd
+}
+
 async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", flag])
@@ -1097,7 +1103,7 @@ pub(crate) async fn remove_session_worktree_safely(
         };
     }
 
-    let porcelain = Command::new("git")
+    let porcelain = git_command()
         .arg("-C")
         .arg(&canon_wt)
         .args(["status", "--porcelain", "--untracked-files=all"])
@@ -1120,7 +1126,7 @@ pub(crate) async fn remove_session_worktree_safely(
         }
     }
 
-    let remove_out = Command::new("git")
+    let remove_out = git_command()
         .arg("-C")
         .arg(&canon_repo)
         .arg("worktree")
