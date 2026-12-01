@@ -2696,15 +2696,13 @@ impl DeskApp {
         let backend_af_wf_kit = backend.clone();
         let backend_af_wf_model_default = backend.clone();
         let backend_af_wf_apply_all = backend.clone();
-        let workflow_default_connection = quota_connection_generation.clone();
-        let workflow_defaults_connection = quota_connection_generation.clone();
         let af_wf_close_tx = backend.ui_tx.clone();
         let af_workflow_modal = cx.new(|cx| {
             AfWorkflowModal::new(
                 cx,
                 AfWorkflowModalCallbacks {
-                    on_refresh: Arc::new(move |pid| {
-                        backend_af_wf_refresh.list_af_compositions(pid);
+                    on_refresh: Arc::new(move |connection, pid| {
+                        backend_af_wf_refresh.list_af_compositions(connection, pid);
                     }),
                     on_refresh_models: Arc::new(move |provider_id| {
                         backend_af_wf_refresh_models.refresh_provider_models(provider_id);
@@ -2712,8 +2710,8 @@ impl DeskApp {
                     on_check: Arc::new(move |pid, yaml| {
                         backend_af_wf_check.check_af_composition(pid, yaml);
                     }),
-                    on_save: Arc::new(move |id, req| {
-                        backend_af_wf_save.save_af_composition(id, req);
+                    on_save: Arc::new(move |save, req| {
+                        backend_af_wf_save.save_af_composition(save, req);
                     }),
                     on_delete: Arc::new(move |pid, id| {
                         backend_af_wf_delete.delete_af_composition(pid, id);
@@ -2721,21 +2719,21 @@ impl DeskApp {
                     on_install_kit: Arc::new(move |pid| {
                         backend_af_wf_kit.install_project_kit(pid);
                     }),
-                    on_save_model_default: Arc::new(move |key, default| {
+                    on_save_model_default: Arc::new(move |connection, key, default| {
                         let patch =
                             crate::af_workflow_codec::build_workflow_default_settings_patch(
                                 &key,
                                 default.as_ref(),
                             );
-                        backend_af_wf_model_default.patch_provider_settings(workflow_default_connection.load(Ordering::Acquire), patch);
+                        backend_af_wf_model_default.patch_provider_settings(connection, patch);
                     }),
-                    on_apply_all_model_defaults: Arc::new(move |keys, default| {
+                    on_apply_all_model_defaults: Arc::new(move |connection, keys, default| {
                         let patch =
                             crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
                                 &keys,
                                 default.as_ref(),
                             );
-                        backend_af_wf_apply_all.patch_provider_settings(workflow_defaults_connection.load(Ordering::Acquire), patch);
+                        backend_af_wf_apply_all.patch_provider_settings(connection, patch);
                     }),
                     on_close: Arc::new(move || {
                         let _ = af_wf_close_tx.try_send(BackendMsg::CloseAfWorkflowModal);
@@ -4290,6 +4288,14 @@ impl DeskApp {
             self.thread_pane.update(cx, |pane, _| pane.suspend_send());
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection.store(u64::MAX, Ordering::Release);
+            self.af_compositions_by_project.clear();
+            self.af_workflow_defaults.clear();
+            self.show_af_workflow_modal = false;
+            self.pending_af_workflow_focus = false;
+            self.af_workflow_modal.update(cx, |m, _| m.state = Default::default());
+            self.show_af_start_modal = false;
+            self.pending_af_start_focus = false;
+            self.af_start_modal.update(cx, |m, _| m.state = Default::default());
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
             self.failover_toast = None;
@@ -4756,7 +4762,7 @@ impl DeskApp {
                         modal_open,
                         &pid,
                     ) {
-                        self.backend.list_af_compositions(pid);
+                        self.backend.list_af_compositions(generation, pid);
                     } else {
                         self.af_compositions_by_project.remove(&pid);
                     }
@@ -4808,7 +4814,7 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::AfCompositionsUpdated { project_id } => {
+            BackendMsg::AfCompositionsUpdated { connection, project_id } => {
                 let target_pid = project_id.or_else(|| self.active_project_id.clone());
                 if let Some(pid) = target_pid {
                     self.af_compositions_by_project.remove(&pid);
@@ -4819,7 +4825,7 @@ impl DeskApp {
                         modal_open,
                         &pid,
                     ) {
-                        self.backend.list_af_compositions(pid);
+                        self.backend.list_af_compositions(connection, pid);
                     }
                 }
                 cx.notify();
@@ -4981,7 +4987,7 @@ impl DeskApp {
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
                 if !self.af_compositions_by_project.contains_key(&project_id) {
-                    self.backend.list_af_compositions(project_id.clone());
+                    self.backend.list_af_compositions(generation, project_id.clone());
                 }
                 self.diff_manual_override = None;
                 if !self.bench_enabled {
@@ -6696,7 +6702,7 @@ impl DeskApp {
                 self.af_workflow_modal.update(cx, |modal, cx| {
                     modal
                         .state
-                        .reset_for_project(project_id.clone(), project_name);
+                        .reset_for_project(generation, project_id.clone(), project_name);
                     modal.state.default_provider = project_default
                         .as_ref()
                         .and_then(|d| d.provider.clone());
@@ -6705,15 +6711,18 @@ impl DeskApp {
                         .and_then(|d| d.model.clone());
                     modal.state.set_picker_providers(picker_providers);
                     modal.state.sync_workflow_defaults(af_wf_defaults);
-                    if let Some(sel) = select_id {
-                        modal.state.selected_id = Some(sel);
-                    }
-                    if let Some(list) = cached {
+                    modal.state.selected_id = select_id;
+                    if let Some(list) = cached
+                        && modal.state.selected_id.as_ref().is_none_or(|id| {
+                            list.customs.iter().chain(&list.builtins).any(|item| &item.id == id)
+                        })
+                    {
                         modal.state.apply_list_response(list);
+                        modal.state.loading = true;
                     }
                     cx.notify();
                 });
-                self.backend.list_af_compositions(project_id);
+                self.backend.list_af_compositions(generation, project_id);
                 cx.notify();
             }
             BackendMsg::CloseAfWorkflowModal => {
@@ -6725,20 +6734,23 @@ impl DeskApp {
                 self.schedule_workspace_focus();
                 cx.notify();
             }
-            BackendMsg::AfCompositionsLoaded { project_id, result } => {
+            BackendMsg::AfCompositionsLoaded { connection, request, project_id, result } => {
+                if !self.backend.finish_composition_list(connection, &project_id, request) {
+                    return;
+                }
                 match result {
                     Ok(list) => {
                         let list_val = *list;
                         self.af_compositions_by_project
                             .insert(project_id.clone(), list_val.clone());
                         self.af_workflow_modal.update(cx, |modal, cx| {
-                            if modal.state.project_id == project_id {
+                            if self.show_af_workflow_modal && modal.state.project_id == project_id {
                                 modal.state.apply_list_response(list_val.clone());
                                 cx.notify();
                             }
                         });
                         self.af_start_modal.update(cx, |modal, cx| {
-                            if modal.state.project_id == project_id {
+                            if self.show_af_start_modal && modal.state.project_id == project_id {
                                 modal.state.apply_compositions(list_val);
                                 cx.notify();
                             }
@@ -6746,7 +6758,7 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.af_workflow_modal.update(cx, |modal, cx| {
-                            if modal.state.project_id == project_id {
+                            if self.show_af_workflow_modal && modal.state.project_id == project_id {
                                 modal.state.loading = false;
                                 modal.state.error_notice_ko = Some(
                                     "작업 흐름 목록을 불러오지 못했습니다. 새로고침해 주세요."
@@ -6757,7 +6769,7 @@ impl DeskApp {
                             }
                         });
                         self.af_start_modal.update(cx, |modal, cx| {
-                            if modal.state.project_id == project_id {
+                            if self.show_af_start_modal && modal.state.project_id == project_id {
                                 modal.state.loading_compositions = false;
                                 cx.notify();
                             }
@@ -6773,25 +6785,17 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::AfCompositionSaved { project_id, result } => {
-                let saved_ok = matches!(
-                    result.as_deref(),
-                    Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))
-                );
-                let mut flushed_model = None;
-                self.af_workflow_modal.update(cx, |modal, cx| {
-                    flushed_model = modal.state.apply_save_result(result.map(|b| *b));
-                    cx.notify();
-                });
-                if let Some((key, default)) = flushed_model {
-                    let patch = crate::af_workflow_codec::build_workflow_default_settings_patch(
-                        &key,
-                        default.as_ref(),
-                    );
-                    self.backend.patch_provider_settings(generation, patch);
+            BackendMsg::AfCompositionSaved { save, project_id, result, default_error } => {
+                if matches!(result.as_deref(), Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))) {
+                    self.af_compositions_by_project.remove(&project_id);
                 }
-                if saved_ok {
-                    self.backend.list_af_compositions(project_id);
+                let connection = save.connection;
+                if self.show_af_workflow_modal && self.af_workflow_modal.update(cx, |modal, cx| {
+                    let refresh = modal.state.apply_save_result(&project_id, save, result.map(|b| *b), default_error);
+                    cx.notify();
+                    refresh
+                }) {
+                    self.backend.list_af_compositions(connection, project_id);
                 }
                 cx.notify();
             }
@@ -6802,7 +6806,7 @@ impl DeskApp {
                     cx.notify();
                 });
                 if deleted_ok {
-                    self.backend.list_af_compositions(project_id);
+                    self.backend.list_af_compositions(generation, project_id);
                 }
                 cx.notify();
             }
@@ -6846,7 +6850,7 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
-                self.backend.list_af_compositions(project_id);
+                self.backend.list_af_compositions(generation, project_id);
                 cx.notify();
             }
             BackendMsg::CloseAfStartModal => {
@@ -6890,7 +6894,7 @@ impl DeskApp {
                                 cx.notify();
                             }
                         });
-                        self.backend.list_af_compositions(project_id);
+                        self.backend.list_af_compositions(generation, project_id);
                     }
                     Err(err) => {
                         self.action_notice =

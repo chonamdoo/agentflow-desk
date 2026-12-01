@@ -1009,14 +1009,14 @@ fn audit_other_modals(
         let mut m = AfWorkflowModal::new(
             cx,
             AfWorkflowModalCallbacks {
-                on_refresh: Arc::new(|_| {}),
+                on_refresh: Arc::new(|_, _| {}),
                 on_refresh_models: Arc::new(|_| {}),
                 on_check: Arc::new(|_, _| {}),
                 on_save: Arc::new(|_, _| {}),
                 on_delete: Arc::new(|_, _| {}),
                 on_install_kit: Arc::new(|_| {}),
-                on_save_model_default: Arc::new(|_, _| {}),
-                on_apply_all_model_defaults: Arc::new(|_, _| {}),
+                on_save_model_default: Arc::new(|_, _, _| {}),
+                on_apply_all_model_defaults: Arc::new(|_, _, _| {}),
                 on_close: Arc::new(|| {}),
             },
         );
