@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::{self, PathBuf};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -28,6 +29,8 @@ pub struct CliOptions {
     pub mode: ProtocolMode,
     pub print_config: Option<ClientConfigTarget>,
     pub listen_local: Option<SocketAddr>,
+    pub store: Option<PathBuf>,
+    pub channel: Option<String>,
 }
 
 /// Parses and validates embedded `publish.config.json` release entries (`id@version`).
@@ -59,6 +62,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut no_beta = false;
     let mut print_config: Option<ClientConfigTarget> = None;
     let mut listen_local: Option<SocketAddr> = None;
+    let mut store: Option<PathBuf> = None;
+    let mut channel: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -125,9 +130,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                 let val = next_flag_value(args, &mut i, "--listen-local")?;
                 listen_local = Some(parse_listen_local(&val)?);
             }
+            "--store" => {
+                if store.is_some() {
+                    return Err("Duplicate '--store' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--store")?;
+                store = Some(
+                    path::absolute(&val).map_err(|e| format!("Invalid --store '{val}': {e}"))?,
+                );
+            }
+            "--channel" => {
+                if channel.is_some() {
+                    return Err("Duplicate '--channel' flag".to_string());
+                }
+                channel = Some(next_flag_value(args, &mut i, "--channel")?);
+            }
             other => {
                 return Err(format!(
-                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>"
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>"
                 ));
             }
         }
@@ -141,6 +161,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     } else {
         ProtocolMode::compile_default()
     };
+
+    if store.is_some() != channel.is_some() {
+        return Err("'--store' and '--channel' must be given together".to_string());
+    }
 
     if listen_local.is_some() {
         if print_config.is_some() {
@@ -159,6 +183,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
         mode,
         print_config,
         listen_local,
+        store,
+        channel,
     })
 }
 
@@ -184,6 +210,12 @@ pub fn render_client_config(
     if let Some(ref only) = opts.only_id {
         cli_args.push("--only".to_string());
         cli_args.push(only.clone());
+    }
+    if let (Some(store), Some(channel)) = (&opts.store, &opts.channel) {
+        cli_args.push("--store".to_string());
+        cli_args.push(store.to_string_lossy().into_owned());
+        cli_args.push("--channel".to_string());
+        cli_args.push(channel.clone());
     }
 
     match target {

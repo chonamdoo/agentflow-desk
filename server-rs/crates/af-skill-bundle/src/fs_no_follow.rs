@@ -174,7 +174,10 @@ pub fn read_single_desk_skill_dir_no_follow(dir: &Path) -> Result<Vec<u8>, Skill
 }
 
 /// Reads a regular file via `O_NOFOLLOW` on Unix and enforces `max_bytes`.
-pub fn read_opened_regular_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SkillBundleError> {
+pub fn read_opened_regular_no_follow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SkillBundleError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
