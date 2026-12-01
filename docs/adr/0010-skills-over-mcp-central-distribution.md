@@ -14,7 +14,7 @@ issue: chonamdoo/agentflow-desk#178
 | 사실 | 근거 |
 | --- | --- |
 | Claude Code의 MCP 스킬은 공개 베타이며 v2.1.331 이상의 **대화형 터미널·로컬 데스크톱 세션**만 지원한다. `claude -p`, Agent SDK, 클라우드 세션, `ANTHROPIC_BASE_URL`·`apiKeyHelper`·`ANTHROPIC_AUTH_TOKEN` 사용 환경은 지원하지 않는다. 이름은 `<server>:<skill>`이고 서버당 100개, 텍스트 파일당 100 KB·스킬당 400 KB 제한이 있다. 수동 승인 모드에서는 "Allow this version"이 파일이 바뀔 때까지 유효하다. | code.claude.com/docs/en/mcp `#where-mcp-skills-are-supported` |
-| Desk가 띄우는 모든 Claude 세션은 `-p … --output-format stream-json --strict-mcp-config`이고 `--mcp-config`를 넘기지 않는다. Codex·Gemini·Cursor·agy도 헤드리스다. | `server-rs/crates/af-desk-server/src/session_runner.rs` |
+| Desk가 띄우는 모든 Claude 세션은 `-p … --output-format stream-json --strict-mcp-config`이고 `--mcp-config`를 넘기지 않는다. Codex·Gemini·Cursor는 헤드리스이고, agy는 ACP stdio(`agy acp --stdio`)로 `mcpServers: []`를 넘긴다(ADR-0009). | `server-rs/crates/af-desk-server/src/session_runner.rs` |
 | 따라서 **Desk 안의 세션은 네이티브 MCP 스킬 경로를 쓸 수 없다.** 이것은 구현 선택이 아니라 호스트 지원 범위의 사실이다. | 위 두 행 |
 | 코어는 이미 호스트와 무관하게 스킬을 쓴다: `start`가 붙은 스킬을 run 번들에 복사하고 `bundle.pinned.skills[name].sha256`으로 고정하며, `render`가 그 복사본을 안정 prefix(P3)에 넣는다. 디스크에 호스트용으로 놓이는 것은 진입 스킬 `/agent-flow` 하나다. | agentflow-core `crates/af-cli/src/start.rs`, `crates/af-core/src/render.rs`, `crates/af-install/src/claude.rs` |
 | 코어 스킬은 `af` 바이너리에 내장돼 있어 `af` 재설치 없이는 바뀌지 않는다. 자동 업데이트 경로는 없다. | agentflow-core `crates/af-install/build.rs`, `installer/install.sh` |
