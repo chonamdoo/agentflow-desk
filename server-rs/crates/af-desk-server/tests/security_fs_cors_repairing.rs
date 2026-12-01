@@ -51,6 +51,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     Config {
         host: "127.0.0.1".to_string(),
         port: 0,
+        attach_port: None,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-sec".to_string(),
         host_mode: HostMode::Normal,
@@ -823,6 +824,7 @@ async fn cors_wildcard_with_credentials_is_blocked_in_config_routes_and_proxy() 
     let mut proxy_cfg = Config {
         host: "127.0.0.1".to_string(),
         port: 0,
+        attach_port: None,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-cors".to_string(),
         host_mode: HostMode::Normal,

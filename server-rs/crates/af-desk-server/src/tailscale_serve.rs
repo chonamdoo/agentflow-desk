@@ -18,15 +18,23 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use url::Url;
 
 use crate::auth::IngressMode;
-use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_tailscale_ingress};
+use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
+pub const DEFAULT_RESTORE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+    Duration::from_millis(1200),
+    Duration::from_millis(2400),
+];
 const TAILSCALE_COMMAND_TIMEOUT: Duration = Duration::from_millis(3500);
 const TAILSCALE_SERVE_TIMEOUT: Duration = Duration::from_millis(15000);
 const TAILSCALE_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_CLI_OUTPUT_BYTES: usize = 512 * 1024;
 const TAILSCALE_BIN_ENV: &str = "AFDESK_TAILSCALE_BIN";
 const TAILSCALE_OWNER_FILE: &str = "tailscale-serve-owner.json";
+pub const TAILSCALE_DESIRED_FILE: &str = "tailscale-serve-desired.json";
 const DEFAULT_SERVE_PATH: &str = "/";
 const MAX_FOREGROUND_DEPTH: usize = 8;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -188,6 +196,18 @@ struct TailscaleServeOwner {
     pid: u32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleServeDesiredState {
+    pub desired: bool,
+    #[serde(default = "default_serve_port")]
+    pub serve_port: u16,
+}
+
+fn default_serve_port() -> u16 {
+    DEFAULT_TAILSCALE_SERVE_PORT
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveServeSnapshot {
     pub host: String,
@@ -302,6 +322,38 @@ impl TailscaleServeManager {
         self.data_dir.as_ref().map(|d| d.join(TAILSCALE_OWNER_FILE))
     }
 
+    pub fn desired_file_path(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|d| d.join(TAILSCALE_DESIRED_FILE))
+    }
+
+    pub fn read_desired_state(&self) -> Option<TailscaleServeDesiredState> {
+        let path = self.desired_file_path()?;
+        let raw = fs::read_to_string(path).ok()?;
+        let mut parsed = serde_json::from_str::<TailscaleServeDesiredState>(&raw).ok()?;
+        if parsed.serve_port == 0 {
+            parsed.serve_port = DEFAULT_TAILSCALE_SERVE_PORT;
+        }
+        Some(parsed)
+    }
+
+    fn write_desired_state(
+        &self,
+        state: TailscaleServeDesiredState,
+    ) -> Result<(), TailscaleServeError> {
+        let Some(path) = self.desired_file_path() else {
+            return Ok(());
+        };
+        write_json_atomic_durable(&path, &state, true).map_err(|err| {
+            TailscaleServeError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tailscale_desired_persist_failed",
+                format!("Failed to persist Tailscale Serve desired state: {err}"),
+            )
+        })
+    }
+
     fn read_owner_file(&self) -> Option<TailscaleServeOwner> {
         let path = self.owner_file_path()?;
         let raw = fs::read_to_string(path).ok()?;
@@ -378,6 +430,13 @@ impl TailscaleServeManager {
             .lock()
             .ok()
             .is_some_and(|g| g.active.is_some())
+    }
+
+    pub fn active_ingress_port(&self) -> Option<u16> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.active.as_ref().map(|a| a.ingress_port))
     }
 
     pub fn active_host(&self) -> Option<String> {
@@ -1128,6 +1187,20 @@ impl TailscaleServeManager {
                 .await
                     == ServeRootHolder::Ours
             {
+                if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
+                    desired: true,
+                    serve_port: snap.serve_port,
+                }) {
+                    let _ = self.teardown_active().await;
+                    if let Ok(mut guard) = self.runtime.lock() {
+                        guard.last_error = Some(TailscaleLastError {
+                            code: err.code.to_string(),
+                            message: err.message.clone(),
+                        });
+                        guard.last_error_serve_port = Some(snap.serve_port);
+                    }
+                    return Err(err);
+                }
                 if let Ok(mut guard) = self.runtime.lock() {
                     guard.last_error = None;
                     guard.last_error_serve_port = None;
@@ -1173,16 +1246,35 @@ impl TailscaleServeManager {
         let res = self
             .enable_inner(server_state, serve_port, paired_device_count)
             .await;
-        if let Err(ref err) = res
-            && let Ok(mut guard) = self.runtime.lock()
-        {
-            guard.last_error = Some(TailscaleLastError {
-                code: err.code.to_string(),
-                message: err.message.clone(),
-            });
-            guard.last_error_serve_port = Some(serve_port);
+        match res {
+            Ok(status) => {
+                if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
+                    desired: true,
+                    serve_port,
+                }) {
+                    let _ = self.teardown_active().await;
+                    if let Ok(mut guard) = self.runtime.lock() {
+                        guard.last_error = Some(TailscaleLastError {
+                            code: err.code.to_string(),
+                            message: err.message.clone(),
+                        });
+                        guard.last_error_serve_port = Some(serve_port);
+                    }
+                    return Err(err);
+                }
+                Ok(status)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.runtime.lock() {
+                    guard.last_error = Some(TailscaleLastError {
+                        code: err.code.to_string(),
+                        message: err.message.clone(),
+                    });
+                    guard.last_error_serve_port = Some(serve_port);
+                }
+                Err(err)
+            }
         }
-        res
     }
 
     async fn enable_inner(
@@ -1285,7 +1377,7 @@ impl TailscaleServeManager {
         let ingress_mode = IngressMode::TailscaleServe {
             host: expected_host.clone(),
         };
-        let task = tokio::spawn(serve_tailscale_ingress(
+        let task = tokio::spawn(serve_ingress_listener(
             listener,
             server_state,
             ingress_mode,
@@ -1424,14 +1516,25 @@ impl TailscaleServeManager {
 
     pub async fn disable(&self, paired_device_count: u32) -> Result<TailscaleStatus, TailscaleServeError> {
         let _guard = self.transition_lock.lock().await;
-        let err_opt = self.teardown_active().await;
-        if let Some(err) = err_opt {
+        let desired_port = self
+            .snapshot_active()
+            .map(|snap| snap.serve_port)
+            .or_else(|| self.read_desired_state().map(|s| s.serve_port))
+            .unwrap_or(DEFAULT_TAILSCALE_SERVE_PORT);
+        let persist_err = self
+            .write_desired_state(TailscaleServeDesiredState {
+                desired: false,
+                serve_port: desired_port,
+            })
+            .err();
+        let teardown_err = self.teardown_active().await;
+        if let Some(err) = teardown_err.or(persist_err) {
             if let Ok(mut guard) = self.runtime.lock() {
                 guard.last_error = Some(TailscaleLastError {
                     code: err.code.to_string(),
                     message: err.message.clone(),
                 });
-                guard.last_error_serve_port = None;
+                guard.last_error_serve_port = Some(desired_port);
             }
             return Err(err);
         }
@@ -1440,6 +1543,56 @@ impl TailscaleServeManager {
             guard.last_error_serve_port = None;
         }
         Ok(self.status(paired_device_count, false).await)
+    }
+
+    pub async fn restore_desired_serve(
+        &self,
+        server_state: Arc<ServerState>,
+        paired_device_count: u32,
+        mut shutdown_rx: watch::Receiver<bool>,
+        retry_delays: &[Duration],
+    ) -> bool {
+        let mut retry_idx = 0usize;
+        loop {
+            if *shutdown_rx.borrow() {
+                return false;
+            }
+            let Some(current) = self.read_desired_state() else {
+                return false;
+            };
+            if !current.desired {
+                return false;
+            }
+            match self
+                .enable(
+                    Arc::clone(&server_state),
+                    current.serve_port,
+                    paired_device_count,
+                )
+                .await
+            {
+                Ok(_) => return true,
+                Err(err) => {
+                    eprintln!(
+                        "af-desk-server: tailscale serve auto-restore failed ({}): {}",
+                        err.code, err.message
+                    );
+                    if !is_transient_restore_error(err.code) || retry_idx >= retry_delays.len() {
+                        return false;
+                    }
+                    let delay = retry_delays[retry_idx];
+                    retry_idx += 1;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -1526,6 +1679,18 @@ impl TailscaleServeManager {
         self.remove_owner_file_if_matches(serve_port, ingress_port);
         None
     }
+}
+
+fn is_transient_restore_error(code: &str) -> bool {
+    matches!(
+        code,
+        "tailscale_not_running"
+            | "tailscale_timeout"
+            | "tailscale_unavailable"
+            | "tailscale_status_failed"
+            | "tailscale_status_invalid"
+            | "tailscale_serve_failed"
+    )
 }
 
 pub(crate) fn write_json_atomic_durable<T: Serialize>(
@@ -2582,6 +2747,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2752,6 +2918,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2842,6 +3009,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2942,6 +3110,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3068,6 +3237,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3232,6 +3402,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,

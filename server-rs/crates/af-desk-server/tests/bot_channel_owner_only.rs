@@ -99,6 +99,7 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
         migrations_dir: Some(migrations_dir()),
         version: "0.7.10-p5".to_string(),
         instance_id: "inst-p5".to_string(),
+        attach_port: None,
         headless_host: true,
         host_mode: HostMode::Normal,
         resume_cmd: None,

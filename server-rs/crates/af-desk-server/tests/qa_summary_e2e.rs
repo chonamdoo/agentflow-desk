@@ -68,6 +68,7 @@ async fn spawn_test_server(host_mode: HostMode) -> (RunningServer, PathBuf, Stri
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-test".to_string(),
         instance_id: "qa167-inst".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode,
         resume_cmd: None,

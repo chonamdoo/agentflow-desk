@@ -132,6 +132,7 @@ async fn spawn_in_process_server(root: &Path, fake_cli: Option<PathBuf>) -> Runn
         version: "0.2.0-regression".to_string(),
         instance_id: "user-regression-suite".to_string(),
         host_mode: HostMode::Normal,
+        attach_port: None,
         headless_host: false,
         resume_cmd: None,
     };

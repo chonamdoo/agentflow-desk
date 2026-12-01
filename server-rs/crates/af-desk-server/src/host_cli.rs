@@ -1140,6 +1140,7 @@ async fn read_global_hold_from_af(home: &Path) -> Result<Option<AdoptGlobalHold>
         timeout_override: None,
         kill_grace_override: None,
         state_root_override: None,
+        publish_credential: None,
     })
     .await
     .map_err(|err| {

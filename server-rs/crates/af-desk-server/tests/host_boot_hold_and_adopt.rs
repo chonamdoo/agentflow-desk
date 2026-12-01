@@ -317,6 +317,7 @@ impl TestEnv {
             headless_host,
             host_mode,
             resume_cmd: None,
+            attach_port: None,
         };
         spawn_server_with_trust_anchors(
             config,

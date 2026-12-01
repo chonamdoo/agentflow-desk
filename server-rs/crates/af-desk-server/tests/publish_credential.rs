@@ -150,6 +150,7 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf, host_mode: HostMode) -> Co
         data_dir: Some(data_dir),
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
+        attach_port: None,
     }
 }
 

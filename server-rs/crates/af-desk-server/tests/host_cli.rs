@@ -303,6 +303,7 @@ async fn host_status_and_resume_against_live_rust_server_in_boot_hold() {
         headless_host: true,
         host_mode: HostMode::BootHold,
         resume_cmd: None,
+        attach_port: None,
     };
     let server = spawn_server(cfg, Some(resume_handler))
         .await

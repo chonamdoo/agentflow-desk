@@ -386,6 +386,7 @@ exec /bin/sleep 120
             Config {
                 host: "127.0.0.1".into(),
                 port: 0,
+        attach_port: None,
                 token: TOKEN.into(),
                 version: "test".into(),
                 host_mode: HostMode::Normal,
