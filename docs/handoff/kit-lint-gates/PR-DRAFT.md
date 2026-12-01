@@ -1,10 +1,10 @@
-# PR 초안 — kit 제공 lint gate: diff-check·size-limits·secret-scan (설계 v2.10.32, §32.x feat/kit-lint-gates)
+# PR 초안 — kit 제공 lint gate: diff-check·size-limits·secret-scan (설계 v2.10.34, §32.x feat/kit-lint-gates)
 
 이 파일은 초안이다. PR은 열지 않았다(푸시도 없음). 열기 전 `AGENTS.md` 절대 규칙: `gh api repos/chonamdoo/agentflow-core/actions/workflows --jq '.workflows[].state'`의 결과가 전부 `disabled_manually`인지 확인하고, 아니면 PR을 열지 않고 사람에게 묻는다(2026-12-02 전).
 
 ## 제목
 
-`feat(verify): kit 제공 lint gate — profile lint: 선언이 있을 때만 af가 직접 판정 (v2.10.32, §32.x feat/kit-lint-gates)`
+`feat(verify): kit 제공 lint gate — profile lint: 선언이 있을 때만 af가 직접 판정 (v2.10.34, §32.x feat/kit-lint-gates)`
 
 ## 변경한 설계 §번호
 
@@ -12,7 +12,7 @@
 
 | § | 위치 | 변경 |
 |---|---|---|
-| 헤더(상태) | 4행 | v2.10.32 항목 추가(직전 v2.10.31 이하 이력 보존) |
+| 헤더(상태) | 4행 | v2.10.34 항목 추가(직전 v2.10.32 agy 설계 이하 이력 보존, v2.10.33은 `#238` 예약) |
 | §9 `evidence.verify` | 관찰 게이트(K30) 바로 아래 | kit 제공 lint gate 한 항목 — 같은 verify 패스·receipt·`mode: observe`, 선언 없으면 바이트 동일 |
 | §13 공급망 | v2.9 보강 바로 아래 | `lint.*`는 등급 (i)의 한 용례(새 등급·새 실행 파일 없음), 사전 차단 규칙이 아님 |
 | §31 | `178-managed-user-skills` 행 뒤 5행 | 활성화(opt-in)·`diff-check` 구현·"필수 gate 0" 불산입·입력 불가 = error·findings 상한 |
@@ -51,4 +51,18 @@ moru-core 비교(§22, `agentflow-desk#174` 코멘트 7303974912)에서 코어�
 
 ## 수락 명령과 출력
 
-(아래 "검증" 절을 구현 후 채웠다.)
+rebased on `origin/main` (`31627745`), macOS arm64 로컬 검증 결과:
+
+- `cargo build --release --locked` → 통과 (exit 0)
+- `cargo fmt --all --check` → 통과 (exit 0)
+- `cargo clippy --locked --all-targets -- -D warnings` → 통과 (0 warnings, exit 0)
+- `cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings` → 통과 (0 warnings, exit 0)
+- `sh tools/lint-diff.sh --staged` / `sh tools/lint-diff.sh origin/main...HEAD` → 통과 (exit 0)
+- `uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py` → `156 passed`
+- `cargo test --locked`:
+  - 변경 크레이트 전부 통과: `af-core` 182 passed, `af-decl` 52 passed (48 unit + 4 `staging`), `af-evidence` 77 passed (70 unit + 2 `judge_golden` + 5 `proxy_props`), `af-cli` default 535 passed / 1 ignored (`--test-threads=2`), `af-cli --features test-seams` 536 passed / 1 ignored (`--test-threads=2`).
+  - 비변경 크레이트: `af-boundary` 33 passed, `af-host` 44 passed, `af-review` 35 passed, `af-sandbox` 48 passed / 4 ignored, `af-git --lib` 2 passed.
+  - macOS 기존 baseline 실패(본 브랜치 무관, `origin/main` `31627745`에서도 동일 재현): `af-git --test task_git` 23건(`Os { code: 20, kind: NotADirectory }`), `af-install --lib` 6건(`installed binary cannot run ... exit status: 127`).
+- `AF_BIN=$PWD/target/release/af uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_kit_lint_gates.py`:
+  - macOS 직접 실행: 7 passed / 6 failed. 실패 6건은 전부 macOS Seatbelt가 `/usr/bin/python3`의 `libxcrun.dylib`를 차단해 `toolchain_unreadable`를 내는 기존 baseline 현상(`tests/test_evidence.py` 동일) 및 1건의 Linux `unshare -rn` 부재 때문(`tools/local-ci.sh`의 macOS 기본 작업 목록은 `lint-static rust cargo-deny build-darwin-arm64`이며 전체 `pytest`는 Linux 대상).
+  - 동일 바이너리(`target/release/af`)로 위 6건의 모든 lint gate 시나리오(`off_unless_declared`, `diff_check_clean_and_dirty`, `required_and_optional`, `observe_mode`, `determinism_rerun`, `pinned_git_diff_count`)를 macOS Seatbelt 통과 shim gate로 end-to-end 재검증 → 6/6 통과.
