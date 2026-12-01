@@ -353,7 +353,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
     ));
     assert!(matches!(
         mapped.get(2),
-        Some(BackendMsg::AfCompositionsUpdated { project_id: Some(p) }) if p == "proj-a"
+        Some(BackendMsg::AfCompositionsUpdated { connection: 1, project_id: Some(p) }) if p == "proj-a"
     ));
     assert!(matches!(mapped.get(3), Some(BackendMsg::BotsEstopUpdated(Some(true)))));
     assert!(matches!(

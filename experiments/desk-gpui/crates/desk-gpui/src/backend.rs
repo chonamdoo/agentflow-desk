@@ -53,6 +53,8 @@ use tokio::runtime::Runtime;
 use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
 };
+use crate::af_workflow_codec::build_workflow_default_settings_patch;
+use crate::af_workflow_modal::AfWorkflowSave;
 use crate::bot_import_views::BotImportPreviewOutcome;
 
 use crate::cli::Args;
@@ -168,6 +170,7 @@ pub enum BackendMsg {
         bot_id: Option<String>,
     },
     AfCompositionsUpdated {
+        connection: u64,
         project_id: Option<String>,
     },
     BotsEstopUpdated(Option<bool>),
@@ -471,11 +474,15 @@ pub enum BackendMsg {
     },
     CloseAfWorkflowModal,
     AfCompositionsLoaded {
+        connection: u64,
+        request: u64,
         project_id: String,
         result: Result<Box<AfCompositionListResponse>, String>,
     },
     AfCompositionChecked(Result<Box<AfCheckCompositionResponse>, String>),
     AfCompositionSaved {
+        save: AfWorkflowSave,
+        default_error: Option<String>,
         project_id: String,
         result: Result<Box<AfSaveCompositionOutcome>, String>,
     },
@@ -577,6 +584,7 @@ pub enum BackendMsg {
 impl BackendMsg {
     pub(crate) fn from_previous_quota_connection(&self, current: u64) -> bool {
         match self {
+            Self::AfCompositionSaved { save, .. } => save.connection != current,
             Self::ProviderAccountsLoaded(generation, ..) | Self::UsageLimitsLoaded(generation, ..)
             | Self::UsageRefreshFinished(generation, ..) | Self::UsageServerLimitsLoaded(generation, ..)
             | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, ..)
@@ -586,6 +594,8 @@ impl BackendMsg {
             | Self::SessionModelPatchFailed { connection: generation, .. }
             | Self::AccountLoginCommandLoaded(generation, ..) | Self::ConnectionSnapshotUpdated(generation, _)
             | Self::ProvidersUpdated { connection: generation, .. }
+            | Self::AfCompositionsUpdated { connection: generation, .. }
+            | Self::AfCompositionsLoaded { connection: generation, .. }
             | Self::DismissAccountLoginCommand(generation, _) => *generation != current,
             _ => false,
         }
@@ -639,6 +649,33 @@ impl QuotaRequests {
 }
 
 #[derive(Default)]
+struct CompositionListRequests {
+    connection: u64,
+    sequence: u64,
+    pending: HashMap<String, u64>,
+}
+
+impl CompositionListRequests {
+    fn begin(&mut self, connection: u64, project: &str) -> u64 {
+        if self.connection != connection {
+            self.pending.clear();
+            self.connection = connection;
+        }
+        self.sequence += 1;
+        self.pending.insert(project.to_owned(), self.sequence);
+        self.sequence
+    }
+
+    fn finish(&mut self, connection: u64, project: &str, request: u64) -> bool {
+        if self.connection != connection || self.pending.get(project) != Some(&request) {
+            return false;
+        }
+        self.pending.remove(project);
+        true
+    }
+}
+
+#[derive(Default)]
 struct SettingsOrder {
     connection: u64,
     tail: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -679,6 +716,7 @@ pub struct BackendController {
     factory_settings_gen: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
+    composition_lists: Mutex<CompositionListRequests>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
@@ -904,6 +942,7 @@ impl BackendController {
             factory_settings_gen: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
+            composition_lists: Default::default(),
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
@@ -4183,9 +4222,18 @@ impl BackendController {
         });
     }
 
-    pub fn list_af_compositions(&self, project_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+    pub fn list_af_compositions(&self, connection: u64, project_id: String) {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return;
+        }
+        let request = self.composition_lists.lock().expect("composition lists").begin(connection, &project_id);
+        let client = slot.clone();
+        drop(slot);
+        let Some(client) = client else {
             let _ = self.ui_tx.try_send(BackendMsg::AfCompositionsLoaded {
+                connection,
+                request,
                 project_id,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
@@ -4196,15 +4244,27 @@ impl BackendController {
             let res = client
                 .list_af_compositions(&project_id)
                 .await
-                .map(Box::new)
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+                .and_then(|list| {
+                    if list.project == project_id {
+                        Ok(Box::new(list))
+                    } else {
+                        Err(format!("Unexpected composition list project: {}", list.project))
+                    }
+                });
             let _ = tx
                 .send(BackendMsg::AfCompositionsLoaded {
+                    connection,
+                    request,
                     project_id,
                     result: res,
                 })
                 .await;
         });
+    }
+
+    pub fn finish_composition_list(&self, connection: u64, project: &str, request: u64) -> bool {
+        self.composition_lists.lock().expect("composition lists").finish(connection, project, request)
     }
 
     pub fn check_af_composition(&self, project_id: String, yaml: String) {
@@ -4225,26 +4285,52 @@ impl BackendController {
         });
     }
 
-    pub fn save_af_composition(&self, id: String, req: AfSaveCompositionRequest) {
-        let project_id = req.project.clone();
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+    pub fn save_af_composition(&self, save: AfWorkflowSave, req: AfSaveCompositionRequest) {
+        let origin = if save.model_default.is_some() {
+            self.ordered_settings_client(save.connection, None)
+                .map(|(client, _, turn)| (client, Some(turn)))
+        } else {
+            self.client_for_view(save.connection).map(|client| (client, None))
+        };
+        let Some((client, mut settings_turn)) = origin else {
             let _ = self.ui_tx.try_send(BackendMsg::AfCompositionSaved {
-                project_id,
+                save,
+                default_error: None,
+                project_id: req.project,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .save_af_composition(&id, &req)
-                .await
-                .map(Box::new)
-                .map_err(|e| e.to_string());
+            if let Some(turn) = &mut settings_turn {
+                turn.wait().await;
+            }
+            let result = client.save_af_composition(&save.id, &req).await
+                .map_err(|error| error.to_string())
+                .and_then(|outcome| match outcome {
+                    AfSaveCompositionOutcome::Saved(saved) if saved.id != save.id => {
+                        Err(format!("Unexpected saved composition: {}", saved.id))
+                    }
+                    outcome => Ok(Box::new(outcome)),
+                });
+            let default_error = if let Some(default) = &save.model_default
+                && matches!(result.as_deref(), Ok(AfSaveCompositionOutcome::Saved(_)))
+                && active_connection.load(Ordering::Acquire) == save.connection
+            {
+                let patch = build_workflow_default_settings_patch(&save.id, Some(default));
+                client.patch_settings(&patch).await.err().map(|error| error.to_string())
+            } else {
+                None
+            };
+            drop(settings_turn);
             let _ = tx
                 .send(BackendMsg::AfCompositionSaved {
-                    project_id,
-                    result: res,
+                    save,
+                    default_error,
+                    project_id: req.project,
+                    result,
                 })
                 .await;
         });
@@ -5952,7 +6038,7 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice, connection: u6
             Some(BackendMsg::ScheduleUpdated { bot_id })
         }
         RealtimeNotice::AfCompositionsUpdated { project_id, .. } => {
-            Some(BackendMsg::AfCompositionsUpdated { project_id })
+            Some(BackendMsg::AfCompositionsUpdated { connection, project_id })
         }
         RealtimeNotice::BotsEstopUpdated { active } => Some(BackendMsg::BotsEstopUpdated(active)),
         RealtimeNotice::BotsUpdated { bot_id, .. } => Some(BackendMsg::BotsListChanged { bot_id }),
@@ -7176,6 +7262,118 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[test]
+    fn workflow_save_late_http_ack_cannot_patch_or_clear_the_replacement_modal() {
+        use crate::af_workflow_modal::AfWorkflowModalState;
+
+        async fn install(backend: &BackendController) -> (TcpListener, u64) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+            let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+            (listener, connection)
+        }
+
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let project = "same-project";
+                let id = "core-stage1-custom";
+                let put = "PUT /api/af/compositions/core-stage1-custom";
+                let get = "GET /api/af/compositions?project=same-project";
+                let ack = |sha| serde_json::json!({
+                    "id": id, "selector": id, "relPath": format!(".agent-flow/compositions/{id}.yaml"),
+                    "sha256": sha, "check": {"ok": true, "errors": []}
+                }).to_string();
+                let submit = |connection, provider| {
+                    let mut modal = AfWorkflowModalState::default();
+                    modal.reset_for_project(connection, project.into(), project.into());
+                    modal.clone_builtin_template("core-stage1");
+                    modal.select_default_provider(Some(provider));
+                    let (save, req) = modal.begin_save().unwrap();
+                    backend.save_af_composition(save, req);
+                    modal
+                };
+
+                let (a, first) = install(&backend).await;
+                let _old_modal = submit(first, "claude");
+                let (a_save, body) = settings_http(&a, put).await;
+                assert_eq!(body["project"], project);
+                backend.list_af_compositions(first, project.into());
+                let (a_list, _) = settings_http(&a, get).await;
+
+                let (b, current) = install(&backend).await;
+                let mut modal = submit(current, "codex");
+                let (b_save, body) = settings_http(&b, put).await;
+                assert_eq!(body["project"], project);
+                backend.list_af_compositions(current, project.into());
+                let (b_list, _) = settings_http(&b, get).await;
+                modal.select_default_provider(Some("agy"));
+                settings_reply(a_save, "200 OK", &ack("a-sha")).await;
+                let late = rx.recv().await.unwrap();
+                assert!(late.from_previous_quota_connection(current));
+                let BackendMsg::AfCompositionSaved { save, project_id, result, default_error } = late else {
+                    panic!("expected A's save acknowledgement")
+                };
+                assert!(matches!(result.as_deref(), Ok(AfSaveCompositionOutcome::Saved(_))));
+                assert!(!modal.apply_save_result(&project_id, save, result.map(|r| *r), default_error));
+                assert!(modal.busy && modal.selected_is_new_draft);
+                assert!(modal.expected_sha256.is_none());
+                assert_eq!(modal.model_default_provider.as_deref(), Some("agy"));
+
+                let list = serde_json::json!({"project": project, "kit": {}}).to_string();
+                settings_reply(a_list, "200 OK", &list).await;
+                let late = rx.recv().await.unwrap();
+                assert!(late.from_previous_quota_connection(current));
+                let BackendMsg::AfCompositionsLoaded { connection, project_id, request, result: Ok(_) } = late else {
+                    panic!("expected A's list acknowledgement")
+                };
+                assert!(!backend.finish_composition_list(connection, &project_id, request));
+                settings_reply(b_list, "200 OK", &list).await;
+                let BackendMsg::AfCompositionsLoaded { connection, project_id, request, result: Ok(list) } = rx.recv().await.unwrap() else {
+                    panic!("expected B's list acknowledgement")
+                };
+                assert!(backend.finish_composition_list(connection, &project_id, request));
+                modal.apply_list_response(*list);
+                assert!(modal.busy && modal.selected_is_new_draft);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), b.accept()).await.is_err(),
+                    "A's acknowledgement issued a request to B before B acknowledged its own save"
+                );
+
+                settings_reply(b_save, "200 OK", &ack("b-sha")).await;
+                let (patch, body) = settings_http(&b, "PATCH /api/settings").await;
+                assert_eq!(body, serde_json::json!({"af": {"workflowDefaults": {
+                    "core-stage1-custom": {"provider": "codex", "model": null, "effort": null}
+                }}}));
+                settings_reply(patch, "200 OK", "{}").await;
+                let BackendMsg::AfCompositionSaved { save, project_id, result, default_error } = rx.recv().await.unwrap() else {
+                    panic!("expected B's save acknowledgement")
+                };
+                assert!(default_error.is_none());
+                assert!(modal.apply_save_result(&project_id, save, result.map(|r| *r), default_error));
+                assert_eq!(modal.expected_sha256.as_deref(), Some("b-sha"));
+                assert_eq!(modal.workflow_defaults[id].provider.as_deref(), Some("codex"));
+                assert!(modal.model_default_dirty);
+                assert_eq!(modal.model_default_provider.as_deref(), Some("agy"));
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn workflow_save_list_results_only_advance_the_latest_request_for_that_project() {
+        let mut lists = CompositionListRequests::default();
+        let first = lists.begin(3, "project");
+        let other = lists.begin(3, "other");
+        let latest = lists.begin(3, "project");
+        assert!(!lists.finish(3, "project", first));
+        assert!(lists.finish(3, "other", other));
+        assert!(lists.finish(3, "project", latest));
+        assert!(!lists.finish(3, "project", first));
     }
 
     #[test]

@@ -54,17 +54,25 @@ pub enum AfWorkflowInputField {
     YamlRaw,
 }
 
+#[derive(Debug)]
+pub struct AfWorkflowSave {
+    pub connection: u64,
+    sequence: u64,
+    pub id: String,
+    pub model_default: Option<AfWorkflowModelDefault>,
+}
+
 #[derive(Clone)]
 pub struct AfWorkflowModalCallbacks {
-    pub on_refresh: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_refresh: Arc<dyn Fn(u64, String) + Send + Sync>,
     pub on_refresh_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_check: Arc<dyn Fn(String, String) + Send + Sync>,
-    pub on_save: Arc<dyn Fn(String, AfSaveCompositionRequest) + Send + Sync>,
+    pub on_save: Arc<dyn Fn(AfWorkflowSave, AfSaveCompositionRequest) + Send + Sync>,
     pub on_delete: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_save_model_default: Arc<dyn Fn(String, Option<AfWorkflowModelDefault>) + Send + Sync>,
+    pub on_save_model_default: Arc<dyn Fn(u64, String, Option<AfWorkflowModelDefault>) + Send + Sync>,
     pub on_apply_all_model_defaults:
-        Arc<dyn Fn(Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>,
+        Arc<dyn Fn(u64, Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -101,9 +109,12 @@ pub struct AfWorkflowModalState {
     pub yaml_parse_error: Option<String>,
     pub yaml_edited_raw: bool,
     pub form_edited: bool,
+    editor_modified: bool,
     pub loading: bool,
     pub busy: bool,
-    pub pending_save_model_default: Option<(String, Option<AfWorkflowModelDefault>)>,
+    pub connection: u64,
+    save_sequence: u64,
+    pending_save: Option<u64>,
     pub check_result: Option<AfCheckCompositionResponse>,
     pub status_notice_ko: Option<String>,
     pub error_notice_ko: Option<String>,
@@ -114,24 +125,21 @@ pub struct AfWorkflowModalState {
 }
 
 impl AfWorkflowModalState {
-    pub fn reset_for_project(&mut self, project_id: String, project_name: String) {
-        self.project_id = project_id;
-        self.project_name = project_name;
-        self.loading = true;
-        self.busy = false;
-        self.pending_save_model_default = None;
-        self.active_tab = AfWorkflowTab::Stages;
-        self.active_field = AfWorkflowInputField::CustomId;
-        self.check_result = None;
-        self.status_notice_ko = None;
-        self.error_notice_ko = None;
-        self.conflict_notice_ko = None;
-        self.conflict_remote_sha256 = None;
-        self.raw_diagnostic_detail = None;
-        self.diagnostics_open = false;
-        self.yaml_parse_error = None;
-        self.model_default_steps.clear();
-        self.model_default_dirty = false;
+    pub fn reset_for_project(&mut self, connection: u64, project_id: String, project_name: String) {
+        *self = Self {
+            connection,
+            project_id,
+            project_name,
+            loading: true,
+            save_sequence: self.save_sequence,
+            ..Self::default()
+        };
+    }
+
+    fn leave_save_target(&mut self) {
+        if self.pending_save.take().is_some() {
+            self.busy = false;
+        }
     }
 
     pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>) {
@@ -234,7 +242,7 @@ impl AfWorkflowModalState {
             self.model_default_model = None;
             self.model_default_effort = None;
         }
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn step_override(&self, step_id: &str) -> Option<&AfStepModelOverride> {
@@ -272,7 +280,7 @@ impl AfWorkflowModalState {
 
     pub fn clear_step_override(&mut self, step_id: &str) {
         self.model_default_steps.remove(step_id.trim());
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn select_step_provider(&mut self, step_id: &str, provider: Option<&str>) {
@@ -291,7 +299,7 @@ impl AfWorkflowModalState {
             entry.model = None;
             entry.effort = None;
         }
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn select_step_model(&mut self, step_id: &str, model: Option<String>) {
@@ -313,7 +321,7 @@ impl AfWorkflowModalState {
                     self.model_default_steps.remove(&clean_step);
                 }
             }
-            self.model_default_dirty = true;
+            self.mark_model_default_edited();
             return;
         }
         let entry = self.model_default_steps.entry(clean_step).or_default();
@@ -327,7 +335,7 @@ impl AfWorkflowModalState {
             entry.model.as_deref(),
             entry.effort.as_deref(),
         );
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn select_step_effort(&mut self, step_id: &str, effort: Option<String>) {
@@ -356,7 +364,7 @@ impl AfWorkflowModalState {
             entry.model = Some(model_id);
         }
         entry.effort = clamped;
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn selected_flow_display_label(&self) -> String {
@@ -456,7 +464,7 @@ impl AfWorkflowModalState {
                 self.model_default_effort.as_deref(),
             );
         }
-        self.model_default_dirty = true;
+        self.mark_model_default_edited();
     }
 
     pub fn select_default_effort(&mut self, effort: Option<String>) {
@@ -471,6 +479,11 @@ impl AfWorkflowModalState {
                 effort.as_deref(),
             );
         }
+        self.mark_model_default_edited();
+    }
+
+    fn mark_model_default_edited(&mut self) {
+        self.loading = false;
         self.model_default_dirty = true;
     }
 
@@ -486,17 +499,20 @@ impl AfWorkflowModalState {
                     .to_string(),
             );
         }
-        let norm = AfWorkflowModelDefault {
-            provider: self.model_default_provider.clone(),
-            model: self.model_default_model.clone(),
-            effort: self.model_default_effort.clone(),
-            steps: self.model_default_steps.clone(),
-        }
-        .normalized();
+        let norm = self.draft_model_default().normalized();
         if norm.is_empty() {
             Ok((key, None))
         } else {
             Ok((key, Some(norm)))
+        }
+    }
+
+    fn draft_model_default(&self) -> AfWorkflowModelDefault {
+        AfWorkflowModelDefault {
+            provider: self.model_default_provider.clone(),
+            model: self.model_default_model.clone(),
+            effort: self.model_default_effort.clone(),
+            steps: self.model_default_steps.clone(),
         }
     }
 
@@ -615,27 +631,27 @@ impl AfWorkflowModalState {
     }
 
     pub fn apply_list_response(&mut self, resp: AfCompositionListResponse) {
+        let load_editor = self.loading || self.selected_id.is_none();
         self.loading = false;
-        self.project_id = resp.project;
         self.kit = resp.kit;
         self.has_live_runs = resp.has_live_runs;
         self.active_run_count = resp.active_run_count;
         self.builtins = resp.builtins;
         self.customs = resp.customs;
 
-        if self.selected_is_new_draft {
+        if self.selected_is_new_draft || self.pending_save.is_some() {
             return;
         }
-        let target_id = self.selected_id.clone();
-        if let Some(id) = target_id {
-            if let Some(custom) = self.customs.iter().find(|c| c.id == id).cloned() {
-                self.load_composition_item(&custom);
-                return;
+        if let Some(id) = &self.selected_id
+            && let Some(item) = self.customs.iter().chain(&self.builtins).find(|item| &item.id == id)
+        {
+            if load_editor || (!self.editor_modified && !self.model_default_dirty && item.sha256 != self.expected_sha256) {
+                self.load_composition_item(&item.clone());
             }
-            if let Some(builtin) = self.builtins.iter().find(|b| b.id == id).cloned() {
-                self.load_composition_item(&builtin);
-                return;
-            }
+            return;
+        }
+        if !load_editor {
+            return;
         }
         if let Some(first_custom) = self.customs.first().cloned() {
             self.load_composition_item(&first_custom);
@@ -651,6 +667,9 @@ impl AfWorkflowModalState {
     }
 
     pub fn load_composition_item(&mut self, item: &AfCompositionItem) {
+        self.leave_save_target();
+        self.loading = false;
+        self.editor_modified = false;
         self.selected_id = Some(item.id.clone());
         self.selected_rel_path = item.rel_path.clone();
         self.selected_is_builtin = item.source == AfCompositionSource::Builtin || item.read_only;
@@ -694,6 +713,8 @@ impl AfWorkflowModalState {
     }
 
     pub fn clone_builtin_template(&mut self, builtin_id: &str) {
+        self.leave_save_target();
+        self.loading = false;
         let inherited_model = if self.selected_is_builtin
             && self.selected_id.as_deref() == Some(builtin_id)
         {
@@ -750,7 +771,7 @@ impl AfWorkflowModalState {
                 self.model_default_model.as_deref(),
                 def.effort.as_deref(),
             );
-            self.model_default_dirty = true;
+            self.mark_model_default_edited();
         } else {
             self.sync_model_default_draft_from_saved();
         }
@@ -854,11 +875,14 @@ impl AfWorkflowModalState {
     }
 
     pub fn mark_active_field_edited(&mut self) {
+        self.loading = false;
+        self.editor_modified = true;
         match self.active_field {
             AfWorkflowInputField::YamlRaw => {
                 self.yaml_edited_raw = true;
             }
             AfWorkflowInputField::CustomId => {
+                self.leave_save_target();
                 if !self.selected_is_builtin {
                     let next_id = self.custom_id_composer.text().trim().to_string();
                     if !next_id.is_empty() {
@@ -907,6 +931,8 @@ impl AfWorkflowModalState {
     }
 
     pub fn commit_form_to_yaml(&mut self) {
+        self.loading = false;
+        self.editor_modified = true;
         if self.yaml_parse_error.is_some() {
             return;
         }
@@ -1145,7 +1171,7 @@ impl AfWorkflowModalState {
         self.yaml_composer.text().to_string()
     }
 
-    pub fn build_save_request(&mut self) -> Result<(String, AfSaveCompositionRequest), String> {
+    pub fn begin_save(&mut self) -> Result<(AfWorkflowSave, AfSaveCompositionRequest), String> {
         if self.selected_is_builtin {
             return Err("내장 흐름은 읽기 전용입니다. 먼저 복제해 새 이름으로 저장해 주세요.".to_string());
         }
@@ -1176,8 +1202,20 @@ impl AfWorkflowModalState {
         } else {
             self.expected_sha256.clone().map(Some)
         };
+        self.save_sequence += 1;
+        self.pending_save = Some(self.save_sequence);
+        self.editor_modified = false;
+        self.busy = true;
+        self.loading = false;
+        self.error_notice_ko = None;
+        self.conflict_notice_ko = None;
         Ok((
-            clean_id,
+            AfWorkflowSave {
+                connection: self.connection,
+                sequence: self.save_sequence,
+                id: clean_id,
+                model_default: self.model_default_dirty.then(|| self.draft_model_default()),
+            },
             AfSaveCompositionRequest {
                 project: self.project_id.clone(),
                 yaml,
@@ -1219,16 +1257,37 @@ impl AfWorkflowModalState {
 
     pub fn apply_save_result(
         &mut self,
+        project_id: &str,
+        save: AfWorkflowSave,
         result: Result<desk_protocol::AfSaveCompositionOutcome, String>,
-    ) -> Option<(String, Option<AfWorkflowModelDefault>)> {
+        default_error: Option<String>,
+    ) -> bool {
+        if self.connection != save.connection || self.project_id != project_id
+            || self.pending_save != Some(save.sequence)
+        {
+            return false;
+        }
+        self.pending_save = None;
         self.busy = false;
         match result {
             Ok(desk_protocol::AfSaveCompositionOutcome::Saved(saved)) => {
-                let flushed_model = self.pending_save_model_default.take().map(|(_, value)| {
-                    let key = normalize_workflow_default_key(&saved.selector);
-                    self.apply_model_default_saved_locally(&key, value.clone());
-                    (key, value)
-                });
+                if let Some(default) = save.model_default
+                    && default_error.is_none()
+                {
+                    let unchanged = self.model_default_provider == default.provider
+                        && self.model_default_model == default.model
+                        && self.model_default_effort == default.effort
+                        && self.model_default_steps == default.steps;
+                    let value = default.normalized();
+                    if value.is_empty() {
+                        self.workflow_defaults.remove(&save.id);
+                    } else {
+                        self.workflow_defaults.insert(save.id, value);
+                    }
+                    if unchanged {
+                        self.model_default_dirty = false;
+                    }
+                }
                 self.selected_id = Some(saved.id.clone());
                 self.selected_rel_path = Some(saved.rel_path.clone());
                 self.selected_is_builtin = false;
@@ -1251,13 +1310,17 @@ impl AfWorkflowModalState {
                     self.error_notice_ko = saved.check.errors.first().map(format_finding_summary_ko);
                 }
                 self.check_result = Some(saved.check);
-                flushed_model
+                if let Some(error) = default_error {
+                    self.error_notice_ko = Some("흐름은 저장했지만 기본 모델을 저장하지 못했습니다.".into());
+                    self.raw_diagnostic_detail = Some(error);
+                }
+                true
             }
             Ok(desk_protocol::AfSaveCompositionOutcome::Conflict {
                 current_sha256,
                 message,
             }) => {
-                self.pending_save_model_default = None;
+                self.editor_modified = true;
                 self.status_notice_ko = None;
                 self.conflict_remote_sha256 = current_sha256.clone();
                 self.conflict_notice_ko = Some(
@@ -1268,15 +1331,15 @@ impl AfWorkflowModalState {
                     "conflict: {message} (remote={})",
                     current_sha256.as_deref().unwrap_or("none")
                 ));
-                None
+                false
             }
             Err(err) => {
-                self.pending_save_model_default = None;
+                self.editor_modified = true;
                 self.status_notice_ko = None;
                 self.error_notice_ko =
                     Some("작업 흐름을 저장하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요.".to_string());
                 self.raw_diagnostic_detail = Some(err);
-                None
+                false
             }
         }
     }
@@ -1431,17 +1494,9 @@ impl AfWorkflowModal {
         if self.state.busy || self.state.project_id.trim().is_empty() {
             return;
         }
-        match self.state.build_save_request() {
-            Ok((id, req)) => {
-                self.state.pending_save_model_default = if self.state.model_default_dirty {
-                    self.state.build_model_default_save_payload().ok()
-                } else {
-                    None
-                };
-                self.state.busy = true;
-                self.state.error_notice_ko = None;
-                self.state.conflict_notice_ko = None;
-                (self.callbacks.on_save)(id, req);
+        match self.state.begin_save() {
+            Ok((save, req)) => {
+                (self.callbacks.on_save)(save, req);
                 cx.notify();
             }
             Err(msg) => {
@@ -1471,7 +1526,7 @@ impl AfWorkflowModal {
     fn trigger_save_model_default(&mut self, cx: &mut Context<Self>) {
         match self.state.build_model_default_save_payload() {
             Ok((key, value)) => {
-                (self.callbacks.on_save_model_default)(key.clone(), value.clone());
+                (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), value.clone());
                 self.state.apply_model_default_saved_locally(&key, value);
                 cx.notify();
             }
@@ -1486,14 +1541,14 @@ impl AfWorkflowModal {
         let Some(key) = self.state.selected_flow_default_key() else {
             return;
         };
-        (self.callbacks.on_save_model_default)(key.clone(), None);
+        (self.callbacks.on_save_model_default)(self.state.connection, key.clone(), None);
         self.state.apply_model_default_saved_locally(&key, None);
         cx.notify();
     }
 
     fn trigger_apply_all_model_defaults(&mut self, cx: &mut Context<Self>) {
         let (keys, value) = self.state.build_apply_all_model_defaults_payload();
-        (self.callbacks.on_apply_all_model_defaults)(keys.clone(), value.clone());
+        (self.callbacks.on_apply_all_model_defaults)(self.state.connection, keys.clone(), value.clone());
         self.state
             .apply_model_defaults_saved_all_locally(&keys, value);
         cx.notify();
@@ -2390,7 +2445,6 @@ impl Render for AfWorkflowModal {
         let on_close_footer = self.callbacks.on_close.clone();
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_install_kit = self.callbacks.on_install_kit.clone();
-        let project_id = self.state.project_id.clone();
         let project_id_for_kit = self.state.project_id.clone();
 
         let header = div()
@@ -2454,11 +2508,13 @@ impl Render for AfWorkflowModal {
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                if !project_id.is_empty() {
-                                    on_refresh(project_id.clone());
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.state.project_id.is_empty() {
+                                    this.state.loading = true;
+                                    on_refresh(this.state.connection, this.state.project_id.clone());
+                                    cx.notify();
                                 }
-                            })
+                            }))
                             .child(if self.state.loading {
                                 "불러오는 중…"
                             } else {
@@ -4914,6 +4970,31 @@ mod tests {
     }
 
     #[test]
+    fn workflow_save_list_refresh_does_not_replace_newer_editor_changes() {
+        let mut state = AfWorkflowModalState::default();
+        let mut item = sample_builtin_item();
+        state.load_composition_item(&item);
+        state.loading = true;
+        state.select_default_provider(Some("codex"));
+        item.sha256 = Some("new-version".into());
+        let list = AfCompositionListResponse {
+            project: state.project_id.clone(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            builtins: vec![item],
+            customs: Vec::new(),
+        };
+        state.apply_list_response(list.clone());
+        assert_ne!(state.expected_sha256.as_deref(), Some("new-version"));
+        assert_eq!(state.builtins[0].sha256.as_deref(), Some("new-version"));
+        assert_eq!(state.model_default_provider.as_deref(), Some("codex"));
+        state.loading = true;
+        state.apply_list_response(list);
+        assert_eq!(state.expected_sha256.as_deref(), Some("new-version"));
+    }
+
+    #[test]
     fn no_op_tab_switch_preserves_exact_raw_yaml_bytes() {
         let mut state = AfWorkflowModalState::default();
         let raw_with_comments = format!("# 사용자 주석 보존\n{BUILTIN_TEMPLATE_CORE_STAGE1}");
@@ -4963,9 +5044,31 @@ mod tests {
         assert_eq!(state.custom_id_composer.text(), "core-stage1-custom");
         assert!(state.yaml_composer.text().starts_with("id: core-stage1-custom\n"));
 
-        let (id, req) = state.build_save_request().expect("valid save payload");
-        assert_eq!(id, "core-stage1-custom");
+        let (save, req) = state.begin_save().expect("valid save payload");
+        assert_eq!(save.id, "core-stage1-custom");
         assert_eq!(req.expected_sha256, Some(None));
+    }
+
+    #[test]
+    fn workflow_save_reopened_modal_with_same_project_and_flow_owns_only_its_own_save() {
+        let mut state = AfWorkflowModalState::default();
+        let project = "proj-1";
+        state.reset_for_project(7, project.into(), project.into());
+        state.clone_builtin_template("core-stage1");
+        let (old, _) = state.begin_save().unwrap();
+        state.reset_for_project(7, project.into(), project.into());
+        state.clone_builtin_template("core-stage1");
+        let (current, _) = state.begin_save().unwrap();
+        assert_eq!(old.id, current.id);
+        assert!(!state.apply_save_result(project, old, Err("old".into()), None));
+        assert!(state.busy && state.error_notice_ko.is_none());
+        assert_eq!(state.pending_save, Some(current.sequence));
+
+        state.load_composition_item(&sample_builtin_item());
+        assert!(!state.busy);
+        assert!(!state.apply_save_result(project, current, Err("wrong flow".into()), None));
+        assert!(state.error_notice_ko.is_none());
+        assert_eq!(state.selected_id.as_deref(), Some("core-stage1"));
     }
 
     #[test]
@@ -5379,14 +5482,14 @@ mod tests {
 
         state.select_default_provider(Some("codex"));
         assert!(state.model_default_dirty);
-        state.pending_save_model_default = state.build_model_default_save_payload().ok();
-        let failed_flush = state.apply_save_result(Err("validation error".to_string()));
-        assert!(failed_flush.is_none());
-        assert!(state.pending_save_model_default.is_none());
+        let project = state.project_id.clone();
+        let (failed, _) = state.begin_save().unwrap();
+        assert!(!state.apply_save_result(&project, failed, Err("validation error".into()), None));
+        assert!(state.pending_save.is_none());
         assert!(state.model_default_dirty);
 
-        state.pending_save_model_default = state.build_model_default_save_payload().ok();
-        let saved_flush = state.apply_save_result(Ok(
+        let (save, _) = state.begin_save().unwrap();
+        let saved_flush = state.apply_save_result(&project, save, Ok(
             desk_protocol::AfSaveCompositionOutcome::Saved(Box::new(
                 desk_protocol::AfSaveCompositionResponse {
                     id: "core-stage1-custom".to_string(),
@@ -5408,8 +5511,8 @@ mod tests {
                     },
                 },
             )),
-        ));
-        assert!(saved_flush.is_some());
+        ), None);
+        assert!(saved_flush);
         assert!(!state.model_default_dirty);
     }
 }
