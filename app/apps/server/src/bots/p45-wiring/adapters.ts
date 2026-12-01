@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -2456,6 +2457,98 @@ function verifyInspectionWorktreeGitdir(
   return { ok: true, worktreeGitDir, mirrorConfigPath };
 }
 
+function isInspectionDotGitMissing(worktreePath: string): boolean {
+  const dotGitPath = join(canonicalizePathIfExists(worktreePath), ".git");
+  try {
+    lstatSync(dotGitPath);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+  }
+}
+
+function findVerifiedInspectionWorktreeGitdirByPath(
+  worktreePath: string,
+  mirrorRepoPath: string,
+): string | null {
+  const absWt = canonicalizePathIfExists(worktreePath);
+  const absMirror = canonicalizePathIfExists(mirrorRepoPath);
+  const mirrorConfigPath = join(absMirror, "config");
+  if (!existsSync(mirrorConfigPath)) {
+    return null;
+  }
+  const worktreesDir = join(absMirror, "worktrees");
+  let worktreesStat;
+  try {
+    worktreesStat = lstatSync(worktreesDir);
+  } catch {
+    return null;
+  }
+  if (worktreesStat.isSymbolicLink() || !worktreesStat.isDirectory()) {
+    return null;
+  }
+  const matches: string[] = [];
+  for (const entry of readdirSync(worktreesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
+      continue;
+    }
+    const entryDir = join(worktreesDir, entry.name);
+    let entryStat;
+    try {
+      entryStat = lstatSync(entryDir);
+    } catch {
+      continue;
+    }
+    if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+      continue;
+    }
+    let realEntryDir: string;
+    try {
+      realEntryDir = realpathSync.native(entryDir);
+    } catch {
+      continue;
+    }
+    if (!isStrictDescendantPath(worktreesDir, realEntryDir)) {
+      continue;
+    }
+    const commonDirFile = join(realEntryDir, "commondir");
+    let commonStat;
+    try {
+      commonStat = lstatSync(commonDirFile);
+    } catch {
+      continue;
+    }
+    if (commonStat.isSymbolicLink() || !commonStat.isFile()) {
+      continue;
+    }
+    const commonRel = readFileSync(commonDirFile, "utf8").trim();
+    if (canonicalizePathIfExists(resolve(realEntryDir, commonRel)) !== absMirror) {
+      continue;
+    }
+    const gitdirFile = join(realEntryDir, "gitdir");
+    let gitdirStat;
+    try {
+      gitdirStat = lstatSync(gitdirFile);
+    } catch {
+      continue;
+    }
+    if (gitdirStat.isSymbolicLink() || !gitdirStat.isFile()) {
+      continue;
+    }
+    const rawGitdir = readFileSync(gitdirFile, "utf8").trim();
+    if (!rawGitdir) {
+      continue;
+    }
+    const resolvedGitdir = isAbsolute(rawGitdir) ? rawGitdir : resolve(realEntryDir, rawGitdir);
+    const linkedWorktreePath =
+      basename(resolvedGitdir) === ".git" ? dirname(resolvedGitdir) : resolvedGitdir;
+    if (canonicalizePathIfExists(linkedWorktreePath) === absWt) {
+      matches.push(realEntryDir);
+    }
+  }
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
 function hashInspectionGitConfigs(paths: readonly string[]): string | null {
   const hash = createHash("sha256");
   let count = 0;
@@ -2807,10 +2900,30 @@ function parseInspectionDiffPreview(
   return { files, hunks, truncatedFiles, truncatedHunks };
 }
 
+type InspectionGitExecutor = typeof execInspectionGit;
+
+function cleanupResidualInspectionWorktree(
+  safeMirror: string,
+  safeCheckout: string,
+  worktreeGitDir: string | null,
+): void {
+  if (existsSync(safeCheckout)) {
+    rmSync(safeCheckout, { recursive: true, force: true });
+  }
+  if (worktreeGitDir !== null) {
+    const mirrorWorktreesDir = join(canonicalizePathIfExists(safeMirror), "worktrees");
+    if (isStrictDescendantPath(mirrorWorktreesDir, worktreeGitDir) && existsSync(worktreeGitDir)) {
+      rmSync(worktreeGitDir, { recursive: true, force: true });
+    }
+  }
+}
+
 export function createLocalInspectionWorktreeRunner(opts?: {
   readonly forbiddenCodingRepoRoots?: readonly string[];
+  readonly execGit?: InspectionGitExecutor;
 }): InspectionWorktreeRunnerPort {
   const baseForbidden = opts?.forbiddenCodingRepoRoots ?? [];
+  const runGit = opts?.execGit ?? execInspectionGit;
 
   return {
     async createLockedCheckout(params) {
@@ -2920,11 +3033,70 @@ export function createLocalInspectionWorktreeRunner(opts?: {
         return { removed: false, inspection };
       }
 
-      await execInspectionGit(["-C", safeMirror, "worktree", "unlock", safeCheckout], {
+      const verifiedGitdir = verifyInspectionWorktreeGitdir(safeCheckout, safeMirror);
+      const worktreeGitDir = verifiedGitdir.ok
+        ? verifiedGitdir.worktreeGitDir
+        : isInspectionDotGitMissing(safeCheckout)
+          ? findVerifiedInspectionWorktreeGitdirByPath(safeCheckout, safeMirror)
+          : null;
+
+      await runGit(["-C", safeMirror, "worktree", "unlock", safeCheckout], {
         allowNonZeroExit: true,
       });
-      await execInspectionGit(["-C", safeMirror, "worktree", "remove", safeCheckout]);
-      await execInspectionGit(["-C", safeMirror, "worktree", "prune", "--expire=now"]);
+      const removeRes = await runGit(["-C", safeMirror, "worktree", "remove", safeCheckout], {
+        allowNonZeroExit: true,
+      });
+
+      if (removeRes.exitCode !== 0 && existsSync(safeCheckout)) {
+        if (isInspectionDotGitMissing(safeCheckout)) {
+          if (worktreeGitDir === null) {
+            throw new Error(
+              `E_GIT_EXEC_FAILED: refusing to force-delete unverified residual worktree "${safeCheckout}" (exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+            );
+          }
+          const residualStatus = await runGit(
+            [
+              `--git-dir=${worktreeGitDir}`,
+              `--work-tree=${canonicalizePathIfExists(safeCheckout)}`,
+              "status",
+              "--porcelain=v1",
+              "--untracked-files=all",
+            ],
+            { allowNonZeroExit: true },
+          );
+          const hasDirtyOrUntracked =
+            residualStatus.exitCode !== 0 ||
+            residualStatus.stdout
+              .split(/\r?\n/)
+              .some((line) => line.length >= 2 && line.slice(0, 2) !== " D");
+          if (hasDirtyOrUntracked) {
+            throw new Error(
+              `E_GIT_EXEC_FAILED: refusing to force-delete dirty residual worktree "${safeCheckout}" (exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+            );
+          }
+        } else {
+          const recheck = await inspectLocalWorktreeDirtyState(
+            safeCheckout,
+            safeMirror,
+            params.expectedBaseCommitSha,
+          );
+          if (!recheck.safeToRemove) {
+            throw new Error(
+              `E_GIT_EXEC_FAILED: refusing to force-delete dirty residual worktree "${safeCheckout}" (${recheck.reason}, exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+            );
+          }
+        }
+      }
+
+      cleanupResidualInspectionWorktree(safeMirror, safeCheckout, worktreeGitDir);
+
+      const checkoutRemains = existsSync(safeCheckout);
+      const metadataRemains = worktreeGitDir !== null && existsSync(worktreeGitDir);
+      if (checkoutRemains || metadataRemains) {
+        throw new Error(
+          `E_GIT_EXEC_FAILED: failed to clean target worktree "${safeCheckout}" (exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+        );
+      }
       return { removed: true, inspection };
     },
 

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { redactAndCount } from "@codeden/contracts";
 import { z } from "zod";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
@@ -76,6 +77,28 @@ export interface OutboundDeliveryRequest {
   readonly threadId?: string;
 }
 
+export type OutboundSuppressionReason = "no_reply" | "empty_after_sanitization";
+
+export type OutboundTextFilterResult =
+  | {
+      readonly action: "deliver";
+      readonly text: string;
+    }
+  | {
+      readonly action: "suppress";
+      readonly reason: OutboundSuppressionReason;
+    };
+
+export type NormalizedOutboundRequestResult =
+  | {
+      readonly action: "deliver";
+      readonly request: OutboundDeliveryRequest;
+    }
+  | {
+      readonly action: "suppress";
+      readonly reason: OutboundSuppressionReason;
+    };
+
 export interface OutboundDeliveryResult {
   readonly ok: boolean;
   readonly provider: MessengerProvider;
@@ -83,6 +106,8 @@ export interface OutboundDeliveryResult {
   readonly externalMessageId: string | null;
   readonly status: number;
   readonly deliveredAt: string;
+  readonly suppressed?: boolean;
+  readonly suppressionReason?: OutboundSuppressionReason;
   readonly errorCode?: string;
   readonly errorMessage?: string;
 }
@@ -232,15 +257,101 @@ export function computeCredentialFingerprint(secret: string): string {
   return `sha256:${digest}`;
 }
 
+const TELEGRAM_BOT_URL_TOKEN_RE = /(?<=\/bot)\d{5,20}:[A-Za-z0-9_-]{20,128}(?=$|[^A-Za-z0-9_-])/g;
+const SECRET_IDENTIFIER_CHAR_RE = /[\p{L}\p{N}_-]/u;
+const SHORT_WORD_LIKE_SECRET_RE = /^(?:[a-z]+|[A-Z]+)$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isShortWordLikeSecret(secret: string): boolean {
+  return secret.length < 16 && SHORT_WORD_LIKE_SECRET_RE.test(secret);
+}
+
+function isSecretIdentifierChar(char: string | undefined): boolean {
+  return char !== undefined && SECRET_IDENTIFIER_CHAR_RE.test(char);
+}
+
+function hasStandaloneSecretBoundary(
+  text: string,
+  start: number,
+  end: number,
+  excludeDotAdjacentIdentifiers: boolean,
+): boolean {
+  if (start > 0) {
+    const prev = text[start - 1];
+    if (isSecretIdentifierChar(prev) || prev === "@") {
+      return false;
+    }
+    if (
+      excludeDotAdjacentIdentifiers &&
+      prev === "." &&
+      start >= 2 &&
+      isSecretIdentifierChar(text[start - 2])
+    ) {
+      return false;
+    }
+  }
+  if (end < text.length) {
+    const next = text[end];
+    if (isSecretIdentifierChar(next) || next === "@") {
+      return false;
+    }
+    if (
+      excludeDotAdjacentIdentifiers &&
+      next === "." &&
+      end + 1 < text.length &&
+      isSecretIdentifierChar(text[end + 1])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function replaceExplicitSecretPatterns(text: string, secret: string, replacement: string): string {
+  const escaped = escapeRegExp(secret);
+  const botPathRe = new RegExp(`(\\/bot)${escaped}(?=$|[^\\p{L}\\p{N}_-])`, "gu");
+  let next = text.replace(botPathRe, `$1${replacement}`);
+  const credRe = new RegExp(`(?<!\\bmailto)(:)${escaped}(@)`, "g");
+  next = next.replace(credRe, `$1${replacement}$2`);
+  return next;
+}
+
+function replaceStandaloneSecretToken(text: string, secret: string, replacement: string): string {
+  const excludeDotAdjacentIdentifiers = isShortWordLikeSecret(secret);
+  let result = "";
+  let searchFrom = 0;
+  let copyFrom = 0;
+  while (searchFrom <= text.length - secret.length) {
+    const matchIndex = text.indexOf(secret, searchFrom);
+    if (matchIndex === -1) break;
+    const matchEnd = matchIndex + secret.length;
+    if (hasStandaloneSecretBoundary(text, matchIndex, matchEnd, excludeDotAdjacentIdentifiers)) {
+      result += text.slice(copyFrom, matchIndex) + replacement;
+      copyFrom = matchEnd;
+      searchFrom = matchEnd;
+    } else {
+      searchFrom = matchIndex + 1;
+    }
+  }
+  if (copyFrom === 0) return text;
+  return result + text.slice(copyFrom);
+}
+
 export function sanitizeSecretError(
   rawMessage: string,
   secrets: readonly (string | undefined)[],
 ): string {
-  let clean = rawMessage;
-  for (const secret of secrets) {
-    if (secret && secret.length >= 6) {
-      clean = clean.split(secret).join("[redacted]");
-    }
+  let clean = rawMessage.replace(TELEGRAM_BOT_URL_TOKEN_RE, "[redacted]");
+  clean = redactAndCount(clean, { mask: "[redacted]" }).text;
+  const orderedSecrets = [
+    ...new Set(secrets.filter((s): s is string => typeof s === "string" && s.length >= 6)),
+  ].sort((a, b) => b.length - a.length);
+  for (const secret of orderedSecrets) {
+    clean = replaceExplicitSecretPatterns(clean, secret, "[redacted]");
+    clean = replaceStandaloneSecretToken(clean, secret, "[redacted]");
   }
   return clean.slice(0, 300);
 }
@@ -474,6 +585,269 @@ export function createDefaultMessengerTransport(
       requestImpl,
     });
   };
+}
+
+const NO_REPLY_SENTINEL = "NO_REPLY";
+const EMPTY_THINKING_BLOCK_RE = /<(thinking|thought)\s*>\s*<\/\1\s*>/gi;
+const THINKING_BLOCK_RE = /<(thinking|thought)\s*>[\s\S]*?<\/\1\s*>/gi;
+const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/g;
+
+function collectMarkdownCodeRanges(
+  text: string,
+): readonly { readonly start: number; readonly end: number }[] {
+  const ranges: { readonly start: number; readonly end: number }[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const atLineStart = cursor === 0 || text[cursor - 1] === "\n";
+    if (atLineStart) {
+      let indent = 0;
+      while (indent < 4 && text[cursor + indent] === " ") {
+        indent += 1;
+      }
+      const fenceStart = cursor + indent;
+      if (
+        indent <= 3 &&
+        (text.startsWith("```", fenceStart) || text.startsWith("~~~", fenceStart))
+      ) {
+        const fenceChar = text[fenceStart] as string;
+        let fenceLen = 0;
+        while (text[fenceStart + fenceLen] === fenceChar) {
+          fenceLen += 1;
+        }
+        const headerEnd = text.indexOf("\n", fenceStart + fenceLen);
+        const infoString =
+          headerEnd === -1
+            ? text.slice(fenceStart + fenceLen)
+            : text.slice(fenceStart + fenceLen, headerEnd);
+        if (!(fenceChar === "`" && infoString.includes("`"))) {
+          if (headerEnd === -1) {
+            ranges.push({ start: cursor, end: text.length });
+            break;
+          }
+          let search = headerEnd + 1;
+          let closeEnd = text.length;
+          while (search < text.length) {
+            const lineEnd = text.indexOf("\n", search);
+            const rawLine = lineEnd === -1 ? text.slice(search) : text.slice(search, lineEnd);
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            let closeIndent = 0;
+            while (closeIndent < 4 && line[closeIndent] === " ") {
+              closeIndent += 1;
+            }
+            if (closeIndent <= 3) {
+              let closeLen = 0;
+              while (line[closeIndent + closeLen] === fenceChar) {
+                closeLen += 1;
+              }
+              if (closeLen >= fenceLen && /^[ \t]*$/.test(line.slice(closeIndent + closeLen))) {
+                closeEnd = lineEnd === -1 ? text.length : lineEnd + 1;
+                break;
+              }
+            }
+            if (lineEnd === -1) break;
+            search = lineEnd + 1;
+          }
+          ranges.push({ start: cursor, end: closeEnd });
+          cursor = closeEnd;
+          continue;
+        }
+      }
+    }
+    if (text[cursor] === "`") {
+      let tickLen = 0;
+      while (text[cursor + tickLen] === "`") {
+        tickLen += 1;
+      }
+      BLANK_LINE_RE.lastIndex = cursor + tickLen;
+      const blankMatch = BLANK_LINE_RE.exec(text);
+      const paragraphEnd = blankMatch ? blankMatch.index : text.length;
+      let scan = cursor + tickLen;
+      let closingStart = -1;
+      while (scan < paragraphEnd) {
+        if (text[scan] === "`") {
+          let runLen = 0;
+          while (scan + runLen < paragraphEnd && text[scan + runLen] === "`") {
+            runLen += 1;
+          }
+          if (runLen === tickLen) {
+            closingStart = scan;
+            break;
+          }
+          scan += runLen;
+          continue;
+        }
+        scan += 1;
+      }
+      if (closingStart !== -1) {
+        const end = closingStart + tickLen;
+        ranges.push({ start: cursor, end });
+        cursor = end;
+        continue;
+      }
+      cursor += tickLen;
+      continue;
+    }
+    cursor += 1;
+  }
+  return ranges;
+}
+
+function overlapsRanges(
+  start: number,
+  end: number,
+  ranges: readonly { readonly start: number; readonly end: number }[],
+): boolean {
+  for (const range of ranges) {
+    if (start < range.end && end > range.start) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripThinkingBlocksAndLeadingMemos(rawText: string): string {
+  let working = rawText;
+  while (true) {
+    let changed = false;
+    const codeRanges = collectMarkdownCodeRanges(working);
+    let lastEmptyBlockEnd = -1;
+    EMPTY_THINKING_BLOCK_RE.lastIndex = 0;
+    for (
+      let match = EMPTY_THINKING_BLOCK_RE.exec(working);
+      match !== null;
+      match = EMPTY_THINKING_BLOCK_RE.exec(working)
+    ) {
+      const matchStart = match.index;
+      const matchEnd = matchStart + match[0].length;
+      if (!overlapsRanges(matchStart, matchEnd, codeRanges)) {
+        lastEmptyBlockEnd = matchEnd;
+      }
+    }
+    if (lastEmptyBlockEnd > 0) {
+      working = working.slice(lastEmptyBlockEnd);
+      changed = true;
+    }
+
+    const remainingCodeRanges = collectMarkdownCodeRanges(working);
+    const parts: string[] = [];
+    let cursor = 0;
+    THINKING_BLOCK_RE.lastIndex = 0;
+    for (
+      let match = THINKING_BLOCK_RE.exec(working);
+      match !== null;
+      match = THINKING_BLOCK_RE.exec(working)
+    ) {
+      const matchStart = match.index;
+      const matchEnd = matchStart + match[0].length;
+      if (overlapsRanges(matchStart, matchEnd, remainingCodeRanges)) {
+        continue;
+      }
+      if (matchStart > cursor) {
+        parts.push(working.slice(cursor, matchStart));
+      }
+      cursor = matchEnd;
+      changed = true;
+    }
+    if (cursor > 0) {
+      if (cursor < working.length) {
+        parts.push(working.slice(cursor));
+      }
+      working = parts.join("");
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  return working.trim();
+}
+
+function hasTrailingStandaloneNoReply(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (trimmed.length === 0) continue;
+    return trimmed === NO_REPLY_SENTINEL;
+  }
+  return false;
+}
+
+export function normalizeOutboundChannelText(rawText: string): OutboundTextFilterResult {
+  const cleaned = stripThinkingBlocksAndLeadingMemos(rawText);
+  if (cleaned.length === 0) {
+    return { action: "suppress", reason: "empty_after_sanitization" };
+  }
+  if (hasTrailingStandaloneNoReply(cleaned)) {
+    return { action: "suppress", reason: "no_reply" };
+  }
+  return { action: "deliver", text: cleaned };
+}
+
+export function prepareOutboundDeliveryRequest(
+  request: OutboundDeliveryRequest,
+): NormalizedOutboundRequestResult {
+  if (!request.card && (request.text === undefined || request.text.trim().length === 0)) {
+    return { action: "deliver", request };
+  }
+  let nextText = request.text;
+  if (request.text !== undefined && request.text.trim().length > 0) {
+    const filteredText = normalizeOutboundChannelText(request.text);
+    if (filteredText.action === "suppress") {
+      return filteredText;
+    }
+    nextText = filteredText.text;
+  }
+  let nextCard = request.card;
+  if (request.card && request.card.body.trim().length > 0) {
+    const filteredBody = normalizeOutboundChannelText(request.card.body);
+    if (filteredBody.action === "suppress") {
+      return filteredBody;
+    }
+    if (filteredBody.text !== request.card.body) {
+      nextCard = { ...request.card, body: filteredBody.text };
+    }
+  }
+  return {
+    action: "deliver",
+    request: {
+      channelId: request.channelId,
+      ...(nextText !== undefined ? { text: nextText } : {}),
+      ...(nextCard !== undefined ? { card: nextCard } : {}),
+      ...(request.threadId !== undefined ? { threadId: request.threadId } : {}),
+    },
+  };
+}
+
+export function createSuppressedDeliveryResult(params: {
+  readonly provider: MessengerProvider;
+  readonly channelId: string;
+  readonly deliveredAt: string;
+  readonly reason: OutboundSuppressionReason;
+}): OutboundDeliveryResult {
+  return {
+    ok: true,
+    provider: params.provider,
+    channelId: params.channelId,
+    externalMessageId: null,
+    status: 204,
+    deliveredAt: params.deliveredAt,
+    suppressed: true,
+    suppressionReason: params.reason,
+  };
+}
+
+export function resolveDeliverableOutboundRequest(
+  request: OutboundDeliveryRequest,
+): OutboundDeliveryRequest {
+  const prepared = prepareOutboundDeliveryRequest(request);
+  if (prepared.action === "suppress") {
+    throw new MessengerAdapterError(
+      400,
+      "outbound_message_suppressed",
+      `Outbound channel delivery suppressed (${prepared.reason})`,
+    );
+  }
+  assertSafeOutboundContent(prepared.request);
+  return prepared.request;
 }
 
 export function assertSafeOutboundContent(request: OutboundDeliveryRequest): void {

@@ -8,6 +8,7 @@ import {
   constantTimeEqualHex,
   constantTimeEqualUtf8,
   createDefaultMessengerTransport,
+  createSuppressedDeliveryResult,
   DEFAULT_PROVIDER_METADATA,
   extractActionCommandFromCallback,
   MessengerAdapterError,
@@ -21,7 +22,9 @@ import {
   type OutboundDeliveryRequest,
   type OutboundDeliveryResult,
   parseWebhookJsonBody,
+  prepareOutboundDeliveryRequest,
   renderCardFallbackText,
+  resolveDeliverableOutboundRequest,
   sanitizeSecretError,
   toSafeEnvelopeId,
 } from "./connector-types";
@@ -279,27 +282,33 @@ export class WhatsAppChannelAdapter implements MessengerConnector {
   }
 
   formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>> {
-    assertSafeOutboundContent(request);
-    if (request.card?.buttons && request.card.buttons.length > 0) {
+    const normalized = resolveDeliverableOutboundRequest(request);
+    return this.formatNormalizedOutboundPayload(normalized);
+  }
+
+  private formatNormalizedOutboundPayload(
+    normalized: OutboundDeliveryRequest,
+  ): Readonly<Record<string, unknown>> {
+    if (normalized.card?.buttons && normalized.card.buttons.length > 0) {
       return Object.freeze({
         messaging_product: "whatsapp",
         recipient_type: "individual",
-        to: request.channelId,
+        to: normalized.channelId,
         type: "interactive",
         interactive: {
           type: "button",
           header: {
             type: "text",
-            text: request.card.title.slice(0, 60),
+            text: normalized.card.title.slice(0, 60),
           },
           body: {
-            text: request.card.body.slice(0, 1_024),
+            text: normalized.card.body.slice(0, 1_024),
           },
-          ...(request.card.expiresAt
-            ? { footer: { text: `Expires ${request.card.expiresAt}`.slice(0, 60) } }
+          ...(normalized.card.expiresAt
+            ? { footer: { text: `Expires ${normalized.card.expiresAt}`.slice(0, 60) } }
             : {}),
           action: {
-            buttons: request.card.buttons.slice(0, 3).map((button) => ({
+            buttons: normalized.card.buttons.slice(0, 3).map((button) => ({
               type: "reply",
               reply: {
                 id: `approve:${button.actionId}`.slice(0, 256),
@@ -310,11 +319,13 @@ export class WhatsAppChannelAdapter implements MessengerConnector {
         },
       });
     }
-    const text = request.card ? renderCardFallbackText(request.card) : (request.text ?? "");
+    const text = normalized.card
+      ? renderCardFallbackText(normalized.card)
+      : (normalized.text ?? "");
     return Object.freeze({
       messaging_product: "whatsapp",
       recipient_type: "individual",
-      to: request.channelId,
+      to: normalized.channelId,
       type: "text",
       text: {
         preview_url: false,
@@ -324,8 +335,18 @@ export class WhatsAppChannelAdapter implements MessengerConnector {
   }
 
   async sendMessage(request: OutboundDeliveryRequest): Promise<OutboundDeliveryResult> {
-    const payload = this.formatOutboundPayload(request);
     const deliveredAt = new Date(this.now()).toISOString();
+    const prepared = prepareOutboundDeliveryRequest(request);
+    if (prepared.action === "suppress") {
+      return createSuppressedDeliveryResult({
+        provider: this.provider,
+        channelId: request.channelId,
+        deliveredAt,
+        reason: prepared.reason,
+      });
+    }
+    assertSafeOutboundContent(prepared.request);
+    const payload = this.formatNormalizedOutboundPayload(prepared.request);
     try {
       const response = await this.transport({
         url: `${this.apiBaseUrl}/${this.apiVersion}/${this.phoneNumberId}/messages`,

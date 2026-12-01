@@ -131,6 +131,7 @@ impl<'a> Batch3Context<'a> {
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
             raw_query: self.raw_query,
+            content_type: None,
             body: self.body,
         }
     }

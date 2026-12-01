@@ -671,6 +671,7 @@ pub struct Batch2Context<'a> {
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub raw_query: Option<&'a str>,
+    pub content_type: Option<&'a str>,
     pub body: &'a [u8],
 }
 

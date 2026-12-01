@@ -7,6 +7,7 @@ import {
   computeCredentialFingerprint,
   constantTimeEqualHex,
   createDefaultMessengerTransport,
+  createSuppressedDeliveryResult,
   DEFAULT_MAX_WEBHOOK_SKEW_SECONDS,
   DEFAULT_PROVIDER_METADATA,
   extractActionCommandFromCallback,
@@ -22,7 +23,9 @@ import {
   type OutboundDeliveryRequest,
   type OutboundDeliveryResult,
   parseWebhookJsonBody,
+  prepareOutboundDeliveryRequest,
   renderCardFallbackText,
+  resolveDeliverableOutboundRequest,
   sanitizeSecretError,
   toSafeEnvelopeId,
 } from "./connector-types";
@@ -323,46 +326,54 @@ export class SlackChannelAdapter implements MessengerConnector {
   }
 
   formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>> {
-    assertSafeOutboundContent(request);
-    const text = request.card ? renderCardFallbackText(request.card) : (request.text ?? "");
+    const normalized = resolveDeliverableOutboundRequest(request);
+    return this.formatNormalizedOutboundPayload(normalized);
+  }
+
+  private formatNormalizedOutboundPayload(
+    normalized: OutboundDeliveryRequest,
+  ): Readonly<Record<string, unknown>> {
+    const text = normalized.card
+      ? renderCardFallbackText(normalized.card)
+      : (normalized.text ?? "");
     const payload: Record<string, unknown> = {
-      channel: request.channelId,
+      channel: normalized.channelId,
       text,
     };
-    if (request.threadId) {
-      payload.thread_ts = request.threadId;
+    if (normalized.threadId) {
+      payload.thread_ts = normalized.threadId;
     }
-    if (request.card) {
+    if (normalized.card) {
       const blocks: Record<string, unknown>[] = [
         {
           type: "header",
           text: {
             type: "plain_text",
-            text: request.card.title.slice(0, 150),
+            text: normalized.card.title.slice(0, 150),
           },
         },
         {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: request.card.body.slice(0, 3_000),
+            text: normalized.card.body.slice(0, 3_000),
           },
         },
       ];
-      if (request.card.riskLabel || request.card.expiresAt) {
+      if (normalized.card.riskLabel || normalized.card.expiresAt) {
         const metaParts = [
-          request.card.riskLabel ? `Risk: ${request.card.riskLabel}` : null,
-          request.card.expiresAt ? `Expires: ${request.card.expiresAt}` : null,
+          normalized.card.riskLabel ? `Risk: ${normalized.card.riskLabel}` : null,
+          normalized.card.expiresAt ? `Expires: ${normalized.card.expiresAt}` : null,
         ].filter((part): part is string => part !== null);
         blocks.push({
           type: "context",
           elements: [{ type: "mrkdwn", text: metaParts.join(" · ") }],
         });
       }
-      if (request.card.buttons && request.card.buttons.length > 0) {
+      if (normalized.card.buttons && normalized.card.buttons.length > 0) {
         blocks.push({
           type: "actions",
-          elements: request.card.buttons.map((button) => ({
+          elements: normalized.card.buttons.map((button) => ({
             type: "button",
             text: { type: "plain_text", text: button.label.slice(0, 75) },
             action_id: `approve:${button.actionId}`,
@@ -379,8 +390,18 @@ export class SlackChannelAdapter implements MessengerConnector {
   }
 
   async sendMessage(request: OutboundDeliveryRequest): Promise<OutboundDeliveryResult> {
-    const payload = this.formatOutboundPayload(request);
     const deliveredAt = new Date(this.now()).toISOString();
+    const prepared = prepareOutboundDeliveryRequest(request);
+    if (prepared.action === "suppress") {
+      return createSuppressedDeliveryResult({
+        provider: this.provider,
+        channelId: request.channelId,
+        deliveredAt,
+        reason: prepared.reason,
+      });
+    }
+    assertSafeOutboundContent(prepared.request);
+    const payload = this.formatNormalizedOutboundPayload(prepared.request);
     try {
       const response = await this.transport({
         url: `${this.apiBaseUrl}/chat.postMessage`,

@@ -6,6 +6,8 @@ import {
   createDefaultMessengerTransport,
   type MessengerHttpRequest,
   type MessengerHttpTransport,
+  normalizeOutboundChannelText,
+  sanitizeSecretError,
 } from "../src/channels/connector-types";
 import { DiscordChannelAdapter } from "../src/channels/discord-adapter";
 import { ChannelGateway } from "../src/channels/gateway";
@@ -972,5 +974,243 @@ describe("Messenger Connectors (Telegram, Slack, Discord, WhatsApp)", () => {
       | undefined;
     expect(callInit?.redirect).toBe("error");
     expect(callInit?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("masks stored secrets only at standalone token boundaries without corrupting emails, domains, or words while keeping structured secret masking", () => {
+    const preserved = sanitizeSecretError(
+      "Contact support@example.com or visit api.example.com for unsupported my_secret_value and top-secret-doc",
+      ["support", "example", "secret"],
+    );
+    expect(preserved).toBe(
+      "Contact support@example.com or visit api.example.com for unsupported my_secret_value and top-secret-doc",
+    );
+
+    const standalone = sanitizeSecretError(
+      'Auth failed for secret123, query ?key=secret123&ok=1, json {"s":"support"}, end secret123.',
+      ["secret123", "support"],
+    );
+    expect(standalone).toBe(
+      'Auth failed for [redacted], query ?key=[redacted]&ok=1, json {"s":"[redacted]"}, end [redacted].',
+    );
+
+    const structured = sanitizeSecretError(
+      `Upstream failed: https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage with ghp_1234567890abcdefghij1234567890 and https://alice:pass1234@proxy.example.com`,
+      [TG_BOT_TOKEN],
+    );
+    expect(structured).not.toContain(TG_BOT_TOKEN);
+    expect(structured).not.toContain("ghp_1234567890abcdefghij1234567890");
+    expect(structured).not.toContain("pass1234");
+    expect(structured).toContain("/bot[redacted]/sendMessage");
+    expect(structured).toContain("https://[redacted]@proxy.example.com");
+
+    const shortBotSecret = "12345:short_tok";
+    const proxyPass = "proxyPass99";
+    const longToken = "tok_9f8e7d6c5b4a3210_secret";
+    const highEntropyShort = "Ab3dE9fG";
+    const hardened = sanitizeSecretError(
+      `POST https://api.telegram.org/bot${shortBotSecret}/getMe via user:${proxyPass}@proxy.internal mailto:support@example.com file ${longToken}.json ${highEntropyShort}.expired`,
+      [shortBotSecret, proxyPass, longToken, highEntropyShort, "support", "example"],
+    );
+    expect(hardened).not.toContain(shortBotSecret);
+    expect(hardened).not.toContain(proxyPass);
+    expect(hardened).not.toContain(longToken);
+    expect(hardened).not.toContain(highEntropyShort);
+    expect(hardened).toContain("/bot[redacted]/getMe");
+    expect(hardened).toContain("user:[redacted]@proxy.internal");
+    expect(hardened).toContain("mailto:support@example.com");
+    expect(hardened).toContain("[redacted].json");
+    expect(hardened).toContain("[redacted].expired");
+  });
+
+  it("suppresses trailing standalone NO_REPLY, allows mid-body mentions, and strips internal memos before empty thinking/thought blocks across channel adapters", async () => {
+    expect(normalizeOutboundChannelText("NO_REPLY")).toEqual({
+      action: "suppress",
+      reason: "no_reply",
+    });
+    expect(
+      normalizeOutboundChannelText("Checked logs, nothing actionable.\n  NO_REPLY  \n\n"),
+    ).toEqual({
+      action: "suppress",
+      reason: "no_reply",
+    });
+    expect(normalizeOutboundChannelText("Use NO_REPLY when a turn should stay silent.")).toEqual({
+      action: "deliver",
+      text: "Use NO_REPLY when a turn should stay silent.",
+    });
+    expect(normalizeOutboundChannelText("Line 1\nNO_REPLY\nLine 3")).toEqual({
+      action: "deliver",
+      text: "Line 1\nNO_REPLY\nLine 3",
+    });
+    expect(
+      normalizeOutboundChannelText(
+        "Internal scratchpad memo that must not leak.\n<thinking></thinking>\nPublic reply for channel.",
+      ),
+    ).toEqual({
+      action: "deliver",
+      text: "Public reply for channel.",
+    });
+    expect(
+      normalizeOutboundChannelText(
+        "Internal planning note\n<thought>  \n</thought>\nFinal user answer.",
+      ),
+    ).toEqual({
+      action: "deliver",
+      text: "Final user answer.",
+    });
+    expect(
+      normalizeOutboundChannelText("Internal memo\n<thinking></thinking>\nNO_REPLY\n"),
+    ).toEqual({
+      action: "suppress",
+      reason: "no_reply",
+    });
+    expect(normalizeOutboundChannelText("Internal memo only\n<thinking>  </thinking>")).toEqual({
+      action: "suppress",
+      reason: "empty_after_sanitization",
+    });
+    expect(
+      normalizeOutboundChannelText("Example inline tag: `<thinking></thinking>` stays visible."),
+    ).toEqual({
+      action: "deliver",
+      text: "Example inline tag: `<thinking></thinking>` stays visible.",
+    });
+
+    const sentRequests: MessengerHttpRequest[] = [];
+    const transport: MessengerHttpTransport = async (req) => {
+      sentRequests.push(req);
+      if (req.url.includes("telegram.org")) {
+        return {
+          status: 200,
+          ok: true,
+          bodyText: JSON.stringify({ ok: true, result: { message_id: 901 } }),
+        };
+      }
+      if (req.url.includes("slack.com")) {
+        return {
+          status: 200,
+          ok: true,
+          bodyText: JSON.stringify({ ok: true, ts: "1732528800.000200" }),
+        };
+      }
+      if (req.url.includes("discord.com")) {
+        return {
+          status: 200,
+          ok: true,
+          bodyText: JSON.stringify({ id: "disc_901" }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        bodyText: JSON.stringify({ messages: [{ id: "wamid.901" }] }),
+      };
+    };
+
+    const registry = new MessengerConnectorRegistry({ transport, now: () => FIXED_NOW_MS });
+    registry.configure({
+      provider: "telegram",
+      config: { botToken: TG_BOT_TOKEN, webhookSecretToken: TG_WEBHOOK_SECRET },
+    });
+    registry.configure({
+      provider: "slack",
+      config: { botToken: SLACK_BOT_TOKEN, signingSecret: SLACK_SIGNING_SECRET },
+    });
+    registry.configure({
+      provider: "discord",
+      config: { botToken: DISCORD_BOT_TOKEN, mode: "socket" },
+    });
+    registry.configure({
+      provider: "whatsapp",
+      config: {
+        accessToken: WA_ACCESS_TOKEN,
+        phoneNumberId: WA_PHONE_ID,
+        appSecret: WA_APP_SECRET,
+      },
+    });
+
+    for (const [provider, channelId] of [
+      ["telegram", "tg_-100999"],
+      ["slack", "C_OPS"],
+      ["discord", "1234567890"],
+      ["whatsapp", "15551234567"],
+    ] as const) {
+      const suppressed = await registry.sendMessage(provider, {
+        channelId,
+        text: "Internal check complete.\nNO_REPLY\n",
+      });
+      expect(suppressed).toMatchObject({
+        ok: true,
+        provider,
+        channelId,
+        externalMessageId: null,
+        status: 204,
+        suppressed: true,
+        suppressionReason: "no_reply",
+      });
+    }
+    expect(sentRequests).toHaveLength(0);
+    expect(registry.listRecentEvents()[0]?.outcome).toBe("ignored");
+
+    await registry.sendMessage("slack", {
+      channelId: "C_OPS",
+      text: "Private memo before empty tag\n<thinking></thinking>\nDeploy succeeded.",
+    });
+    await registry.sendMessage("telegram", {
+      channelId: "tg_-100999",
+      text: "Mentioning NO_REPLY in the middle\nis allowed.",
+    });
+    expect(sentRequests).toHaveLength(2);
+    const slackPayload = JSON.parse(sentRequests[0]?.body ?? "{}") as { text: string };
+    expect(slackPayload.text).toBe("Deploy succeeded.");
+    const tgPayload = JSON.parse(sentRequests[1]?.body ?? "{}") as { text: string };
+    expect(tgPayload.text).toBe("Mentioning NO_REPLY in the middle\nis allowed.");
+
+    expect(
+      normalizeOutboundChannelText(
+        "Header\n   ~~~\n<thinking>kept inside indented tilde fence</thinking>\n  ~~~~\n<thinking>stripped outside</thinking>\nVisible reply.",
+      ),
+    ).toEqual({
+      action: "deliver",
+      text: "Header\n   ~~~\n<thinking>kept inside indented tilde fence</thinking>\n  ~~~~\n\nVisible reply.",
+    });
+
+    expect(
+      normalizeOutboundChannelText(
+        "Unmatched `backtick\n\nInternal memo\n<thinking>secret</thinking>\n\nNext `span` and text.",
+      ),
+    ).toEqual({
+      action: "deliver",
+      text: "Unmatched `backtick\n\nInternal memo\n\n\nNext `span` and text.",
+    });
+
+    expect(
+      normalizeOutboundChannelText(
+        "Unmatched `tick <thinking>must strip</thinking> ``double span`` end",
+      ),
+    ).toEqual({
+      action: "deliver",
+      text: "Unmatched `tick  ``double span`` end",
+    });
+
+    const beforeCount = sentRequests.length;
+    for (const [provider, channelId] of [
+      ["telegram", "tg_-100999"],
+      ["slack", "C_OPS"],
+      ["discord", "1234567890"],
+      ["whatsapp", "15551234567"],
+    ] as const) {
+      const nestedSuppressed = await registry.sendMessage(provider, {
+        channelId,
+        text: "<thi<thinking>inner</thinking>nking>secret</thinking>",
+      });
+      expect(nestedSuppressed).toMatchObject({
+        ok: true,
+        provider,
+        channelId,
+        status: 204,
+        suppressed: true,
+        suppressionReason: "empty_after_sanitization",
+      });
+    }
+    expect(sentRequests).toHaveLength(beforeCount);
   });
 });

@@ -6,7 +6,7 @@ use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
 use hyper::Response;
 
-use crate::auth::with_csp_header;
+use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -66,11 +66,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .header(CONTENT_DISPOSITION, disp)
                     .body(Full::new(bytes))
                     .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-                if ctx.skip_csp {
-                    resp
-                } else {
-                    with_csp_header(resp, ctx.csp_host)
-                }
+                with_sandboxed_artifact_headers(resp)
             }
             Err(err) => db_error_response(err, ctx),
         });

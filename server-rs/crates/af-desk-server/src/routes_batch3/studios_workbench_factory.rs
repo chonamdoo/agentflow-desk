@@ -12,6 +12,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
@@ -1593,22 +1594,22 @@ async fn handle_harness_qa_evidence(
                     "Image artifact SHA-256 mismatch",
                 ));
             }
-            let mime = artifact
+            let raw_mime = artifact
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream");
-            return Some(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, mime)
-                    .header(CONTENT_LENGTH, bytes.len().to_string())
-                    .header(CACHE_CONTROL, "private, no-store")
-                    .header(HeaderName::from_static("x-content-type-options"), "nosniff")
-                    .header(HeaderName::from_static("x-content-sha256"), actual_sha)
-                    .header(CONTENT_DISPOSITION, "inline")
-                    .body(Full::new(Bytes::from(bytes)))
-                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-            );
+            let (content_type, inline) = safe_inline_content_type(raw_mime, &bytes);
+            let disposition = if inline { "inline" } else { "attachment" };
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(CONTENT_LENGTH, bytes.len().to_string())
+                .header(CACHE_CONTROL, "private, no-store")
+                .header(HeaderName::from_static("x-content-sha256"), actual_sha)
+                .header(CONTENT_DISPOSITION, disposition)
+                .body(Full::new(Bytes::from(bytes)))
+                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+            return Some(with_sandboxed_artifact_headers(resp));
         }
 
         if !rest.is_empty() && !rest.contains('/') && *method == Method::GET {

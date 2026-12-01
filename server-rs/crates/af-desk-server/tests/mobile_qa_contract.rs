@@ -223,7 +223,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         "PUT",
         &format!("/api/qa-node/jobs/{qid}/android/1/artifacts/shot-1.png"),
         Some("image/png"),
-        b"png-bytes".to_vec(),
+        b"\x89PNG\r\n\x1a\n\x00".to_vec(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

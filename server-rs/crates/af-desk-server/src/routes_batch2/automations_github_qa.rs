@@ -5,14 +5,16 @@ use std::sync::Arc;
 use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
-use http::{HeaderName, Method, StatusCode};
+use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::auth::with_csp_header;
+use crate::artifact_security::{
+    content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
+};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
@@ -41,11 +43,7 @@ pub(crate) async fn handle_local_qa(
                 .header(CACHE_CONTROL, "no-store")
                 .body(Full::new(Bytes::from(bytes)))
                 .expect("static QA image headers are valid");
-            if ctx.skip_csp {
-                response
-            } else {
-                with_csp_header(response, ctx.csp_host)
-            }
+            with_sandboxed_artifact_headers(response)
         }
         Err(err) => json_error_opts(
             err.status,
@@ -1025,15 +1023,23 @@ async fn handle_qa(
                     ctx.skip_csp,
                 ));
             };
-            return Some(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, "application/octet-stream")
-                    .header(CONTENT_LENGTH, bytes.len().to_string())
-                    .header(HeaderName::from_static("x-content-type-options"), "nosniff")
-                    .body(Full::new(Bytes::from(bytes)))
-                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-            );
+            let disp = content_disposition_header(false, segs[5]);
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(CONTENT_LENGTH, bytes.len().to_string())
+                .header(CONTENT_DISPOSITION, disp)
+                .body(Full::new(Bytes::from(bytes)))
+                .unwrap_or_else(|_| {
+                    json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "response_build_failed",
+                        "Failed to build artifact response",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                });
+            return Some(with_sandboxed_artifact_headers(resp));
         }
         if segs.len() == 4 && segs[1] == "jobs" && segs[3] == "rerun" && *method == Method::POST {
             if let Err(r) = parse_json_body_or_empty_obj(ctx.body, ctx) {
@@ -1080,6 +1086,15 @@ async fn handle_qa(
                     segs[1].to_string(),
                     segs[4].to_string(),
                 );
+                if let Err(err) = validate_artifact_upload(ctx.content_type, &aid, ctx.body) {
+                    return Some(json_error_opts(
+                        err.status,
+                        err.code,
+                        &err.message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let qa_root = ctx.data_dir.join("qa-artifacts");
                 let rel = format!("{rid}/{plat}/{att}/{aid}");
                 let _ = fs::create_dir_all(&qa_root);

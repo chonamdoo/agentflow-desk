@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { type Dirent, existsSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { git, gitText } from "../git/exec";
 import { withCommonDirLock } from "./repo-lock";
 
@@ -22,9 +22,98 @@ function genKey(home: string, repo: string, target?: string): string {
   return `${resolve(home)}\0${entryKey(repo, target)}`;
 }
 
-async function canonicalPath(path: string): Promise<string> {
-  const real = await realpath(path).catch(() => resolve(path));
-  return process.platform === "win32" ? real.toLowerCase() : real;
+export async function canonicalWorktreePath(path: string): Promise<string> {
+  const abs = resolve(path);
+  const direct = await realpath(abs).catch(() => null);
+  if (direct !== null) {
+    return process.platform === "win32" ? direct.toLowerCase() : direct;
+  }
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(basename(cursor));
+    cursor = parent;
+    const realParent = await realpath(cursor).catch(() => null);
+    if (realParent !== null) {
+      const joined = join(realParent, ...missingSegments);
+      return process.platform === "win32" ? joined.toLowerCase() : joined;
+    }
+  }
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+export async function pruneSingleWorktreeMetadata(
+  repo: string,
+  targetPath: string,
+  opts: { force?: boolean; log?: (message: string) => void } = {},
+): Promise<void> {
+  const rawCommonDir = (await gitText(repo, ["rev-parse", "--git-common-dir"])).trim();
+  if (!rawCommonDir) return;
+  const resolvedCommon = isAbsolute(rawCommonDir) ? rawCommonDir : resolve(repo, rawCommonDir);
+  const commonDir = await realpath(resolvedCommon).catch(() => resolvedCommon);
+  const worktreesDir = join(commonDir, "worktrees");
+  const worktreesStat = await lstat(worktreesDir).catch((error) => {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!worktreesStat) return;
+  if (worktreesStat.isSymbolicLink() || !worktreesStat.isDirectory()) {
+    throw new Error(
+      `Refusing to prune non-directory or symlinked worktrees directory: ${worktreesDir}`,
+    );
+  }
+  let entries: Dirent[];
+  try {
+    entries = await readdir(worktreesDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return;
+    throw error;
+  }
+  const canonicalTarget = await canonicalWorktreePath(targetPath);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const entryDir = join(worktreesDir, entry.name);
+    const entryStat = await lstat(entryDir).catch(() => null);
+    if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
+    const gitdirFile = join(entryDir, "gitdir");
+    const gitdirStat = await lstat(gitdirFile).catch(() => null);
+    if (!gitdirStat || gitdirStat.isSymbolicLink() || !gitdirStat.isFile()) continue;
+    const rawGitdir = (await readFile(gitdirFile, "utf8")).trim();
+    if (!rawGitdir) continue;
+    const resolvedGitdir = isAbsolute(rawGitdir) ? rawGitdir : resolve(entryDir, rawGitdir);
+    const linkedWorktreePath =
+      basename(resolvedGitdir) === ".git" ? dirname(resolvedGitdir) : resolvedGitdir;
+    const canonicalEntry = await canonicalWorktreePath(linkedWorktreePath);
+    if (canonicalEntry !== canonicalTarget) continue;
+    const dotGitExists = await lstat(resolvedGitdir)
+      .then(() => true)
+      .catch(() => false);
+    if (dotGitExists) continue;
+    const lockedFile = join(entryDir, "locked");
+    const lockedStat = await lstat(lockedFile).catch((error) => {
+      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (lockedStat !== null) {
+      if (!opts.force) {
+        opts.log?.(`worktree prune skipped locked metadata for ${targetPath} (${entryDir})`);
+        continue;
+      }
+      await git(repo, ["worktree", "unlock", linkedWorktreePath]);
+      const stillLocked = await lstat(lockedFile)
+        .then(() => true)
+        .catch((error) => (error as NodeJS.ErrnoException | null)?.code !== "ENOENT");
+      if (stillLocked) {
+        opts.log?.(
+          `worktree prune skipped metadata for ${targetPath}; locked file remained after unlock`,
+        );
+        continue;
+      }
+    }
+    await rm(entryDir, { recursive: true, force: true });
+  }
 }
 
 export async function listRepoWorktrees(
@@ -264,9 +353,6 @@ export async function retryPendingPrunes(
   const skipped = new Set((opts.skip ?? []).map((repo) => resolve(repo)));
   const prunedSet = new Set<string>();
   const removable = new Map<string, number>();
-  const runPrune =
-    opts.runPrune ??
-    ((repo: string) => withCommonDirLock(repo, "worktree", () => git(repo, ["worktree", "prune"])));
   const readWorktrees = opts.listWorktrees ?? listRepoWorktrees;
 
   const byRepo = new Map<string, PendingPruneEntry[]>();
@@ -289,26 +375,43 @@ export async function retryPendingPrunes(
       continue;
     }
     try {
-      await runPrune(repo);
+      if (opts.runPrune) {
+        await opts.runPrune(repo);
+      } else {
+        const targets = entriesWithGen
+          .map(({ entry }) => entry.target)
+          .filter((target): target is string => target !== undefined);
+        if (targets.length > 0) {
+          await withCommonDirLock(repo, "worktree", async () => {
+            for (const target of targets) {
+              await pruneSingleWorktreeMetadata(repo, target, { log: opts.log });
+            }
+          });
+        }
+      }
       const needsListing = entriesWithGen.some(({ entry }) => entry.target !== undefined);
       let registeredPaths: Set<string> | null = null;
       if (needsListing) {
         const listed = await readWorktrees(repo);
         registeredPaths = new Set<string>();
         for (const wt of listed) {
-          registeredPaths.add(await canonicalPath(wt.path));
+          registeredPaths.add(await canonicalWorktreePath(wt.path));
         }
       }
       let clearedAny = false;
       for (const { entry, genBefore } of entriesWithGen) {
         if (entry.target && registeredPaths) {
-          const targetCanon = await canonicalPath(entry.target);
+          const targetCanon = await canonicalWorktreePath(entry.target);
           if (registeredPaths.has(targetCanon)) {
             opts.log?.(
               `worktree prune retry kept pending marker for ${entry.repo} (${entry.target} still registered)`,
             );
             continue;
           }
+        } else if (!entry.target && !opts.runPrune) {
+          opts.log?.(
+            `worktree prune retry ignored and cleared legacy targetless pending prune entry for ${entry.repo}`,
+          );
         }
         clearedAny = true;
         removable.set(entryKey(entry.repo, entry.target), genBefore);

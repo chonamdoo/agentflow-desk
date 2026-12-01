@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 use af_desk_db::DbError;
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use http::{HeaderName, StatusCode};
+use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::artifact_security::{
+    content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
+};
 
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
@@ -162,31 +166,25 @@ fn serve_artifact_file(
             ctx.skip_csp,
         );
     };
-    let inline = matches!(
-        media_type,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    );
-    let ct = if inline {
-        media_type
-    } else {
-        "application/octet-stream"
-    };
-    let disp_kind = if inline { "inline" } else { "attachment" };
-    let safe_name = name.replace(['"', '\\', '\r', '\n'], "_");
-    let disp = format!("{disp_kind}; filename=\"{safe_name}\"");
-    Response::builder()
+    let (ct, inline) = safe_inline_content_type(media_type, &bytes);
+    let disp = content_disposition_header(inline, name);
+    let resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, ct)
         .header(CONTENT_LENGTH, bytes.len().to_string())
         .header(CONTENT_DISPOSITION, disp)
-        .header(HeaderName::from_static("x-content-type-options"), "nosniff")
-        .header(
-            HeaderName::from_static("content-security-policy"),
-            "default-src 'none'; sandbox",
-        )
         .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
         .body(Full::new(Bytes::from(bytes)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+        .unwrap_or_else(|_| {
+            json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response_build_failed",
+                "Failed to build artifact response",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        });
+    with_sandboxed_artifact_headers(resp)
 }
 
 fn list_fs_directories(

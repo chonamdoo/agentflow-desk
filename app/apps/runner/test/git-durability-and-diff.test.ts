@@ -331,6 +331,21 @@ describe("worktree metadata prune durability (#41386)", () => {
     expect(afterCap.some((entry) => entry.repo === newestRepo)).toBe(true);
     expect(afterCap.some((entry) => entry.repo === resolve(capHome, "repo-0"))).toBe(false);
     expect(capLogs.some((msg) => msg.includes("evicted oldest entry"))).toBe(true);
+
+    const legacyHome = tempDir("codeden-prune-legacy-home-");
+    dirs.push(legacyHome);
+    homes.push(legacyHome);
+    await recordPendingPrune(legacyHome, repo);
+    const legacyLogs: string[] = [];
+    const legacyRetried = await retryPendingPrunes(legacyHome, {
+      log: (msg) => legacyLogs.push(msg),
+    });
+    expect(legacyRetried).toEqual({ pruned: [repo], remaining: [] });
+    expect(legacyLogs.some((msg) => msg.includes("legacy targetless"))).toBe(true);
+
+    const skipLogs: string[] = [];
+    await expect(pruneWorktrees(repo, { log: (msg) => skipLogs.push(msg) })).resolves.toBe(true);
+    expect(skipLogs.some((msg) => msg.includes("no targetPath"))).toBe(true);
   });
 });
 

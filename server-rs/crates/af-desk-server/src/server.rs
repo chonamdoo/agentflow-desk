@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use bytes::{Buf, Bytes};
-use http::header::{CONNECTION, CONTENT_LENGTH, HOST, SET_COOKIE, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE, TRANSFER_ENCODING};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
@@ -2234,6 +2234,10 @@ async fn dispatch_authenticated(
             csp_host: csp_host_ref,
             skip_csp,
             raw_query: parts.uri.query(),
+            content_type: parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|val| val.to_str().ok()),
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {

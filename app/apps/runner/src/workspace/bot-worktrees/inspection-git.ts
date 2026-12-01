@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type DirtyInspectionResult,
@@ -320,6 +320,95 @@ export function verifyWorktreeGitdirInsideMirror(
   return { ok: true, worktreeGitDir, mirrorConfigPath };
 }
 
+function isDotGitMissing(worktreePath: string): boolean {
+  const dotGitPath = join(canonicalizeIfExists(worktreePath), ".git");
+  try {
+    lstatSync(dotGitPath);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+  }
+}
+
+function findVerifiedWorktreeGitdirByPath(worktreePath: string, mirrorRepoPath: string): string | null {
+  const absWt = canonicalizeIfExists(worktreePath);
+  const absMirror = canonicalizeIfExists(mirrorRepoPath);
+  const mirrorConfigPath = join(absMirror, "config");
+  if (!existsSync(mirrorConfigPath)) {
+    return null;
+  }
+  const worktreesDir = join(absMirror, "worktrees");
+  let worktreesStat;
+  try {
+    worktreesStat = lstatSync(worktreesDir);
+  } catch {
+    return null;
+  }
+  if (worktreesStat.isSymbolicLink() || !worktreesStat.isDirectory()) {
+    return null;
+  }
+  const matches: string[] = [];
+  for (const entry of readdirSync(worktreesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
+      continue;
+    }
+    const entryDir = join(worktreesDir, entry.name);
+    let entryStat;
+    try {
+      entryStat = lstatSync(entryDir);
+    } catch {
+      continue;
+    }
+    if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+      continue;
+    }
+    let realEntryDir: string;
+    try {
+      realEntryDir = realpathSync.native(entryDir);
+    } catch {
+      continue;
+    }
+    if (!isStrictDescendant(worktreesDir, realEntryDir)) {
+      continue;
+    }
+    const commonDirFile = join(realEntryDir, "commondir");
+    let commonStat;
+    try {
+      commonStat = lstatSync(commonDirFile);
+    } catch {
+      continue;
+    }
+    if (commonStat.isSymbolicLink() || !commonStat.isFile()) {
+      continue;
+    }
+    const commonRel = readFileSync(commonDirFile, "utf8").trim();
+    if (canonicalizeIfExists(resolve(realEntryDir, commonRel)) !== absMirror) {
+      continue;
+    }
+    const gitdirFile = join(realEntryDir, "gitdir");
+    let gitdirStat;
+    try {
+      gitdirStat = lstatSync(gitdirFile);
+    } catch {
+      continue;
+    }
+    if (gitdirStat.isSymbolicLink() || !gitdirStat.isFile()) {
+      continue;
+    }
+    const rawGitdir = readFileSync(gitdirFile, "utf8").trim();
+    if (!rawGitdir) {
+      continue;
+    }
+    const resolvedGitdir = isAbsolute(rawGitdir) ? rawGitdir : resolve(realEntryDir, rawGitdir);
+    const linkedWorktreePath =
+      basename(resolvedGitdir) === ".git" ? dirname(resolvedGitdir) : resolvedGitdir;
+    if (canonicalizeIfExists(linkedWorktreePath) === absWt) {
+      matches.push(realEntryDir);
+    }
+  }
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
 export function resolveGitConfigPath(repoOrWorktreeDir: string): string | null {
   const absDir = canonicalizeIfExists(repoOrWorktreeDir);
   const directConfig = join(absDir, "config");
@@ -471,6 +560,12 @@ export async function runInspectionGitCommand(
         cmd.worktreePath,
       );
       assertNotCodingCommonRepo(safeWt, options.forbiddenCodingRepoRoots);
+      const verified = verifyWorktreeGitdirInsideMirror(safeWt, safeMirrorDir);
+      const worktreeGitDir = verified.ok
+        ? verified.worktreeGitDir
+        : isDotGitMissing(safeWt)
+          ? findVerifiedWorktreeGitdirByPath(safeWt, safeMirrorDir)
+          : null;
       await execHardenedGit(["-C", safeMirrorDir, "worktree", "unlock", safeWt], {
         allowNonZeroExit: true,
       });
@@ -479,11 +574,32 @@ export async function runInspectionGitCommand(
         removeArgs.push("--force");
       }
       removeArgs.push(safeWt);
-      return execHardenedGit(removeArgs);
+      const removeRes = await execHardenedGit(removeArgs, { allowNonZeroExit: true });
+      if (!cmd.force && removeRes.exitCode !== 0 && existsSync(safeWt)) {
+        throw new InspectionGitError(
+          "E_GIT_EXEC_FAILED",
+          `Refusing to force-delete remaining worktree "${safeWt}" after git worktree remove failed (exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+        );
+      }
+      if (existsSync(safeWt)) {
+        rmSync(safeWt, { recursive: true, force: true });
+      }
+      if (worktreeGitDir !== null) {
+        const mirrorWorktreesDir = join(canonicalizeIfExists(safeMirrorDir), "worktrees");
+        if (isStrictDescendant(mirrorWorktreesDir, worktreeGitDir) && existsSync(worktreeGitDir)) {
+          rmSync(worktreeGitDir, { recursive: true, force: true });
+        }
+      }
+      const checkoutRemains = existsSync(safeWt);
+      const metadataRemains = worktreeGitDir !== null && existsSync(worktreeGitDir);
+      if (checkoutRemains || metadataRemains) {
+        throw new InspectionGitError(
+          "E_GIT_EXEC_FAILED",
+          `Failed to clean target worktree "${safeWt}" (exit ${removeRes.exitCode}): ${removeRes.stderr.trim()}`,
+        );
+      }
+      return { stdout: removeRes.stdout, stderr: removeRes.stderr, exitCode: 0 };
     }
-
-    case "worktree_prune_expire_now":
-      return execHardenedGit(["-C", safeMirrorDir, "worktree", "prune", "--expire=now"]);
 
     case "status_porcelain": {
       const safeWt = assertInsideDeskPrivateRoot(

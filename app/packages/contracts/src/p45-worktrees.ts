@@ -90,9 +90,6 @@ export const InspectionGitCommandSchema = z.discriminatedUnion("kind", [
     force: z.boolean().optional(),
   }),
   z.object({
-    kind: z.literal("worktree_prune_expire_now"),
-  }),
-  z.object({
     kind: z.literal("status_porcelain"),
     worktreePath: SafeAbsolutePathSchema,
   }),
