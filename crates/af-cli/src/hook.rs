@@ -2803,7 +2803,9 @@ fn owner_context(input: OwnerCtxInput<'_>, diag: &mut HookDiag) -> Verdict {
         input.common,
         marker.len() + input.live.len(),
     );
-    if matches!(scope, "suffix" | "pointer") && !copy_is_recorded(input.dir, input.run, &emitted) {
+    if matches!(scope, "suffix" | "pointer" | "spec_elided")
+        && !copy_is_recorded(input.dir, input.run, &emitted)
+    {
         let line = crate::render_cmd::COPY_NOT_RECORDED;
         let _ = writeln!(io::stderr().lock(), "{line}");
         diag.push(DiagSpec {
@@ -2947,13 +2949,6 @@ fn holds_render(
     })
 }
 
-/// The render as it fits the host's context limit (§33.13: Claude Code
-/// 2.1.312 replaces an `additionalContext` over 10,000 bytes by a file
-/// preview): the whole render when it fits; otherwise the whole render with
-/// the rework reasons' review bodies elided (their header and copy lines
-/// kept, §34 r1 7); otherwise a pointer to the render file followed by the
-/// (elided) variable suffix; otherwise the pointer alone. The scope names
-/// which one was handed over.
 fn bounded_render(
     bytes: &str,
     emitted: &af_core::record::RenderEmitted,
@@ -2989,6 +2984,22 @@ fn bounded(
     {
         return (format!("{prefix}{short}"), "reasons_elided");
     }
+    if prefix.lines().any(|l| l.starts_with(SKILL_OPEN))
+        && let Some(lean) = elide_spec_items(elided.as_deref().unwrap_or(suffix))
+    {
+        let note = format!(
+            "{RENDER_POINTER} {} {} {}>>>\n(This render exceeds the host's context limit: the stable rules and the \
+             attached skills are above; the criteria and review texts below are left out — read the full render \
+             in that file before you work. The current state follows.)\n",
+            path.display(),
+            emitted.render_digest,
+            bytes.len()
+        );
+        let kept = format!("{prefix}{note}{lean}");
+        if kept.len() + reserve <= max {
+            return (kept, "spec_elided");
+        }
+    }
     let pointer = format!(
         "{RENDER_POINTER} {} {} {}>>>\n(This render exceeds the host's context limit: the stable rules and the \
          attached skills are in that file — read it in full before you work. The current state follows.)\n",
@@ -3008,6 +3019,32 @@ fn bounded(
     } else {
         (pointer, "pointer")
     }
+}
+
+const SKILL_OPEN: &str = "<<<skill ";
+
+const SPEC_ELIDED: &str = "(the requirement text is in the render file named above; it is left out here to fit the host's context limit)";
+
+fn elide_spec_items(suffix: &str) -> Option<String> {
+    let mut out = String::with_capacity(suffix.len());
+    let mut lines = suffix.split_inclusive('\n');
+    let mut any = false;
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        if !line.starts_with("<spec-item ") {
+            continue;
+        }
+        for rest in lines.by_ref() {
+            if rest.trim_end_matches('\n') == "</spec-item>" {
+                out.push_str(SPEC_ELIDED);
+                out.push('\n');
+                out.push_str(rest);
+                break;
+            }
+        }
+        any = true;
+    }
+    any.then_some(out)
 }
 
 /// The line that stands for an elided review body (§34 r1 7).
@@ -4190,6 +4227,106 @@ mod rework_tests {
         assert_eq!(
             bounded(&plain, &emitted(prefix.len()), path, 0, plain.len() - 1).1,
             "suffix"
+        );
+    }
+
+    fn criteria(width: usize) -> String {
+        format!(
+            "\n---\n\n## This invocation\ncriteria:\n<spec-item id=\"S1\" source=\"agent\" rev=\"1\" verifier=\"test\">\ncriterion one {}\n</spec-item>\n<spec-item id=\"S2\" source=\"agent\" rev=\"1\" verifier=\"test\">\ncriterion two &lt;spec-item x&gt;\n</spec-item>\n\n## Next\nnext\n",
+            "x".repeat(width)
+        )
+    }
+
+    fn skilled_prefix(rules: usize) -> String {
+        format!(
+            "{}\n## Skills\n<<<skill s abc 20>>>\nSKILL-BODY\n<<<end skill s abc>>>\n",
+            "P".repeat(rules)
+        )
+    }
+
+    #[test]
+    fn the_spec_stage_keeps_the_tag_lines_and_drops_the_bodies() {
+        let lean = elide_spec_items(&criteria(3000)).expect("a block");
+        assert!(
+            lean.contains("<spec-item id=\"S1\" source=\"agent\" rev=\"1\" verifier=\"test\">\n")
+        );
+        assert!(!lean.contains("criterion one") && !lean.contains("criterion two"));
+        assert!(lean.contains(&format!("{SPEC_ELIDED}\n</spec-item>\n")));
+        assert_eq!(lean.matches(SPEC_ELIDED).count(), 2);
+        assert!(lean.ends_with("## Next\nnext\n"));
+        assert_eq!(elide_spec_items("\n## Next\nnext\n"), None);
+    }
+
+    #[test]
+    fn bounded_keeps_the_skill_bodies_before_the_criteria() {
+        let prefix = skilled_prefix(2000);
+        let text = format!("{prefix}{}", criteria(3000));
+        let e = emitted(prefix.len());
+        let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
+        assert_eq!(bounded(&text, &e, path, 0, text.len()).1, "full");
+        let (kept, scope) = bounded(&text, &e, path, 0, text.len() - 1);
+        assert_eq!(scope, "spec_elided");
+        assert!(kept.starts_with(&prefix) && kept.contains("SKILL-BODY"));
+        assert!(
+            kept.contains(RENDER_POINTER) && kept.contains("/c/agent-flow/runs/r/render/i6-2.md")
+        );
+        assert!(!kept.contains("criterion one") && kept.contains("<spec-item id=\"S2\""));
+        assert!(kept.len() < text.len());
+        let (_, scope) = bounded(&text, &e, path, 0, kept.len());
+        assert_eq!(scope, "spec_elided");
+    }
+
+    #[test]
+    fn bounded_falls_back_to_the_pointer_when_the_skill_bodies_do_not_fit() {
+        let prefix = skilled_prefix(6000);
+        let text = format!("{prefix}{}", criteria(1500));
+        let e = emitted(prefix.len());
+        let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
+        let (kept, scope) = bounded(&text, &e, path, 0, text.len() - 1);
+        assert_eq!(scope, "spec_elided");
+        assert!(kept.contains("SKILL-BODY"));
+        let rule = af_core::render::DATA_RULE.len() + 1;
+        let (tail, scope) = bounded(&text, &e, path, 0, 2300 + rule);
+        assert_eq!(scope, "suffix");
+        assert!(!tail.contains("SKILL-BODY") && tail.contains("criterion one"));
+        assert_eq!(bounded(&text, &e, path, 0, 50).1, "pointer");
+    }
+
+    #[test]
+    fn bounded_skips_the_spec_stage_without_an_inline_skill() {
+        let prefix = "P".repeat(2000) + "\n";
+        let text = format!("{prefix}{}", criteria(3000));
+        let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
+        let (tail, scope) = bounded(&text, &emitted(prefix.len()), path, 0, text.len() - 1);
+        assert_eq!(scope, "suffix");
+        assert!(tail.contains("criterion one") && !tail.contains(&prefix));
+        let indexed = format!("{prefix}<<<skill-index s abc 20>>>\n");
+        let text = format!("{indexed}{}", criteria(3000));
+        assert_eq!(
+            bounded(&text, &emitted(indexed.len()), path, 0, text.len() - 1).1,
+            "suffix"
+        );
+    }
+
+    #[test]
+    fn bounded_spec_stage_also_elides_the_review_bodies() {
+        let prefix = skilled_prefix(2000);
+        let both = format!(
+            "{}{}",
+            criteria(3000).trim_end_matches("## Next\nnext\n"),
+            &suffix()[4..]
+        );
+        let text = format!("{prefix}{both}");
+        let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
+        let (kept, scope) = bounded(&text, &emitted(prefix.len()), path, 0, 4500);
+        assert_eq!(scope, "spec_elided");
+        assert!(
+            kept.contains("SKILL-BODY")
+                && !kept.contains("body one")
+                && !kept.contains("criterion one")
+        );
+        assert!(
+            kept.contains("<review-output reviewer=\"a\" seq=\"1\">\ncopy: /p sha256 s bytes 9\n")
         );
     }
 }

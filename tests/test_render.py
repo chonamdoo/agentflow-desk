@@ -561,38 +561,82 @@ def test_render_prefix_is_byte_stable_within_a_node_invocation_family(af_bin: Pa
     assert first["suffix_digest"] != second["suffix_digest"]
 
 
-def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointer(af_bin: Path, tmp_path: Path):
-    """원장 #181 — 유지(제출 관측을 과장하지 않는다) / #223 — 유지(필수 내용은 포인터로라도 도달 경로를 남긴다) — 설계 §33.13(2026-10-29 실 host 측정: Claude 2.1.312는 10,000바이트를 넘는 `additionalContext`를 파일 미리보기로 바꾼다): hook 출력이 Claude adapter `max_bytes`를 넘으면 af가 가변 suffix 전문 + render 파일 포인터 + token 표지의 축약형을 내고, `render.submitted`는 `scope: suffix`와 실제로 제출한 바이트의 digest를 기록하며 `retention`은 `observed`가 아니다."""
+SKILL_MARKER = "SKILL-BODY-MARKER-7f3a"
+LONG_RULE = "Rule text that makes the skill long. "
+
+
+def _skill_text(name: str, rules: int) -> str:
+    return f"# {name}\n{SKILL_MARKER} {name}\n" + LONG_RULE * rules + "\n"
+
+
+def _over_limit_run(af_bin: Path, tmp_path: Path, skills: dict[str, int], criteria: int = 8):
+    """A work render over the Claude hook limit: inline-sized skills (<= 4096 B each, P3) and `criteria` SPEC items of 700 B."""
     rp = sh.setup(af_bin, tmp_path)
-    skill = rp.leader / ".agent-flow" / "local-skills" / "big"
-    skill.mkdir(parents=True)
-    # Inline-sized (§32.x `feat/1b-skill-index`: ≤ 4096 B stays in P3); the long SPEC makes the rest.
-    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 100 + "\n", encoding="utf-8")
+    decl = "skills:\n"
+    for name, rules in skills.items():
+        skill = rp.leader / ".agent-flow" / "local-skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(_skill_text(name, rules), encoding="utf-8")
+        decl += f"  - name: {name}\n    source: path\n    path: .agent-flow/local-skills/{name}\n"
     sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
-             "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
-             "attach:\n  core-stage1@1:\n    work: [big]\n")
-    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, 9))
+             decl + f"attach:\n  core-stage1@1:\n    work: [{', '.join(skills)}]\n")
+    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, criteria + 1))
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, spec)))
     run, ws = body["run"], sh.ws_of(body)
-    sh.to_work(rp, run, sh.plan_body([f"S{i}" for i in range(1, 9)]), ws=ws)
+    sh.to_work(rp, run, sh.plan_body([f"S{i}" for i in range(1, criteria + 1)]), ws=ws)
+    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
+    return rp, run, ws, emitted
+
+
+def _bound_context(rp, run: str, ws: Path) -> str:
     plain = sh.af(rp, "continue", "--run", run, cwd=ws)
     owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
     assert owner.returncode == 0, owner.stderr
     context = json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
-    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
-    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
     assert len(context.encode()) <= 10000
-    assert "## Run state" in context and "Rule text that makes the skill long." not in context
-    assert f"<<<af render-pointer " in context and emitted["render_digest"] in context
-    assert f"AF_ATTEMPT_TOKEN={sh.attempt_token(rp, run)}" in context
+    assert "## Run state" in context and f"AF_ATTEMPT_TOKEN={sh.attempt_token(rp, run)}" in context
+    return context
+
+
+def _submitted(rp, run: str, ws: Path) -> dict:
     sh.af(rp, "continue", "--run", run, cwd=ws)
     [submitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    return submitted
+
+
+def _status_row(rp, run: str) -> dict:
+    return {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+
+
+def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointer(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측을 과장하지 않는다) / #223 — 유지(필수 내용은 포인터로라도 도달 경로를 남긴다) — 설계 §33.13(2026-10-29 실 host 측정: Claude 2.1.312는 10,000바이트를 넘는 `additionalContext`를 파일 미리보기로 바꾼다): hook 출력이 Claude adapter `max_bytes`를 넘으면 af가 가변 suffix 전문 + render 파일 포인터 + token 표지의 축약형을 내고, `render.submitted`는 `scope: suffix`와 실제로 제출한 바이트의 digest를 기록하며 `retention`은 `observed`가 아니다."""
+    rp, run, ws, emitted = _over_limit_run(af_bin, tmp_path, {"big": 100, "bigger": 100})
+    context = _bound_context(rp, run, ws)
+    assert SKILL_MARKER not in context
+    assert "<<<af render-pointer " in context and emitted["render_digest"] in context
+    submitted = _submitted(rp, run, ws)
     assert submitted["scope"] == "suffix" and submitted["sha256"] != emitted["render_digest"]
-    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    row = _status_row(rp, run)
     assert row["render"]["submitted"] == "continue_context(suffix)" and row["render"]["retention"] == "unknown"
 
 
-def test_a_pointer_render_is_not_handed_over_while_the_copy_it_names_is_not_the_recorded_bytes(af_bin: Path, tmp_path: Path):
+def test_a_large_spec_does_not_push_a_small_skill_out_of_the_hook_context(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측은 과장하지 않는다) / #223 — 유지 — 설계 §33.13 "스킬 본문 보존"(2026-12-01 #238): 4 KiB 이하 인라인 스킬 + 큰 SPEC으로 render가 10,000 B를 넘어도 hook은 prefix 전문(스킬 본문 `<<<skill …>>>` 블록)을 먼저 지키고 SPEC·리뷰 본문을 render 파일 포인터 뒤로 미룬다 — `scope: spec_elided`, `retention`은 `unknown` 그대로; 스킬 본문이 상한에 안 들면 위 시험의 `suffix` 단계로 내려간다."""
+    rp, run, ws, emitted = _over_limit_run(af_bin, tmp_path, {"big": 25})
+    context = _bound_context(rp, run, ws)
+    assert "<<<skill big " in context and f"{SKILL_MARKER} big" in context and "<<<end skill big " in context
+    assert "<<<af render-pointer " in context and emitted["render_digest"] in context
+    assert "w" * 700 not in context
+    assert '<spec-item id="S1"' in context and '<spec-item id="S8"' in context
+    submitted = _submitted(rp, run, ws)
+    assert submitted["scope"] == "spec_elided" and submitted["sha256"] != emitted["render_digest"]
+    row = _status_row(rp, run)
+    assert row["render"]["submitted"] == "continue_context(spec_elided)" and row["render"]["retention"] == "unknown"
+
+
+@pytest.mark.parametrize("skills", [{"big": 25}, {"big": 100, "bigger": 100}], ids=["spec_elided", "suffix"])
+def test_a_pointer_render_is_not_handed_over_while_the_copy_it_names_is_not_the_recorded_bytes(af_bin: Path, tmp_path: Path, skills):
     """원장 해당 없음 — 설계 §33.13·§5 `render.emitted{render_ref}`(파생 파일은 원장의 digest로 고정): hook 출력이 host 한도를 넘어 suffix + render 파일 포인터가 되는 render라도, 포인터가 가리키는 run 디렉터리 사본이 없거나 기록 digest와 다른 바이트이면 hook은 없는 파일·다른 파일을 가리키는 포인터를 건네지 않고 `render unavailable: the run-directory copy is not the recorded bytes — run `af continue` to restore it` 한 줄(재구성 바이트가 다르다는 거짓 문구가 아니다)을 세션에 알린다(차단하지 않는다, rc 0); `continue`는 사본을 다시 쓰고 그 뒤의 hook은 포인터를 건넨다.
 
     The render is over the host limit (as in the suffix+pointer guard above).
@@ -601,19 +645,7 @@ def test_a_pointer_render_is_not_handed_over_while_the_copy_it_names_is_not_the_
     `render-pointer`; nothing is submitted. After `continue` restored the
     copy, the next bind hook hands the pointer.
     """
-    rp = sh.setup(af_bin, tmp_path)
-    skill = rp.leader / ".agent-flow" / "local-skills" / "big"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 100 + "\n", encoding="utf-8")
-    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
-             "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
-             "attach:\n  core-stage1@1:\n    work: [big]\n")
-    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, 9))
-    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, spec)))
-    run, ws = body["run"], sh.ws_of(body)
-    sh.to_work(rp, run, sh.plan_body([f"S{i}" for i in range(1, 9)]), ws=ws)
-    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
-    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
+    rp, run, ws, emitted = _over_limit_run(af_bin, tmp_path, skills)
     copy = rp.common / "agent-flow" / emitted["render_ref"]["path"]
     line = "render unavailable: the run-directory copy is not the recorded bytes — run `af continue` to restore it"
     command = f"af continue --run {run}"
