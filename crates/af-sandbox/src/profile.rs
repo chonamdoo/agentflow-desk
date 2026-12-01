@@ -87,6 +87,7 @@ pub struct Profile {
     /// Whole external authority roots; execute always checks these against
     /// the actual writable rule descriptors before starting any child.
     pub protected_roots: Vec<PathBuf>,
+    pub optional_deny_writes: Vec<PathBuf>,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -263,6 +264,7 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
         inherit_env: true,
         network: crate::network::Network::Inherit,
         protected_roots: Vec::new(),
+        optional_deny_writes: Vec::new(),
     }
 }
 
@@ -329,6 +331,7 @@ pub fn reviewer_profile(paths: &ReviewerPaths, view: &SystemView) -> Profile {
         inherit_env: false,
         network: crate::network::Network::Inherit,
         protected_roots: Vec::new(),
+        optional_deny_writes: Vec::new(),
     }
 }
 
@@ -451,6 +454,53 @@ pub fn managed_worker_profile(
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
     ];
     profile.protected_roots = protected;
+    Ok(profile)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyHomeException {
+    pub caller_home: PathBuf,
+    pub writable_state_dirs: Vec<PathBuf>,
+}
+
+pub fn agy_managed_worker_profile(
+    paths: &ManagedWorkerPaths,
+    agy_home: &AgyHomeException,
+    view: &SystemView,
+) -> Result<Profile, &'static str> {
+    if !agy_home.caller_home.is_absolute() {
+        return Err("agy caller home must be absolute");
+    }
+    let home_text = agy_home
+        .caller_home
+        .to_str()
+        .ok_or("agy caller home is not UTF-8")?
+        .to_owned();
+    let mut validated_dirs = Vec::with_capacity(agy_home.writable_state_dirs.len());
+    for dir in &agy_home.writable_state_dirs {
+        validated_dirs.push(crate::protect::validate_agy_writable_state_dir(
+            &agy_home.caller_home,
+            dir,
+        )?);
+    }
+    let mut profile = managed_worker_profile(paths, view)?;
+    profile
+        .env
+        .retain(|(k, _)| k != "HOME" && k != "DBUS_SESSION_BUS_ADDRESS");
+    profile.env.push(("HOME".into(), home_text));
+    profile.rules.push(Rule {
+        path: agy_home.caller_home.join(crate::protect::AGY_ROOT_DIR),
+        access: Access::Read,
+        required: false,
+    });
+    for dir in validated_dirs {
+        profile.rules.push(run_path(&dir, Access::ReadWrite));
+    }
+    profile
+        .optional_deny_writes
+        .extend(crate::protect::agy_protected_home_paths(
+            &agy_home.caller_home,
+        ));
     Ok(profile)
 }
 

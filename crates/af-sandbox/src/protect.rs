@@ -50,6 +50,68 @@ pub const HOST_CONFIG_NAMES: [&str; 8] = [
     ".Codex", ".agents", ".claude", ".codex", ".devin", ".gemini", ".omp", ".pi",
 ];
 
+pub const AGY_ROOT_DIR: &str = ".gemini";
+pub const AGY_STATE_SUBDIR: &str = "antigravity-cli";
+pub const AGY_CONFIG_SUBDIR: &str = "config";
+pub const AGY_SETTINGS_FILE: &str = "settings.json";
+
+pub fn agy_protected_home_paths(caller_home: &Path) -> Vec<PathBuf> {
+    let gemini = caller_home.join(AGY_ROOT_DIR);
+    let mut out = vec![
+        gemini.join(AGY_CONFIG_SUBDIR),
+        gemini.join(AGY_STATE_SUBDIR).join(AGY_SETTINGS_FILE),
+    ];
+    for name in HOST_CONFIG_NAMES {
+        if name != AGY_ROOT_DIR {
+            out.push(caller_home.join(name));
+        }
+    }
+    out
+}
+
+pub fn validate_agy_writable_state_dir(
+    caller_home: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, &'static str> {
+    use std::path::Component;
+
+    if !caller_home.is_absolute() || !candidate.is_absolute() {
+        return Err("agy writable state dir and caller home must be absolute");
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("agy writable state dir must not contain relative components");
+    }
+    let gemini = caller_home.join(AGY_ROOT_DIR);
+    let state_base = gemini.join(AGY_STATE_SUBDIR);
+    let config = gemini.join(AGY_CONFIG_SUBDIR);
+    let settings = state_base.join(AGY_SETTINGS_FILE);
+    if candidate == state_base || !candidate.starts_with(&state_base) {
+        return Err("agy writable state dir must lie strictly beneath ~/.gemini/antigravity-cli");
+    }
+    if candidate == config
+        || candidate.starts_with(&config)
+        || candidate == settings
+        || candidate.starts_with(&settings)
+    {
+        return Err("agy writable state dir must not overlap config or settings.json");
+    }
+    if let Ok(real_candidate) = std::fs::canonicalize(candidate) {
+        let real_base = std::fs::canonicalize(&state_base)
+            .map_err(|_| "agy state base directory could not be resolved")?;
+        if real_candidate == real_base || !real_candidate.starts_with(&real_base) {
+            return Err("agy writable state dir resolves outside ~/.gemini/antigravity-cli");
+        }
+        let real_settings = real_base.join(AGY_SETTINGS_FILE);
+        if real_candidate == real_settings || real_candidate.starts_with(&real_settings) {
+            return Err("agy writable state dir resolves to settings.json");
+        }
+    }
+    Ok(candidate.to_path_buf())
+}
+
 /// Symlink expansions allowed in one resolution (the kernel's limit).
 const MAX_LINK_HOPS: usize = 40;
 
@@ -629,6 +691,20 @@ pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict>
 /// Managed launches require this in addition to host configuration checks.
 #[cfg(target_os = "linux")]
 pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check_roots_with(protected, writable, true)
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_optional_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check_roots_with(protected, writable, false)
+}
+
+#[cfg(target_os = "linux")]
+fn check_roots_with(
+    protected: &[PathBuf],
+    writable: &[OwnedFd],
+    require_exists: bool,
+) -> Result<(), Conflict> {
     if protected.is_empty() {
         return Ok(());
     }
@@ -638,7 +714,7 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
         .map(|fd| root_of(fd, &mounts))
         .collect::<Result<Vec<_>, _>>()?;
     for name in protected {
-        check_name(name, &roots, &mounts, true)?;
+        check_name(name, &roots, &mounts, require_exists)?;
     }
     Ok(())
 }
@@ -648,6 +724,20 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
 /// override protection, and descriptor/path uncertainty never grants access.
 #[cfg(target_os = "macos")]
 pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check_roots_with(protected, writable, true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_optional_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check_roots_with(protected, writable, false)
+}
+
+#[cfg(target_os = "macos")]
+fn check_roots_with(
+    protected: &[PathBuf],
+    writable: &[OwnedFd],
+    require_exists: bool,
+) -> Result<(), Conflict> {
     let mut roots = Vec::new();
     for fd in writable {
         let shown = fd_path(fd).map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
@@ -671,7 +761,7 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
     }
     for name in protected {
         let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
-        if !resolution.exists {
+        if require_exists && !resolution.exists {
             return Err(unresolvable(
                 name,
                 "mandatory authority root is absent".into(),
@@ -721,6 +811,11 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check(protected, writable)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn check_optional_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
     check(protected, writable)
 }
 

@@ -93,8 +93,8 @@ pub fn sbpl_for_kind(
     out.push_str("(allow sysctl-read)\n");
     if kind != ProfileKind::ManagedWorker {
         out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
-        out.push_str("(allow file-read-data (literal \"/\"))\n");
     }
+    out.push_str("(allow file-read-data (literal \"/\"))\n");
     out.push_str("(allow file-read-metadata)\n");
     out.push_str("(allow mach-lookup\n");
     for service in MACH_SERVICES {
@@ -225,7 +225,11 @@ mod mac {
             });
         }
         let mut protected = protected_paths(protected_parents);
-        for path in &profile.protected_roots {
+        for path in profile
+            .protected_roots
+            .iter()
+            .chain(profile.optional_deny_writes.iter())
+        {
             let resolution =
                 crate::protect::resolve(path).map_err(|reason| PrepareError::Path {
                     path: path.display().to_string(),
@@ -339,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn only_verify_and_review_allow_listing_the_root_directory() {
+    fn every_profile_allows_literal_root_read_data_for_dyld_and_never_subpath_root() {
         for kind in [
             ProfileKind::Verify,
             ProfileKind::Reviewer,
@@ -347,10 +351,7 @@ mod tests {
         ] {
             let policy = sbpl_for_kind(&[], Network::Inherit, &[], kind);
             assert!(policy.contains("(allow file-read-metadata)"));
-            assert_eq!(
-                policy.contains("(allow file-read-data (literal \"/\"))"),
-                kind != ProfileKind::ManagedWorker,
-            );
+            assert!(policy.contains("(allow file-read-data (literal \"/\"))"));
             assert!(!policy.contains("(allow file-read* (literal \"/\"))"));
             assert!(!policy.contains("(subpath \"/\")"));
         }
