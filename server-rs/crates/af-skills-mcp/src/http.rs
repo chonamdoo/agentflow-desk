@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::beta_sep2640::{BETA_PROTOCOL_VERSION, requested_protocol_version};
-use crate::wire::{ProtocolMode, SkillsWireState};
+use crate::wire::{CacheScope, ProtocolMode, SkillsWireState};
 
 pub const TOKEN_ENV: &str = "DESK_SKILLS_TOKEN";
 pub const MCP_PATH: &str = "/mcp";
@@ -608,7 +608,7 @@ fn process_message(
     if method == "resources/read" {
         validate_name_header(head, id, params)?;
     }
-    let Some(reply) = wire.dispatch_request(message) else {
+    let Some(reply) = wire.dispatch_request_scoped(message, CacheScope::Private) else {
         return Err(Response::rpc_error(
             500,
             Some(id),

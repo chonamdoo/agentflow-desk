@@ -1,7 +1,7 @@
 use crate::SkillBundleError;
 use crate::skill_md::is_valid_skill_name;
 
-use super::SKILL_MD;
+use super::{MANIFEST_YAML, SKILL_MD};
 
 const ALLOWED_TOP_DIRS: &[&str] = &["references", "scripts", "assets"];
 const MAX_SEGMENT_BYTES: usize = 100;
@@ -41,7 +41,7 @@ pub fn is_allowed_top_entry(segment: &str, is_dir: bool) -> bool {
     if is_dir {
         ALLOWED_TOP_DIRS.contains(&segment)
     } else {
-        segment == SKILL_MD
+        segment == SKILL_MD || segment == MANIFEST_YAML
     }
 }
 
@@ -61,10 +61,10 @@ pub fn validate_rel_path(path: &str) -> Result<(), SkillBundleError> {
         return reject(&format!("Unsafe or hidden path segment '{bad}'"));
     }
     if segments.len() == 1 {
-        return if segments[0] == SKILL_MD {
+        return if is_allowed_top_entry(segments[0], false) {
             Ok(())
         } else {
-            reject("Only SKILL.md may sit at the skill root")
+            reject("Only SKILL.md and manifest.yaml may sit at the skill root")
         };
     }
     if !ALLOWED_TOP_DIRS.contains(&segments[0]) {
@@ -115,5 +115,24 @@ pub fn validate_version(version: &str) -> Result<(), SkillBundleError> {
     Err(SkillBundleError::rejected(
         "invalid_version",
         format!("Version '{version}' must be MAJOR.MINOR.PATCH without leading zeros"),
+    ))
+}
+
+/// Returns true for a revocation reason code: 1-64 characters of `[a-z0-9_-]`.
+pub fn is_revocation_reason(reason: &str) -> bool {
+    (1..=64).contains(&reason.len())
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Validates a revocation reason code.
+pub fn validate_revocation_reason(reason: &str) -> Result<(), SkillBundleError> {
+    if is_revocation_reason(reason) {
+        return Ok(());
+    }
+    Err(SkillBundleError::rejected(
+        "invalid_reason",
+        format!("Revocation reason '{reason}' must match [a-z0-9_-]{{1,64}}"),
     ))
 }

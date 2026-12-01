@@ -34,7 +34,7 @@ fn discover_declares_resources_and_skills_extension_without_directory_read() {
     for wire in wires() {
         let disc = call(&wire, "server/discover", native_params(json!({})));
         let result = &disc["result"];
-        validate_cacheable(result, CACHE_TTL_MS).expect("cacheable");
+        validate_cacheable(result, CACHE_TTL_MS, "public").expect("cacheable");
         assert_eq!(result["supportedVersions"], json!([BETA_PROTOCOL_VERSION]));
         assert_eq!(result["capabilities"]["resources"], json!({}));
         assert_eq!(
@@ -61,7 +61,7 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
     let source = qa_summary_source();
     for wire in wires() {
         let list = call(&wire, "skills/list", json!({}));
-        validate_cacheable(&list["result"], CACHE_TTL_MS).expect("list cacheable");
+        validate_cacheable(&list["result"], CACHE_TTL_MS, "public").expect("list cacheable");
         let skills = list["result"]["skills"].as_array().expect("skills");
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0]["uri"], QA_NATIVE_URI);
@@ -69,13 +69,13 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
         assert!(list["result"].get("nextCursor").is_none());
 
         let got = call(&wire, "skills/get", json!({"uri": QA_NATIVE_URI}));
-        validate_cacheable(&got["result"], CACHE_TTL_MS).expect("get cacheable");
+        validate_cacheable(&got["result"], CACHE_TTL_MS, "public").expect("get cacheable");
         assert_eq!(got["result"]["skill"], skills[0]);
         assert!(got["result"].get("files").is_none());
         assert!(got["result"]["skill"].get("manifest").is_none());
 
         let read = call(&wire, "resources/read", json!({"uri": QA_NATIVE_URI}));
-        validate_cacheable(&read["result"], CACHE_TTL_MS).expect("read cacheable");
+        validate_cacheable(&read["result"], CACHE_TTL_MS, "public").expect("read cacheable");
         let contents = read["result"]["contents"].as_array().expect("contents");
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["uri"], QA_NATIVE_URI);
@@ -152,13 +152,13 @@ fn generic_uris_stay_legacy_unless_request_declares_native_protocol() {
         "resources/read",
         native_params(json!({"uri": QA_LEGACY_URI})),
     );
-    validate_cacheable(&native_read["result"], CACHE_TTL_MS).expect("read cacheable");
+    validate_cacheable(&native_read["result"], CACHE_TTL_MS, "public").expect("read cacheable");
     assert_eq!(
         native_read["result"]["contents"],
         legacy_read["result"]["contents"]
     );
     let native_list = call(&wire, "resources/list", native_params(json!({})));
-    validate_cacheable(&native_list["result"], CACHE_TTL_MS).expect("list cacheable");
+    validate_cacheable(&native_list["result"], CACHE_TTL_MS, "public").expect("list cacheable");
     assert_eq!(native_list["result"]["resources"][0]["uri"], QA_NATIVE_URI);
     assert_eq!(legacy_list["result"]["resources"][0]["uri"], QA_LEGACY_URI);
     let ping = call(&wire, "ping", native_params(json!({})));
@@ -269,18 +269,33 @@ fn validator_rejects_every_mutated_copy_of_a_valid_skill() {
     assert!(
         validate_cacheable(
             &json!({"resultType":"inline","ttlMs":1,"cacheScope":"public"}),
-            1
+            1,
+            "public"
         )
         .is_err()
     );
     assert!(
         validate_cacheable(
             &json!({"resultType":"complete","ttlMs":1,"cacheScope":"session"}),
-            1
+            1,
+            "public"
         )
         .is_err()
     );
     assert!(
-        validate_cacheable(&json!({"resultType":"complete","cacheScope":"public"}), 1).is_err()
+        validate_cacheable(
+            &json!({"resultType":"complete","cacheScope":"public"}),
+            1,
+            "public"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_cacheable(
+            &json!({"resultType":"complete","ttlMs":1,"cacheScope":"public"}),
+            1,
+            "private"
+        )
+        .is_err()
     );
 }

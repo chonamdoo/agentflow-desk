@@ -576,7 +576,7 @@ fn manifest_cache_is_dropped_when_release_json_changes() {
 fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
     let dir = TestDir::new("cache-files");
     let (store, clock) = store_with_clock(&dir);
-    let blob: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let blob: Vec<u8> = (0..90_000u32).map(|i| b'a' + (i % 26) as u8).collect();
     let src = write_skill(dir.path(), "demo", "body", &[("assets/blob.bin", &blob)]);
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
@@ -642,7 +642,7 @@ fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
         .modified()
         .expect("mtime");
     let mut edited = blob.clone();
-    edited[1234] ^= 0xff;
+    edited[1234] ^= 0x01;
     overwrite(&target, &edited).expect("tamper");
     fs::OpenOptions::new()
         .write(true)
@@ -1024,7 +1024,7 @@ fn concurrent_setters_with_the_same_expected_revision_have_exactly_one_winner() 
 fn stored_files_hash_to_what_the_manifest_records() {
     let dir = TestDir::new("hashes");
     let store = open_store(&dir);
-    let bytes: Vec<u8> = (0u8..=255).collect();
+    let bytes: Vec<u8> = (0..256u32).map(|i| b'a' + (i % 26) as u8).collect();
     let src = write_skill(dir.path(), "demo", "body", &[("assets/b.bin", &bytes)]);
     let outcome = store
         .add_release(&src, "1.0.0", BTreeMap::new())
@@ -1178,7 +1178,7 @@ fn release_add_works_with_a_directory_tree_and_needs_nothing_from_proc() {
         &[
             ("references/deep/er/a.md", b"a"),
             ("scripts/run.sh", b"#!/bin/sh\n"),
-            ("assets/b.bin", &[0, 1, 2]),
+            ("assets/b.bin", b"abc"),
         ],
     );
     let outcome = store

@@ -1,0 +1,62 @@
+{
+  "description": "af-skill-release/1 and af-skill-channel/1 cross-implementation vectors",
+  "seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+  "public_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "key_id": "34750f98bd59fcfc",
+  "release": {
+    "envelope": {
+      "manifest": {
+        "files": [
+          {
+            "path": "SKILL.md",
+            "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+            "size": 6
+          },
+          {
+            "path": "references/a.md",
+            "sha256": "87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+            "size": 2
+          }
+        ],
+        "name": "qa-summary",
+        "version": "1.0.0"
+      },
+      "schema": 1,
+      "sig": "84d976a64b229ddefd2db89f155d5db73fd4701a5fcf3cf1c3954d90048eddec336921568148252badd89e9e049fd2a734899cf23ae47635e31159d25d81740c",
+      "signer": "34750f98bd59fcfc"
+    },
+    "files": {
+      "SKILL.md": "hello\n",
+      "references/a.md": "a\n"
+    },
+    "message_hex": "61662d736b696c6c2d72656c656173652f310a5b2271612d73756d6d617279222c22312e302e30222c5b5b22534b494c4c2e6d64222c2235383931623562353232643564663038366430666630623131306662643964323162623466633731363361663334643038323836613265383436663662653033222c365d2c5b227265666572656e6365732f612e6d64222c2238373432386663353232383033643331303635653762636533636630336665343735303936363331653565303762626437613066646536306334636632356337222c325d5d5d",
+    "message_utf8": "af-skill-release/1\n[\"qa-summary\",\"1.0.0\",[[\"SKILL.md\",\"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\",6],[\"references/a.md\",\"87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7\",2]]]",
+    "sig_hex": "84d976a64b229ddefd2db89f155d5db73fd4701a5fcf3cf1c3954d90048eddec336921568148252badd89e9e049fd2a734899cf23ae47635e31159d25d81740c"
+  },
+  "channel": {
+    "envelope": {
+      "channel": {
+        "active": {
+          "qa-summary": "1.0.0"
+        },
+        "name": "stable",
+        "retained": [
+          {
+            "manifestSha256": "9c7ab12db461b0ca1f99266955dff44106b4e0ef845dd18aef51f4c4af188c8d",
+            "release": "qa-summary@1.0.0"
+          }
+        ],
+        "revision": 3,
+        "revoked": []
+      },
+      "schema": 1,
+      "sig": "b8d96e8789212505bdc94984a51dc8dfea7f3233ef4b41ba6c2b71dbef017bbee998370c1ca629d8f71b4db0c2db5734c3136c2020b1f2e7aa40d28deff61d01",
+      "signer": "34750f98bd59fcfc"
+    },
+    "manifest_sha256": "9c7ab12db461b0ca1f99266955dff44106b4e0ef845dd18aef51f4c4af188c8d",
+    "message_hex": "61662d736b696c6c2d6368616e6e656c2f310a5b22737461626c65222c332c5b5b2271612d73756d6d617279222c22312e302e30225d5d2c5b5b2271612d73756d6d61727940312e302e30222c2239633761623132646234363162306361316639393236363935356466663434313036623465306566383435646431386165663531663463346166313838633864225d5d2c5b5d5d",
+    "message_utf8": "af-skill-channel/1\n[\"stable\",3,[[\"qa-summary\",\"1.0.0\"]],[[\"qa-summary@1.0.0\",\"9c7ab12db461b0ca1f99266955dff44106b4e0ef845dd18aef51f4c4af188c8d\"]],[]]",
+    "release_json_utf8": "{\"schema\":1,\"name\":\"qa-summary\",\"version\":\"1.0.0\",\"files\":[{\"path\":\"SKILL.md\",\"sha256\":\"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\",\"size\":6},{\"path\":\"references/a.md\",\"sha256\":\"87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7\",\"size\":2}],\"provenance\":{}}",
+    "sig_hex": "b8d96e8789212505bdc94984a51dc8dfea7f3233ef4b41ba6c2b71dbef017bbee998370c1ca629d8f71b4db0c2db5734c3136c2020b1f2e7aa40d28deff61d01"
+  }
+}

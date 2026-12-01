@@ -33,6 +33,7 @@ issue: chonamdoo/agentflow-desk#178
 - 채널 상태는 `{revision, active{name:version}, retained[{release, manifestSha256}], revoked[{release, reason}]}`이다. 게시·롤백·철회는 **채널 전체 revision에 대한 비교 후 교체** 한 번이며, 한 번의 게시로 여러 스킬을 함께 바꿀 수 있다(원자적 다중 게시).
 - 네이티브 URI는 `skill://desk/releases/<version>/<name>/<path>`이다(마지막 스킬 경로 조각 = `frontmatter.name`).
 - `skills/list`는 활성 버전만, `skills/get`·`resources/read`는 철회되지 않은 보존 릴리스 전부를 제공한다. 철회된 릴리스는 어떤 경로로도 제공하지 않는다.
+- 보존 목록은 서명 채널 봉투(64 KiB)를 키우므로 운영자가 `desk-skills channel prune --keep-latest K`로 명시적으로 줄인다. 스킬마다 활성화 순서상 최신 K개·활성 릴리스·철회 릴리스는 남기고, 정리된 릴리스의 URI는 더 이상 제공하지 않는다(-32602). 클라이언트나 봇이 그 URI를 고정해 두었다면 끊기므로, 봇 고정본(§2.4)과 Desk 캐시 정리 기준(§2.6)에 걸린 릴리스는 정리하지 않는다.
 - 검증 실패 릴리스는 목록에서 조용히 빠지지 않는다: `skills/list`는 오류를 반환하거나 해당 항목의 실패를 `_meta`로 명시하고, 서버는 stderr에 기록한다.
 - **게시 관문은 교집합이다**: SEP-2640(512 파일·16 MiB) ∩ Claude Code(텍스트 100 KB/파일·400 KB/스킬) ∩ 코어(safe_tree 허용 목록, 경로 문자 `[A-Za-z0-9._/-]`, 주입 32 KiB, 동반 파일 256 KiB/개·텍스트 64개·1 MiB, 서명 봉투 64 KiB, 루트 `manifest.yaml` 허용·스키마 검증). 관문을 통과하지 못하면 릴리스를 만들지 않는다.
 

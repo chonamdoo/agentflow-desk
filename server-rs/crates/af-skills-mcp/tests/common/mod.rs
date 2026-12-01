@@ -118,15 +118,15 @@ pub fn verify_read_bytes(resource: &Value, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_cacheable(result: &Value, ttl_ms: u64) -> Result<(), String> {
+pub fn validate_cacheable(result: &Value, ttl_ms: u64, scope: &str) -> Result<(), String> {
     if result["resultType"] != "complete" {
         return Err("resultType must be complete".to_string());
     }
     if result["ttlMs"].as_u64() != Some(ttl_ms) {
         return Err("ttlMs missing or unexpected".to_string());
     }
-    if result["cacheScope"] != "public" {
-        return Err("cacheScope must be public".to_string());
+    if result["cacheScope"] != scope {
+        return Err(format!("cacheScope must be {scope}"));
     }
     Ok(())
 }
