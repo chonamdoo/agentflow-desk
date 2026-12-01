@@ -55,7 +55,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.components.ChatModelPicker
-import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
 @Composable
@@ -85,7 +85,11 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
-        ScreenList(modifier = Modifier.weight(1f)) {
+        ChatScreenList(
+            conversationKey = state.sessionId,
+            hasMessages = state.messages.isNotEmpty(),
+            modifier = Modifier.weight(1f),
+        ) {
             item {
                 BackHeader(onBack = onBack, label = "프로젝트")
             }

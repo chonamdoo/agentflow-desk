@@ -580,6 +580,28 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertEqual(UserFacingCopy.deleteBotConfirmTitle, "봇을 삭제할까요?")
     }
 
+    func testChatFollowWhileReadingAndReturningToBottom() {
+        var follow = ChatScrollFollow()
+        XCTAssertTrue(follow.shouldFollow(isInteracting: false))
+        XCTAssertFalse(follow.shouldFollow(isInteracting: true))
+        follow.userScrolled(distanceFromBottom: 180)
+        XCTAssertFalse(follow.shouldFollow(isInteracting: false))
+        follow.userScrolled(distanceFromBottom: 0)
+        XCTAssertFalse(follow.shouldFollow(isInteracting: true))
+        XCTAssertTrue(follow.shouldFollow(isInteracting: false))
+    }
+
+    func testBotChatRevisionIncrementsAcrossPhases() {
+        var live = AgUiSessionState()
+        for phase in ["pass1", "pass2", "done"] {
+            let event = AgUiEvent.custom(name: "bot.chat.message", value: .object([
+                "messageId": .string("reply"), "phase": .string(phase)
+            ]), timestamp: 0)
+            live = AgUiStateReducer.apply(event, to: live)
+        }
+        XCTAssertEqual(live.botChatRevision, 3)
+    }
+
     func testExecutionModeDecodingAcrossBotListDetailAndTemplates() throws {
         let listJson = """
         {

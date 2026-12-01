@@ -1,6 +1,7 @@
 package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.ui.components.ChatFollowState
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -108,6 +109,20 @@ class AppViewModelsTest {
         override suspend fun activeBearerToken(): String? = "tok"
         override suspend fun signOutActiveDevice() = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    @Test
+    fun chatFollowsNewContentOnlyAfterUserReturnsToBottomAndStops() {
+        val follow = ChatFollowState()
+        assertTrue(follow.shouldScroll(false))
+        follow.onUserScroll()
+        assertFalse(follow.shouldScroll(true))
+        assertFalse(follow.shouldScroll(false))
+        follow.onScrollTowardEnd(atEnd = false)
+        assertFalse(follow.shouldScroll(false))
+        follow.onScrollTowardEnd(atEnd = true)
+        assertFalse(follow.shouldScroll(true))
+        assertTrue(follow.shouldScroll(false))
     }
 
     @Test

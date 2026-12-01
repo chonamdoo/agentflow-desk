@@ -149,6 +149,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
@@ -719,17 +720,18 @@ private fun BotThreadMessageList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    ScreenList(
+    ChatScreenList(
+        conversationKey = bot?.botId,
+        hasMessages = workingCard != null || timelineRows.isNotEmpty(),
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
         bottomPadding = if (bot == null) 48.dp else 24.dp,
-        applyImePadding = false,
     ) {
         item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
         if (bot == null) {
             item(key = "missing-bot", contentType = "notice") {
                 NoticeBox("이 봇은 더 이상 목록에 없습니다", "")
             }
-            return@ScreenList
+            return@ChatScreenList
         }
         item(key = "bot-header", contentType = "bot-header") {
             BotThreadHeader(
@@ -782,15 +784,6 @@ private fun BotThreadMessageList(
         if (historyError != null) {
             item(key = "history-error", contentType = "notice") {
                 NoticeBox("대화 기록 알림", historyError, tone = NoticeTone.WARN, emphasized = false)
-            }
-        }
-        if (workingCard != null) {
-            item(key = "bot-working-card", contentType = "working-card") {
-                WorkingCard(
-                    model = workingCard,
-                    onStop = onStopWorking,
-                    onRetry = onRetryWorking,
-                )
             }
         }
         items(
@@ -848,13 +841,6 @@ private fun BotThreadMessageList(
                     )
                 }
             }
-        }
-        items(
-            items = timelineRows,
-            key = { it.id },
-            contentType = { it.contentType },
-        ) { row ->
-            BotTimelineRowItem(row = row, botDisplayName = bot.displayName)
         }
         if (qaRequests.isNotEmpty()) {
             items(
@@ -1060,6 +1046,22 @@ private fun BotThreadMessageList(
                 }
             }
             CollapsibleDiagnosticsCard(entries = entries)
+        }
+        items(
+            items = timelineRows,
+            key = { it.id },
+            contentType = { it.contentType },
+        ) { row ->
+            BotTimelineRowItem(row = row, botDisplayName = bot.displayName)
+        }
+        if (workingCard != null) {
+            item(key = "bot-working-card", contentType = "working-card") {
+                WorkingCard(
+                    model = workingCard,
+                    onStop = onStopWorking,
+                    onRetry = onRetryWorking,
+                )
+            }
         }
     }
 }

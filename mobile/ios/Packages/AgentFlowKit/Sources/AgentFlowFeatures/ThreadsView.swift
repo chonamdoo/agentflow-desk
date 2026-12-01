@@ -625,25 +625,6 @@ public struct BotLiveRunView: View {
                     )
                 }
 
-                ForEach(chatMessages) { message in
-                    botChatMessageCard(message, palette: palette)
-                }
-
-                let persistedIds = Set(chatMessages.map(\.messageId))
-                let lastPersistedText = chatMessages
-                    .last(where: { $0.role == .assistant })?
-                    .content
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let unpersistedStreamMessages = state.messages.filter { msg in
-                    guard msg.isFinished else { return false }
-                    if persistedIds.contains(msg.id) { return false }
-                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return trimmed.isEmpty || trimmed != lastPersistedText
-                }
-                ForEach(unpersistedStreamMessages) { message in
-                    BotProseCard(agentName: botName, text: message.text)
-                }
-
                 ForEach(state.activities) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
                         let approvalId = acceptedSubmissions[block.id]
@@ -796,10 +777,32 @@ public struct BotLiveRunView: View {
                 .tint(palette.fg3)
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
+
+                ForEach(chatMessages) { message in
+                    botChatMessageCard(message, palette: palette)
+                }
+
+                let persistedIds = Set(chatMessages.map(\.messageId))
+                let lastPersistedText = chatMessages
+                    .last(where: { $0.role == .assistant })?
+                    .content
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let unpersistedStreamMessages = state.messages.filter { msg in
+                    guard !msg.text.isEmpty else { return false }
+                    if persistedIds.contains(msg.id) { return false }
+                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty || trimmed != lastPersistedText
+                }
+                ForEach(unpersistedStreamMessages) { message in
+                    BotProseCard(agentName: botName, text: message.text)
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            .padding(.bottom, AgentFlowSpace.u3)
+            #if os(iOS)
+            .background(ChatBottomAnchor())
+            #endif
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -872,7 +875,7 @@ public struct BotLiveRunView: View {
                 onRefreshMessages?()
             }
         }
-        .onChange(of: state.completedBotMessageCount) { _, _ in
+        .onChange(of: state.botChatRevision) { _, _ in
             onRefreshMessages?()
         }
         .onChange(of: state.lastHeartbeatSequence) { _, _ in
@@ -907,6 +910,7 @@ public struct BotLiveRunView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 viewModel.reconnect()
+                onRefreshMessages?()
             }
         }
         .onDisappear {
