@@ -1,6 +1,6 @@
-# PR 초안 — fix: 훅 전달 정리 — 스킬 본문 보존(`spec_elided`)·진단 읽기(`status --diagnostics`)·시험 표류 (설계 v2.10.32, §32.x `feat/238-hook-delivery`)
+# PR 초안 — fix: 훅 전달 정리 — 스킬 본문 보존(`spec_elided`)·진단 읽기(`status --diagnostics`)·시험 표류 (설계 v2.10.34, §32.x `feat/238-hook-delivery`)
 
-이 파일은 초안이다. PR은 열지 않았다(푸시도 없음). 열기 전 `AGENTS.md` 절대 규칙: `gh api repos/chonamdoo/agentflow-core/actions/workflows --jq '.workflows[].state'`의 결과가 전부 `disabled_manually`인지 확인하고, 아니면 PR을 열지 않고 사람에게 묻는다. 이슈: `chonamdoo/agentflow-core#238`(관련 `agentflow-desk#174`·`#178`). 브랜치 `fix/238-hook-delivery`(main `e2fc2c8`). 모델 호출 0 — 전부 합성 hook JSON·fixture.
+이 파일은 초안이다. PR은 열지 않았다(푸시도 없음). 열기 전 `AGENTS.md` 절대 규칙: `gh api repos/chonamdoo/agentflow-core/actions/workflows --jq '.workflows[].state'`의 결과가 전부 `disabled_manually`인지 확인하고, 아니면 PR을 열지 않고 사람에게 묻는다. 이슈: `chonamdoo/agentflow-core#238`(관련 `agentflow-desk#174`·`#178`). 브랜치 `fix/238-hook-delivery`(기준 `origin/main` `3aebc3c2`, rebase 완료). 모델 호출 0 — 전부 합성 hook JSON·fixture.
 
 ## 제목
 
@@ -12,7 +12,7 @@
 
 | § | 변경 |
 |---|---|
-| 헤더 | v2.10.32 항목 추가(직전 v2.10.31 이력 보존) |
+| 헤더 | v2.10.34 항목 추가(직전 v2.10.33 P2·v2.10.32 agy 설계·v2.10.31 이력 보존, 타 줄 비재정렬) |
 | §6 동사 표 | `status` 행에 run 행 `hook_diagnostics`, 새 행 `status --diagnostics [--run\|--worktree]` |
 | §31 | `238-hook-delivery` 잠정 결정 4행(축소 순서·`SubmitScope` 6값·진단 읽기 표면·훅 미호출) |
 | §32.x `feat/238-hook-delivery`(신규) | 8항 — 항목별 처분 |
@@ -43,7 +43,25 @@
 
 ## 수락 명령과 결과
 
-`AF_BIN=target/release/af python3 -m pytest -q tests/test_session_render.py tests/test_prompt_context.py tests/test_stop_gate.py tests/test_observability.py tests/test_render.py tests/test_hooks.py tests/test_diag_read.py` → **216 passed, 1 skipped**(skip은 main에서도 같은 1건). `cargo test -p af-cli` → 526 passed, 2 failed: `control::tests::tombstoned_request_only_treats_confirmed_root_absence_as_empty`(**main `e2fc2c8`에서도 실패** — 이 변경과 무관), `diag_tests::saturation_drop_preserves_next_seq_and_enforces_ceiling_without_hook_bypass`(병렬 부하에서만 실패, 단독 재실행 통과). 변이 확인(각 단계에서 해당 guard가 실패하는 것을 보고 되돌린 뒤 release를 다시 빌드): ① `spec_elided` 단계 끄기 → 새 render guard 실패 ② run 행 `hook_diagnostics` 제거 → 행 guard 실패 ③ `status --diagnostics`가 저장소 디렉터리 생성 → 부재 guard 실패 ④ stop-gate가 상태 루트에 stray 파일 쓰기 → 정정된 두 stop-gate guard 실패.
+`origin/main` (`31627745`) 위로 rebase 후 macOS arm64에서 재검증(병행 기준선 대조: `core-baseline` `31627745`):
+
+- `cargo build --release --locked` → **PASS** (exit 0)
+- `cargo fmt --all --check` → **PASS** (exit 0)
+- `cargo clippy --locked --all-targets -- -D warnings` → **PASS** (0 warnings, exit 0)
+- `cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings` → **PASS** (0 warnings, exit 0)
+- `sh tools/lint-diff.sh --staged` / `sh tools/lint-diff.sh origin/main..HEAD` → **PASS** (exit 0)
+- `uv run --python 3.13 --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py` → **156 passed, 0 failed**
+- `cargo test --locked`:
+  - `af-cli` (`--test-threads=2`): **533 passed, 0 failed, 1 ignored** (`af` unit 522 + `core_kit_skills` 4 + `diag_e2e` 2 + `registry_cli` 3 + `s3_skip_when_playbooks` 2). 참고: 고부하 병렬 실행 시 `diag_tests::*`·`scope::tests::intent_publication_and_nonterminal_cleanup_share_commit_gate` 50ms/즉시 만료 타이밍 경합이 날 수 있으나 단독/`--test-threads=2`에서 전부 통과.
+  - `af-cli --features test-seams` (`--test-threads=2`): **534 passed, 0 failed, 1 ignored** (`af` unit 521 + `core_kit_skills` 4 + `diag_e2e` 3 + `registry_cli` 3 + `resume_durability` 1 + `s3_skip_when_playbooks` 2).
+  - `af-core` **181**, `af-boundary` **33**, `af-decl` **47** (43+4), `af-evidence` **63** (56+2+5), `af-host` **44**, `af-review` **35** (33+2), `af-sandbox` **48** (38+7+1+2, 4 ignored), `af-git --lib` **2** — 전부 **0 failed**.
+  - macOS 기존 기준선 실패(`core-baseline` `31627745`와 100% 동일, 이 브랜치 무관): `af-git` 35건(`task_git` 23, `task_journal` 6, `task_launch` 6 — `Os { code: 20, kind: NotADirectory }`), `af-install --lib` 6건(`install::tests::every_*` 4, `uninstall::tests::every_*` 2 — `probe exited exit status: 127`).
+- 훅·렌더·진단 pytest 7파일 (`tests/test_session_render.py`, `tests/test_prompt_context.py`, `tests/test_stop_gate.py`, `tests/test_observability.py`, `tests/test_render.py`, `tests/test_hooks.py`, `tests/test_diag_read.py`, 총 217건):
+  - `test_hooks.py` **88/88**, `test_session_render.py` **23/23**, `test_prompt_context.py` **6/6**, `test_diag_read.py` **5/5** — 전부 **PASS**.
+  - 이 브랜치가 고친 3건(`test_render.py::test_the_golden_corpus_digest_is_pinned_to_the_render_format`, `test_stop_gate.py::test_stop_gate_blocks_once_when_the_controller_has_a_pending_step`, `test_stop_gate.py::test_stop_gate_respects_time_cap_and_discards_partial_output`)은 `core-baseline` `31627745`에서 **3/3 FAIL**, 이 브랜치에서 **3/3 PASS**.
+  - 나머지 18건 실패(`test_stop_gate.py` 11, `test_observability.py` 5, `test_render.py` 2)는 모두 macOS Seatbelt의 `/usr/bin/python3` 차단(`gate_unavailable` / `unavailable`)으로 `core-baseline` `31627745`에서도 **18/18 동일 실패** 확인.
+- 넓은 회귀 대조(`test_cli`, `test_cli_lifecycle`, `test_status_summary`, `test_ledger`, `test_host_adapter`, `test_codex_omp_adapters`, `test_test_seams`, `test_rework_delivery`, `test_rework_reasons`, `test_skill_index`, `test_skills`, `test_boundary`): 이 브랜치로 인한 회귀 **0건** — 발생한 실패는 모두 `core-baseline` `31627745`와 동일(macOS Seatbelt `gate_unavailable`, Linux `/proc`·`prctl`, 기존 `test_skills.py` 18 kit skills, 기존 `test_ledger.py` `diagnostics/.meta.json` mtime).
+- 이전 Linux 환경 검증 기록(`e2fc2c8` 기준): 훅·렌더·진단 7파일 **216 passed, 1 skipped**, 변이 확인 4건(① `spec_elided` 끄기 → 새 render guard 실패 ② run 행 `hook_diagnostics` 제거 → 행 guard 실패 ③ `status --diagnostics` 디렉터리 생성 → 부재 guard 실패 ④ stop-gate stray 파일 쓰기 → 정정된 두 stop-gate guard 실패).
 
 ## 회귀 원장
 

@@ -1,4 +1,4 @@
-# 회귀 원장 대조 — `fix/238-hook-delivery` (설계 §32.x `feat/238-hook-delivery`, v2.10.32)
+# 회귀 원장 대조 — `fix/238-hook-delivery` (설계 §32.x `feat/238-hook-delivery`, v2.10.34)
 
 절차: `references/v1@b421c977/README.md` 1–4. 변경 영역(`hooks-host`·`skills-prompt`·`evidence-recording`·`worktree-leader-isolation`)의 `regression-ledger/ledger.md` 항목 중 이 변경이 닿는 계약만 적는다. 이 변경에 새 사전 차단 규칙·lifecycle 면제·`next()` 입력·완료 조건은 없다.
 
