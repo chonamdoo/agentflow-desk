@@ -544,7 +544,7 @@ esac\n";
     let fixture = Fixture::start("pipe-caps", cli_body).await;
 
     let (status, sess) = fixture
-        .request(Method::POST, "/api/sessions", json!({"provider": "claude"}))
+        .request(Method::POST, "/api/sessions", json!({"provider": "codex"}))
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let session_id = sess["sessionId"].as_str().expect("sessionId").to_string();
