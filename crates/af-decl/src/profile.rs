@@ -417,7 +417,10 @@ fn lint_entry(cx: &Cx, kind: &str, node: &Node, path: &str) -> R<J> {
     if kind == "size-limits" {
         for key in SIZE_LIMIT_KEYS {
             if let Some(n) = get(key) {
-                out.insert(key.into(), J::from(int_range(cx, n, &at(key), 1, LIMIT_MAX)?));
+                out.insert(
+                    key.into(),
+                    J::from(int_range(cx, n, &at(key), 1, LIMIT_MAX)?),
+                );
             }
         }
     }
@@ -433,7 +436,11 @@ fn lint_rules(cx: &Cx, node: &Node, path: &str) -> R<Vec<&'static str>> {
     for (i, item) in items.iter().enumerate() {
         let rule = one_of(cx, item, &index(path, i), &DIFF_CHECK_RULES)?;
         if chosen.contains(&rule) {
-            return Err(cx.err(item, &index(path, i), format_args!("duplicate rule '{rule}'")));
+            return Err(cx.err(
+                item,
+                &index(path, i),
+                format_args!("duplicate rule '{rule}'"),
+            ));
         }
         chosen.push(rule);
     }
@@ -1290,17 +1297,44 @@ mod tests {
         for (text, needle) in [
             ("id: p\nlint:\n  style: {}\n", "style"),
             ("id: p\nlint:\n  diff-check: {command: [x]}\n", "command"),
-            ("id: p\nlint:\n  secret-scan: {max_line_length: 5}\n", "max_line_length"),
-            ("id: p\nlint:\n  diff-check: {rules: [tabs]}\n", "must be one of"),
+            (
+                "id: p\nlint:\n  secret-scan: {max_line_length: 5}\n",
+                "max_line_length",
+            ),
+            (
+                "id: p\nlint:\n  diff-check: {rules: [tabs]}\n",
+                "must be one of",
+            ),
             ("id: p\nlint:\n  diff-check: {rules: []}\n", "non-empty"),
-            ("id: p\nlint:\n  diff-check: {rules: [crlf, crlf]}\n", "duplicate rule"),
-            ("id: p\nlint:\n  size-limits: {max_file_lines: 0}\n", "between"),
-            ("id: p\nlint:\n  size-limits: {max_file_lines: -1}\n", "between"),
-            ("id: p\nlint:\n  size-limits: {max_file_lines: many}\n", "integer"),
+            (
+                "id: p\nlint:\n  diff-check: {rules: [crlf, crlf]}\n",
+                "duplicate rule",
+            ),
+            (
+                "id: p\nlint:\n  size-limits: {max_file_lines: 0}\n",
+                "between",
+            ),
+            (
+                "id: p\nlint:\n  size-limits: {max_file_lines: -1}\n",
+                "between",
+            ),
+            (
+                "id: p\nlint:\n  size-limits: {max_file_lines: many}\n",
+                "integer",
+            ),
             ("id: p\nlint:\n  size-limits: {}\n", "at least one"),
-            ("id: p\nlint:\n  diff-check: {exclude: [/abs]}\n", "relative"),
-            ("id: p\nlint:\n  diff-check: {required: maybe}\n", "true or false"),
-            ("id: p\nlint:\n  diff-check: {mode: shadow}\n", "must be one of"),
+            (
+                "id: p\nlint:\n  diff-check: {exclude: [/abs]}\n",
+                "relative",
+            ),
+            (
+                "id: p\nlint:\n  diff-check: {required: maybe}\n",
+                "true or false",
+            ),
+            (
+                "id: p\nlint:\n  diff-check: {mode: shadow}\n",
+                "must be one of",
+            ),
         ] {
             let err = check(text).expect_err(text);
             assert!(err.contains(needle), "{text}: {err}");

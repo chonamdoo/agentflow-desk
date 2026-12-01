@@ -61,10 +61,7 @@ fn newline_lines(mut reader: impl Read) -> std::io::Result<u64> {
 
 fn file_line_count(checkout: &Path, raw: &[u8]) -> Result<Option<u64>, String> {
     let rel = Path::new(std::ffi::OsStr::from_bytes(raw));
-    if rel
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-    {
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err("unsafe path".to_owned());
     }
     let path = checkout.join(rel);
@@ -206,13 +203,24 @@ mod tests {
         let diff = with_source(&dir, |src| {
             verdict(Err("diff_unavailable"), src, &spec, &params, ".")
         });
-        assert_eq!((diff.outcome, diff.reason), (Outcome::Error, "diff_unavailable"));
-        let base = with_source(&dir, |src| verdict(Err("base_unavailable"), src, &spec, &params, "."));
-        assert_eq!((base.outcome, base.reason), (Outcome::Error, "base_unavailable"));
+        assert_eq!(
+            (diff.outcome, diff.reason),
+            (Outcome::Error, "diff_unavailable")
+        );
+        let base = with_source(&dir, |src| {
+            verdict(Err("base_unavailable"), src, &spec, &params, ".")
+        });
+        assert_eq!(
+            (base.outcome, base.reason),
+            (Outcome::Error, "base_unavailable")
+        );
         let missing = with_source(&dir, |src| {
             verdict(Ok(adds("gone.txt", &["a"])), src, &spec, &params, ".")
         });
-        assert_eq!((missing.outcome, missing.reason), (Outcome::Error, "file_unreadable"));
+        assert_eq!(
+            (missing.outcome, missing.reason),
+            (Outcome::Error, "file_unreadable")
+        );
         assert!(missing.detail.get("findings").is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -226,14 +234,20 @@ mod tests {
         let dirty = with_source(&dir, |src| {
             verdict(Ok(adds("a.txt", &["ok", "bad "])), src, &spec, &params, ".")
         });
-        assert_eq!((dirty.outcome, dirty.reason), (Outcome::Fail, "lint_findings"));
+        assert_eq!(
+            (dirty.outcome, dirty.reason),
+            (Outcome::Fail, "lint_findings")
+        );
         assert_eq!(dirty.detail["findings_count"], 1);
         assert_eq!(dirty.detail["params"], params);
         assert_eq!(dirty.detail["base"], "base");
         let clean = with_source(&dir, |src| {
             verdict(Ok(adds("a.txt", &["ok"])), src, &spec, &params, ".")
         });
-        assert_eq!((clean.outcome, clean.reason), (Outcome::Green, "lint_clean"));
+        assert_eq!(
+            (clean.outcome, clean.reason),
+            (Outcome::Green, "lint_clean")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

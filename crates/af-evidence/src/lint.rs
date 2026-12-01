@@ -32,7 +32,10 @@ fn count(field: &[u8]) -> Option<(u64, Option<u64>)> {
         Some((a, b)) => (a, Some(b)),
         None => (text, None),
     };
-    Some((first.parse().ok()?, second.map(str::parse).transpose().ok()?))
+    Some((
+        first.parse().ok()?,
+        second.map(str::parse).transpose().ok()?,
+    ))
 }
 
 fn hunk_header(line: &[u8]) -> Option<Hunk> {
@@ -152,7 +155,8 @@ fn consume_hunk<'a>(
                 no = no.saturating_add(1);
             }
             Some(b'\\') => {
-                if after_added && let Some(last) = file.as_deref_mut().and_then(|f| f.lines.last_mut())
+                if after_added
+                    && let Some(last) = file.as_deref_mut().and_then(|f| f.lines.last_mut())
                 {
                     last.unterminated = true;
                 }
@@ -217,7 +221,11 @@ impl Spec {
             Kind::DiffCheck => params["rules"]
                 .as_array()?
                 .iter()
-                .map(|v| DIFF_CHECK_RULES.into_iter().find(|r| Some(*r) == v.as_str()))
+                .map(|v| {
+                    DIFF_CHECK_RULES
+                        .into_iter()
+                        .find(|r| Some(*r) == v.as_str())
+                })
                 .collect::<Option<Vec<_>>>()?,
             _ => Vec::new(),
         };
@@ -312,7 +320,9 @@ fn under_root(path: &str, root: &str) -> bool {
     root.is_empty()
         || root == "."
         || path == root
-        || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub fn in_scope<'a>(spec: &Spec, files: &'a [FileAdds], root: &str) -> Vec<&'a FileAdds> {
@@ -330,10 +340,7 @@ fn strip_cr(text: &[u8]) -> &[u8] {
 }
 
 fn trailing_whitespace(text: &[u8]) -> bool {
-    matches!(
-        strip_cr(text).last(),
-        Some(b' ' | b'\t' | 0x0b | 0x0c)
-    )
+    matches!(strip_cr(text).last(), Some(b' ' | b'\t' | 0x0b | 0x0c))
 }
 
 fn space_before_tab(text: &[u8]) -> bool {
@@ -431,7 +438,9 @@ fn size_limits(
             });
         }
         for line in &file.lines {
-            let visible = String::from_utf8_lossy(strip_cr(&line.text)).chars().count();
+            let visible = String::from_utf8_lossy(strip_cr(&line.text))
+                .chars()
+                .count();
             if exceeds(visible, limits.line_length) {
                 report.push(Finding {
                     path: Some(path.clone()),
@@ -529,7 +538,8 @@ mod tests {
     }
 
     #[test]
-    fn quoted_and_tab_suffixed_paths_decode_to_raw_bytes_and_deleted_or_gitlink_files_add_nothing() {
+    fn quoted_and_tab_suffixed_paths_decode_to_raw_bytes_and_deleted_or_gitlink_files_add_nothing()
+    {
         let mut diff = Vec::new();
         diff.extend(b"diff --git \"a/t\\303\\274\\\"q\" \"b/t\\303\\274\\\"q\"\n+++ \"b/t\\303\\274\\\"q\"\n@@ -0,0 +1 @@\n+x\n");
         diff.extend(b"diff --git a/my file b/my file\n+++ b/my file\t\n@@ -0,0 +1 @@\n+y\n");
@@ -564,7 +574,12 @@ mod tests {
                 (6, "missing_final_newline"),
             ]
         );
-        assert!(report.findings.iter().all(|f| f.path.as_deref() == Some("a.txt")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.path.as_deref() == Some("a.txt"))
+        );
     }
 
     #[test]
@@ -593,10 +608,7 @@ mod tests {
     #[test]
     fn size_limits_check_every_declared_limit_and_never_an_undeclared_one() {
         let long = "x".repeat(11);
-        let diff = diff_of(
-            "a.txt",
-            &format!("@@ -0,0 +1,3 @@\n+a\n+{long}\n+c\n"),
-        );
+        let diff = diff_of("a.txt", &format!("@@ -0,0 +1,3 @@\n+a\n+{long}\n+c\n"));
         let files = parse_added(&diff);
         let limits = json!({"exclude": [], "max_added_lines_per_file": 2, "max_added_lines_total": 2,
                             "max_file_lines": 5, "max_line_length": 10});
@@ -605,10 +617,21 @@ mod tests {
         let rules: Vec<&str> = report.findings.iter().map(|f| f.rule).collect();
         assert_eq!(
             rules,
-            vec!["added_lines_per_file", "file_lines", "line_length", "added_lines_total"]
+            vec![
+                "added_lines_per_file",
+                "file_lines",
+                "line_length",
+                "added_lines_total"
+            ]
         );
         let none = json!({"exclude": []});
-        let report = run(&spec("size-limits", none), &files, ".", &mut |_: &[u8]| Ok(Some(99))).unwrap();
+        let report = run(
+            &spec("size-limits", none),
+            &files,
+            ".",
+            &mut |_: &[u8]| Ok(Some(99)),
+        )
+        .unwrap();
         assert!(report.clean());
     }
 
@@ -617,9 +640,12 @@ mod tests {
         let diff = diff_of("a.txt", "@@ -0,0 +1 @@\n+a\n");
         let files = parse_added(&diff);
         let limits = json!({"exclude": [], "max_file_lines": 1});
-        let err = run(&spec("size-limits", limits), &files, ".", &mut |_: &[u8]| {
-            Err("unreadable".to_owned())
-        });
+        let err = run(
+            &spec("size-limits", limits),
+            &files,
+            ".",
+            &mut |_: &[u8]| Err("unreadable".to_owned()),
+        );
         assert_eq!(err, Err("unreadable".to_owned()));
     }
 
@@ -631,7 +657,13 @@ mod tests {
             &format!("@@ -0,0 +1,2 @@\n+fine\n+token = {token}\n"),
         );
         let files = parse_added(&diff);
-        let report = run(&spec("secret-scan", json!({"exclude": []})), &files, ".", &mut no_files).unwrap();
+        let report = run(
+            &spec("secret-scan", json!({"exclude": []})),
+            &files,
+            ".",
+            &mut no_files,
+        )
+        .unwrap();
         assert_eq!(report.total, 1);
         assert_eq!(report.findings[0].line, Some(2));
         let rendered = format!("{}{}", report.to_json(), report.text(Kind::SecretScan));
@@ -641,7 +673,10 @@ mod tests {
 
     #[test]
     fn a_secret_shaped_path_is_withheld_from_findings() {
-        let diff = diff_of("API_TOKEN=abcdef1234567890/x.txt", "@@ -0,0 +1 @@\n+trail \n");
+        let diff = diff_of(
+            "API_TOKEN=abcdef1234567890/x.txt",
+            "@@ -0,0 +1 @@\n+trail \n",
+        );
         let files = parse_added(&diff);
         let report = run(&spec("diff-check", all_rules()), &files, ".", &mut no_files).unwrap();
         assert_eq!(report.findings[0].path.as_deref(), Some(SECRET_MARKER));
@@ -655,7 +690,11 @@ mod tests {
         let files = parse_added(&diff);
         let params = json!({"exclude": ["svc/gen/**"], "rules": ["trailing_whitespace"]});
         let report = run(&spec("diff-check", params), &files, "svc", &mut no_files).unwrap();
-        let paths: Vec<_> = report.findings.iter().filter_map(|f| f.path.as_deref()).collect();
+        let paths: Vec<_> = report
+            .findings
+            .iter()
+            .filter_map(|f| f.path.as_deref())
+            .collect();
         assert_eq!(paths, vec!["svc/a.txt"]);
     }
 
@@ -665,7 +704,13 @@ mod tests {
         let diff = diff_of("a.txt", &format!("@@ -0,0 +1,300 @@\n{body}"));
         let files = parse_added(&diff);
         let params = json!({"exclude": [], "rules": ["trailing_whitespace"]});
-        let first = run(&spec("diff-check", params.clone()), &files, ".", &mut no_files).unwrap();
+        let first = run(
+            &spec("diff-check", params.clone()),
+            &files,
+            ".",
+            &mut no_files,
+        )
+        .unwrap();
         let second = run(&spec("diff-check", params), &files, ".", &mut no_files).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.total, 300);
@@ -676,7 +721,9 @@ mod tests {
 
     #[test]
     fn spec_from_json_rejects_unknown_rules_and_kinds() {
-        assert!(Spec::from_json("diff-check", &json!({"exclude": [], "rules": ["nope"]})).is_none());
+        assert!(
+            Spec::from_json("diff-check", &json!({"exclude": [], "rules": ["nope"]})).is_none()
+        );
         assert!(Spec::from_json("other", &json!({"exclude": []})).is_none());
         assert!(Spec::from_json("secret-scan", &json!({})).is_none());
     }

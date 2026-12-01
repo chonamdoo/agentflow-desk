@@ -8139,7 +8139,11 @@ mod k30_r4_tests {
                 ("lint.secret-scan", GateMode::Enforce, true),
             ]
         );
-        assert!(gates.iter().all(|g| g.argv.is_empty() && g.builtin.is_some()));
+        assert!(
+            gates
+                .iter()
+                .all(|g| g.argv.is_empty() && g.builtin.is_some())
+        );
         let disabled = lint_gates(&profile, false);
         assert!(disabled.iter().all(|g| g.mode == GateMode::Enforce));
     }
