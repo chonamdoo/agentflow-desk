@@ -13,7 +13,7 @@ use tokio::process::Command;
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, MAX_CLI_STDERR_BYTES,
     MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProcessGroupGuard,
-    ProviderCliOutput, ToolProfile, UsageSnapshotSink, append_capped_chunk,
+    FileEvidenceSink, ProviderCliOutput, ToolProfile, UsageSnapshotSink, append_capped_chunk,
     finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
     pgid_reap_grace_duration, push_activity_event, reap_child_process_group, summarize_tool_input,
     text_indicates_auth_error, text_indicates_rate_limit, turn_timeout_duration,
@@ -97,6 +97,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) cwd: &'a Path,
     pub(crate) heartbeat_interval: Duration,
     pub(crate) usage_sink: Option<UsageSnapshotSink>,
+    pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -464,6 +465,7 @@ struct TurnState<F> {
     text_bytes: Vec<u8>,
     text_truncated: bool,
     tool_events: Vec<Value>,
+    file_sink: Option<FileEvidenceSink>,
     seen_tool_calls: HashSet<String>,
     usage: CliUsageSnapshot,
     sink: UsageSnapshotSink,
@@ -492,6 +494,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             text_bytes: Vec::new(),
             text_truncated: false,
             tool_events: Vec::new(),
+            file_sink: None,
             seen_tool_calls: HashSet::new(),
             usage: CliUsageSnapshot::default(),
             sink,
@@ -608,7 +611,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn mark_incomplete_file_stream(&self) {
+        if self.capture_updates && let Some(files) = &self.file_sink {
+            files.lock().expect("file evidence").mark_truncated();
+        }
+    }
+
     fn absorb_tool_call(&mut self, update: &Value) {
+        if let Some(files) = &self.file_sink {
+            files.lock().expect("file evidence").acp(update);
+        }
         if self.seen_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
             return;
         }
@@ -805,7 +817,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         self.write_line(&line).await?;
         loop {
             let incoming = tokio::select! {
-                line = read_bounded_line(&mut self.reader, &mut self.partial) => line?,
+                line = read_bounded_line(&mut self.reader, &mut self.partial) => {
+                    line.inspect_err(|_| state.mark_incomplete_file_stream())?
+                }
                 _ = self.heartbeat.tick() => {
                     state.emit_heartbeat();
                     continue;
@@ -815,6 +829,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 return Err(AcpFailure::Exited);
             };
             let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+                if !raw.trim_ascii().is_empty() { state.mark_incomplete_file_stream(); }
                 continue;
             };
             if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
@@ -889,6 +904,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         grace: Duration,
     ) {
         state.cancelling = true;
+        // Cancellation drains for the RPC acknowledgement, not for new prompt
+        // events. Any pending frame can no longer supply complete attribution.
+        if !self.partial.is_empty() || !self.reader.buffer().is_empty() {
+            state.mark_incomplete_file_stream();
+        }
         let Some(session_id) = state.session_id.clone() else {
             return;
         };
@@ -901,8 +921,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             {
                 return;
             }
-            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial).await {
+            while let Ok(Some(raw)) = read_bounded_line(&mut self.reader, &mut self.partial).await
+                .inspect_err(|_| state.mark_incomplete_file_stream())
+            {
                 let Ok(message) = serde_json::from_slice::<Value>(&raw) else {
+                    if !raw.trim_ascii().is_empty() { state.mark_incomplete_file_stream(); }
                     continue;
                 };
                 if let Some(method) = message.get("method").and_then(Value::as_str) {
@@ -922,6 +945,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             }
         })
         .await;
+        if !self.partial.is_empty() { state.mark_incomplete_file_stream(); }
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
@@ -1348,6 +1372,7 @@ where
         request.heartbeat_interval,
         on_progress,
     );
+    state.file_sink = request.file_sink;
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = absolute_cwd(request.cwd).display().to_string();
     let timeout = turn_timeout_duration();
@@ -2296,6 +2321,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_diff_acp_keeps_applied_evidence_when_next_prompt_frame_is_incomplete() {
+        let observed = json!({
+            "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"tool_call","toolCallId":"a","kind":"edit","status":"completed",
+                "locations":[{"path":"observed.rs"}]
+            }}
+        });
+        for oversized in [false, true] {
+            let mut state = TurnState::new(ToolProfile::WriteWorker, UsageSnapshotSink::default(),
+                Duration::from_secs(1), |_| {});
+            state.session_id = Some("s".to_owned());
+            state.capture_updates = true;
+            let sink = FileEvidenceSink::default();
+            state.file_sink = Some(sink.clone());
+            let (read, mut peer) = tokio::io::duplex(8192);
+            let mut conn = AcpConnection::new(tokio::io::sink(), read, Duration::from_secs(1));
+            peer.write_all(format!("{observed}\n{{\"jsonrpc\":\"").as_bytes()).await.unwrap();
+            if oversized {
+                let sender = tokio::spawn(async move {
+                    let chunk = [b'x'; 8192];
+                    for _ in 0..=MAX_ACP_LINE_BYTES / chunk.len() {
+                        if peer.write_all(&chunk).await.is_err() { break; }
+                    }
+                });
+                assert!(matches!(conn.request("session/prompt", json!({}), &mut state).await,
+                    Err(AcpFailure::Protocol(_))));
+                drop(conn);
+                sender.await.unwrap();
+            } else {
+                assert!(tokio::time::timeout(Duration::from_millis(10),
+                    conn.request("session/prompt", json!({}), &mut state)).await.is_err());
+                assert!(!conn.partial.is_empty());
+                drop(peer);
+                conn.cancel_session(&mut state, Duration::from_millis(10)).await;
+            }
+            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            assert_eq!(evidence["truncated"], true);
+            assert_eq!(evidence["files"].as_array().unwrap().len(), 1);
+            assert_eq!(evidence["files"][0]["path"], "observed.rs");
+            assert_eq!(evidence["files"][0]["state"], "applied");
+        }
+    }
+
+    #[tokio::test]
     async fn external_cancel_sends_session_cancel_before_reaping_child() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2352,6 +2421,7 @@ done
                 cwd: &dir,
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
+                file_sink: None,
                 cancel_rx: Some(cancel_rx),
             },
             |_| {},

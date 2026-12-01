@@ -157,9 +157,11 @@ pub enum BackendMsg {
     },
     OpenTaskQa(String),
     StateUpdated(Box<DeskState>),
+    ConnectionSnapshotUpdated(u64, Box<DeskState>),
     StateError(String),
     RealtimeResynced,
     ProvidersUpdated {
+        connection: u64,
         reason: Option<String>,
     },
     ScheduleUpdated {
@@ -215,6 +217,7 @@ pub enum BackendMsg {
         result: Result<(String, String, Vec<ThreadItemView>, usize), String>,
     },
     MessageSent {
+        connection: u64,
         session_id: String,
         draft: String,
         result: Result<(), String>,
@@ -365,6 +368,7 @@ pub enum BackendMsg {
         message: String,
     },
     SessionModelPatched {
+        connection: u64,
         session_id: String,
         patch_gen: u64,
         provider: String,
@@ -373,6 +377,7 @@ pub enum BackendMsg {
         idle: bool,
     },
     SessionModelPatchFailed {
+        connection: u64,
         session_id: String,
         patch_gen: u64,
         message: String,
@@ -446,18 +451,18 @@ pub enum BackendMsg {
         message: Option<String>,
         installs: Result<Vec<McpMarketplaceInstallView>, String>,
     },
-    ProviderAccountsLoaded(u64, Result<ProviderAccountsListResponse, String>),
-    UsageLimitsLoaded(u64, Result<RateLimitsResponse, String>),
-    UsageRefreshFinished(u64),
-    FactorySettingsLoaded(Result<FactorySettings, String>),
-    ProviderFailoverToast(ProviderFailoverEvent),
-    ProviderLimitReached(ProviderLimitReachedNotice),
+    ProviderAccountsLoaded(u64, u64, Result<ProviderAccountsListResponse, String>),
+    UsageLimitsLoaded(u64, u64, Result<RateLimitsResponse, String>),
+    UsageRefreshFinished(u64, u64, Result<(), String>),
+    FactorySettingsLoaded { connection: u64, request: u64, result: Result<FactorySettings, String> },
+    ProviderFailoverToast(u64, ProviderFailoverEvent),
+    ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
-    ProviderAccountActionResult(u64, Result<(), String>),
-    AccountLoginCommandLoaded(u64, Result<AccountLoginCommandResponse, String>),
-    DismissAccountLoginCommand(u64),
-    OpenAddAccountModal,
-    CloseAddAccountModal,
+    ProviderAccountActionResult(u64, u64, Result<(), String>),
+    AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
+    DismissAccountLoginCommand(u64, u64),
+    OpenAddAccountModal(u64),
+    CloseAddAccountModal(u64),
     OpenSettingsFromToast,
     DismissFailoverToast,
     OpenAfWorkflowModal {
@@ -509,11 +514,11 @@ pub enum BackendMsg {
         result: Result<TailscalePairResponse, String>,
     },
     NetworkDeviceRevoked(Result<(String, NetworkStateBundle), String>),
-    SettingsDocumentLoaded(Result<Box<SettingsDocument>, String>),
+    SettingsDocumentLoaded(u64, Result<Box<SettingsDocument>, String>),
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
-    KillSwitchUpdated(Result<KillSwitchResponse, String>),
+    KillSwitchUpdated { connection: u64, result: Result<KillSwitchResponse, String> },
     AfStateLoaded(Result<AfState, String>),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
@@ -542,7 +547,7 @@ pub enum BackendMsg {
         request_gen: u64,
         result: Result<UsageBreakdownResponse, String>,
     },
-    UsageServerLimitsLoaded(u64, Result<UsageLimitsResponse, String>),
+    UsageServerLimitsLoaded(u64, u64, Result<UsageLimitsResponse, String>),
     UsageBudgetsLoaded(Result<UsageBudgetsResponse, String>),
     UsageSettingsLoaded {
         saved: bool,
@@ -572,11 +577,16 @@ pub enum BackendMsg {
 impl BackendMsg {
     pub(crate) fn from_previous_quota_connection(&self, current: u64) -> bool {
         match self {
-            Self::ProviderAccountsLoaded(generation, _) | Self::UsageLimitsLoaded(generation, _)
-            | Self::UsageRefreshFinished(generation) | Self::UsageServerLimitsLoaded(generation, _)
-            | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, _)
-            | Self::AccountLoginCommandLoaded(generation, _)
-            | Self::DismissAccountLoginCommand(generation) => *generation != current,
+            Self::ProviderAccountsLoaded(generation, ..) | Self::UsageLimitsLoaded(generation, ..)
+            | Self::UsageRefreshFinished(generation, ..) | Self::UsageServerLimitsLoaded(generation, ..)
+            | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, ..)
+            | Self::ProviderFailoverToast(generation, _) | Self::ProviderLimitReached(generation, _)
+            | Self::SettingsDocumentLoaded(generation, _) | Self::OpenAddAccountModal(generation) | Self::CloseAddAccountModal(generation)
+            | Self::MessageSent { connection: generation, .. } | Self::SessionModelPatched { connection: generation, .. }
+            | Self::SessionModelPatchFailed { connection: generation, .. }
+            | Self::AccountLoginCommandLoaded(generation, ..) | Self::ConnectionSnapshotUpdated(generation, _)
+            | Self::ProvidersUpdated { connection: generation, .. }
+            | Self::DismissAccountLoginCommand(generation, _) => *generation != current,
             _ => false,
         }
     }
@@ -604,6 +614,60 @@ struct BotPatchQueueEntry {
     tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatchRequest)>>,
 }
 
+#[derive(Default)]
+struct QuotaRequests {
+    accounts: AtomicU64,
+    limits: AtomicU64,
+    report: AtomicU64,
+    refresh: AtomicU64,
+    action: AtomicU64,
+    login: AtomicU64,
+}
+
+impl QuotaRequests {
+    fn is_superseded(&self, message: &BackendMsg) -> bool {
+        let (latest, request) = match message {
+            BackendMsg::ProviderAccountsLoaded(_, request, _) => (&self.accounts, request),
+            BackendMsg::UsageLimitsLoaded(_, request, _) => (&self.limits, request),
+            BackendMsg::UsageServerLimitsLoaded(_, request, _) => (&self.report, request),
+            BackendMsg::UsageRefreshFinished(_, request, _) => (&self.refresh, request),
+            BackendMsg::AccountLoginCommandLoaded(_, request, _) | BackendMsg::DismissAccountLoginCommand(_, request) => (&self.login, request),
+            _ => return false,
+        };
+        latest.load(Ordering::Acquire) != *request
+    }
+}
+
+#[derive(Default)]
+struct SettingsOrder {
+    connection: u64,
+    tail: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct SettingsTurn {
+    previous: Option<tokio::sync::oneshot::Receiver<()>>,
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+// Reserve in the order the UI issues requests, not the order spawned tasks run.
+// A replacement connection never waits for the previous server's network.
+impl SettingsOrder {
+    fn reserve(&mut self, connection: u64) -> SettingsTurn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = self.tail.replace(next).filter(|_| connection == self.connection);
+        self.connection = connection;
+        SettingsTurn { previous, _done: done }
+    }
+}
+
+impl SettingsTurn {
+    async fn wait(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = previous.await;
+        }
+    }
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -612,6 +676,9 @@ pub struct BackendController {
     realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
+    factory_settings_gen: AtomicU64,
+    settings_order: Mutex<SettingsOrder>,
+    quota_requests: QuotaRequests,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
@@ -834,6 +901,9 @@ impl BackendController {
             realtime_gen,
             tailscale_op_gen,
             network_status_gen,
+            factory_settings_gen: AtomicU64::new(0),
+            settings_order: Default::default(),
+            quota_requests: Default::default(),
             managed_server_slot,
             remote_tunnel_slot,
             active_bot_slot,
@@ -919,9 +989,39 @@ impl BackendController {
         self.realtime_gen.load(Ordering::Acquire)
     }
 
-    fn scoped_desk_client(&self) -> (u64, Option<DeskClient>) {
+    fn client_for_view(&self, connection: u64) -> Option<DeskClient> {
         let slot = self.client_slot.lock().expect("client slot");
-        (self.connection_generation(), slot.clone())
+        if self.connection_generation() != connection { return None; }
+        slot.clone()
+    }
+
+    fn quota_request(&self, connection: u64, epoch: &AtomicU64) -> Option<(u64, DeskClient)> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection { return None; }
+        let client = slot.as_ref()?;
+        Some((epoch.fetch_add(1, Ordering::AcqRel) + 1, client.clone()))
+    }
+
+    pub(crate) fn superseded_quota_request(&self, message: &BackendMsg) -> bool {
+        self.quota_requests.is_superseded(message)
+    }
+
+    pub(crate) fn latest_account_action(&self, request: u64) -> bool {
+        request == self.quota_requests.action.load(Ordering::Acquire)
+    }
+
+    fn ordered_settings_client(&self, connection: u64, epoch: Option<&AtomicU64>) -> Option<(DeskClient, u64, SettingsTurn)> {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection { return None; }
+        let client = slot.as_ref()?;
+        let turn = self.settings_order.lock().expect("settings order").reserve(connection);
+        let request = epoch.map_or(0, |epoch| epoch.fetch_add(1, Ordering::AcqRel) + 1);
+        Some((client.clone(), request, turn))
+    }
+
+    pub(crate) fn accepts_factory_settings(&self, connection: u64, request: u64) -> bool {
+        connection == self.connection_generation()
+            && request == self.factory_settings_gen.load(Ordering::Acquire)
     }
 
     pub fn connect_client(&self, client: DeskClient) {
@@ -1178,7 +1278,11 @@ impl BackendController {
             let res = client
                 .get_session_snapshot(&session_id, None)
                 .await
-                .map(|snap| {
+                .map_err(|e| e.to_string())
+                .and_then(|snap| {
+                    if snap.session.id != session_id {
+                        return Err("요청한 세션의 대화 기록을 불러오지 못했습니다.".to_string());
+                    }
                     let title = snap
                         .session
                         .title
@@ -1193,9 +1297,8 @@ impl BackendController {
                     let status = format!("{:?}", snap.session.status).to_lowercase();
                     let raw_item_count = snap.items.len();
                     let views = build_thread_items(&snap);
-                    (title, status, views, raw_item_count)
-                })
-                .map_err(|e| e.to_string());
+                    Ok((title, status, views, raw_item_count))
+                });
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
                     session_id,
@@ -1206,18 +1309,20 @@ impl BackendController {
         });
     }
 
-    pub fn send_message(&self, session_id: String, text: String) {
-        self.send_message_with_attachments(session_id, text, Vec::new());
+    pub fn send_message(&self, connection: u64, session_id: String, text: String) {
+        self.send_message_with_attachments(connection, session_id, text, Vec::new());
     }
 
     pub fn send_message_with_attachments(
         &self,
+        connection: u64,
         session_id: String,
         text: String,
         attachments: Vec<desk_protocol::MessageAttachment>,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::MessageSent {
+                connection,
                 session_id,
                 draft: text,
                 result: Err("Not connected to Desk server".to_string()),
@@ -1234,6 +1339,7 @@ impl BackendController {
                 .map_err(|e| e.to_string());
             let _ = tx
                 .send(BackendMsg::MessageSent {
+                    connection,
                     session_id,
                     draft,
                     result: res,
@@ -1598,13 +1704,15 @@ impl BackendController {
 
     pub fn update_session_model(
         &self,
+        connection: u64,
         session_id: String,
         patch_gen: u64,
         request: UpdateSessionRequest,
         expected_idle_provider: Option<String>,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionModelPatchFailed {
+                connection,
                 session_id,
                 patch_gen,
                 message: "Desk 서버에 연결되지 않았습니다.".to_string(),
@@ -1613,12 +1721,14 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let updated = match patch_session_model(&client, &session_id, &request, expected_idle_provider.as_deref()).await {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = tx
                         .send(BackendMsg::SessionModelPatchFailed {
+                            connection,
                             session_id,
                             patch_gen,
                             message: err,
@@ -1627,9 +1737,10 @@ impl BackendController {
                     return;
                 }
             };
-            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            refresh_connection_snapshot(&client, &rt_slot, &tx, Some((&active_connection, connection))).await;
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
+                    connection,
                     session_id,
                     patch_gen,
                     provider: updated.provider,
@@ -1713,7 +1824,8 @@ impl BackendController {
     }
 
     pub fn refresh_provider_accounts(&self) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+        let generation = self.connection_generation();
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.accounts) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1722,45 +1834,34 @@ impl BackendController {
                 .list_provider_accounts()
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, request, res)).await;
         });
     }
 
     pub fn refresh_usage_limits(&self) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+        let generation = self.connection_generation();
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.limits) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.get_usage_limits().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UsageLimitsLoaded(generation, res)).await;
+            let _ = tx.send(BackendMsg::UsageLimitsLoaded(generation, request, res)).await;
         });
     }
 
-    pub fn refresh_all_provider_usage(&self) {
-        let (generation, client) = self.scoped_desk_client();
-        let Some(client) = client else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageRefreshFinished(generation));
-            return;
-        };
+    pub fn refresh_all_provider_usage(&self, generation: u64) -> bool {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.refresh) else { return false; };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let accounts_res = client
-                .probe_all_provider_accounts()
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::ProviderAccountsLoaded(generation, accounts_res))
-                .await;
-            let limits_res = client.get_usage_limits().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UsageLimitsLoaded(generation, limits_res)).await;
-            let _ = tx.send(BackendMsg::UsageRefreshFinished(generation)).await;
+            let result = client.probe_all_provider_accounts().await.map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UsageRefreshFinished(generation, request, result)).await;
         });
+        true
     }
 
-    pub fn create_provider_account(&self, req: CreateProviderAccountRequest) {
-        let (generation, client) = self.scoped_desk_client();
-        let Some(client) = client else {
+    pub fn create_provider_account(&self, generation: u64, req: CreateProviderAccountRequest) {
+        let Some(client) = self.client_for_view(generation) else {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::ProviderAccountCreated(generation, Err(
@@ -1772,11 +1873,6 @@ impl BackendController {
         self.runtime.spawn(async move {
             match client.create_provider_account(&req).await {
                 Ok(_) => {
-                    let list_res = client
-                        .list_provider_accounts()
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, list_res)).await;
                     let _ = tx.send(BackendMsg::ProviderAccountCreated(generation, Ok(()))).await;
                 }
                 Err(err) => {
@@ -1788,8 +1884,8 @@ impl BackendController {
         });
     }
 
-    pub fn toggle_provider_account(&self, account_id: String, enabled: bool) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn toggle_provider_account(&self, generation: u64, account_id: String, enabled: bool) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1803,17 +1899,12 @@ impl BackendController {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            if res.is_ok()
-                && let Ok(list) = client.list_provider_accounts().await
-            {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
-            }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
-    pub fn reorder_provider_accounts(&self, account_ids: Vec<String>) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn reorder_provider_accounts(&self, generation: u64, account_ids: Vec<String>) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1823,17 +1914,12 @@ impl BackendController {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            if res.is_ok()
-                && let Ok(list) = client.list_provider_accounts().await
-            {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
-            }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
-    pub fn delete_provider_account(&self, account_id: String) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn delete_provider_account(&self, generation: u64, account_id: String) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1842,17 +1928,12 @@ impl BackendController {
                 .delete_provider_account(&account_id)
                 .await
                 .map_err(|e| e.to_string());
-            if res.is_ok()
-                && let Ok(list) = client.list_provider_accounts().await
-            {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
-            }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
-    pub fn probe_provider_account(&self, account_id: String) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn probe_provider_account(&self, generation: u64, account_id: String) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1862,17 +1943,12 @@ impl BackendController {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            if res.is_ok()
-                && let Ok(list) = client.list_provider_accounts().await
-            {
-                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(generation, Ok(list))).await;
-            }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
-    pub fn fetch_account_login_command(&self, account_id: String) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.login) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1881,31 +1957,39 @@ impl BackendController {
                 .account_login_command(&account_id)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::AccountLoginCommandLoaded(generation, res)).await;
+            let _ = tx.send(BackendMsg::AccountLoginCommandLoaded(generation, request, res)).await;
         });
     }
 
-    pub fn patch_provider_settings(&self, patch: serde_json::Value) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn dismiss_account_login_command(&self, generation: u64) {
+        if let Some((request, _)) = self.quota_request(generation, &self.quota_requests.login) {
+            let _ = self.ui_tx.try_send(BackendMsg::DismissAccountLoginCommand(generation, request));
+        }
+    }
+
+    pub fn patch_provider_settings(&self, generation: u64, patch: serde_json::Value) {
+        let Some((client, request, mut turn)) = self.ordered_settings_client(generation, Some(&self.quota_requests.action)) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .patch_settings(&patch)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
-    pub fn set_provider_enabled(&self, provider_id: String, enabled: bool) {
-        let (generation, Some(client)) = self.scoped_desk_client() else {
+    pub fn set_provider_enabled(&self, generation: u64, provider_id: String, enabled: bool) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action) else {
             return;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let res = client
                 .set_provider_enabled(&provider_id, enabled)
@@ -1913,9 +1997,9 @@ impl BackendController {
                 .map(|_| ())
                 .map_err(|e| e.to_string());
             if res.is_ok() {
-                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                refresh_connection_snapshot(&client, &rt_slot, &tx, Some((&active_connection, generation))).await;
             }
-            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, res)).await;
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(generation, request, res)).await;
         });
     }
 
@@ -1939,71 +2023,74 @@ impl BackendController {
     }
 
     pub fn refresh_factory_settings(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let connection = self.connection_generation();
+        let Some((client, request, mut turn)) = self.ordered_settings_client(connection, Some(&self.factory_settings_gen)) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .get_factory_settings()
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::FactorySettingsLoaded(res)).await;
+            let _ = tx.send(BackendMsg::FactorySettingsLoaded { connection, request, result: res }).await;
         });
     }
 
-    pub fn update_factory_settings(&self, enabled: Option<bool>, lessons_auto_inject: Option<bool>) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::FactorySettingsLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
-            return;
-        };
+    pub fn update_factory_settings(&self, connection: u64, enabled: Option<bool>, lessons_auto_inject: Option<bool>) -> bool {
+        let Some((client, request, mut turn)) = self.ordered_settings_client(connection, Some(&self.factory_settings_gen)) else { return false; };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .patch_factory_settings(enabled, lessons_auto_inject, None)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::FactorySettingsLoaded(res)).await;
+            let _ = tx.send(BackendMsg::FactorySettingsLoaded { connection, request, result: res }).await;
         });
+        true
     }
 
 
     pub fn refresh_settings_document(&self) {
-        let Some(client) = self.current_desk_client() else {
+        let connection = self.connection_generation();
+        let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .get_settings_document()
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(res)).await;
+            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(connection, res)).await;
         });
     }
 
-    pub fn patch_settings_document(&self, patch: serde_json::Value) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded(Err(
+    pub fn patch_settings_document(&self, connection: u64, patch: serde_json::Value) {
+        let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
+            let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded(connection, Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .patch_settings_document(&patch)
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
             if res.is_ok() {
-                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                refresh_connection_snapshot(&client, &rt_slot, &tx, Some((&active_connection, connection))).await;
             }
-            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(res)).await;
+            let _ = tx.send(BackendMsg::SettingsDocumentLoaded(connection, res)).await;
         });
     }
 
@@ -2083,24 +2170,21 @@ impl BackendController {
         });
     }
 
-    pub fn set_global_kill_switch(&self, active: bool) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::KillSwitchUpdated(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+    pub fn set_global_kill_switch(&self, connection: u64, active: bool) {
+        let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
+            let _ = self.ui_tx.try_send(BackendMsg::KillSwitchUpdated {
+                connection, result: Err("Desk 서버에 연결되지 않았습니다.".to_owned()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
+            turn.wait().await;
             let res = client
                 .set_global_kill_switch(active)
                 .await
                 .map_err(|e| e.to_string());
-            if res.is_ok() {
-                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-            }
-            let _ = tx.send(BackendMsg::KillSwitchUpdated(res)).await;
+            let _ = tx.send(BackendMsg::KillSwitchUpdated { connection, result: res }).await;
         });
     }
 
@@ -3606,20 +3690,15 @@ impl BackendController {
 
     /// Queries `GET /api/usage/limits` and posts [`BackendMsg::UsageServerLimitsLoaded`].
     pub fn load_usage_server_limits(&self) {
-        let (generation, client) = self.scoped_desk_client();
-        let Some(client) = client else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageServerLimitsLoaded(generation, Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
-            return;
-        };
+        let generation = self.connection_generation();
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.report) else { return; };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_usage_rate_limits()
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::UsageServerLimitsLoaded(generation, res)).await;
+            let _ = tx.send(BackendMsg::UsageServerLimitsLoaded(generation, request, res)).await;
         });
     }
 
@@ -5739,11 +5818,23 @@ async fn refresh_snapshot_and_emit(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
+    refresh_connection_snapshot(client, rt_slot, tx, None).await;
+}
+
+async fn refresh_connection_snapshot(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+) {
     let Ok(snap) = client.get_snapshot().await else {
         return;
     };
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
+        if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
+            return;
+        }
         if let Some(handle) = guard.as_ref() {
             handle.replace_snapshot(snap)
         } else {
@@ -5759,13 +5850,16 @@ async fn refresh_snapshot_and_emit(
             }
         }
     };
-    let _ = tx
-        .send(BackendMsg::StateUpdated(Box::new(next_state)))
-        .await;
+    let state = Box::new(next_state);
+    let message = match scope {
+        Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),
+        None => BackendMsg::StateUpdated(state),
+    };
+    let _ = tx.send(message).await;
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
-pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<BackendMsg> {
+pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice, connection: u64) -> Option<BackendMsg> {
     match notice {
         RealtimeNotice::SessionTranscriptChanged { session_id } => {
             Some(BackendMsg::SessionTranscriptChanged(session_id))
@@ -5842,10 +5936,10 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
         RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
         RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
-        RealtimeNotice::ProviderFailover(event) => Some(BackendMsg::ProviderFailoverToast(event)),
-        RealtimeNotice::ProviderLimitReached(notice) => Some(BackendMsg::ProviderLimitReached(notice)),
+        RealtimeNotice::ProviderFailover(event) => Some(BackendMsg::ProviderFailoverToast(connection, event)),
+        RealtimeNotice::ProviderLimitReached(notice) => Some(BackendMsg::ProviderLimitReached(connection, notice)),
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
-            Some(BackendMsg::ProvidersUpdated { reason })
+            Some(BackendMsg::ProvidersUpdated { connection, reason })
         }
         RealtimeNotice::ScheduleUpdated { bot_id, .. } => {
             Some(BackendMsg::ScheduleUpdated { bot_id })
@@ -5955,14 +6049,25 @@ async fn start_realtime_with_policy(
                 }
                 let mut state_rx = handle.state();
                 let mut notice_rx = handle.subscribe_notices();
-                {
-                    let initial = state_rx.borrow().clone();
-                    let _ = tx.send(BackendMsg::StateUpdated(Box::new(initial))).await;
+                let stale_handle = {
+                    let mut slot = rt_slot.lock().expect("realtime slot");
+                    if rt_gen.load(Ordering::Acquire) == expected_gen {
+                        *slot = Some(handle);
+                        None
+                    } else {
+                        Some(handle)
+                    }
+                };
+                if let Some(stale) = stale_handle {
+                    stale.shutdown().await;
+                    return;
                 }
-                *rt_slot.lock().expect("realtime slot") = Some(handle);
+                let initial = state_rx.borrow().clone();
+                let _ = tx.send(BackendMsg::ConnectionSnapshotUpdated(expected_gen, Box::new(initial))).await;
                 let tx_notices = tx.clone();
                 let client_notices = client.clone();
                 let rt_slot_notices = rt_slot.clone();
+                let notice_connection = rt_gen.clone();
                 tokio::spawn(async move {
                     loop {
                         match notice_rx.recv().await {
@@ -5987,16 +6092,16 @@ async fn start_realtime_with_policy(
                                 let client_snap = client_notices.clone();
                                 let rt_snap = rt_slot_notices.clone();
                                 let tx_snap = tx_notices.clone();
+                                let active = notice_connection.clone();
                                 tokio::spawn(async move {
-                                    refresh_snapshot_and_emit(&client_snap, &rt_snap, &tx_snap)
-                                        .await;
+                                    refresh_connection_snapshot(&client_snap, &rt_snap, &tx_snap, Some((&active, expected_gen))).await;
                                 });
                                 let _ = tx_notices
-                                    .send(BackendMsg::ProvidersUpdated { reason })
+                                    .send(BackendMsg::ProvidersUpdated { connection: expected_gen, reason })
                                     .await;
                             }
                             Ok(notice) => {
-                                if let Some(msg) = map_realtime_notice_to_backend_msg(notice) {
+                                if let Some(msg) = map_realtime_notice_to_backend_msg(notice, expected_gen) {
                                     let _ = tx_notices.send(msg).await;
                                 }
                             }
@@ -6013,7 +6118,7 @@ async fn start_realtime_with_policy(
                     }
                     let next = state_rx.borrow().clone();
                     if tx
-                        .send(BackendMsg::StateUpdated(Box::new(next)))
+                        .send(BackendMsg::ConnectionSnapshotUpdated(expected_gen, Box::new(next)))
                         .await
                         .is_err()
                     {
@@ -6443,6 +6548,7 @@ impl PendingHookBatch {
             role_kind: ThreadRoleKind::HookSummary,
             body,
             meta,
+            file_evidence: None,
         });
         *self = Self::default();
     }
@@ -6453,6 +6559,9 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut dated_user_days = HashSet::new();
     let mut items_by_turn: HashMap<&str, Vec<&desk_protocol::ItemRecord>> = HashMap::new();
     for rec in &snap.items {
+        if rec.session_id != snap.session.id {
+            continue;
+        }
         items_by_turn
             .entry(rec.turn_id.as_str())
             .or_default()
@@ -6463,22 +6572,25 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     }
 
     for turn in &snap.turns {
-        let turn_ended = !matches!(turn.status, TurnStatus::Running);
-        if let Some(records) = items_by_turn.remove(turn.id.as_str()) {
-            collect_item_views(&records, turn_ended, &mut dated_user_days, &mut out);
+        if turn.session_id != snap.session.id {
+            continue;
+        }
+        if let Some(mut records) = items_by_turn.remove(turn.id.as_str()) {
+            records.retain(|rec| rec.thread_id == turn.thread_id);
+            collect_item_views(&records, Some(turn), &mut dated_user_days, &mut out);
         }
     }
 
     let mut remaining: Vec<&desk_protocol::ItemRecord> =
         items_by_turn.into_values().flatten().collect();
     remaining.sort_by_key(|r| r.position);
-    collect_item_views(&remaining, false, &mut dated_user_days, &mut out);
+    collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
     out
 }
 
 fn collect_item_views(
     records: &[&desk_protocol::ItemRecord],
-    turn_ended: bool,
+    turn: Option<&desk_protocol::Turn>,
     dated_user_days: &mut HashSet<NaiveDate>,
     out: &mut Vec<ThreadItemView>,
 ) {
@@ -6506,7 +6618,7 @@ fn collect_item_views(
             }
         }
 
-        if let Some(view) = item_to_view(rec, turn_ended, dated_user_days) {
+        if let Some(view) = item_to_view(rec, turn, dated_user_days) {
             pending_hooks.flush(out);
             out.push(view);
         }
@@ -6555,12 +6667,13 @@ fn format_failed_hook_item(
         role_kind: ThreadRoleKind::Error,
         body,
         meta,
+        file_evidence: None,
     }
 }
 
 fn item_to_view(
     rec: &desk_protocol::ItemRecord,
-    turn_ended: bool,
+    turn: Option<&desk_protocol::Turn>,
     dated_user_days: &mut HashSet<NaiveDate>,
 ) -> Option<ThreadItemView> {
     let id = rec.item.id().unwrap_or("item").to_string();
@@ -6593,12 +6706,17 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::User,
                 body,
                 meta: thread_timestamp(&rec.created_at, Some(dated_user_days)),
+                file_evidence: None,
             })
         }
         Item::AssistantMessage(a) => {
             let cleaned = desk_protocol::bot_guard::scrub_legacy_brand(a.text.trim());
             let trimmed = cleaned.trim();
-            if a.status != ItemStatus::InProgress && trimmed.is_empty() {
+            let file_evidence = turn
+                .filter(|t| !t.id.is_empty() && !t.thread_id.is_empty() && !t.session_id.is_empty())
+                .and(a.file_evidence.as_ref())
+                .cloned();
+            if a.status != ItemStatus::InProgress && trimmed.is_empty() && file_evidence.is_none() {
                 return None;
             }
             let meta = if a.status == ItemStatus::InProgress {
@@ -6612,6 +6730,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Assistant,
                 body: trimmed.to_string(),
                 meta,
+                file_evidence,
             })
         }
         Item::Reasoning(r) => {
@@ -6630,6 +6749,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: text.to_string(),
                 meta: None,
+                file_evidence: None,
             })
         }
         Item::ToolCall(t) => Some(format_tool_call_item(id, t)),
@@ -6644,6 +6764,7 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: trimmed.to_string(),
                 meta: None,
+                file_evidence: None,
             })
         }
         Item::Error(e) => Some(ThreadItemView {
@@ -6652,6 +6773,9 @@ fn item_to_view(
             role_kind: ThreadRoleKind::Error,
             body: e.error.message.trim().to_string(),
             meta: e.error.code.clone(),
+            file_evidence: turn
+                .filter(|t| !t.id.is_empty() && !t.thread_id.is_empty() && !t.session_id.is_empty())
+                .and(e.file_evidence.as_ref()).cloned(),
         }),
         Item::Notice(n) => {
             let trimmed = n.message.trim();
@@ -6669,9 +6793,10 @@ fn item_to_view(
                 role_kind: ThreadRoleKind::Other,
                 body: trimmed.to_string(),
                 meta: None,
+                file_evidence: None,
             })
         }
-        Item::Other(v) => format_other_item(id, rec.item.kind_name(), v, turn_ended),
+        Item::Other(v) => format_other_item(id, rec.item.kind_name(), v, turn.is_some_and(|t| t.status != TurnStatus::Running)),
     }
 }
 
@@ -6741,6 +6866,7 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         role_kind: ThreadRoleKind::Tool,
         body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
         meta,
+        file_evidence: None,
     }
 }
 
@@ -6791,6 +6917,7 @@ fn format_other_item(
             role_kind: ThreadRoleKind::Tool,
             body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
             meta,
+            file_evidence: None,
         });
     }
 
@@ -6824,6 +6951,7 @@ fn format_other_item(
         role_kind: ThreadRoleKind::Other,
         body: truncate_inline(&readable, MAX_INLINE_SUMMARY_CHARS),
         meta: None,
+        file_evidence: None,
     })
 }
 
@@ -6943,24 +7071,129 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use desk_protocol::{
-        ItemRecord, Session, SessionStatus, TextItemFields, ToolKind, ToolOutput,
+        AssistantMessageFields, ItemRecord, Session, SessionStatus, ToolKind, ToolOutput,
         TranscriptUserInput, Turn, UserMessageFields,
     };
 
     #[test]
     fn quota_replies_from_the_previous_connection_are_ignored() {
         for message in [
-            BackendMsg::ProviderAccountsLoaded(3, Err("server A".into())),
-            BackendMsg::UsageLimitsLoaded(3, Err("server A".into())),
-            BackendMsg::UsageServerLimitsLoaded(3, Err("server A".into())),
-            BackendMsg::UsageRefreshFinished(3),
-            BackendMsg::ProviderAccountActionResult(3, Ok(())),
-            BackendMsg::AccountLoginCommandLoaded(3, Err("server A".into())),
-            BackendMsg::DismissAccountLoginCommand(3),
+            BackendMsg::ProviderAccountsLoaded(3, 1, Err("server A".into())),
+            BackendMsg::UsageLimitsLoaded(3, 1, Err("server A".into())),
+            BackendMsg::UsageServerLimitsLoaded(3, 1, Err("server A".into())),
+            BackendMsg::UsageRefreshFinished(3, 1, Ok(())),
+            BackendMsg::ProviderAccountActionResult(3, 1, Ok(())),
+            BackendMsg::AccountLoginCommandLoaded(3, 1, Err("server A".into())),
+            BackendMsg::DismissAccountLoginCommand(3, 1),
+            BackendMsg::OpenAddAccountModal(3),
+            BackendMsg::CloseAddAccountModal(3),
+            map_realtime_notice_to_backend_msg(RealtimeNotice::ProviderLimitReached(ProviderLimitReachedNotice {
+                session_id: "same-session-id".into(), provider: "codex".into(), project_id: None,
+                model: None, role: "agent".into(), message: "limit".into(), resets_at: None, last_prompt: "private to A".into(),
+            }), 3).unwrap(),
         ] {
             assert!(message.from_previous_quota_connection(4));
             assert!(!message.from_previous_quota_connection(3));
         }
+    }
+
+    #[test]
+    fn quota_race_stale_delete_does_not_acquire_replacement_client_and_older_reads_are_ignored() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime, tx);
+        let client = DeskClient::new(DeskConfig::new("http://127.0.0.1:12345", "t".repeat(32)).unwrap()).unwrap();
+        let a = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let b = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        backend.delete_provider_account(a, "same-id-on-both-servers".into());
+        assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
+        assert!(!backend.refresh_all_provider_usage(a));
+        assert!(backend.client_for_view(a).is_none());
+        assert!(backend.client_for_view(b).is_some());
+        for stream in [&backend.quota_requests.accounts, &backend.quota_requests.limits, &backend.quota_requests.report, &backend.quota_requests.refresh, &backend.quota_requests.login] {
+            assert_eq!(backend.quota_request(b, stream).unwrap().0, 1);
+            assert_eq!(backend.quota_request(b, stream).unwrap().0, 2);
+        }
+        for request in [2, 1] {
+            for message in [
+                BackendMsg::ProviderAccountsLoaded(b, request, Err("accounts".into())),
+                BackendMsg::UsageLimitsLoaded(b, request, Err("limits".into())),
+                BackendMsg::UsageServerLimitsLoaded(b, request, Err("report".into())),
+                BackendMsg::UsageRefreshFinished(b, request, Ok(())),
+                BackendMsg::AccountLoginCommandLoaded(b, request, Err("login".into())),
+            ] {
+                assert_eq!(backend.superseded_quota_request(&message), request == 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_progress_settings_patch_read_and_kill_switch_follow_issue_order() {
+        let mut queue = SettingsOrder::default();
+        let mut patch = queue.reserve(1);
+        let mut read = queue.reserve(1);
+        let mut kill = queue.reserve(1);
+        assert!(queue.reserve(2).previous.is_none());
+        let persisted = AtomicU64::new(0);
+        tokio::join!(
+            async { kill.wait().await; assert_eq!(persisted.load(Ordering::Acquire), 2); drop(kill); },
+            async { read.wait().await; assert_eq!(persisted.swap(2, Ordering::AcqRel), 1); drop(read); },
+            async { patch.wait().await; persisted.store(1, Ordering::Release); drop(patch); },
+        );
+    }
+
+    #[test]
+    fn workflow_progress_settings_get_waits_for_the_patch_http_ack() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn receive(listener: &TcpListener, method: &str) -> TcpStream {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!("{method} /api/settings ")), "{line}");
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") { len = value.trim().parse().unwrap(); }
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).await.unwrap();
+            socket
+        }
+
+        async fn reply(socket: &mut TcpStream) {
+            let body = r#"{"factory":{"enabled":true}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                assert!(backend.update_factory_settings(connection, Some(true), None));
+                let mut patch = receive(&listener, "PATCH").await;
+                backend.refresh_factory_settings();
+                assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(), "GET reached the server during an uncommitted PATCH");
+                reply(&mut patch).await;
+                reply(&mut receive(&listener, "GET").await).await;
+                for expected in [false, true] {
+                    let BackendMsg::FactorySettingsLoaded { connection, request, result } = rx.recv().await.unwrap() else { panic!("expected factory settings") };
+                    assert!(result.unwrap().enabled);
+                    assert_eq!(backend.accepts_factory_settings(connection, request), expected);
+                }
+            }).await.unwrap();
+        });
     }
 
     fn sample_session() -> Session {
@@ -7003,6 +7236,51 @@ mod tests {
             created_at: "2026-11-26T20:44:00Z".to_string(),
             updated_at: "2026-11-26T20:44:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn turn_diff_uses_only_the_assistant_items_own_saved_file_activity() {
+        use serde_json::json;
+
+        let record = |id: &str, turn: &str, evidence: Option<&str>| {
+            let mut item = json!({"kind":"assistant_message","id":id,"text":"답변","status":"completed"});
+            if let Some(path) = evidence {
+                item["fileEvidence"] = json!({"files":[{"path":path,"action":"edit","state":"proposed"}],"truncated":false});
+            }
+            make_record(turn, 1, serde_json::from_value(item).unwrap())
+        };
+        let mut evidence_only = record("a", "first", Some("first.rs"));
+        let Item::AssistantMessage(response) = &mut evidence_only.item else { panic!("missing response") };
+        response.text.clear();
+        let mut foreign = record("foreign", "first", Some("not-this-session"));
+        foreign.session_id = "elsewhere".into();
+        let mut wrong_thread = record("wrong-thread", "first", Some("not-this-thread"));
+        wrong_thread.thread_id = "elsewhere".into();
+        let failed = make_record("first", 2, serde_json::from_value(json!({
+            "kind":"error","id":"failed","status":"failed","error":{"message":"exit 17"},
+            "fileEvidence":{"files":[{"path":"applied.rs","action":"edit","state":"applied"}],"truncated":false}
+        })).unwrap());
+        let turns = ["first", "second"].map(|id| serde_json::from_value(serde_json::json!({
+            "id": id, "threadId":"thread-1", "sessionId":"sess-1", "status":"completed"
+        })).unwrap());
+        let items = build_thread_items(&SessionSnapshot {
+            seq: 1, session: sample_session(), threads: vec![], turns: turns.into(),
+            items: vec![
+                record("old", "first", None), evidence_only,
+                record("b", "second", Some("second.rs")), record("orphan", "missing", Some("orphan.rs")),
+                foreign, wrong_thread, failed,
+            ],
+            earlier_turns: 0, has_more_turns: None, focused: None,
+        });
+        let responses: Vec<_> = items.iter()
+            .filter(|item| item.role_kind == ThreadRoleKind::Assistant)
+            .map(|item| (item.id.as_str(), item.file_evidence.as_ref().map(|e| e.files()[0].path.as_ref())))
+            .collect();
+        assert_eq!(responses, [("old", None), ("a", Some("first.rs")), ("b", Some("second.rs")), ("orphan", None)]);
+        let failure = items.iter().find(|i| i.id == "failed").unwrap();
+        assert_eq!(failure.role_kind, ThreadRoleKind::Error);
+        assert_eq!(failure.body, "exit 17");
+        assert_eq!(failure.file_evidence.as_ref().unwrap().files()[0].path.as_ref(), "applied.rs");
     }
 
     #[test]
@@ -7254,10 +7532,11 @@ Idle: 2
                 make_record(
                     turn_uuid,
                     6,
-                    Item::AssistantMessage(TextItemFields {
+                    Item::AssistantMessage(AssistantMessageFields {
                         id: "a-1".to_string(),
                         status: ItemStatus::Completed,
                         text: "테스트 통과했습니다.".to_string(),
+                        file_evidence: None,
                     }),
                 ),
             ],
@@ -7491,7 +7770,7 @@ Idle: 2
             .await
             .expect("expected initial StateUpdated")
             .expect("channel open");
-        assert!(matches!(first, BackendMsg::StateUpdated(state) if state.last_seq == 7));
+        assert!(matches!(first, BackendMsg::ConnectionSnapshotUpdated(1, state) if state.last_seq == 7));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(rt_slot.lock().unwrap().is_some());
 
@@ -7848,7 +8127,7 @@ Idle: 2
             }),
         };
         assert!(matches!(
-            map_realtime_notice_to_backend_msg(msg_notice),
+            map_realtime_notice_to_backend_msg(msg_notice, 3),
             Some(BackendMsg::RoomMessageEvent { room_id, turn_seq: Some(2), message: Some(_), .. })
                 if room_id == "r-1"
         ));
@@ -7868,7 +8147,7 @@ Idle: 2
             members: None,
         };
         assert!(matches!(
-            map_realtime_notice_to_backend_msg(upd_notice),
+            map_realtime_notice_to_backend_msg(upd_notice, 3),
             Some(BackendMsg::RoomUpdatedEvent { room_id, state: Some(s), .. })
                 if room_id == "r-1" && s == "COMPLETED"
         ));
@@ -7888,7 +8167,7 @@ Idle: 2
             has_output: false,
         });
         assert!(matches!(
-            map_realtime_notice_to_backend_msg(prog_notice),
+            map_realtime_notice_to_backend_msg(prog_notice, 3),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
         ));
     }
@@ -7989,6 +8268,22 @@ Idle: 2
         assert!(cap_screenshot_bytes(Vec::new()).is_none());
         assert!(cap_screenshot_bytes(vec![1u8; MAX_SCREENSHOT_BYTES + 1]).is_none());
         assert!(cap_screenshot_bytes(vec![1u8; 1024]).is_some());
+    }
+
+    #[test]
+    fn workflow_progress_settings_reject_stale_connection_and_request() {
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime, tx);
+        let client = DeskClient::new(DeskConfig::new("http://127.0.0.1:12345", "t".repeat(32)).unwrap()).unwrap();
+        let first = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let request = backend.factory_settings_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(backend.accepts_factory_settings(first, request));
+        let second = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        assert!(!backend.accepts_factory_settings(first, request));
+        let next = backend.factory_settings_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!backend.accepts_factory_settings(second, request));
+        assert!(backend.accepts_factory_settings(second, next));
     }
 
     #[test]

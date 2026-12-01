@@ -1617,12 +1617,13 @@ fn report_quota_reading(window: &UsageRateLimitWindowRecord, warn_percent: i64, 
     quota_reading(if window.stale { "stale" } else { &window.status }, window.used_percent, is_rate_limit_expired_at(window, now), warn_percent as f64)
 }
 
-fn sorted_report_quota_windows(windows: &mut Vec<&UsageRateLimitWindowRecord>) {
+fn sorted_report_quota_windows(windows: &mut Vec<&UsageRateLimitWindowRecord>, now: i64) {
+    let observed = |w: &UsageRateLimitWindowRecord| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
+    let stale = |w: &UsageRateLimitWindowRecord| w.stale || is_rate_limit_expired_at(w, now);
     windows.sort_unstable_by(|a, b| quota_period_name(&a.window_id).cmp(&quota_period_name(&b.window_id))
-        .then_with(|| {
-            let observed = |w: &UsageRateLimitWindowRecord| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
-            observed(b).cmp(&observed(a))
-        }));
+        .then_with(|| observed(b).cmp(&observed(a)))
+        .then_with(|| stale(a).cmp(&stale(b)))
+        .then_with(|| a.window_id.cmp(&b.window_id)));
     windows.dedup_by(|a, b| quota_period_name(&a.window_id) == quota_period_name(&b.window_id));
 }
 
@@ -1720,7 +1721,7 @@ pub(crate) fn render_quota_grid(
     }
     let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(10.0));
     for ((prov, id), mut items) in groups {
-        sorted_report_quota_windows(&mut items);
+        sorted_report_quota_windows(&mut items, now);
         let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
         let display = provider_display_name(prov);
         let label = account.map(|a| a.label.trim()).filter(|s| !s.is_empty());
@@ -3331,9 +3332,22 @@ mod tests {
         let older = UsageRateLimitWindowRecord { window_id: "seven_day".into(), ..win.clone() };
         let newest = UsageRateLimitWindowRecord { window_id: "weekly".into(), observed_at: "2026-12-01T00:00:00Z".into(), ..limited };
         let mut observations = vec![&older, &newest];
-        sorted_report_quota_windows(&mut observations);
+        sorted_report_quota_windows(&mut observations, now_secs);
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].window_id, "weekly");
+        for (valid_id, stale_id) in [("weekly", "seven_day"), ("seven_day", "weekly")] {
+            let valid = UsageRateLimitWindowRecord { window_id: valid_id.into(), ..win.clone() };
+            for (flag, status) in [(true, "ok"), (false, "stale")] {
+                let stale = UsageRateLimitWindowRecord {
+                    window_id: stale_id.into(), stale: flag, status: status.into(), ..win.clone()
+                };
+                for mut aliases in [vec![&valid, &stale], vec![&stale, &valid]] {
+                    sorted_report_quota_windows(&mut aliases, now_secs);
+                    assert_eq!(aliases.len(), 1);
+                    assert_eq!(aliases[0].window_id, valid_id);
+                }
+            }
+        }
         let reset = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap().timestamp();
         assert!(!quota_reset_passed(Some("2026-12-01"), reset - 1));
         assert!(quota_reset_passed(Some("2026-12-01"), reset));

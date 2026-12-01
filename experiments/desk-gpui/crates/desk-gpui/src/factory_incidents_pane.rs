@@ -156,7 +156,8 @@ pub struct FactoryIncidentsPane {
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
     global_kill_switch: bool,
-    autonomy_mode: String,
+    autonomy_mode: Option<String>,
+    read_generation: u64,
     loading: bool,
     busy: bool,
     error_message: Option<String>,
@@ -190,7 +191,8 @@ impl FactoryIncidentsPane {
             incidents_store: None,
             selected_incident_id: None,
             global_kill_switch: false,
-            autonomy_mode: "assisted".to_string(),
+            autonomy_mode: None,
+            read_generation: 0,
             loading: false,
             busy: false,
             error_message: None,
@@ -227,8 +229,16 @@ impl FactoryIncidentsPane {
         client: Option<DeskClient>,
         project_id: Option<String>,
         project_name: Option<String>,
+        autonomy_mode: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if self.active_project_id != project_id {
+            self.vision_raw.clear();
+            self.vision_composer.clear();
+        }
+        self.factory_state = None;
+        self.scorecard = None;
+        self.autonomy_mode = autonomy_mode.map(str::to_owned);
         self.client = client;
         self.active_project_id = project_id;
         self.active_project_name = project_name;
@@ -255,7 +265,10 @@ impl FactoryIncidentsPane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.read_generation = self.read_generation.wrapping_add(1);
+        let generation = self.read_generation;
         let Some(client) = self.client.clone() else {
+            self.loading = false;
             return;
         };
         let pid = self.active_project_id.clone();
@@ -278,6 +291,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((incidents, project_bundle)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.read_generation != generation {
+                        return;
+                    }
                     pane.loading = false;
                     match incidents {
                         Ok(store) => {
@@ -290,18 +306,14 @@ impl FactoryIncidentsPane {
                     }
                     if let Some((factory_res, sc_res, vision_res)) = project_bundle {
                         match factory_res {
-                            Ok(st) => {
-                                if let Some(loop_mode) = st
-                                    .loop_state
-                                    .as_ref()
-                                    .and_then(|l| l.loop_data.get("mode"))
-                                    .and_then(Value::as_str)
-                                {
-                                    pane.autonomy_mode = loop_mode.to_string();
-                                }
+                            Ok(st) if Some(st.project_id.as_str()) == pane.active_project_id.as_deref() => {
                                 pane.factory_state = Some(st);
                             }
-                            Err(err) => pane.error_message = Some(err.to_string()),
+                            Ok(_) => pane.factory_state = None,
+                            Err(err) => {
+                                pane.factory_state = None;
+                                pane.error_message = Some(err.to_string());
+                            }
                         }
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
@@ -447,15 +459,18 @@ impl FactoryIncidentsPane {
                 .set_project_autonomy(&pid, &json!({ "mode": mode }))
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
+            let _ = tx.send((pid, res)).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
+                    if pane.active_project_id.as_deref() != Some(pid.as_str()) {
+                        return;
+                    }
                     match res {
                         Ok(_) => {
-                            pane.autonomy_mode = mode.to_string();
+                            pane.autonomy_mode = Some(mode.to_owned());
                             pane.status_message = Some(format!("자율 수준 변경: {mode}"));
                             pane.reload(cx);
                         }
@@ -1087,22 +1102,24 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut col = div().w_full().flex().flex_col().gap(px(12.0));
-        let loop_state_str = self
-            .factory_state
-            .as_ref()
-            .and_then(|s| s.loop_state.as_ref())
-            .map(|l| l.state.clone())
-            .unwrap_or_else(|| "idle".to_string());
-        let loop_tone = match loop_state_str.as_str() {
-            "running" => StatusTone::Running,
-            "stopped" => StatusTone::Failed,
-            "paused" => StatusTone::Needs,
-            _ => StatusTone::Idle,
+        let loop_record = self.factory_state.as_ref().and_then(|s| s.loop_state.as_ref()
+            .filter(|l| l.project_id == s.project_id));
+        let (loop_label, loop_tone) = match loop_record.map(|l| l.state.as_str()) {
+            Some("running") => ("실행 중", StatusTone::Running),
+            Some("discovering") => ("탐색 중", StatusTone::Running),
+            Some("building") => ("구현 중", StatusTone::Running),
+            Some("verifying") => ("검증 중", StatusTone::Running),
+            Some("draining") => ("남은 작업 처리 중", StatusTone::Running),
+            Some("stopped") => ("중지됨", StatusTone::Failed),
+            Some("paused") => ("일시정지", StatusTone::Needs),
+            Some("idle") => ("쉬는 중", StatusTone::Idle),
+            _ => ("실행 상태 미확인", StatusTone::Idle),
         };
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut autonomy_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+        let mut autonomy_chips = div().flex().flex_wrap().items_center().gap(px(4.0))
+            .child(div().text_size(px(type_scale::XS2)).text_color(rgb(palette.fg3)).child("실행 방식 설정"));
         for (ix, (mode_id, mode_label)) in [
             ("assisted", "보조"),
             ("supervised", "감독"),
@@ -1111,7 +1128,7 @@ impl FactoryIncidentsPane {
         .into_iter()
         .enumerate()
         {
-            let active = self.autonomy_mode == mode_id;
+            let active = self.autonomy_mode.as_deref() == Some(mode_id);
             autonomy_chips = autonomy_chips.child(
                 div()
                     .id(("fi-autonomy", ix))
@@ -1170,10 +1187,10 @@ impl FactoryIncidentsPane {
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
-                                        .child("자율 실행 루프 제어"),
+                                        .child("팩토리 실행 기록"),
                                 )
                                 .child(
-                                    status_pill(palette, "●", loop_state_str, loop_tone)
+                                    status_pill(palette, "●", loop_label, loop_tone)
                                         .flex_shrink_0(),
                                 ),
                         )

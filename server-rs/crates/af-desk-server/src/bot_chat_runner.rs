@@ -1217,6 +1217,7 @@ impl BotCliTurn {
                 &invocation,
                 pass.heartbeat_interval,
                 Some(Arc::clone(&usage_sink)),
+                None,
                 Some(acp_cancel_rx),
                 on_progress,
             ));

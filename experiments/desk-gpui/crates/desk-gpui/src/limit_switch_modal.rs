@@ -176,6 +176,8 @@ impl LimitSwitchModalState {
 }
 
 pub struct LimitSwitchModal {
+    connection: u64,
+    notice_revision: u64,
     state: Option<LimitSwitchModalState>,
     pending_notices: VecDeque<ProviderLimitReachedNotice>,
     focus: FocusHandle,
@@ -187,6 +189,8 @@ pub struct LimitSwitchModal {
 impl LimitSwitchModal {
     pub fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
+            connection: 0,
+            notice_revision: 0,
             state: None,
             pending_notices: VecDeque::new(),
             focus: cx.focus_handle(),
@@ -208,16 +212,31 @@ impl LimitSwitchModal {
     }
 }
 
+fn queue_latest_notice(queue: &mut VecDeque<ProviderLimitReachedNotice>, notice: ProviderLimitReachedNotice) {
+    if let Some(queued) = queue.iter_mut().find(|queued| queued.session_id == notice.session_id) {
+        *queued = notice;
+    } else {
+        queue.push_back(notice);
+    }
+}
+
 impl DeskApp {
     pub(crate) fn open_limit_switch(
         &mut self,
+        connection: u64,
         notice: ProviderLimitReachedNotice,
         cx: &mut Context<Self>,
     ) {
+        self.limit_switch_modal.connection = connection;
         if let Some(state) = self.limit_switch_modal.state.as_ref() {
-            if state.notice != notice && !self.limit_switch_modal.pending_notices.contains(&notice)
-            {
-                self.limit_switch_modal.pending_notices.push_back(notice);
+            if state.notice == notice { return; }
+            if state.notice.session_id == notice.session_id && state.patch_gen.is_none() {
+                self.limit_switch_modal.state = None;
+                self.show_limit_switch(notice, cx);
+                self.show_next_limit_switch(cx);
+                cx.notify();
+            } else {
+                queue_latest_notice(&mut self.limit_switch_modal.pending_notices, notice);
             }
             return;
         }
@@ -243,6 +262,7 @@ impl DeskApp {
             .find(|task| task.session_id.as_deref() == Some(&state.notice.session_id))
             .map(|task| task.title.clone())
             .or_else(|| (state.notice.role == "orchestrator").then(|| "홈 대화".into()));
+        self.limit_switch_modal.notice_revision += 1;
         self.limit_switch_modal.state = Some(state);
         self.limit_switch_modal.pending_focus = true;
         self.limit_switch_modal.scroll = ScrollHandle::new();
@@ -270,11 +290,20 @@ impl DeskApp {
         }
     }
 
-    fn confirm_limit_switch(&mut self, cx: &mut Context<Self>) {
+    fn confirm_limit_switch(&mut self, connection: u64, revision: u64, cx: &mut Context<Self>) {
+        if self.limit_switch_modal.connection != connection || self.limit_switch_modal.notice_revision != revision {
+            return;
+        }
         let enabled_providers = self.enabled_picker_providers();
         let Some(state) = self.limit_switch_modal.state.as_mut() else {
             return;
         };
+        if self.limit_switch_modal.pending_notices.iter().any(|notice| notice.session_id == state.notice.session_id) && state.patch_gen.is_none() {
+            self.limit_switch_modal.state = None;
+            self.show_next_limit_switch(cx);
+            cx.notify();
+            return;
+        }
         if state.patch_gen.is_some() {
             return;
         }
@@ -321,6 +350,7 @@ impl DeskApp {
         state.patch_gen = Some(patch_gen);
         state.error = None;
         self.backend.update_session_model(
+            connection,
             session_id.clone(),
             patch_gen,
             UpdateSessionRequest {
@@ -362,14 +392,16 @@ impl DeskApp {
             .state
             .take()
             .expect("matching switch");
-        if idle
+        if self.limit_switch_modal.pending_notices.iter().any(|notice| notice.session_id == state.notice.session_id) {
+            self.action_notice = Some(("새 한도 알림이 도착해 이전 요청은 다시 보내지 않았습니다.".into(), true));
+        } else if idle
             && !self
                 .sessions_meta
                 .get(patch.session_id)
                 .is_some_and(|session| is_active_turn_status(&session.status))
         {
             self.backend
-                .send_message(state.notice.session_id, state.notice.last_prompt);
+                .send_message(self.limit_switch_modal.connection, state.notice.session_id, state.notice.last_prompt);
         } else {
             self.action_notice = Some((
                 "모델을 전환했습니다. 이 대화에서 다른 응답을 처리 중입니다.".into(),
@@ -408,6 +440,8 @@ impl DeskApp {
     ) -> Option<AnyElement> {
         self.limit_switch_modal.update_focus(window, cx);
         let state = self.limit_switch_modal.state.as_ref()?;
+        let connection = self.limit_switch_modal.connection;
+        let revision = self.limit_switch_modal.notice_revision;
         let enabled = state.patch_gen.is_none();
         let (action_bg, action_fg) = primary_action_style(palette, enabled);
         let dialog = div()
@@ -474,7 +508,7 @@ impl DeskApp {
                             .bg(action_bg)
                             .when(enabled, |button| {
                                 button.cursor_pointer().on_click(
-                                    cx.listener(|this, _, _, cx| this.confirm_limit_switch(cx)),
+                                    cx.listener(move |this, _, _, cx| this.confirm_limit_switch(connection, revision, cx)),
                                 )
                             })
                             .child(if enabled {
@@ -766,6 +800,17 @@ mod tests {
             discovery_error: None,
             models: vec![model("first", false), model("default", true)],
         }
+    }
+
+    #[test]
+    fn a_newer_notice_replaces_only_its_sessions_queued_retry() {
+        let mut queue = VecDeque::new();
+        let other = ProviderLimitReachedNotice { session_id: "other".into(), ..notice() };
+        queue_latest_notice(&mut queue, notice());
+        queue_latest_notice(&mut queue, other.clone());
+        let latest = ProviderLimitReachedNotice { last_prompt: "new prompt".into(), ..notice() };
+        queue_latest_notice(&mut queue, latest.clone());
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), [latest, other]);
     }
 
     #[test]

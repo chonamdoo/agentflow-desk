@@ -337,7 +337,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
             ts: "2026-11-29T02:00:00.000Z".to_string(),
         };
         for notice in classify_realtime_event_notices(&env) {
-            if let Some(msg) = map_realtime_notice_to_backend_msg(notice) {
+            if let Some(msg) = map_realtime_notice_to_backend_msg(notice, 1) {
                 mapped.push(msg);
             }
         }
@@ -345,7 +345,7 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
 
     assert!(matches!(
         mapped.first(),
-        Some(BackendMsg::ProvidersUpdated { reason: Some(r) }) if r == "discovery"
+        Some(BackendMsg::ProvidersUpdated { connection: 1, reason: Some(r) }) if r == "discovery"
     ));
     assert!(matches!(
         mapped.get(1),
@@ -478,7 +478,7 @@ fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
     };
     let turn_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&turn_env)
         .into_iter()
-        .filter_map(map_realtime_notice_to_backend_msg)
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
         .collect();
     assert!(matches!(
         turn_msgs.as_slice(),
@@ -509,7 +509,7 @@ fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
     };
     let bot_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&bot_env)
         .into_iter()
-        .filter_map(map_realtime_notice_to_backend_msg)
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
         .collect();
     assert!(matches!(
         bot_msgs.as_slice(),

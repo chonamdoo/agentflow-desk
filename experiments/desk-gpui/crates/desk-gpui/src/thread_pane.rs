@@ -1,3 +1,6 @@
+#[path = "turn_diff.rs"]
+mod turn_diff;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -89,6 +92,7 @@ pub struct ThreadItemView {
     pub role_kind: ThreadRoleKind,
     pub body: String,
     pub meta: Option<String>,
+    pub file_evidence: Option<Arc<desk_protocol::file_evidence::FileEvidence>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +428,14 @@ impl ThreadModelPickerController {
     }
 }
 
+pub(crate) struct InspectWorkflow(pub Option<String>);
+
+impl gpui::EventEmitter<InspectWorkflow> for ThreadPane {}
+
+fn is_workflow_lookup(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/btw")
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -436,6 +448,7 @@ pub struct ThreadPane {
     pub session_status: String,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
+    expanded_file_records: HashSet<String>,
     pub composer: ComposerBuffer,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
@@ -521,7 +534,7 @@ impl ThreadPane {
             }
         });
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             show_header: false,
             new_task_draft: false,
@@ -532,6 +545,7 @@ impl ThreadPane {
             session_status: "idle".to_string(),
             items: Vec::new(),
             selected_item_id: None,
+            expanded_file_records: HashSet::new(),
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
             loading: false,
@@ -1270,9 +1284,15 @@ impl ThreadPane {
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
         if !was_same_session {
+            self.expanded_file_records.clear();
             self.unread_message_id = None;
             self.reset_transcript_search();
         } else {
+            if items_changed {
+                self.expanded_file_records.retain(|id| {
+                    items.iter().any(|item| &item.id == id && item.file_evidence.is_some())
+                });
+            }
             if items_changed && let Some(state) = &self.search_list_state {
                 let matches = search_matching_thread_indices(&items, self.search_composer.text());
                 update_thread_list(
@@ -1360,6 +1380,38 @@ impl ThreadPane {
         self.search_composer.clear();
         self.search_match_indices.clear();
         self.search_list_state = None;
+    }
+
+    pub(crate) fn toggle_file_record(&mut self, visible_ix: usize, id: &str, cx: &mut Context<Self>) {
+        let Some((orig_ix, _)) = self.visible_item_at(visible_ix)
+            .filter(|(_, item)| item.id == id && item.file_evidence.is_some())
+        else {
+            return;
+        };
+        if !self.expanded_file_records.remove(id) {
+            self.expanded_file_records.insert(id.to_owned());
+        }
+        if self.is_search_filtering() {
+            // The full transcript shares expansion state, not the search viewport's indices.
+            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let anchor = self.list_state.logical_scroll_top();
+            self.list_state.splice(ix..ix + 1, 1);
+            if anchor.item_ix == ix {
+                self.list_state.scroll_to(anchor);
+            }
+        }
+        let state = self.active_list_state();
+        let scroll_top = state.logical_scroll_top();
+        state.splice(visible_ix..visible_ix + 1, 1);
+        if scroll_top.item_ix == visible_ix {
+            state.scroll_to(scroll_top);
+        } else if scroll_top.item_ix > visible_ix {
+            state.scroll_to(gpui::ListOffset {
+                item_ix: visible_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+        cx.notify();
     }
 
     fn is_search_filtering(&self) -> bool {
@@ -1520,7 +1572,11 @@ impl ThreadPane {
         self.open_search(window, cx);
     }
 
-    fn trigger_send(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        if is_workflow_lookup(self.composer.text()) {
+            cx.emit(InspectWorkflow(self.session_id.clone()));
+            return;
+        }
         if self.is_turn_active() || !self.can_send() {
             return;
         }
@@ -1592,8 +1648,11 @@ impl ThreadPane {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        if !self.focus_handle.is_focused(window) && ks.key != "tab" {
+            return;
+        }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_search = self.search_open && self.search_focused;
             if !in_search
@@ -1723,6 +1782,12 @@ impl ThreadPane {
             }
         }
         match ks.key.as_str() {
+            "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+                && self.items.iter().any(|item| item.file_evidence.as_ref().is_some_and(|e| !e.files().is_empty())) =>
+            {
+                if ks.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+                cx.stop_propagation();
+            }
             "escape" => {
                 if self.composer.is_composing() {
                     return;
@@ -2318,7 +2383,8 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let send_enabled = !turn_active && can_send && has_draft;
+        let lookup = is_workflow_lookup(self.composer.text());
+        let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump = item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
@@ -2330,6 +2396,7 @@ impl Render for ThreadPane {
             .id("thread-pane")
             .key_context("ThreadPane")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_copy_selection))
             .on_action(cx.listener(Self::on_select_all))
@@ -2736,6 +2803,18 @@ impl Render for ThreadPane {
                         on_open_image_preview,
                         on_open_loopback_url,
                     };
+                    let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
+                        && item.meta.as_deref() != Some("작성 중…"))
+                        || (item.role_kind == ThreadRoleKind::Error && item.file_evidence.is_some())).then(|| {
+                        let pane = pane_entity.read(cx);
+                        let id = item.id.clone();
+                        let expanded = pane.expanded_file_records.contains(&id);
+                        let target = pane_entity.clone();
+                        turn_diff::render(orig_ix, item.file_evidence.as_deref(), expanded, row_palette,
+                            pane.layout_probe.as_ref(), move |cx| {
+                                target.update(cx, |pane, cx| pane.toggle_file_record(visible_ix, &id, cx));
+                            })
+                    });
                     let row_el = render_thread_item(
                         orig_ix,
                         &item,
@@ -2752,6 +2831,7 @@ impl Render for ThreadPane {
                         has_later_user_message,
                         &mention_candidates,
                         &media_callbacks,
+                        evidence_row,
                     );
                     if show_unread {
                         div().w_full().child(render_unread_divider(row_palette))
@@ -2945,7 +3025,7 @@ impl Render for ThreadPane {
         let composer_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
-            composer_focused && !self.sending && window.is_window_active(),
+            composer_focused && window.is_window_active(),
             cx,
         );
 
@@ -3161,7 +3241,7 @@ impl Render for ThreadPane {
                                     )
                                 },
                             )
-                            .child(if self.can_stop_composer_turn() {
+                            .child(if !lookup && self.can_stop_composer_turn() {
                                 render_composer_stop_button(
                                     "thread-send-btn",
                                     palette,
@@ -3188,7 +3268,9 @@ impl Render for ThreadPane {
                                         this.trigger_send(cx);
                                     }))
                                     .child(icon_svg(
-                                        if self.sending {
+                                        if lookup {
+                                            IconName::Search
+                                        } else if self.sending {
                                             IconName::ArrowUp
                                         } else {
                                             IconName::ChevronRight
@@ -3621,6 +3703,7 @@ fn render_thread_item(
     has_later_user_message: bool,
     mention_candidates: &[BotMentionCandidate],
     media_callbacks: &ThreadMediaCallbacks,
+    evidence_row: Option<Div>,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -3648,13 +3731,14 @@ fn render_thread_item(
             can_submit_a2ui,
             has_later_user_message,
             media_callbacks,
+            evidence_row,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => {
             render_tool_row(ix, item, is_selected, palette, selection, focus_handle, pane)
         }
         ThreadRoleKind::Error => {
-            render_error_row(ix, item, palette, selection, focus_handle, pane)
+            render_error_row(ix, item, palette, selection, focus_handle, pane, evidence_row)
         }
         ThreadRoleKind::Other => {
             render_other_row(ix, item, is_selected, palette, selection, focus_handle, pane)
@@ -3846,6 +3930,7 @@ fn render_assistant_message(
     can_submit_a2ui: bool,
     has_later_user_message: bool,
     media_callbacks: &ThreadMediaCallbacks,
+    evidence_row: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks = parse_message_blocks(&item.body);
@@ -4121,6 +4206,9 @@ fn render_assistant_message(
     }
 
     content = content.child(footer);
+    if let Some(evidence) = evidence_row {
+        content = content.child(evidence);
+    }
 
     let ctx_body = item.body.clone();
     let ctx_id = item.id.clone();
@@ -4415,6 +4503,7 @@ fn render_error_row(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
+    evidence_row: Option<Div>,
 ) -> AnyElement {
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let mut header = div().flex().items_center().justify_between().gap_2().child(
@@ -4490,7 +4579,8 @@ fn render_error_row(
                                 focus_handle,
                                 palette.mode,
                             )),
-                    ),
+                    )
+                    .children(evidence_row),
             ),
     )
     .into_any_element()
@@ -5257,6 +5347,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "로그인 오류 고쳐 줘".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -5264,6 +5355,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/auth/login.tsx".to_string(),
                 meta: Some("142줄".to_string()),
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-2".to_string(),
@@ -5271,6 +5363,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test --workspace".to_string(),
                 meta: None,
+                file_evidence: None,
             },
         ];
 
@@ -5359,6 +5452,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "설명해 줘".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "a-plain".to_string(),
@@ -5366,6 +5460,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "**굵은** 답변을 스트리밍 중입니다.".to_string(),
                 meta: Some("작성 중…".to_string()),
+                file_evidence: None,
             },
         ];
         let streaming = build_thread_working_card_data(
@@ -5444,6 +5539,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "빌드 확인해 줘".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "h-1".to_string(),
@@ -5451,6 +5547,7 @@ mod tests {
                 role_kind: ThreadRoleKind::HookSummary,
                 body: "훅 실행 완료: PreToolUse".to_string(),
                 meta: Some("12ms".to_string()),
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-1".to_string(),
@@ -5458,6 +5555,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "h-2".to_string(),
@@ -5465,6 +5563,7 @@ mod tests {
                 role_kind: ThreadRoleKind::HookSummary,
                 body: "훅 실행 완료: PostToolUse".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "a-1".to_string(),
@@ -5472,6 +5571,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Assistant,
                 body: "테스트가 모두 통과했습니다.".to_string(),
                 meta: None,
+                file_evidence: None,
             },
         ];
 
@@ -5512,6 +5612,14 @@ mod tests {
     }
 
     #[test]
+    fn workflow_progress_btw_is_a_whole_command_not_a_message_prefix() {
+        assert!(is_workflow_lookup("/btw"));
+        assert!(is_workflow_lookup(" /btw 지금 어디에서 막혔나요?"));
+        assert!(!is_workflow_lookup("/btween"));
+        assert!(!is_workflow_lookup("설명에 /btw 포함"));
+    }
+
+    #[test]
     fn composer_turn_stoppable_only_when_ready_and_running_or_sending() {
         assert!(is_composer_turn_stoppable(true, "working", false));
         assert!(is_composer_turn_stoppable(true, "idle", true));
@@ -5532,6 +5640,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "테스트 실행".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-fail-1".to_string(),
@@ -5539,6 +5648,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo test".to_string(),
                 meta: Some("실패".to_string()),
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-fail-exit".to_string(),
@@ -5546,6 +5656,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "false".to_string(),
                 meta: Some("실패 (exit 1)".to_string()),
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-cancel".to_string(),
@@ -5553,6 +5664,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/main.rs".to_string(),
                 meta: Some("취소됨".to_string()),
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "t-run".to_string(),
@@ -5560,6 +5672,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo check".to_string(),
                 meta: Some("실행 중".to_string()),
+                file_evidence: None,
             },
         ];
 
@@ -5598,6 +5711,7 @@ mod tests {
                 role_kind: ThreadRoleKind::User,
                 body: "프로젝트 진행해 줘".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "m-1".to_string(),
@@ -5605,6 +5719,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "{}".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "m-2".to_string(),
@@ -5612,6 +5727,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "{\"projectId\":\"p1\"}".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "m-3".to_string(),
@@ -5619,6 +5735,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "src/lib.rs".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "m-4".to_string(),
@@ -5626,6 +5743,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "PM에게 전달".to_string(),
                 meta: None,
+                file_evidence: None,
             },
             ThreadItemView {
                 id: "m-5".to_string(),
@@ -5633,6 +5751,7 @@ mod tests {
                 role_kind: ThreadRoleKind::Tool,
                 body: "cargo check".to_string(),
                 meta: Some("실행 중".to_string()),
+                file_evidence: None,
             },
         ];
         assert_eq!(visible_thread_item_count(&mcp_items), 1);
@@ -5733,6 +5852,7 @@ mod tests {
                     role_kind: ThreadRoleKind::Assistant,
                     body: format!("답변 {idx}"),
                     meta: None,
+                    file_evidence: None,
                 })
                 .collect::<Vec<_>>()
         };

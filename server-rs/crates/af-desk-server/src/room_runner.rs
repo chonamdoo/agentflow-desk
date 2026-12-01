@@ -680,6 +680,7 @@ async fn run_room_cli_pass(
             &invocation,
             heartbeat_interval,
             Some(Arc::clone(&usage_sink)),
+            None,
             Some(acp_cancel_rx),
             |signal| {
                 emit_room_progress(

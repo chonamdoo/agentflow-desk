@@ -26,6 +26,7 @@ pub mod config;
 pub mod diff;
 pub mod discovery;
 pub mod error;
+pub mod file_evidence;
 pub mod genui;
 pub mod inbox;
 pub mod liveness;
@@ -267,7 +268,7 @@ pub use tool_search::{
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,
+    AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,
     SendMessageResponse, SendMessageStatus, SessionSnapshot, TextItemFields, Thread,
     ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
     UserMessageFields, WhenBusy,

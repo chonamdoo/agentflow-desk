@@ -8,10 +8,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_autonomy_mode() -> String {
-    "assisted".to_string()
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotFeatures {
@@ -149,7 +145,7 @@ pub struct Project {
     pub default_effort: Option<String>,
     #[serde(default)]
     pub autonomy: Option<String>,
-    #[serde(default = "default_autonomy_mode")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub autonomy_mode: String,
     #[serde(default)]
     pub pinned: bool,
@@ -404,6 +400,8 @@ pub struct AfRun {
     pub actions: Option<Vec<Value>>,
     #[serde(default)]
     pub waiting: Option<AfRunWaiting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
 }
 
 /// AgentFlow start request row projected from `af status --board`.

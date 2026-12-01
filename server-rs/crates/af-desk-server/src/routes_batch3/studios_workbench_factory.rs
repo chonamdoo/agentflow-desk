@@ -980,6 +980,81 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
     files
 }
 
+fn applied_diff_file(record: &Value) -> Option<Value> {
+    if record["state"] != "applied" || record["patchTruncated"] == true {
+        return None;
+    }
+    let change = match record["action"].as_str()? {
+        "edit" => "modify",
+        action @ ("add" | "delete" | "rename") => action,
+        _ => return None,
+    };
+    let path = record["path"].as_str()?;
+    let patch = record["patch"].as_str()?;
+    let (mut additions, mut deletions) = (0usize, 0usize);
+    let mut in_hunk = false;
+    let mut binary = false;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if line == "GIT binary patch" || line.starts_with("Binary files ") {
+            binary = true;
+            break;
+        } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
+            additions += 1;
+        } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
+            deletions += 1;
+        }
+    }
+    Some(json!({
+        "path": path, "change": change, "patch": patch,
+        "additions": additions, "deletions": deletions, "binary": binary,
+    }))
+}
+
+async fn historical_diff(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    body: &Value,
+) -> Response<Full<Bytes>> {
+    let turn_id = if body["kind"] == "turn" {
+        let Some(id) = body["turnId"].as_str().filter(|id| !id.is_empty()) else {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "조회할 응답을 지정해 주세요.");
+        };
+        Some(id)
+    } else {
+        None
+    };
+    let sid = session_id.to_owned();
+    let tid = turn_id.map(str::to_owned);
+    let evidence = match run_db(ctx.db, move |db| db.historical_file_evidence(&sid, tid.as_deref())).await {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => {
+            let (code, message) = if turn_id.is_some() {
+                ("turn_file_evidence_unavailable", "이 응답에는 저장된 파일 기록이 없습니다.")
+            } else {
+                ("session_file_evidence_unavailable", "이 대화에는 저장된 파일 기록이 없습니다.")
+            };
+            return ctx.err(StatusCode::CONFLICT, code, message);
+        }
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    let files = evidence["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(applied_diff_file)
+        .collect();
+    let scope = match turn_id {
+        Some(id) => json!({ "kind": "turn", "turnId": id }),
+        None => json!({ "kind": "session" }),
+    };
+    let mut result = json!({ "scope": scope, "turns": [], "source": "recordedEvidence" });
+    result["files"] = Value::Array(files);
+    result["fileEvidence"] = evidence;
+    json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+}
+
 async fn handle_workbench(
     method: &Method,
     path: &str,
@@ -988,6 +1063,12 @@ async fn handle_workbench(
     let b1 = ctx.as_batch1();
     let rest = path.strip_prefix("/sessions/")?;
     let (sid, sub) = rest.split_once('/')?;
+    let diff_body = (sub == "diff" && *method == Method::POST).then(|| ctx.parse_json_or_empty());
+    if let Some(Ok(body)) = &diff_body
+        && matches!(body["kind"].as_str(), Some("turn" | "session"))
+    {
+        return Some(historical_diff(ctx, sid, body).await);
+    }
     let session_id = sid.to_string();
     let session = match run_db(ctx.db, move |db| db.get_session(&session_id)).await {
         Ok(s) => s,
@@ -1070,7 +1151,7 @@ async fn handle_workbench(
             ))
         }
         (&Method::POST, "diff") => {
-            let body = match ctx.parse_json_or_empty() {
+            let body = match diff_body? {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
@@ -1564,16 +1645,29 @@ async fn handle_factory(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let active = body.get("active").and_then(Value::as_bool).unwrap_or(true);
-        if let Ok(mut g) = ctx.state.global_kill_switch.lock() {
-            *g = active;
+        let Some(active) = body.get("active").and_then(Value::as_bool) else {
+            return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Expected boolean active"));
+        };
+        if let Some(mode) = body.get("mode") {
+            match mode.as_str() {
+                Some("drain") if active => return Some(ctx.err(
+                    StatusCode::BAD_REQUEST, "drain_per_project", "Only a project can drain",
+                )),
+                Some("now" | "drain") => {}
+                _ => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid kill-switch mode")),
+            }
         }
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "killSwitch": active }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        let dir = ctx.data_dir.to_path_buf();
+        let result = run_db(ctx.db, move |db| {
+            db.patch_settings_json(&dir, &json!({ "factory": { "killSwitch": active } }))
+        }).await;
+        return Some(match result {
+            Ok(_) => json_response_opts(
+                StatusCode::OK, &json!({ "ok": true, "killSwitch": active }),
+                ctx.csp_host, ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
     }
     let rest = path.strip_prefix("/projects/")?;
     let (pid, tail) = rest.split_once('/')?;
@@ -1596,6 +1690,18 @@ async fn handle_factory(
                 Err(r) => return Some(*r),
             };
             let target_state = if tail == "kill-switch" {
+                if !body.is_object() || body.get("active").is_some_and(|v| v.as_bool() != Some(true)) {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Project stop accepts an empty object or active: true"));
+                }
+                if let Some(mode) = body.get("mode") {
+                    match mode.as_str() {
+                        Some("now") => {}
+                        Some("drain") => return Some(ctx.err(
+                            StatusCode::CONFLICT, "drain_unavailable", "This factory does not support draining",
+                        )),
+                        _ => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid kill-switch mode")),
+                    }
+                }
                 "stopped"
             } else {
                 "running"

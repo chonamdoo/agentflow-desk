@@ -130,6 +130,318 @@ async fn spawn_in_process_server(root: &Path, fake_cli: Option<PathBuf>) -> Runn
     srv
 }
 
+#[tokio::test]
+async fn workflow_progress_kill_switch_matches_factory_settings() {
+    let root = unique_temp_dir("factory-kill-switch");
+    let server = spawn_in_process_server(&root, None).await;
+    let port = server.port();
+    let (status, _) = http_req(port, Method::PATCH, "/api/settings",
+        Some(json!({ "factory": { "enabled": true } }))).await;
+    assert_eq!(status, StatusCode::OK);
+    for enabled in [true, false] {
+        let (status, changed) = http_req(port, Method::POST, "/api/factory/kill-switch",
+            Some(json!({ "active": enabled }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, settings) = http_req(port, Method::GET, "/api/settings", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed["killSwitch"], enabled);
+        assert_eq!(settings["factory"]["killSwitch"], enabled);
+        assert_eq!(settings["factory"]["enabled"], true);
+        let settings_file = root.join("data/settings.json");
+        let before = fs::read(&settings_file).expect("persisted factory settings");
+        for bad in [None, Some(json!({})), Some(json!({"active": "false"})),
+                    Some(json!({"active": 0})), Some(json!({"active": null})),
+                    Some(json!({"active": true, "mode": "drain"}))] {
+            let (status, _) = http_req(port, Method::POST, "/api/factory/kill-switch", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(fs::read(&settings_file).unwrap(), before);
+            let (status, settings) = http_req(port, Method::GET, "/api/settings", None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(settings["factory"]["killSwitch"], enabled);
+            let (status, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(snapshot["settings"]["factory"]["killSwitch"], enabled);
+        }
+    }
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_loop() {
+    let root = unique_temp_dir("factory-project-stop");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let server = spawn_in_process_server(&root, None).await;
+    let port = server.port();
+    let (status, project) = http_req(port, Method::POST, "/api/projects",
+        Some(json!({"name": "Factory Stop", "path": repo}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = project["project"]["id"].as_str().unwrap();
+    let factory = format!("/api/projects/{id}/factory");
+    let stop = format!("/api/projects/{id}/kill-switch");
+    let (status, before) = http_req(port, Method::GET, &factory, None).await;
+    assert_eq!(status, StatusCode::OK);
+    for (body, expected) in [
+        (json!({"active": "false"}), StatusCode::BAD_REQUEST),
+        (json!({"active": null}), StatusCode::BAD_REQUEST),
+        (json!({"mode": "drain"}), StatusCode::CONFLICT),
+    ] {
+        let (status, _) = http_req(port, Method::POST, &stop, Some(body)).await;
+        assert_eq!(status, expected);
+        let (status, after) = http_req(port, Method::GET, &factory, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after, before);
+    }
+    let (status, _) = http_req(port, Method::POST, &stop, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, after) = http_req(port, Method::GET, &factory, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["loop"]["state"], "stopped");
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+fn record_completed_turn(db: &DeskDb, session: &str, evidence: Option<&Value>) -> String {
+    let turn = db
+        .append_session_turn_message(session, "messages", &json!({"text": "Inspect files"}))
+        .expect("create turn");
+    let id = turn["turnId"].as_str().expect("turn id");
+    db.complete_session_turn(
+        session,
+        turn["threadId"].as_str().expect("thread id"),
+        id,
+        "Reply",
+        None,
+        evidence.cloned(),
+    )
+    .expect("complete turn");
+    id.to_owned()
+}
+
+async fn request_session_diff(port: u16, session: &str) -> (StatusCode, Value) {
+    http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session}/diff"),
+        Some(json!({"kind": "session"})),
+    )
+    .await
+}
+
+async fn request_turn_diff(port: u16, session: &str, turn: &str) -> (StatusCode, Value) {
+    http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session}/diff"),
+        Some(json!({"kind": "turn", "turnId": turn})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
+    let root = unique_temp_dir("turn-diff-worktree");
+    let server = spawn_in_process_server(&root, None).await;
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let path = repo.join("shared.txt");
+    fs::write(&path, "baseline\n").unwrap();
+    for args in [&["init"][..], &["add", "shared.txt"]] {
+        assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    }
+    fs::write(&path, "unrelated working tree change\n").unwrap();
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
+    let (session, _) = db.create_session(&json!({"cwd": repo})).unwrap();
+    let first = json!({"files": [
+        {"path":"shared.txt","action":"read","state":"read"},
+        {"path":"shared.txt","action":"edit","state":"applied","patch":"@@ -1 +1 @@\n-old\n+first\n"}
+    ], "truncated":false});
+    let second = json!({"files": [
+        {"path":"shared.txt","action":"edit","state":"applied","patch":"@@ -1 +1 @@\n-first\n+second\n"}
+    ], "truncated":false});
+    let t1 = record_completed_turn(&db, &session.id, Some(&first));
+    let t2 = record_completed_turn(&db, &session.id, Some(&second));
+    drop(db);
+
+    let (status, current) = http_req(
+        server.port(), Method::POST, &format!("/api/sessions/{}/diff", session.id),
+        Some(json!({"kind":"uncommitted"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(current["diff"].as_str().unwrap().contains("+unrelated working tree change"));
+    let (status, history) = request_session_diff(server.port(), &session.id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["scope"], json!({"kind":"session"}));
+    assert_eq!(history["source"], "recordedEvidence");
+    assert!(history.get("diff").is_none());
+    assert_eq!(history["fileEvidence"], json!({
+        "files": [first["files"][0], first["files"][1], second["files"][0]], "truncated":false
+    }));
+    assert_eq!(history["files"].as_array().unwrap().len(), 2);
+    assert_eq!(history["files"][0]["patch"], first["files"][1]["patch"]);
+    assert_eq!(history["files"][1]["patch"], second["files"][0]["patch"]);
+    for (turn, evidence, index) in [(&t2, &second, 0), (&t1, &first, 1)] {
+        let (status, body) = request_turn_diff(server.port(), &session.id, turn).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["scope"], json!({"kind":"turn","turnId":turn}));
+        assert_eq!(body["fileEvidence"], *evidence);
+        assert_eq!(body["files"], json!([{
+            "path":"shared.txt", "change":"modify", "patch":evidence["files"][index]["patch"],
+            "additions":1, "deletions":1, "binary":false
+        }]));
+    }
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn turn_diff_without_a_workdir_distinguishes_missing_evidence_from_missing_patches() {
+    let root = unique_temp_dir("turn-diff-missing");
+    let server = spawn_in_process_server(&root, None).await;
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
+    let input = json!({"cwd":root.join("removed-worktree")});
+    let (session, _) = db.create_session(&input).unwrap();
+    let (other, _) = db.create_session(&input).unwrap();
+    let evidence = json!({"files": [
+        {"path":"missing","action":"edit","state":"applied"},
+        {"path":"empty","action":"add","state":"applied","patch":""},
+        {"path":"draft","action":"edit","state":"proposed","patch":"+draft"},
+        {"path":"incomplete","action":"delete","state":"applied","patch":"-part","patchTruncated":true},
+        {"path":"unconfirmed","action":"rename","state":"reported","patch":"+reported"}
+    ], "truncated":true});
+    let recorded = record_completed_turn(&db, &session.id, Some(&evidence));
+    let legacy = record_completed_turn(&db, &session.id, None);
+    drop(db);
+
+    let (status, body) = request_turn_diff(server.port(), &session.id, &recorded).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fileEvidence"], evidence);
+    assert_eq!(body["files"], json!([{
+        "path":"empty", "change":"add", "patch":"", "additions":0, "deletions":0, "binary":false
+    }]));
+    let (status, body) = request_turn_diff(server.port(), &session.id, &legacy).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "turn_file_evidence_unavailable");
+    for (sid, turn) in [
+        (other.id.as_str(), recorded.as_str()),
+        (session.id.as_str(), "missing-turn"),
+        ("missing-session", recorded.as_str()),
+    ] {
+        let (status, body) = request_turn_diff(server.port(), sid, turn).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.get("fileEvidence").is_none());
+    }
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_order() {
+    let root = unique_temp_dir("turn-diff-messages");
+    let server = spawn_in_process_server(&root, None).await;
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
+    let (session, _) = db.create_session(&json!({"cwd": root.join("missing")})).unwrap();
+    let (status, body) = request_session_diff(server.port(), &session.id).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "session_file_evidence_unavailable");
+    let legacy = record_completed_turn(&db, &session.id, None);
+    let (status, _) = request_session_diff(server.port(), &session.id).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let empty = json!({"files":[], "truncated":false});
+    let turn = record_completed_turn(&db, &session.id, Some(&empty));
+    for (status, body) in [
+        request_session_diff(server.port(), &session.id).await,
+        request_turn_diff(server.port(), &session.id, &turn).await,
+    ] {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["fileEvidence"], empty);
+        assert_eq!(body["files"], json!([]));
+    }
+    let record = |path: &str| json!({"path":path,"action":"read","state":"read"});
+    db.with_conn(|conn| {
+        for (id, pos, kind, path, thread) in [
+            ("last", "13", "error", "third", ""),
+            ("wrong", "9", "assistant_message", "wrong-thread", "other-thread"),
+            ("middle", "12", "assistant_message", "second", ""),
+            ("ignored", "11", "user_message", "not-assistant", ""),
+            ("first", "10", "assistant_message", "first", ""),
+        ] {
+            let data = json!({"fileEvidence":{"files":[record(path)],"truncated":false}}).to_string();
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 SELECT session_id, ?3, COALESCE(NULLIF(?7,''),thread_id), id, ?4, ?5, 'completed', ?6, started_at, started_at
+                 FROM turns WHERE session_id = ?1 AND id = ?2",
+                [session.id.as_str(), &turn, id, pos, kind, &data, thread],
+            )?;
+        }
+        conn.execute(
+            "UPDATE turns SET status = 'failed' WHERE session_id = ?1 AND id = ?2",
+            [session.id.as_str(), &turn],
+        )?;
+        Ok(())
+    }).unwrap();
+    let side_turn = db.append_session_turn_message(
+        &session.id, "messages", &json!({"text":"side","threadId":"side-thread"}),
+    ).unwrap();
+    let side_id = side_turn["turnId"].as_str().unwrap();
+    db.complete_session_turn(
+        &session.id, "side-thread", side_id, "side reply", None,
+        Some(json!({"files":[record("side")],"truncated":true})),
+    ).unwrap();
+    assert_eq!(request_turn_diff(server.port(), &session.id, &legacy).await.0, StatusCode::CONFLICT);
+    let (status, body) = request_turn_diff(server.port(), &session.id, &turn).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fileEvidence"], json!({
+        "files":[record("first"), record("second"), record("third")], "truncated":false
+    }));
+    let (status, body) = request_session_diff(server.port(), &session.id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fileEvidence"], json!({
+        "files":[record("first"), record("second"), record("third"), record("side")], "truncated":true
+    }));
+    assert_eq!(request_session_diff(server.port(), "absent").await.0, StatusCode::NOT_FOUND);
+    drop(db);
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn turn_diff_bounds_the_chronological_prefix_across_messages() {
+    let root = unique_temp_dir("turn-diff-budget");
+    let server = spawn_in_process_server(&root, None).await;
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
+    let (session, _) = db.create_session(&json!({"cwd": root.join("missing")})).unwrap();
+    let patch = "+".repeat(4095);
+    let records = |start: usize, count: usize| {
+        let files: Vec<_> = (start..start + count).map(|i| {
+            if i < 5 {
+                json!({"path":i.to_string(),"action":"add","state":"applied","patch":patch})
+            } else {
+                json!({"path":i.to_string(),"action":"read","state":"read"})
+            }
+        }).collect();
+        json!({"files":files, "truncated":false})
+    };
+    record_completed_turn(&db, &session.id, Some(&records(0, 4)));
+    record_completed_turn(&db, &session.id, Some(&records(4, 60)));
+    record_completed_turn(&db, &session.id, Some(&records(64, 1)));
+    drop(db);
+    let (status, body) = request_session_diff(server.port(), &session.id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fileEvidence"]["truncated"], true);
+    let files = body["fileEvidence"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 64);
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(file["path"], i.to_string());
+    }
+    assert_eq!(files[4]["patch"], "++++");
+    assert_eq!(files[4]["patchTruncated"], true);
+    assert_eq!(body["files"].as_array().unwrap().len(), 4);
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
 struct SubprocessServer {
     child: Child,
     port: u16,
@@ -1450,6 +1762,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
         prior["turnId"].as_str().unwrap(),
         "prior answer",
         Some("old-native-token"),
+        None,
     ).unwrap();
     let prior_items = serde_json::to_value(db.list_items(&sid).unwrap()).unwrap();
     let launch_turn = |text: &str| {

@@ -1200,6 +1200,7 @@ impl DeskDb {
         turn_id: &str,
         assistant_text: &str,
         resume_token: Option<&str>,
+        file_evidence: Option<Value>,
     ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
@@ -1214,8 +1215,8 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let turn_status: Option<String> = tx
                     .query_row(
-                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                        params![sid, trid],
+                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 AND thread_id = ?3 LIMIT 1",
+                        params![sid, trid, tid],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -1245,12 +1246,15 @@ impl DeskDb {
                     [&sid],
                     |r| r.get(0),
                 )?;
-                let item_json = json!({
+                let mut item_json = json!({
                     "id": item_id,
                     "kind": "assistant_message",
                     "status": "completed",
                     "text": text
                 });
+                if let Some(evidence) = file_evidence {
+                    item_json["fileEvidence"] = evidence;
+                }
                 let data_json = serde_json::to_string(&item_json)?;
                 tx.execute(
                     "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
@@ -1323,6 +1327,36 @@ impl DeskDb {
         })
     }
 
+    /// A stop/steer has already settled this turn. Attach only the observed
+    /// response activity; never reopen the turn or modify the next response.
+    pub fn record_interrupted_turn_files(
+        &self, session_id: &str, thread_id: &str, turn_id: &str, files: Value,
+    ) -> Result<(), DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| with_write_tx(conn, |tx| {
+            let id = format!("interrupted-files:{turn_id}");
+            let item = json!({
+                "id": id, "kind": "assistant_message", "status": "cancelled", "text": "",
+                "fileEvidence": files,
+            });
+            let inserted = tx.execute(
+                "INSERT INTO items
+                 (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+                 SELECT ?1,?2,?3,?4,(SELECT COALESCE(MAX(position),0)+1 FROM items WHERE session_id=?1),
+                        'assistant_message','cancelled',?5,?6,?6 FROM turns
+                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status='interrupted'
+                 AND NOT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND id=?2)",
+                params![session_id, id, thread_id, turn_id, serde_json::to_string(&item)?, now],
+            )?;
+            if inserted != 0 {
+                append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
+                    "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
+                }))?;
+            }
+            Ok(())
+        }))
+    }
+
     /// Persists an `error` item, marks the turn `'failed'`, and returns the session to `'idle'`.
     pub fn fail_session_turn(
         &self,
@@ -1331,6 +1365,7 @@ impl DeskDb {
         turn_id: &str,
         error_code: &str,
         error_message: &str,
+        file_evidence: Option<Value>,
     ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
@@ -1342,8 +1377,8 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let turn_status: Option<String> = tx
                     .query_row(
-                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                        params![sid, trid],
+                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 AND thread_id = ?3 LIMIT 1",
+                        params![sid, trid, tid],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -1378,12 +1413,15 @@ impl DeskDb {
                     "message": msg,
                     "recoverable": true
                 });
-                let item_json = json!({
+                let mut item_json = json!({
                     "id": item_id,
                     "kind": "error",
                     "status": "failed",
                     "error": error_val
                 });
+                if let Some(files) = file_evidence {
+                    item_json["fileEvidence"] = files;
+                }
                 let data_json = serde_json::to_string(&item_json)?;
                 let error_json = serde_json::to_string(&error_val)?;
                 tx.execute(
@@ -2589,6 +2627,28 @@ mod tests {
     }
 
     #[test]
+    fn turn_diff_interrupted_evidence_is_idempotent_and_does_not_change_the_next_turn() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db.create_session(&json!({"provider":"codex","cwd":"/tmp"})).unwrap();
+        let first = db.append_session_turn_message(&session.id, "messages", &json!({"text":"one"})).unwrap();
+        let second = db.append_session_turn_message(&session.id, "messages", &json!({"text":"two","whenBusy":"steer"})).unwrap();
+        let tid = first["threadId"].as_str().unwrap();
+        let files = json!({"files":[{"path":"one","action":"edit","state":"applied"}],"truncated":false});
+        for turn in [&first, &first, &second] {
+            db.record_interrupted_turn_files(&session.id, tid, turn["turnId"].as_str().unwrap(), files.clone()).unwrap();
+        }
+        let snap = db.session_snapshot(&session.id, None).unwrap();
+        assert_eq!(snap.turns[0].status, "interrupted");
+        assert_eq!(snap.turns[1].status, "running");
+        let snapshot = serde_json::to_value(snap).unwrap();
+        let evidence: Vec<_> = snapshot["items"].as_array().unwrap().iter()
+            .filter(|r| r["item"]["fileEvidence"].is_object()).collect();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["turnId"], first["turnId"]);
+        assert_eq!(evidence[0]["item"]["fileEvidence"], files);
+    }
+
+    #[test]
     fn append_session_turn_message_respects_when_busy_queue_without_interrupting_active_turn() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (sess, _) = db
@@ -2622,7 +2682,7 @@ mod tests {
         assert_eq!(snap_mid.turns[1].status, "queued");
 
         let done1 = db
-            .complete_session_turn(&sess.id, &tid, &t1_id, "first reply", Some("tok-1"))
+            .complete_session_turn(&sess.id, &tid, &t1_id, "first reply", Some("tok-1"), None)
             .expect("complete t1");
         assert_eq!(done1["status"], "queued");
         assert!(
@@ -2630,7 +2690,7 @@ mod tests {
                 .expect("start t2")
         );
         let done2 = db
-            .complete_session_turn(&sess.id, &tid, &t2_id, "second reply", Some("tok-2"))
+            .complete_session_turn(&sess.id, &tid, &t2_id, "second reply", Some("tok-2"), None)
             .expect("complete t2");
         assert_eq!(done2["status"], "idle");
 
@@ -2743,7 +2803,7 @@ mod tests {
         assert_eq!(tc["status"], "queued");
         let tc_id = tc["turnId"].as_str().expect("tc id").to_string();
 
-        db.complete_session_turn(&sess.id, &tid, &ta_id, "reply A", None)
+        db.complete_session_turn(&sess.id, &tid, &ta_id, "reply A", None, None)
             .expect("complete ta");
         assert!(
             db.start_queued_session_turn(&sess.id, &tid, &tb_id)

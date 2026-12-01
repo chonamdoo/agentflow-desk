@@ -61,6 +61,7 @@ mod thread_pane;
 mod ui_components;
 mod workbench_git_pane;
 mod workflow_modal;
+mod workflow_progress;
 mod working_card;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -170,7 +171,7 @@ use crate::task_pane::{
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
     danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
-    transparent,
+    space, transparent, type_scale,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
@@ -1554,7 +1555,8 @@ struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     refreshing_usage: bool,
-    quota_connection_generation: u64,
+    quota_connection_generation: Arc<AtomicU64>,
+    settings_document_connection: Arc<AtomicU64>,
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
@@ -1621,7 +1623,9 @@ struct DeskApp {
     action_notice: Option<(String, bool)>,
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
-    factory_settings: desk_protocol::FactorySettings,
+    factory_settings: Option<desk_protocol::FactorySettings>,
+    workflow_records: workflow_progress::WorkflowRecords,
+    workflow_drawer: workflow_progress::WorkflowDrawer,
     factory_settings_busy: bool,
     factory_settings_error: Option<String>,
     show_sidebar: bool,
@@ -1819,6 +1823,11 @@ impl DeskApp {
         let provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>> =
             Arc::new(Mutex::new(Vec::new()));
 
+        let quota_connection_generation = Arc::new(AtomicU64::new(0));
+        let settings_document_connection = Arc::new(AtomicU64::new(u64::MAX));
+        let send_connection = quota_connection_generation.clone();
+        let attachments_connection = quota_connection_generation.clone();
+        let model_connection = quota_connection_generation.clone();
         let backend_for_send = backend.clone();
         let sid_for_send = session_slot.clone();
         let draft_project_for_send = draft_project_slot.clone();
@@ -1848,7 +1857,7 @@ impl DeskApp {
                 cx,
                 Arc::new(move |text| {
                     if let Some(sid) = sid_for_send.lock().expect("sid").clone() {
-                        backend_for_send.send_message(sid, text);
+                        backend_for_send.send_message(send_connection.load(Ordering::Acquire), sid, text);
                     } else {
                         let project_id = draft_project_for_send
                             .lock()
@@ -1894,7 +1903,7 @@ impl DeskApp {
             let provider_accounts_for_send_att = provider_accounts_slot.clone();
             pane.set_on_send_with_attachments(Arc::new(move |text, attachments| {
                 if let Some(sid) = sid_for_send_att.lock().expect("sid").clone() {
-                    backend_for_send_att.send_message_with_attachments(sid, text, attachments);
+                    backend_for_send_att.send_message_with_attachments(attachments_connection.load(Ordering::Acquire), sid, text, attachments);
                 } else {
                     let project_id = draft_project_for_send_att
                         .lock()
@@ -1954,6 +1963,7 @@ impl DeskApp {
                     }
                     drop(providers_guard);
                     backend_for_model.update_session_model(
+                        model_connection.load(Ordering::Acquire),
                         sid,
                         patch_gen,
                         desk_protocol::UpdateSessionRequest {
@@ -2016,6 +2026,11 @@ impl DeskApp {
             );
             pane
         });
+        cx.subscribe(&thread_pane, |this, _, request: &thread_pane::InspectWorkflow, cx| {
+            if request.0 == this.active_session_id && this.is_workflow_chat() {
+                this.inspect_workflow(cx);
+            }
+        }).detach();
 
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
@@ -2738,6 +2753,8 @@ impl DeskApp {
         let backend_af_wf_kit = backend.clone();
         let backend_af_wf_model_default = backend.clone();
         let backend_af_wf_apply_all = backend.clone();
+        let workflow_default_connection = quota_connection_generation.clone();
+        let workflow_defaults_connection = quota_connection_generation.clone();
         let af_wf_close_tx = backend.ui_tx.clone();
         let af_workflow_modal = cx.new(|cx| {
             AfWorkflowModal::new(
@@ -2767,7 +2784,7 @@ impl DeskApp {
                                 &key,
                                 default.as_ref(),
                             );
-                        backend_af_wf_model_default.patch_provider_settings(patch);
+                        backend_af_wf_model_default.patch_provider_settings(workflow_default_connection.load(Ordering::Acquire), patch);
                     }),
                     on_apply_all_model_defaults: Arc::new(move |keys, default| {
                         let patch =
@@ -2775,7 +2792,7 @@ impl DeskApp {
                                 &keys,
                                 default.as_ref(),
                             );
-                        backend_af_wf_apply_all.patch_provider_settings(patch);
+                        backend_af_wf_apply_all.patch_provider_settings(workflow_defaults_connection.load(Ordering::Acquire), patch);
                     }),
                     on_close: Arc::new(move || {
                         let _ = af_wf_close_tx.try_send(BackendMsg::CloseAfWorkflowModal);
@@ -2854,19 +2871,7 @@ impl DeskApp {
                 },
             )
         });
-        let backend_for_add_account = backend.clone();
-        let add_account_close_tx = backend.ui_tx.clone();
-        let add_account_modal = cx.new(|cx| {
-            AddAccountModal::new(
-                cx,
-                Arc::new(move |req| {
-                    backend_for_add_account.create_provider_account(req);
-                }),
-                Arc::new(move || {
-                    let _ = add_account_close_tx.try_send(BackendMsg::CloseAddAccountModal);
-                }),
-            )
-        });
+        let add_account_modal = Self::new_account_modal(&backend, 0, cx);
         let backend_sched_reload = backend.clone();
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
@@ -2964,102 +2969,7 @@ impl DeskApp {
             )
         });
 
-        let settings_pane = {
-            let b_theme = backend.ui_tx.clone();
-            let b_patch = backend.clone();
-            let b_proj = backend.clone();
-            let b_refresh_models = backend.clone();
-            let b_refresh_secrets = backend.clone();
-            let b_put_secret = backend.clone();
-            let b_del_secret = backend.clone();
-            let b_kill = backend.clone();
-            let b_af_state = backend.clone();
-            let b_updates = backend.clone();
-            let b_upd_notes = backend.clone();
-            let b_upd_install = backend.clone();
-            let b_upd_restart = backend.clone();
-            let b_upd_rollback = backend.clone();
-            let b_img_engines = backend.clone();
-            let b_img_test = backend.clone();
-            let b_voice = backend.clone();
-            let b_github = backend.clone();
-            let b_net_pw = backend.clone();
-            let b_net_upd = backend.clone();
-            let b_wf = backend.ui_tx.clone();
-            cx.new(|cx| {
-                SettingsPane::new(
-                    cx,
-                    SettingsPaneCallbacks {
-                        on_toggle_theme: Arc::new(move || {
-                            let _ = b_theme.try_send(BackendMsg::ToggleTheme);
-                        }),
-                        on_patch_settings: Arc::new(move |patch| {
-                            b_patch.patch_settings_document(patch);
-                        }),
-                        on_patch_project: Arc::new(move |pid, patch| {
-                            b_proj.patch_project_settings(pid, patch);
-                        }),
-                        on_refresh_provider_models: Arc::new(move |pid| {
-                            b_refresh_models.refresh_provider_models_detail(pid);
-                        }),
-                        on_refresh_secrets: Arc::new(move || {
-                            b_refresh_secrets.refresh_secrets();
-                        }),
-                        on_put_secret: Arc::new(move |k, v| {
-                            b_put_secret.put_secret(k, v);
-                        }),
-                        on_delete_secret: Arc::new(move |k| {
-                            b_del_secret.delete_secret(k);
-                        }),
-                        on_set_kill_switch: Arc::new(move |active| {
-                            b_kill.set_global_kill_switch(active);
-                        }),
-                        on_refresh_af_state: Arc::new(move || {
-                            b_af_state.refresh_af_state();
-                        }),
-                        on_refresh_updates: Arc::new(move |refresh| {
-                            b_updates.refresh_updates(refresh);
-                        }),
-                        on_fetch_update_notes: Arc::new(move |ver| {
-                            b_upd_notes.fetch_update_notes(ver);
-                        }),
-                        on_install_update: Arc::new(move || {
-                            b_upd_install.install_update();
-                        }),
-                        on_restart_update: Arc::new(move || {
-                            b_upd_restart.restart_for_update();
-                        }),
-                        on_rollback_update: Arc::new(move || {
-                            b_upd_rollback.rollback_update();
-                        }),
-                        on_refresh_image_engines: Arc::new(move |pid| {
-                            b_img_engines.refresh_image_engines(pid);
-                        }),
-                        on_test_image_generation: Arc::new(move |pid| {
-                            b_img_test.test_image_generation(pid);
-                        }),
-                        on_refresh_voice: Arc::new(move || {
-                            b_voice.refresh_voice_inventory();
-                        }),
-                        on_refresh_github: Arc::new(move || {
-                            b_github.refresh_github_connection();
-                        }),
-                        on_set_network_password: Arc::new(move |pw| {
-                            b_net_pw.set_network_password(pw);
-                        }),
-                        on_update_network: Arc::new(move |req| {
-                            b_net_upd.update_network_settings(req);
-                        }),
-                        on_open_af_workflow: Arc::new(move |project_id| {
-                            let _ = b_wf.try_send(BackendMsg::OpenAfWorkflowModal {
-                                project_id,
-                                select_id: None,
-                            });
-                        }),
-                    },
-                )
-            })
-        };
+        let settings_pane = Self::new_settings_pane(&backend, 0, &settings_document_connection, cx);
 
         let backend_search = backend.clone();
         let search_jump_tx = backend.ui_tx.clone();
@@ -3214,7 +3124,8 @@ impl DeskApp {
             pending_account_search_focus: false,
             provider_accounts_slot,
             refreshing_usage: false,
-            quota_connection_generation: 0,
+            quota_connection_generation,
+            settings_document_connection,
             status_bar_session_usage_cache: BoundedSessionUsageCache::new(
                 MAX_SESSION_USAGE_CACHE_ENTRIES,
             ),
@@ -3283,7 +3194,9 @@ impl DeskApp {
             action_notice: None,
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
-            factory_settings: desk_protocol::FactorySettings::default(),
+            factory_settings: None,
+            workflow_records: Default::default(),
+            workflow_drawer: Default::default(),
             factory_settings_busy: false,
             factory_settings_error: None,
             show_sidebar: true,
@@ -4305,6 +4218,123 @@ impl DeskApp {
         }
     }
 
+    fn new_settings_pane(
+        backend: &Arc<BackendController>,
+        connection: u64,
+        settings_document_connection: &Arc<AtomicU64>,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsPane> {
+        let b_theme = backend.ui_tx.clone();
+        let b_patch = backend.clone();
+        let b_proj = backend.clone();
+        let b_refresh_models = backend.clone();
+        let b_refresh_secrets = backend.clone();
+        let b_put_secret = backend.clone();
+        let b_del_secret = backend.clone();
+        let b_kill = backend.clone();
+        let kill_connection = settings_document_connection.clone();
+        let patch_connection = settings_document_connection.clone();
+        let b_af_state = backend.clone();
+        let b_updates = backend.clone();
+        let b_upd_notes = backend.clone();
+        let b_upd_install = backend.clone();
+        let b_upd_restart = backend.clone();
+        let b_upd_rollback = backend.clone();
+        let b_img_engines = backend.clone();
+        let b_img_test = backend.clone();
+        let b_voice = backend.clone();
+        let b_github = backend.clone();
+        let b_net_pw = backend.clone();
+        let b_net_upd = backend.clone();
+        let b_wf = backend.ui_tx.clone();
+        cx.new(|cx| {
+            SettingsPane::new(
+                cx,
+                SettingsPaneCallbacks {
+                    on_toggle_theme: Arc::new(move || {
+                        let _ = b_theme.try_send(BackendMsg::ToggleTheme);
+                    }),
+                    on_patch_settings: Arc::new(move |patch| {
+                        if patch_connection.load(Ordering::Acquire) == connection {
+                            b_patch.patch_settings_document(connection, patch);
+                        }
+                    }),
+                    on_patch_project: Arc::new(move |pid, patch| {
+                        b_proj.patch_project_settings(pid, patch);
+                    }),
+                    on_refresh_provider_models: Arc::new(move |pid| {
+                        b_refresh_models.refresh_provider_models_detail(pid);
+                    }),
+                    on_refresh_secrets: Arc::new(move || {
+                        b_refresh_secrets.refresh_secrets();
+                    }),
+                    on_put_secret: Arc::new(move |k, v| {
+                        b_put_secret.put_secret(k, v);
+                    }),
+                    on_delete_secret: Arc::new(move |k| {
+                        b_del_secret.delete_secret(k);
+                    }),
+                    on_set_kill_switch: Arc::new(move |active| {
+                        if kill_connection.load(Ordering::Acquire) == connection {
+                            b_kill.set_global_kill_switch(connection, active);
+                        }
+                    }),
+                    on_refresh_af_state: Arc::new(move || {
+                        b_af_state.refresh_af_state();
+                    }),
+                    on_refresh_updates: Arc::new(move |refresh| {
+                        b_updates.refresh_updates(refresh);
+                    }),
+                    on_fetch_update_notes: Arc::new(move |ver| {
+                        b_upd_notes.fetch_update_notes(ver);
+                    }),
+                    on_install_update: Arc::new(move || {
+                        b_upd_install.install_update();
+                    }),
+                    on_restart_update: Arc::new(move || {
+                        b_upd_restart.restart_for_update();
+                    }),
+                    on_rollback_update: Arc::new(move || {
+                        b_upd_rollback.rollback_update();
+                    }),
+                    on_refresh_image_engines: Arc::new(move |pid| {
+                        b_img_engines.refresh_image_engines(pid);
+                    }),
+                    on_test_image_generation: Arc::new(move |pid| {
+                        b_img_test.test_image_generation(pid);
+                    }),
+                    on_refresh_voice: Arc::new(move || {
+                        b_voice.refresh_voice_inventory();
+                    }),
+                    on_refresh_github: Arc::new(move || {
+                        b_github.refresh_github_connection();
+                    }),
+                    on_set_network_password: Arc::new(move |pw| {
+                        b_net_pw.set_network_password(pw);
+                    }),
+                    on_update_network: Arc::new(move |req| {
+                        b_net_upd.update_network_settings(req);
+                    }),
+                    on_open_af_workflow: Arc::new(move |project_id| {
+                        let _ = b_wf.try_send(BackendMsg::OpenAfWorkflowModal {
+                            project_id,
+                            select_id: None,
+                        });
+                    }),
+                },
+            )
+        })
+    }
+
+    fn new_account_modal(backend: &Arc<BackendController>, connection: u64, cx: &mut Context<Self>) -> Entity<AddAccountModal> {
+        let backend = backend.clone();
+        let close_tx = backend.ui_tx.clone();
+        cx.new(move |cx| AddAccountModal::new(cx,
+            Arc::new(move |req| backend.create_provider_account(connection, req)),
+            Arc::new(move || { let _ = close_tx.try_send(BackendMsg::CloseAddAccountModal(connection)); }),
+        ))
+    }
+
     fn handle_backend_msg(
         &mut self,
         msg: BackendMsg,
@@ -4312,8 +4342,23 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         let generation = self.backend.connection_generation();
-        if self.quota_connection_generation != generation {
-            self.quota_connection_generation = generation;
+        if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            self.quota_connection_generation.store(generation, Ordering::Release);
+            self.settings_document_connection.store(u64::MAX, Ordering::Release);
+            self.show_add_account_modal = false;
+            self.pending_add_account_focus = false;
+            self.failover_toast = None;
+            self.limit_switch_modal = limit_switch_modal::LimitSwitchModal::new(cx);
+            self.pending_session_model_patches.lock().expect("pending model patches").clear();
+            self.factory_settings = None;
+            self.factory_settings_busy = false;
+            self.factory_settings_error = None;
+            let active_tab = self.settings_pane.read(cx).active_tab;
+            self.settings_pane = Self::new_settings_pane(&self.backend, generation, &self.settings_document_connection, cx);
+            self.settings_pane.update(cx, |p, _| {
+                p.active_tab = active_tab;
+                p.theme_mode = self.theme_mode;
+            });
             self.refreshing_usage = false;
             self.provider_accounts_state = Default::default();
             self.provider_accounts_slot.lock().expect("provider accounts").clear();
@@ -4322,7 +4367,7 @@ impl DeskApp {
             self.reports_pane.update(cx, |pane, cx| pane.clear_connection_quota(cx));
             cx.notify();
         }
-        if msg.from_previous_quota_connection(generation) {
+        if msg.from_previous_quota_connection(generation) || self.backend.superseded_quota_request(&msg) {
             return;
         }
         match msg {
@@ -4331,6 +4376,11 @@ impl DeskApp {
                 connection_mode,
                 initial_host_mode,
             } => {
+                self.workflow_records = Default::default();
+                self.workflow_drawer = Default::default();
+                self.factory_settings = None;
+                self.factory_settings_busy = false;
+                self.factory_settings_error = None;
                 self.server_error = None;
                 self.remote_attach_progress = None;
                 self.is_standalone_server = matches!(
@@ -4710,7 +4760,7 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
-            BackendMsg::StateUpdated(state) => {
+            BackendMsg::StateUpdated(state) | BackendMsg::ConnectionSnapshotUpdated(_, state) => {
                 self.apply_desk_state(*state, session_slot, cx);
             }
             BackendMsg::StateError(err) => {
@@ -4758,7 +4808,7 @@ impl DeskApp {
                 }
                 self.sync_status_bar_usage(false);
             }
-            BackendMsg::ProvidersUpdated { reason } => {
+            BackendMsg::ProvidersUpdated { reason, .. } => {
                 if reason.as_deref() == Some("account_changed")
                     || self.center_mode == CenterMode::Settings
                 {
@@ -5306,6 +5356,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ConnectionGenerationChanged => {
+                self.factory_settings = None;
+                self.factory_settings_busy = false;
+                self.factory_settings_error = None;
+                self.workflow_drawer = Default::default();
+                self.workflow_records = Default::default();
+                self.backend.refresh_factory_settings();
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -5461,6 +5517,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::MessageSent {
+                connection: _,
                 session_id,
                 draft,
                 result,
@@ -6495,6 +6552,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::SessionModelPatched {
+                connection: _,
                 session_id,
                 patch_gen,
                 provider,
@@ -6550,6 +6608,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::SessionModelPatchFailed {
+                connection: _,
                 session_id,
                 patch_gen,
                 message,
@@ -6782,7 +6841,7 @@ impl DeskApp {
                         &key,
                         default.as_ref(),
                     );
-                    self.backend.patch_provider_settings(patch);
+                    self.backend.patch_provider_settings(generation, patch);
                 }
                 if saved_ok {
                     self.backend.list_af_compositions(project_id);
@@ -7204,7 +7263,7 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::ProviderAccountsLoaded(_, res) => match res {
+            BackendMsg::ProviderAccountsLoaded(_, _, res) => match res {
                 Ok(list) => {
                     *self
                         .provider_accounts_slot
@@ -7214,8 +7273,6 @@ impl DeskApp {
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     self.reports_pane.update(cx, |pane, cx| pane.set_quota_accounts(&list.accounts, cx));
-                    self.provider_accounts_state.probing_account_id = None;
-                    self.provider_accounts_state.error_message = None;
                     self.new_session_modal.update(cx, |modal, _| {
                         modal.state.sync_accounts(list.accounts.clone());
                     });
@@ -7225,42 +7282,48 @@ impl DeskApp {
                     cx.notify();
                 }
                 Err(err) => {
-                    self.provider_accounts_state.probing_account_id = None;
                     self.provider_accounts_state.error_message = Some(err);
                     cx.notify();
                 }
             },
-            BackendMsg::UsageLimitsLoaded(_, res) => {
+            BackendMsg::UsageLimitsLoaded(_, _, res) => {
                 self.provider_accounts_state.windows = res.map(|limits| limits.windows).unwrap_or_default();
                 cx.notify();
             }
-            BackendMsg::UsageRefreshFinished(_) => {
+            BackendMsg::UsageRefreshFinished(_, _, result) => {
                 self.refreshing_usage = false;
+                self.backend.refresh_provider_accounts();
+                self.backend.refresh_usage_limits();
+                if let Err(err) = result { self.provider_accounts_state.error_message = Some(err); }
                 if self.center_mode == CenterMode::Reports {
                     self.backend.load_usage_server_limits();
                 }
                 cx.notify();
             }
-            BackendMsg::FactorySettingsLoaded(res) => {
+            BackendMsg::FactorySettingsLoaded { connection, request, result: res } => {
+                if !self.backend.accepts_factory_settings(connection, request) {
+                    return;
+                }
                 self.factory_settings_busy = false;
                 match res {
                     Ok(settings) => {
-                        self.factory_settings = settings;
+                        self.factory_settings = Some(settings);
                         self.factory_settings_error = None;
                     }
                     Err(err) => {
+                        self.factory_settings = None;
                         self.factory_settings_error = Some(err);
                     }
                 }
                 cx.notify();
             }
-            BackendMsg::ProviderFailoverToast(event) => {
+            BackendMsg::ProviderFailoverToast(_, event) => {
                 self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 cx.notify();
             }
-            BackendMsg::ProviderLimitReached(notice) => self.open_limit_switch(notice, cx),
+            BackendMsg::ProviderLimitReached(connection, notice) => self.open_limit_switch(connection, notice, cx),
             BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;
@@ -7268,7 +7331,9 @@ impl DeskApp {
                     self.add_account_modal.update(cx, |m, _| {
                         m.state.reset(host_kind);
                     });
+                    self.backend.refresh_provider_accounts();
                     self.backend.refresh_usage_limits();
+                    if self.center_mode == CenterMode::Reports { self.backend.load_usage_server_limits(); }
                     cx.notify();
                 }
                 Err(err) => {
@@ -7279,15 +7344,18 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::ProviderAccountActionResult(_, res) => {
+            BackendMsg::ProviderAccountActionResult(_, request, res) => {
                 if res.is_ok() {
+                    self.backend.refresh_provider_accounts();
+                    if self.center_mode == CenterMode::Reports { self.backend.load_usage_server_limits(); }
                     self.backend.refresh_usage_limits();
                 }
+                if !self.backend.latest_account_action(request) { return; }
                 self.provider_accounts_state.probing_account_id = None;
                 self.provider_accounts_state.error_message = res.err();
                 cx.notify();
             }
-            BackendMsg::AccountLoginCommandLoaded(_, res) => match res {
+            BackendMsg::AccountLoginCommandLoaded(_, _, res) => match res {
                 Ok(cmd) => {
                     self.provider_accounts_state.login_command = Some(cmd);
                     self.provider_accounts_state.error_message = None;
@@ -7299,11 +7367,12 @@ impl DeskApp {
                     cx.notify();
                 }
             },
-            BackendMsg::DismissAccountLoginCommand(_) => {
+            BackendMsg::DismissAccountLoginCommand(_, _) => {
                 self.provider_accounts_state.login_command = None;
                 cx.notify();
             }
-            BackendMsg::OpenAddAccountModal => {
+            BackendMsg::OpenAddAccountModal(connection) => {
+                self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let host_kind = self.provider_accounts_state.host_kind;
                 self.show_add_account_modal = true;
                 self.pending_add_account_focus = true;
@@ -7314,7 +7383,7 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::CloseAddAccountModal => {
+            BackendMsg::CloseAddAccountModal(_) => {
                 self.show_add_account_modal = false;
                 let host_kind = self.provider_accounts_state.host_kind;
                 self.add_account_modal.update(cx, |m, cx| {
@@ -7607,9 +7676,10 @@ impl DeskApp {
                 self.failover_toast = None;
                 cx.notify();
             }
-            BackendMsg::SettingsDocumentLoaded(res) => {
+            BackendMsg::SettingsDocumentLoaded(connection, res) => {
                 match res {
                     Ok(doc) => {
+                        self.settings_document_connection.store(connection, Ordering::Release);
                         self.settings_pane.update(cx, |p, cx| {
                             p.apply_settings_document(*doc, cx);
                         });
@@ -7652,7 +7722,16 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::KillSwitchUpdated(res) => {
+            BackendMsg::KillSwitchUpdated { connection, result: res } => {
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
+                if let Ok(ks) = &res {
+                    if let Some(settings) = self.factory_settings.as_mut() {
+                        settings.kill_switch = ks.kill_switch;
+                    }
+                    self.backend.refresh_factory_settings();
+                }
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(ks) => {
@@ -7670,6 +7749,7 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                cx.notify();
             }
             BackendMsg::AfStateLoaded(res) => {
                 self.settings_pane.update(cx, |p, cx| {
@@ -7838,7 +7918,7 @@ impl DeskApp {
                     pane.apply_breakdown_result(request_gen, result, cx);
                 });
             }
-            BackendMsg::UsageServerLimitsLoaded(_, result) => {
+            BackendMsg::UsageServerLimitsLoaded(_, _, result) => {
                 self.reports_pane.update(cx, |pane, cx| {
                     pane.apply_limits_result(result, cx);
                 });
@@ -8566,6 +8646,7 @@ impl DeskApp {
         } else {
             self.bench.lock().expect("bench").update_seq(seq);
         }
+        self.workflow_records = state.snapshot.map(Into::into).unwrap_or_default();
         cx.notify();
     }
 }
@@ -8864,8 +8945,9 @@ impl DeskApp {
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
                 let pname = self.active_project().map(|p| p.name.clone());
+                let mode = pid.as_deref().and_then(|p| self.workflow_records.project_mode(p));
                 self.factory_incidents_pane.update(cx, |pane, cx| {
-                    pane.set_context(client, pid, pname, cx);
+                    pane.set_context(client, pid, pname, mode, cx);
                 });
                 self.factory_incidents_pane
                     .read(cx)
@@ -10814,29 +10896,24 @@ impl DeskApp {
         col.child(content)
     }
 
-    fn render_self_improve_card(
+    fn render_factory_settings_card(
         &self,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let enabled = self.factory_settings.enabled;
-        let lessons_auto_inject = self.factory_settings.lessons_auto_inject;
-        let kill_switch = self.factory_settings.kill_switch;
-        let busy = self.factory_settings_busy;
-
-        let (status_label, status_tone) = if enabled && kill_switch {
-            ("일시 중지", StatusTone::Failed)
-        } else if enabled {
-            ("켜짐", StatusTone::Done)
-        } else {
-            ("꺼짐", StatusTone::Idle)
-        };
+        let settings = self.factory_settings.as_ref();
+        let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+        let enabled = settings.is_some_and(|s| s.enabled);
+        let lessons_auto_inject = settings.is_some_and(|s| s.lessons_auto_inject);
+        let busy = self.factory_settings_busy || settings.is_none();
+        let status_label = workflow_progress::factory_setting(settings);
+        let status_tone = StatusTone::Idle;
         let status_badge = status_pill(palette, "●", status_label, status_tone);
 
         let (enable_bg, enable_fg) = primary_action_style(palette, !busy);
         let toggle_button = div()
-            .id("settings-toggle-self-improve")
+            .id("settings-toggle-factory")
             .flex_shrink_0()
             .px(px(12.0))
             .py(px(6.0))
@@ -10867,19 +10944,17 @@ impl DeskApp {
                 enable_fg
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.factory_settings_busy {
+                if this.factory_settings_busy || this.factory_settings.is_none() {
                     return;
                 }
-                this.factory_settings_busy = true;
+                this.factory_settings_busy = this.backend.update_factory_settings(view_generation, Some(!enabled), None);
                 this.factory_settings_error = None;
-                this.backend
-                    .update_factory_settings(Some(!enabled), None);
                 cx.notify();
             }))
             .child(if enabled {
-                "자기 개선 끄기"
+                "팩토리 끄기"
             } else {
-                "자기 개선 켜기"
+                "팩토리 켜기"
             });
 
         let mut card = div()
@@ -10920,7 +10995,7 @@ impl DeskApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("자기 개선"),
+                                            .child("팩토리 및 리뷰 교훈"),
                                     )
                                     .child(status_badge),
                             )
@@ -10928,7 +11003,7 @@ impl DeskApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(palette.text_tertiary))
-                                    .child("프로젝트의 개선점을 스스로 탐색하고 이슈·수정 파이프라인을 자동으로 실행합니다. 끄면 실행 중인 루프를 즉시 중지합니다."),
+                                    .child("팩토리 사용 여부를 설정합니다. 이 설정은 자기 개선 작업의 실행 기록이 아닙니다."),
                             ),
                     )
                     .child(toggle_button),
@@ -10969,10 +11044,8 @@ impl DeskApp {
                     if this.factory_settings_busy {
                         return;
                     }
-                    this.factory_settings_busy = true;
+                    this.factory_settings_busy = this.backend.update_factory_settings(view_generation, None, Some(!lessons_auto_inject));
                     this.factory_settings_error = None;
-                    this.backend
-                        .update_factory_settings(None, Some(!lessons_auto_inject));
                     cx.notify();
                 }))
                 .child(if lessons_auto_inject { "켜짐" } else { "꺼짐" });
@@ -11004,7 +11077,7 @@ impl DeskApp {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(rgb(palette.text_tertiary))
-                                        .child("검증된 리뷰 교훈을 다음 작업 프롬프트에 자동 반영합니다."),
+                                        .child("다음 작업에 리뷰 교훈을 반영할 수 있도록 허용합니다."),
                                 ),
                         )
                         .child(lessons_toggle),
@@ -11049,7 +11122,7 @@ impl DeskApp {
 
         let provider_accounts_section = {
             let backend = self.backend.clone();
-            let view_generation = self.quota_connection_generation;
+            let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
             let ui_tx = self.backend.ui_tx.clone();
             let search_tx = self.backend.ui_tx.clone();
             let card = render_provider_accounts_settings_observed_with_search(
@@ -11058,31 +11131,31 @@ impl DeskApp {
                 palette,
                 move |action| match action {
                     ProviderSettingsAction::OpenAddAccount => {
-                        let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal);
+                        let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
                     }
                     ProviderSettingsAction::ToggleProviderEnabled { id, enabled } => {
-                        backend.set_provider_enabled(id, enabled);
+                        backend.set_provider_enabled(view_generation, id, enabled);
                     }
                     ProviderSettingsAction::ToggleAccountEnabled { id, enabled } => {
-                        backend.toggle_provider_account(id, enabled);
+                        backend.toggle_provider_account(view_generation, id, enabled);
                     }
                     ProviderSettingsAction::ReorderAccounts(ids) => {
-                        backend.reorder_provider_accounts(ids);
+                        backend.reorder_provider_accounts(view_generation, ids);
                     }
                     ProviderSettingsAction::ProbeAccount(id) => {
-                        backend.probe_provider_account(id);
+                        backend.probe_provider_account(view_generation, id);
                     }
                     ProviderSettingsAction::ShowLoginCommand(id) => {
-                        backend.fetch_account_login_command(id);
+                        backend.fetch_account_login_command(view_generation, id);
                     }
                     ProviderSettingsAction::DeleteAccount(id) => {
-                        backend.delete_provider_account(id);
+                        backend.delete_provider_account(view_generation, id);
                     }
                     ProviderSettingsAction::DismissLoginCommand => {
-                        let _ = ui_tx.try_send(BackendMsg::DismissAccountLoginCommand(view_generation));
+                        backend.dismiss_account_login_command(view_generation);
                     }
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
-                        backend.patch_provider_settings(patch);
+                        backend.patch_provider_settings(view_generation, patch);
                     }
                 },
                 move |search_action| {
@@ -11779,7 +11852,7 @@ impl DeskApp {
                             }),
                     ),
             )
-            .child(self.render_self_improve_card(palette, cx))
+            .child(self.render_factory_settings_card(palette, cx))
             .child(self.settings_pane.clone());
 
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
@@ -11806,10 +11879,61 @@ impl DeskApp {
             .child(scroll)
     }
 
+    fn is_workflow_chat(&self) -> bool {
+        self.center_mode == CenterMode::Home
+            || (self.center_mode == CenterMode::Project && self.project_tab == ProjectTab::Chat)
+    }
+
+    fn selected_workflow(&self) -> Option<workflow_progress::WorkflowProgress<'_>> {
+        if !self.is_workflow_chat() || !self.surface_state.connection.connected || self.new_task_draft_mode {
+            return None;
+        }
+        let project = match self.center_mode {
+            CenterMode::Project => Some(self.active_project_id.as_deref()?),
+            _ => None,
+        };
+        self.workflow_records.for_conversation(self.active_session_id.as_deref()?, project)
+    }
+
+    fn inspect_workflow(&mut self, cx: &mut Context<Self>) {
+        self.workflow_drawer = if let Some(progress) = self.selected_workflow() {
+            let pin = Arc::new(progress.pin());
+            self.right_panel.close_image_preview();
+            self.right_panel.set_diff_open(false);
+            self.diff_manual_override = Some(false);
+            use workflow_progress::{FactoryObservation, WorkflowDrawer};
+            if let Some(client) = self.backend.current_desk_client() {
+                let request = Arc::clone(&pin);
+                let read = self.backend.runtime.spawn(async move {
+                    match client.get_factory_state(&request.project).await {
+                        Ok(state) => FactoryObservation::from_project(state, &request),
+                        Err(_) => FactoryObservation::Unavailable,
+                    }
+                });
+                let request = Arc::clone(&pin);
+                cx.spawn(async move |this, cx| {
+                    let observation = read.await.unwrap_or(FactoryObservation::Unavailable);
+                    let _ = this.update(cx, |app, cx| {
+                        if app.workflow_drawer.accept_factory(&request, observation) {
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+                WorkflowDrawer::Open(pin, FactoryObservation::Loading)
+            } else {
+                WorkflowDrawer::Open(pin, FactoryObservation::Unavailable)
+            }
+        } else {
+            workflow_progress::WorkflowDrawer::Unavailable(self.active_session_id.clone())
+        };
+        cx.notify();
+    }
+
     fn render_mode_body(
-        &self,
+        &mut self,
         palette: &'static ThemePalette,
         confirm_count: usize,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let center = match self.center_mode {
@@ -11896,6 +12020,41 @@ impl DeskApp {
             pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
         });
 
+        use workflow_progress::WorkflowDrawer;
+        let progress = self.selected_workflow();
+        let detail = match (&self.workflow_drawer, &progress) {
+            (WorkflowDrawer::Open(pin, factory), Some(p)) if p.matches(pin) && active_right_panel == ActiveRightPanel::None => Some(factory),
+            _ => None,
+        };
+        let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
+            if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
+        let mut center = center;
+        if let Some(progress) = progress {
+            let pin = progress.pin();
+            let summary = workflow_progress::summary(&progress, palette, cx.listener(move |this, _, _, cx| {
+                if this.selected_workflow().is_some_and(|p| p.matches(&pin)) {
+                    this.inspect_workflow(cx);
+                }
+            }));
+            center = div().flex_1().min_w_0().min_h_0().flex().flex_col().child(summary).child(center);
+            if let Some(factory) = detail {
+                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), factory, palette, cx.listener(|this, _, _, cx| {
+                    this.workflow_drawer = WorkflowDrawer::Closed;
+                    cx.notify();
+                }));
+                let width = viewport_width - if self.show_sidebar { SIDEBAR_WIDTH_PX } else { 0.0 };
+                return workflow_progress::with_drawer(center, panel, width);
+            }
+        }
+        if unavailable {
+            center = div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                .child(div().px(px(space::S3U)).py(px(space::S1U)).text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.text_secondary)).child("이 대화에 연결된 실행 기록을 확인할 수 없습니다."))
+                .child(center);
+        } else {
+            self.workflow_drawer = WorkflowDrawer::Closed;
+        }
+
         let mut row = div()
             .flex_1()
             .min_h_0()
@@ -11972,12 +12131,11 @@ impl DeskApp {
         self.projects.iter().map(|p| p.working_count).sum()
     }
 
-    fn refresh_provider_usage(&mut self, cx: &mut Context<Self>) {
+    fn refresh_provider_usage(&mut self, connection: u64, cx: &mut Context<Self>) {
         if self.refreshing_usage {
             return;
         }
-        self.refreshing_usage = true;
-        self.backend.refresh_all_provider_usage();
+        self.refreshing_usage = self.backend.refresh_all_provider_usage(connection);
         cx.notify();
     }
 
@@ -12025,8 +12183,9 @@ impl DeskApp {
         let has_unread_dot =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
 
-        let on_refresh = cx.listener(|this, _, _, cx| {
-            this.refresh_provider_usage(cx);
+        let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+        let on_refresh = cx.listener(move |this, _, _, cx| {
+            this.refresh_provider_usage(view_generation, cx);
             this.sync_status_bar_usage(true);
         });
         let on_open_reports = cx.listener(|this, _, window, cx| {
@@ -12873,7 +13032,7 @@ impl Render for DeskApp {
             ));
         }
 
-        workspace_col = workspace_col.child(self.render_mode_body(palette, confirm_count, cx));
+        workspace_col = workspace_col.child(self.render_mode_body(palette, confirm_count, viewport_width, cx));
 
         let mut root = div()
             .id("desk-app-root")

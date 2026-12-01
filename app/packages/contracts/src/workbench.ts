@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Id, Timestamp } from "./common";
 import { MessageSender, UserInput } from "./input";
+import { TurnFileEvidence } from "./items";
 import { CheckpointIndex, PtyId } from "./runner/commands";
 
 /**
@@ -125,6 +126,7 @@ export type DiffFile = z.infer<typeof DiffFile>;
 export const DiffResult = z.object({
   scope: DiffScope,
   files: z.array(DiffFile),
+  fileEvidence: TurnFileEvidence.optional(),
   /** Turns that have checkpoints, oldest first. */
   turns: z.array(z.object({ id: Id, index: CheckpointIndex, label: z.string(), at: Timestamp })),
   /** For a `compare` diff: the other session's checkpoint it starts from. */

@@ -22,6 +22,8 @@ use crate::settings::{normalize_provider_id, read_usage_settings_json};
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
 const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
 const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
+const HISTORY_FILES_MAX: usize = 64;
+const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 
 const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at FROM projects";
 
@@ -642,6 +644,79 @@ impl DeskDb {
 
     pub fn list_turns(&self, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
         self.with_conn(|conn| list_turns_on_conn(conn, session_id))
+    }
+
+    pub fn historical_file_evidence(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND
+                     (?2 IS NULL OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.id = ?2)))",
+                params![session_id, turn_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(if turn_id.is_some() {
+                    DbError::NotFound {
+                        code: "turn_not_found",
+                        message: "이 대화에서 해당 응답을 찾을 수 없습니다.".into(),
+                    }
+                } else {
+                    DbError::NotFound {
+                        code: "session_not_found",
+                        message: format!("No such session {session_id}"),
+                    }
+                });
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT CASE WHEN json_valid(i.data) THEN i.data -> '$.fileEvidence' END
+                 FROM (
+                     SELECT candidate.rowid AS item_row FROM items candidate
+                     JOIN turns t ON t.session_id = candidate.session_id
+                         AND t.thread_id = candidate.thread_id AND t.id = candidate.turn_id
+                     WHERE candidate.session_id = ?1 AND (?2 IS NULL OR candidate.turn_id = ?2)
+                         AND candidate.kind IN ('assistant_message', 'error')
+                     ORDER BY candidate.position, candidate.rowid LIMIT -1 OFFSET 0
+                 ) ordered CROSS JOIN items i ON i.rowid = ordered.item_row",
+            )?;
+            let mut rows = stmt.query(params![session_id, turn_id])?;
+            let mut files = Vec::new();
+            let mut patch_budget = HISTORY_PATCH_BYTES_MAX;
+            let mut available = false;
+            let mut truncated = false;
+            'messages: while let Some(row) = rows.next()? {
+                let rusqlite::types::ValueRef::Text(raw) = row.get_ref(0)? else { continue };
+                let mut evidence: Value = serde_json::from_slice(raw)?;
+                let Some(Value::Array(records)) = evidence.get_mut("files").map(Value::take) else { continue };
+                truncated |= evidence["truncated"] == true;
+                available = true;
+                for mut record in records {
+                    if files.len() == HISTORY_FILES_MAX {
+                        truncated = true;
+                        break 'messages;
+                    }
+                    if let Some(Value::String(patch)) = record.get_mut("patch") {
+                        let len = patch.floor_char_boundary(patch_budget.min(patch.len()));
+                        patch_budget -= len;
+                        if len < patch.len() {
+                            patch.truncate(len);
+                            record["patchTruncated"] = Value::Bool(true);
+                            truncated = true;
+                        }
+                    }
+                    files.push(record);
+                }
+            }
+            Ok(available.then(|| {
+                let mut evidence = json!({ "truncated": truncated });
+                evidence["files"] = Value::Array(files);
+                evidence
+            }))
+        })
     }
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {

@@ -28,6 +28,7 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+use crate::turn_files::FileEvidence;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -1377,14 +1378,16 @@ fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
             push_activity_event(out, "tool", "web_search", detail);
         }
         Some("file_change") => {
-            let detail = item
-                .get("changes")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("path"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            push_activity_event(out, "tool", "file_change", detail);
+            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                for change in changes {
+                    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
+                        break;
+                    }
+                    if let Some(path) = change.get("path").and_then(Value::as_str) {
+                        push_activity_event(out, "tool", "file_change", path);
+                    }
+                }
+            }
         }
         Some("tool_call" | "function_call" | "tool_use") => {
             extract_tool_entry_from_object(item, out);
@@ -1398,15 +1401,21 @@ fn is_claude_terminal_record(value: &Value) -> bool {
         || (value.get("type").is_none() && (value["result"].is_string() || json_object_has_error_signal(value)))
 }
 
-fn parse_claude_output(stdout: &str, streamed_result: Option<&Value>) -> ParsedCliOutput {
+fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
     let values = parse_json_values_fwd(stdout);
     let mut tool_events = Vec::new();
     for val in &values {
         extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
     }
-    let result = streamed_result.or_else(|| values.iter().rev().find(|v| is_claude_terminal_record(v)));
     ParsedCliOutput {
-        text: result.and_then(|v| non_empty_trimmed(v.get("result"))).unwrap_or_default(),
+        text: result.filter(|v| !json_object_has_error_signal(v)).and_then(|v| {
+            let keys: &[&str] = if v["type"] == "result" {
+                &["result", "response", "text"]
+            } else {
+                &["result"]
+            };
+            keys.iter().find_map(|key| non_empty_trimmed(v.get(*key)))
+        }).unwrap_or_default(),
         resume_token: result.and_then(|v| non_empty_trimmed(v.get("session_id")))
             .or_else(|| values.iter().rev().find_map(|v| non_empty_trimmed(v.get("session_id")))),
         tool_events,
@@ -1415,9 +1424,27 @@ fn parse_claude_output(stdout: &str, streamed_result: Option<&Value>) -> ParsedC
 
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
+    parse_captured_cli_output(provider, stdout, false, None)
+}
+
+fn parse_captured_cli_output(provider: &str, stdout: &str, truncated: bool, streamed_files: Option<bool>) -> ParsedCliOutput {
     let trimmed = stdout.trim();
+    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
+    let fallback_text = |evidence: &Option<FileEvidence>| {
+        if streamed_files.unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
+            || (truncated && trimmed.starts_with(['{', '['])) {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        }
+    };
     match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => parse_claude_output(stdout, None),
+        "claude" | "claude-code" => {
+            let mut tracker = StreamingUsageTracker::new("claude", None);
+            tracker.feed_bytes(stdout.as_bytes());
+            tracker.flush_remaining();
+            parse_claude_output(stdout, tracker.claude_terminal.as_ref())
+        }
         "codex" => {
             let mut resume_token: Option<String> = None;
             let mut last_text: Option<String> = None;
@@ -1431,6 +1458,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                     continue;
                 };
                 extract_preformatted_activity_events(&val, &mut tool_events);
+                if let Some(e) = &mut evidence { e.codex(&val); }
                 if let Some(tid) = non_empty_trimmed(val.get("thread_id"))
                     .or_else(|| non_empty_trimmed(val.get("session_id")))
                 {
@@ -1461,7 +1489,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                 }
             }
             ParsedCliOutput {
-                text: last_text.unwrap_or_else(|| trimmed.to_string()),
+                text: last_text.unwrap_or_else(|| fallback_text(&evidence)),
                 resume_token,
                 tool_events,
             }
@@ -1470,6 +1498,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
             let values = parse_json_values_fwd(stdout);
             let mut tool_events = Vec::new();
             for val in &values {
+                if let Some(e) = &mut evidence { e.cli_message(val); }
                 extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
             }
             if let Some(val) = parse_single_json_payload(stdout)
@@ -1483,7 +1512,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                     .map(|s| s.trim().to_string())
                     .or_else(|| non_empty_trimmed(val.get("response")))
                     .or_else(|| non_empty_trimmed(val.get("text")))
-                    .unwrap_or_else(|| trimmed.to_string());
+                    .unwrap_or_else(|| fallback_text(&evidence));
                 return ParsedCliOutput {
                     text,
                     resume_token,
@@ -1491,7 +1520,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
                 };
             }
             ParsedCliOutput {
-                text: trimmed.to_string(),
+                text: fallback_text(&evidence),
                 resume_token: None,
                 tool_events,
             }
@@ -2188,6 +2217,7 @@ const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
+pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
 #[derive(Default)]
 struct JsonNestingScanner {
@@ -2225,17 +2255,25 @@ impl JsonNestingScanner {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum StreamFrame {
+    #[default]
+    Between,
+    PlainText,
+    Json { multiline: bool, discarded: bool },
+}
+
 struct StreamingUsageTracker {
     provider: String,
     snapshot: CliUsageSnapshot,
-    line_buf: Vec<u8>,
-    multi_line_buf: Vec<u8>,
-    multi_line_scanner: JsonNestingScanner,
-    drop_until_newline: bool,
+    frame: StreamFrame,
+    record: Vec<u8>,
+    nesting: JsonNestingScanner,
     claude_saw_result: bool,
     claude_terminal: Option<Value>,
     codex_saw_turn_completed: bool,
     sink: Option<UsageSnapshotSink>,
+    file_sink: Option<FileEvidenceSink>,
 }
 
 impl StreamingUsageTracker {
@@ -2243,59 +2281,73 @@ impl StreamingUsageTracker {
         Self {
             provider: normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string(),
             snapshot: CliUsageSnapshot::default(),
-            line_buf: Vec::new(),
-            multi_line_buf: Vec::new(),
-            multi_line_scanner: JsonNestingScanner::default(),
-            drop_until_newline: false,
+            frame: StreamFrame::Between,
+            record: Vec::new(),
+            nesting: JsonNestingScanner::default(),
             claude_saw_result: false,
             claude_terminal: None,
             codex_saw_turn_completed: false,
             sink,
+            file_sink: None,
         }
     }
 
-    fn reset_multi_line(&mut self) {
-        self.multi_line_buf.clear();
-        self.multi_line_scanner.reset();
+    fn feed_bytes(&mut self, chunk: &[u8]) {
+        for line in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let (piece, newline) = match line.strip_suffix(b"\n") {
+                Some(piece) => (piece, true),
+                None => (line, false),
+            };
+            self.feed_line_piece(piece, newline);
+        }
     }
 
-    fn scan_json_nesting(&mut self, bytes: &[u8]) {
-        self.multi_line_scanner.scan(bytes);
-    }
-
-    fn feed_bytes(&mut self, mut chunk: &[u8]) {
-        while !chunk.is_empty() {
-            if self.drop_until_newline {
-                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                    self.drop_until_newline = false;
-                    chunk = &chunk[pos + 1..];
-                } else {
+    fn feed_line_piece(&mut self, mut piece: &[u8], newline: bool) {
+        let (multiline, mut discarded) = match self.frame {
+            StreamFrame::Between => {
+                piece = piece.trim_ascii_start();
+                let Some(first) = piece.first() else { return; };
+                if !matches!(first, b'{' | b'[') {
+                    if !newline { self.frame = StreamFrame::PlainText; }
                     return;
                 }
+                // The common JSONL record fits in this read: parse it in place.
+                if newline && piece.len() <= MAX_USAGE_LINE_BYTES
+                    && let Ok(value) = serde_json::from_slice::<Value>(piece)
+                {
+                    self.ingest_complete_json(value);
+                    return;
+                }
+                (false, false)
             }
-            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                let piece = &chunk[..pos];
-                if self.line_buf.is_empty() {
-                    self.process_line(piece);
-                } else if self.line_buf.len() + piece.len() <= MAX_USAGE_LINE_BYTES {
-                    self.line_buf.extend_from_slice(piece);
-                    let line = std::mem::take(&mut self.line_buf);
-                    self.process_line(&line);
-                } else {
-                    self.line_buf.clear();
-                    self.reset_multi_line();
-                }
-                chunk = &chunk[pos + 1..];
-            } else {
-                if self.line_buf.len() + chunk.len() <= MAX_USAGE_LINE_BYTES {
-                    self.line_buf.extend_from_slice(chunk);
-                } else {
-                    self.line_buf.clear();
-                    self.reset_multi_line();
-                    self.drop_until_newline = true;
-                }
+            StreamFrame::PlainText => {
+                if newline { self.frame = StreamFrame::Between; }
                 return;
             }
+            StreamFrame::Json { multiline, discarded } => (multiline, discarded),
+        };
+
+        // Track the original envelope even after its bytes no longer fit.
+        // A newline inside an object/array does not begin a new provider event.
+        self.nesting.scan(piece);
+        let continues = newline && (self.nesting.depth != 0 || self.nesting.in_string);
+        let multiline = multiline || continues;
+        let cap = if multiline { MAX_USAGE_MULTILINE_BYTES } else { MAX_USAGE_LINE_BYTES };
+        if !discarded {
+            if self.record.len().saturating_add(piece.len()).saturating_add(usize::from(continues)) > cap {
+                self.mark_file_stream_truncated();
+                self.record.clear();
+                discarded = true;
+            } else {
+                self.record.extend_from_slice(piece);
+                if continues { self.record.push(b'\n'); }
+            }
+        }
+        self.frame = StreamFrame::Json { multiline, discarded };
+        if continues {
+            self.nesting.scan(b"\n");
+        } else if newline {
+            self.flush_remaining();
         }
     }
 
@@ -2307,8 +2359,9 @@ impl StreamingUsageTracker {
             || trimmed.starts_with(b"[[")
     }
 
-    fn ingest_complete_json(&mut self, value: Value) -> bool {
-        let ingested = self.ingest_parsed_json(&value);
+    fn ingest_complete_json(&mut self, value: Value) {
+        self.observe_file_record(&value);
+        self.ingest_parsed_json(&value);
         if self.provider == "claude" {
             let terminal = match value {
                 Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
@@ -2319,52 +2372,29 @@ impl StreamingUsageTracker {
                 self.claude_terminal = Some(result);
             }
         }
-        ingested
     }
 
-    fn process_line(&mut self, raw_line: &[u8]) {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.is_empty() {
-            return;
+    fn mark_file_stream_truncated(&self) {
+        if let Some(sink) = &self.file_sink {
+            sink.lock().expect("file evidence").mark_truncated();
         }
-        if self.multi_line_buf.is_empty() {
-            if let Ok(val) = serde_json::from_slice::<Value>(trimmed)
-                && self.ingest_complete_json(val)
-            {
-                return;
-            }
-            if Self::looks_like_multiline_json_start(trimmed)
-                && trimmed.len() <= MAX_USAGE_MULTILINE_BYTES
-            {
-                self.multi_line_buf.extend_from_slice(trimmed);
-                self.scan_json_nesting(trimmed);
-                if self.multi_line_scanner.depth == 0 {
-                    self.reset_multi_line();
+    }
+
+    // Only complete top-level provider records carry attribution. Usage recovery
+    // can replay nested JSON fragments, but those must never create file records.
+    fn observe_file_record(&self, val: &Value) {
+        if let Some(sink) = &self.file_sink {
+            let mut files = sink.lock().expect("file evidence");
+            if val.is_object() {
+                match self.provider.as_str() {
+                    "codex" => files.codex(val),
+                    "claude" | "agy" | "gemini" | "cursor" => files.cli_message(val),
+                    _ => {}
                 }
+            } else if val.as_array().is_some_and(|entries| !entries.is_empty()) {
+                // An unframed transcript array can contain previous turns.
+                files.mark_truncated();
             }
-            return;
-        }
-        if self.multi_line_buf.len() + 1 + trimmed.len() <= MAX_USAGE_MULTILINE_BYTES {
-            self.multi_line_buf.push(b'\n');
-            self.multi_line_buf.extend_from_slice(trimmed);
-            self.scan_json_nesting(trimmed);
-            if self.multi_line_scanner.depth > 0 {
-                return;
-            }
-            let completed = std::mem::take(&mut self.multi_line_buf);
-            self.reset_multi_line();
-            if serde_json::from_slice::<Value>(&completed)
-                .ok()
-                .is_some_and(|val| self.ingest_complete_json(val))
-            {
-                return;
-            }
-            self.replay_multiline_subblocks(&completed);
-        } else {
-            let overflowed = std::mem::take(&mut self.multi_line_buf);
-            self.reset_multi_line();
-            self.replay_multiline_subblocks(&overflowed);
-            self.process_line(trimmed);
         }
     }
 
@@ -2477,23 +2507,15 @@ impl StreamingUsageTracker {
         }
     }
 
-    fn ingest_parsed_json(&mut self, val: &Value) -> bool {
+    fn ingest_parsed_json(&mut self, val: &Value) {
         match val {
-            Value::Object(_) => {
-                self.ingest_value(val);
-                true
-            }
+            Value::Object(_) => self.ingest_value(val),
             Value::Array(items) => {
-                let mut any = false;
-                for item in items {
-                    if item.is_object() {
-                        self.ingest_value(item);
-                        any = true;
-                    }
+                for item in items.iter().filter(|item| item.is_object()) {
+                    self.ingest_value(item);
                 }
-                any
             }
-            _ => false,
+            _ => {}
         }
     }
 
@@ -2516,20 +2538,22 @@ impl StreamingUsageTracker {
     }
 
     fn flush_remaining(&mut self) {
-        if !self.line_buf.is_empty() {
-            let tail = std::mem::take(&mut self.line_buf);
-            self.process_line(&tail);
-        }
-        if !self.multi_line_buf.is_empty() {
-            let rem = std::mem::take(&mut self.multi_line_buf);
-            self.reset_multi_line();
-            if !serde_json::from_slice::<Value>(&rem)
-                .ok()
-                .is_some_and(|val| self.ingest_complete_json(val))
-            {
-                self.replay_multiline_subblocks(&rem);
+        let frame = std::mem::take(&mut self.frame);
+        self.nesting.reset();
+        if let StreamFrame::Json { discarded: false, .. } = frame {
+            match serde_json::from_slice::<Value>(&self.record) {
+                Ok(value) => { self.ingest_complete_json(value); }
+                Err(_) => {
+                    // Includes cancellation/EOF halfway through a record, even
+                    // when earlier file events were already observed.
+                    self.mark_file_stream_truncated();
+                    let buf = std::mem::take(&mut self.record);
+                    self.replay_multiline_subblocks(&buf);
+                    self.record = buf;
+                }
             }
         }
+        self.record.clear();
     }
 
     fn sync_sink(&self) {
@@ -2550,6 +2574,9 @@ impl StreamingUsageTracker {
 
 impl Drop for StreamingUsageTracker {
     fn drop(&mut self) {
+        if !matches!(self.frame, StreamFrame::Between) {
+            self.mark_file_stream_truncated();
+        }
         self.flush_remaining();
     }
 }
@@ -2594,6 +2621,10 @@ fn json_object_has_error_signal(val: &Value) -> bool {
             val.get("type").and_then(Value::as_str),
             Some("error" | "turn.failed")
         )
+        || (val["type"] == "result" && (
+            val["subtype"].as_str().is_some_and(|s| s.starts_with("error_"))
+            || matches!(val["status"].as_str(), Some("failed" | "error"))
+        ))
         || val.get("error").is_some_and(|v| !v.is_null())
         || val.get("api_error").is_some_and(|v| !v.is_null())
         || val.get("api_error_type").is_some_and(|v| !v.is_null())
@@ -3380,12 +3411,21 @@ struct ChildCollectConfig {
     heartbeat_interval: Duration,
 }
 
+struct CollectedChildOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stdout_truncated: bool,
+    stderr: Vec<u8>,
+    usage: Option<CliUsageSnapshot>,
+    claude_terminal: Option<Value>,
+}
+
 async fn collect_child_output_with_limits<F>(
     mut child: tokio::process::Child,
     cfg: ChildCollectConfig,
     mut tracker: StreamingUsageTracker,
     mut on_progress: F,
-) -> Result<(std::process::ExitStatus, String, Vec<u8>, Option<CliUsageSnapshot>, Option<Value>), std::io::Error>
+) -> Result<CollectedChildOutput, std::io::Error>
 where
     F: FnMut(CliProgressSignal),
 {
@@ -3484,6 +3524,7 @@ where
                     }
                     post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                 } else {
+                    if stdout_reader.is_some() { tracker.mark_file_stream_truncated(); }
                     stdout_reader = None;
                     stderr_reader = None;
                     post_exit_deadline = None;
@@ -3507,13 +3548,14 @@ where
     let stderr_bytes =
         finalize_capped_stream_bytes(&stderr_kept, stderr_cap, stderr_truncated, "stderr")
             .into_bytes();
-    Ok((
-        exit_status.expect("child process exited before collection finished"),
-        stdout_text,
-        stderr_bytes,
+    Ok(CollectedChildOutput {
+        status: exit_status.expect("child process exited before collection finished"),
+        stdout: stdout_text,
+        stdout_truncated,
+        stderr: stderr_bytes,
         usage,
         claude_terminal,
-    ))
+    })
 }
 
 impl ProviderCli {
@@ -3576,6 +3618,7 @@ impl ProviderCli {
             heartbeat_interval,
             external_sink,
             None,
+            None,
             on_progress,
         )
         .await
@@ -3587,6 +3630,7 @@ impl ProviderCli {
         invocation: &CliInvocation,
         heartbeat_interval: Duration,
         external_sink: Option<UsageSnapshotSink>,
+        file_sink: Option<FileEvidenceSink>,
         cancel_rx: Option<oneshot::Receiver<()>>,
         on_progress: F,
     ) -> Result<ProviderCliOutput, CliTurnError>
@@ -3601,6 +3645,7 @@ impl ProviderCli {
                     cwd: &self.cwd,
                     heartbeat_interval,
                     usage_sink: external_sink,
+                    file_sink,
                     cancel_rx,
                 },
                 on_progress,
@@ -3626,7 +3671,8 @@ impl ProviderCli {
         let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
         let timeout = turn_timeout_duration();
         let usage_sink = external_sink.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
-        let tracker = StreamingUsageTracker::new(provider, Some(Arc::clone(&usage_sink)));
+        let mut tracker = StreamingUsageTracker::new(provider, Some(Arc::clone(&usage_sink)));
+        tracker.file_sink = file_sink.clone();
         let collected = tokio::time::timeout(
             timeout,
             collect_child_output_with_limits(
@@ -3643,7 +3689,10 @@ impl ProviderCli {
             ),
         )
         .await;
-        let (status, stdout, stderr_bytes, streamed_usage, claude_terminal) = match collected {
+        let CollectedChildOutput {
+            status, stdout, stdout_truncated: truncated, stderr: stderr_bytes,
+            usage: streamed_usage, claude_terminal,
+        } = match collected {
             Ok(Ok(output)) => {
                 pgid_guard.disarm();
                 output
@@ -3681,9 +3730,11 @@ impl ProviderCli {
         let usage = streamed_usage.or_else(|| extract_cli_usage_snapshot(provider, &stdout));
         if normalize_provider_id(provider).eq_ignore_ascii_case("claude") {
             if status.success() && !claude_terminal.as_ref().is_some_and(json_object_has_error_signal) {
-                let parsed = parse_claude_output(&stdout, claude_terminal.as_ref());
-                if !parsed.text.is_empty() {
-                    return Ok(ProviderCliOutput { parsed, machine_fallback: false, usage });
+                if let Some(terminal) = claude_terminal.as_ref() {
+                    let parsed = parse_claude_output(&stdout, Some(terminal));
+                    if !parsed.text.is_empty() {
+                        return Ok(ProviderCliOutput { parsed, machine_fallback: false, usage });
+                    }
                 }
                 let mut err = CliTurnError::new("cli_missing_result", "Claude did not return a final answer.");
                 err.usage = usage.map(Box::new);
@@ -3696,7 +3747,8 @@ impl ProviderCli {
             return Err(err);
         }
         if status.success() && !is_cli_error_output(provider, &stdout) {
-            let parsed = parse_cli_output(provider, &stdout);
+            let streamed_files = file_sink.as_ref().map(|s| s.lock().expect("file evidence").has_records());
+            let parsed = parse_captured_cli_output(provider, &stdout, truncated, streamed_files);
             let machine_fallback =
                 parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
             return Ok(ProviderCliOutput {
@@ -4097,6 +4149,137 @@ impl SessionTurn<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
+    let sink = FileEvidenceSink::default();
+    let mut tracker = StreamingUsageTracker::new(provider, None);
+    tracker.file_sink = Some(sink.clone());
+    for chunk in stdout.as_bytes().chunks(8192) {
+        tracker.feed_bytes(chunk);
+    }
+    tracker.finish();
+    let files = std::mem::take(&mut *sink.lock().unwrap()).finish(false);
+    (parse_captured_cli_output(provider, stdout, false, Some(files.is_some())), files)
+}
+
+#[cfg(test)]
+mod file_stream_tests {
+    use super::{FileEvidenceSink, StreamingUsageTracker, MAX_USAGE_MULTILINE_BYTES};
+
+    #[test]
+    fn turn_diff_unframed_recovery_never_attributes_a_nested_file_event() {
+        let sink = FileEvidenceSink::default();
+        let mut tracker = StreamingUsageTracker::new("codex", None);
+        tracker.file_sink = Some(sink.clone());
+        tracker.feed_bytes(b"{\"envelope\":[\n");
+        let mut fragment = vec![b'x'; MAX_USAGE_MULTILINE_BYTES];
+        fragment.push(b'\n');
+        tracker.feed_bytes(&fragment);
+        tracker.feed_bytes(br#"{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"not-attributable","kind":"add"}]}}"#);
+        drop(tracker);
+        let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+        assert_eq!(evidence, serde_json::json!({"files":[],"truncated":true}));
+    }
+
+    fn file_event(path: &str) -> String {
+        serde_json::json!({
+            "type":"item.completed","item":{"id":path,"type":"file_change","status":"completed",
+            "changes":[{"path":path,"kind":"add"}]}
+        }).to_string()
+    }
+
+    #[test]
+    fn turn_diff_recovers_exactly_at_the_end_of_an_oversized_json_envelope() {
+        for (prefix, cap) in [
+            (b"{\"padding\":\"".as_slice(), super::MAX_USAGE_LINE_BYTES),
+            (b"{\n  \"padding\":\"".as_slice(), MAX_USAGE_MULTILINE_BYTES),
+        ] {
+            let sink = FileEvidenceSink::default();
+            let mut tracker = StreamingUsageTracker::new("codex", None);
+            tracker.file_sink = Some(sink.clone());
+            tracker.feed_bytes(format!("{}\n", file_event("before.rs")).as_bytes());
+            tracker.feed_bytes(prefix);
+            let fill = [b'x'; 8192];
+            for _ in 0..=cap / fill.len() { tracker.feed_bytes(&fill); }
+            // Split an escaped quote across reads; braces following it are string data.
+            tracker.feed_bytes(b"\\");
+            tracker.feed_bytes(b"\"}]\", \"nested\": [\n");
+            tracker.feed_bytes(file_event("not-top-level.rs").as_bytes());
+            tracker.feed_bytes(b"\n]}\n");
+            tracker.feed_bytes(file_event("after.rs").as_bytes());
+            tracker.finish();
+            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            assert_eq!(evidence["truncated"], true);
+            let files = evidence["files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0]["path"], "before.rs");
+            assert_eq!(files[1]["path"], "after.rs");
+        }
+    }
+
+    #[test]
+    fn turn_diff_dropped_partial_record_marks_prior_evidence_incomplete() {
+        for partial in [b"{\"type\":\"item.".as_slice(), b"[  {\"type\":\"item.".as_slice()] {
+            let sink = FileEvidenceSink::default();
+            let mut tracker = StreamingUsageTracker::new("codex", None);
+            tracker.file_sink = Some(sink.clone());
+            tracker.feed_bytes(format!("{}\n", file_event("applied.rs")).as_bytes());
+            tracker.feed_bytes(partial);
+            drop(tracker); // cancellation drops the active pipe reader before EOF
+            let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
+            assert_eq!(evidence["truncated"], true);
+            assert_eq!(evidence["files"].as_array().unwrap().len(), 1);
+            assert_eq!(evidence["files"][0]["state"], "applied");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_terminal_answer_fields_require_a_successful_result_record() {
+        let cli = super::ProviderCli {
+            binary: "/bin/sh".into(), path: "/bin".into(), cwd: std::env::temp_dir(),
+        };
+        for (record, exit, expected) in [
+            (r#"{"type":"result","response":"response answer"}"#, "0", Some("response answer")),
+            (r#"{"type":"result","text":"text answer"}"#, "0", Some("text answer")),
+            (r#"{"type":"assistant","text":"tool output"}"#, "0", None),
+            (r#"{"type":"tool_result","response":"private output"}"#, "0", None),
+            ("{\n\"tool_output\": [\n{\"type\":\"result\",\"response\":\"nested tool output\"}\n]}", "0", None),
+            (r#"{"type":"result","is_error":true,"response":"not an answer"}"#, "0", None),
+            (r#"{"type":"result","subtype":"error_max_turns","text":"not an answer"}"#, "0", None),
+            (r#"{"type":"result","status":"failed","response":"not an answer"}"#, "0", None),
+            (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
+        ] {
+            let invocation = super::CliInvocation {
+                args: ["-c", r#"printf '%s\n' "$1"; exit "$2""#, "fixture", record, exit]
+                    .map(str::to_owned).into(),
+                env: Default::default(), env_remove: Vec::new(), acp_turn: None,
+            };
+            let actual = cli.run_with_progress_and_usage_sink(
+                "claude", &invocation, std::time::Duration::from_secs(1), None, |_| {},
+            ).await;
+            if let Some(answer) = expected {
+                assert_eq!(actual.unwrap().parsed.text, answer);
+            } else {
+                assert!(actual.is_err(), "accepted non-answer: {record}");
+            }
+        }
+    }
+}
+
+async fn persist_interrupted_files(
+    db: &Arc<DeskDb>, realtime: &Arc<Batch4State>, turn: &SessionTurn<'_>, files: Option<Value>,
+) {
+    let Some(files) = files else { return; };
+    let sid = turn.session.id.clone();
+    let tid = turn.thread_id.to_owned();
+    let trid = turn.turn_id.to_owned();
+    if let Err(err) = run_db(db, move |d| d.record_interrupted_turn_files(&sid, &tid, &trid, files)).await {
+        eprintln!("Failed to record interrupted turn file activity: {err}");
+    }
+    sync_db_events_and_notify(db, realtime).await;
+}
+
 async fn fail_turn_and_notify(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -4104,6 +4287,7 @@ async fn fail_turn_and_notify(
     code: &str,
     message: &str,
     resets_at: Option<&str>,
+    file_evidence: Option<Value>,
 ) {
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
@@ -4113,7 +4297,7 @@ async fn fail_turn_and_notify(
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, resets_at));
     if let Err(err) = run_db(db, move |d| {
-        let failed = d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned)?;
+        let failed = d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned, file_evidence)?;
         if failed["ok"] == true && let Some(payload) = limit_payload {
             d.append_event(Some(&sid), "provider.limit_reached", &payload)?;
         }
@@ -4132,12 +4316,13 @@ async fn complete_turn_and_notify(
     turn: &SessionTurn<'_>,
     text: String,
     resume_token: Option<String>,
+    file_evidence: Option<Value>,
 ) {
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
     if let Err(err) = run_db(db, move |d| {
-        d.complete_session_turn(&sid, &tid, &trid, &text, resume_token.as_deref())
+        d.complete_session_turn(&sid, &tid, &trid, &text, resume_token.as_deref(), file_evidence)
     })
     .await
     {
@@ -4147,6 +4332,7 @@ async fn complete_turn_and_notify(
             turn,
             "turn_commit_failed",
             &err.to_string(),
+            None,
             None,
         )
         .await;
@@ -4256,7 +4442,7 @@ async fn route_session_bot_mention(
     }
     match result {
         Ok(text) => {
-            complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None).await
+            complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, None).await
         }
         Err(error) if error.code == "turn_cancelled" => {}
         Err(error) => {
@@ -4271,6 +4457,7 @@ async fn route_session_bot_mention(
                 error.code,
                 &error.message,
                 error.resets_at.as_deref(),
+                None,
             )
             .await;
         }
@@ -4716,7 +4903,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None)
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None, None)
                         .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
@@ -4741,7 +4928,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
-                fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None)
+                fail_turn_and_notify(&db, &realtime, &turn, error.code, &error.message, None, None)
                     .await;
                 drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 return;
@@ -4764,6 +4951,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         &turn,
                         "turn_context_failed",
                         &err.to_string(),
+                        None,
                         None,
                     )
                     .await;
@@ -4804,6 +4992,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             Some(&trace),
         );
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let file_sink = FileEvidenceSink::default();
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let maybe_outcome = {
@@ -4812,6 +5001,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 &invocation,
                 heartbeat_interval,
                 Some(Arc::clone(&usage_sink)),
+                Some(Arc::clone(&file_sink)),
                 Some(acp_cancel_rx),
                 |signal| {
                     emit_turn_progress(
@@ -4839,7 +5029,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
+        let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
+            let lock = state.session_lock(&session.id);
+            let _guard = lock.lock().await;
+            persist_interrupted_files(&db, &realtime, &turn, files).await;
             let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
             persist_session_turn_usage(
                 &db,
@@ -4856,6 +5050,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (output.parsed.resume_token.as_deref(), output.usage.clone()),
                 Err(error) => (None, error.usage.as_deref().cloned()),
@@ -4883,6 +5078,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     &turn,
                     output.parsed.text,
                     output.parsed.resume_token,
+                    files,
                 )
                 .await;
             }
@@ -4909,6 +5105,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     error.code,
                     &error.message,
                     error.resets_at.as_deref(),
+                    files,
                 )
                 .await;
             }
@@ -6709,7 +6906,12 @@ printf '%s\\n' \"$!\" > \"{}\"\n\
             &script,
             "#!/bin/sh\n\
 set -eu\n\
-python3 -c 'import sys,json; print(json.dumps({\"type\":\"assistant\",\"message\":\"SECRET\" * 240000})); print(json.dumps({\"type\":\"result\",\"result\":\"actual final\",\"session_id\":\"late\"})); sys.stderr.buffer.write(b\"E\" * 98304)'\n",
+python3 -c 'import json; print(json.dumps({\"type\":\"assistant\",\"message\":\"SECRET\" * 240000}))'\n\
+echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w\",\"name\":\"Edit\",\"input\":{\"file_path\":\"late.rs\"}}]}}'\n\
+echo '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"w\"}]}}'\n\
+echo '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"rateLimitType\":\"five_hour\",\"usedPercent\":37}}'\n\
+echo '{\"type\":\"result\",\"result\":\"actual final\",\"session_id\":\"late\",\"total_cost_usd\":0.25}'\n\
+python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write flood script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -6723,7 +6925,10 @@ python3 -c 'import sys,json; print(json.dumps({\"type\":\"assistant\",\"message\
             .process_group(0);
         let child = cmd.spawn().expect("spawn flood");
         let pgid = child.id();
-        let (status, stdout, stderr, _, terminal) = tokio::time::timeout(
+        let file_sink = super::FileEvidenceSink::default();
+        let mut tracker = super::StreamingUsageTracker::new("claude", None);
+        tracker.file_sink = Some(file_sink.clone());
+        let super::CollectedChildOutput { status, stdout, stdout_truncated: truncated, stderr, usage, claude_terminal: terminal } = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::collect_child_output_with_limits(
                 child,
@@ -6734,7 +6939,7 @@ python3 -c 'import sys,json; print(json.dumps({\"type\":\"assistant\",\"message\
                     stderr_cap: super::MAX_CLI_STDERR_BYTES,
                     heartbeat_interval: std::time::Duration::from_millis(50),
                 },
-                super::StreamingUsageTracker::new("claude", None),
+                tracker,
                 |_| {},
             ),
         )
@@ -6743,12 +6948,21 @@ python3 -c 'import sys,json; print(json.dumps({\"type\":\"assistant\",\"message\
         .expect("collect output");
 
         assert!(status.success());
+        assert!(truncated);
         assert!(stdout.len() <= super::MAX_CLI_STDOUT_BYTES);
         assert!(stdout.contains("[stdout truncated at 1048576 bytes]"));
         assert!(super::parse_cli_output("claude", &stdout).text.is_empty());
         let parsed = super::parse_claude_output(&stdout, terminal.as_ref());
         assert_eq!(parsed.text, "actual final");
         assert_eq!(parsed.resume_token.as_deref(), Some("late"));
+        let files = std::mem::take(&mut *file_sink.lock().unwrap()).finish(false).unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 1);
+        assert_eq!(files["files"][0]["path"], "late.rs");
+        assert_eq!(files["files"][0]["state"], "applied");
+        assert!(files["files"][0].get("patch").is_none());
+        let usage = usage.unwrap();
+        assert_eq!(usage.reported_cost_usd, Some(0.25));
+        assert!(usage.rate_limits.iter().any(|w| w.window_id == "5h" && w.used_percent == Some(37.0)));
         let stderr_text = String::from_utf8(stderr).expect("valid utf8 stderr");
         assert!(stderr_text.len() <= super::MAX_CLI_STDERR_BYTES);
         assert!(stderr_text.contains("[stderr truncated at 65536 bytes]"));
@@ -6939,7 +7153,7 @@ python3 -c 'import sys,json; print(json.dumps({\"type\":\"assistant\",\"message\
         assert_eq!(t3["status"], "queued");
         let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
 
-        db.complete_session_turn(&sess.id, &tid, &t1_id, "first assistant reply", None)
+        db.complete_session_turn(&sess.id, &tid, &t1_id, "first assistant reply", None, None)
             .expect("complete t1");
         assert!(
             db.start_queued_session_turn(&sess.id, &tid, &t2_id)

@@ -203,6 +203,76 @@ async fn wait_for_session_idle(port: u16, session_id: &str, min_turns_completed:
 }
 
 #[tokio::test]
+async fn turn_diff_snapshot_keeps_all_files_from_provider_output_after_restart() {
+    let root = unique_temp_dir("turn-files");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let provider = root.join("offline-provider");
+    write_executable(&provider, r#"#!/bin/sh
+printf '%s\n' '{"type":"item.completed","item":{"id":"f","type":"file_change","status":"completed","changes":[{"path":"one","kind":"add","diff":"+first"},{"path":"two","kind":"update"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"reply"}}'
+"#);
+    let server = spawn_server_subprocess(&root, &provider).await;
+    let (st, project) = http_req(server.port, Method::POST, "/api/projects", Some(json!({
+        "name":"Turn files","path":repo.display().to_string()
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, created) = http_req(server.port, Method::POST, "/api/sessions", Some(json!({
+        "projectId":project["project"]["id"],"provider":"codex","cwd":repo.display().to_string(),
+        "input":{"text":"edit"}
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap();
+    let snap = wait_for_session_idle(server.port, sid, 1).await;
+    let record = snap["items"].as_array().unwrap().iter().find(|r| r["item"]["kind"] == "assistant_message").unwrap();
+    let evidence = &record["item"]["fileEvidence"];
+    assert_eq!(evidence["files"][0]["path"], "one");
+    assert_eq!(evidence["files"][0]["patch"], "+first");
+    assert_eq!(evidence["files"][1]["path"], "two");
+    assert_eq!(evidence["files"][1]["state"], "applied");
+    assert!(evidence["files"][1].get("patch").is_none());
+    drop(server);
+    let restarted = spawn_server_subprocess(&root, &provider).await;
+    let (st, diff) = http_req(restarted.port, Method::POST, &format!("/api/sessions/{sid}/diff"), Some(json!({
+        "kind":"turn","turnId":record["turnId"]
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&diff["fileEvidence"], evidence);
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn turn_diff_keeps_applied_event_after_stdout_cap_and_nonzero_exit() {
+    let root = unique_temp_dir("turn-files-failure");
+    let provider = root.join("offline-provider");
+    write_executable(&provider, r#"#!/bin/sh
+awk 'BEGIN { for (i=0; i<257; i++) printf "%4096s\n", "" }'
+printf '%s\n' '{"type":"item.completed","item":{"id":"f","type":"file_change","status":"completed","changes":[{"path":"before-failure","kind":"add","diff":"+kept"}]}}'
+echo 'provider stopped' >&2
+exit 17
+"#);
+    let server = spawn_server_subprocess(&root, &provider).await;
+    let (st, created) = http_req(server.port, Method::POST, "/api/sessions", Some(json!({
+        "provider":"codex","cwd":root.display().to_string(),"text":"edit"
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap();
+    let snap = wait_for_session_idle(server.port, sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "failed");
+    let item = snap["items"].as_array().unwrap().iter().find(|r| r["item"]["kind"] == "error").unwrap();
+    assert_eq!(item["item"]["fileEvidence"]["files"][0]["state"], "applied");
+    assert_eq!(item["item"]["fileEvidence"]["truncated"], false);
+    let (st, diff) = http_req(server.port, Method::POST, &format!("/api/sessions/{sid}/diff"),
+        Some(json!({"kind":"turn","turnId":item["turnId"]}))).await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diff["fileEvidence"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["fileEvidence"]["files"][0]["patch"], "+kept");
+    drop(server);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_resumes_followup() {
     let root = unique_temp_dir("happy-pm");
     let repo_dir = root.join("repo");
@@ -2389,7 +2459,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
         .expect("t3 queued");
     assert_eq!(t3["status"], "queued");
     let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
-    db.complete_session_turn(&sess.id, &tid, &t1_id, "첫번째 완료", None)
+    db.complete_session_turn(&sess.id, &tid, &t1_id, "첫번째 완료", None, None)
         .expect("complete t1");
     db.close().expect("close seeded db");
     drop(db);
@@ -2489,7 +2559,7 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
         .expect("tc queued");
     assert_eq!(tc["status"], "queued");
     let tc_id = tc["turnId"].as_str().expect("tc id").to_string();
-    db.complete_session_turn(&sess.id, &tid, &ta_id, "응답 A", None)
+    db.complete_session_turn(&sess.id, &tid, &ta_id, "응답 A", None, None)
         .expect("complete ta");
     db.close().expect("close seeded db");
     drop(db);

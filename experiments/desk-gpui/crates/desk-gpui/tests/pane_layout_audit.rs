@@ -63,6 +63,10 @@ mod thread_pane;
 mod ui_components;
 #[path = "../src/workbench_git_pane.rs"]
 mod workbench_git_pane;
+#[path = "../src/workflow_progress.rs"]
+mod workflow_progress;
+#[path = "support/workflow_progress_layout.rs"]
+mod workflow_progress_layout;
 #[path = "../src/working_card.rs"]
 mod working_card;
 
@@ -772,6 +776,7 @@ fn measure_thread_continuity(
         role_kind: ThreadRoleKind::Assistant,
         body: format!("줄바꿈과 대화 위치를 확인하는 메시지 {ix}"),
         meta: None,
+        file_evidence: None,
     };
     let mut rows: Vec<_> = (0..30).map(message).collect();
     let refresh = |cx: &mut App, rows: &[ThreadItemView]| {
@@ -880,6 +885,84 @@ fn measure_thread_continuity(
     assert_eq!(list.logical_scroll_top().item_ix, 1);
     assert!(pane.read(cx).transcript_probe().1.is_none());
     assert!(!probe.lock().unwrap().contains_key("thread-jump"));
+}
+
+fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+    use desk_protocol::Item;
+    use serde_json::json;
+
+    for width in [320.0, 780.0] {
+        for count in [0, 1, 6, 24, 64] {
+            let mut raw = json!({"id":"history","kind":"assistant_message","status":"completed","text":"확인한 파일 기록입니다."});
+            if count != 0 {
+                let files: Vec<_> = (0..count).map(|n| json!({
+                    "path":format!("src/대화/지난_응답의_파일_기록_{n}.rs"),
+                    "action":"edit","state":"reported",
+                    "patch":"+이전 답변을 다시 열어도 그 답변에 저장된 파일 기록만 보여 줍니다. 긴 변경 내용은 좁은 창에서 여러 줄에 걸쳐 표시합니다."
+                })).collect();
+                raw["fileEvidence"] = json!({"files":files,"truncated":count == 64});
+            }
+            let Item::AssistantMessage(message) = serde_json::from_value(raw).unwrap() else {
+                panic!("missing assistant message")
+            };
+            let probe = new_probe();
+            let pane = cx.new(|cx| {
+                let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+                pane.layout_probe = Some(probe.clone());
+                pane.session_id = Some("session".into());
+                pane.set_items("session".into(), vec![ThreadItemView {
+                    id: message.id, badge: "에이전트".into(), role_kind: ThreadRoleKind::Assistant,
+                    body: message.text, meta: None, file_evidence: message.file_evidence,
+                }]);
+                pane
+            });
+            for phase in if count == 0 { &["missing"][..] } else { &["compact", "expanded", "collapsed"][..] } {
+                if *phase == "expanded" || *phase == "collapsed" {
+                    pane.update(cx, |p, cx| p.toggle_file_record(0, "history", cx));
+                }
+                probe.lock().unwrap().clear();
+                let outer = prepaint_entity_in_window(pane.clone(), width, 720.0, window, cx);
+                let map = probe.lock().unwrap();
+                let case = format!("turn_diff/{phase} width={width} records={count}");
+                let Some(summary) = map.get("file-summary").copied() else {
+                    failures.push(format!("{case}: missing response summary"));
+                    continue;
+                };
+                let details = map.get("file-details").copied();
+                println!("{case} summary={summary:?} details={details:?} title={:?} state={:?} patch={:?}",
+                    map.get("file-summary-text"), map.get("file-state-text"), map.get("file-patch-text"));
+                if right_of(summary) > right_of(outer) + EPS || summary.origin.x < outer.origin.x
+                    || px_f(summary.size.width) < 64.0 || px_f(summary.size.height) > 40.0
+                    || px_f(summary.size.height) < 12.0 || details.is_some() != (*phase == "expanded")
+                {
+                    failures.push(format!("{case}: unexpected compact size or disclosure state"));
+                }
+                check_probe_no_vertical_crush(&case, &map, failures);
+                if count == 0 { continue; }
+                let title = map.get("file-summary-text").expect("missing disclosure text");
+                if px_f(title.size.width) < 64.0 || px_f(title.size.height) > 28.0
+                    || right_of(*title) > right_of(summary) + EPS {
+                    failures.push(format!("{case}: clipped disclosure text"));
+                }
+                if let Some(details) = details {
+                    let state = map.get("file-state-text").expect("missing state text");
+                    let patch = map.get("file-patch-text").expect("missing patch text");
+                    if px_f(details.size.height) < count as f32 * 54.0
+                        || px_f(details.origin.y) < bottom_of(summary) - EPS
+                        || right_of(details) > right_of(outer) + EPS
+                        || px_f(state.size.width) < 64.0 || px_f(state.size.height) > 28.0
+                        || px_f(patch.size.width) < 100.0 || px_f(patch.size.height) > 144.0
+                        || (width == 320.0 && px_f(patch.size.height) < 32.0)
+                        || bottom_of(*patch) > bottom_of(details) + EPS
+                        || right_of(*patch) > right_of(details) + EPS
+                    {
+                        failures.push(format!("{case}: clipped or crushed expanded file record"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn measure_task_pane(
@@ -1612,6 +1695,10 @@ fn measure_qa_marketplace_media_accounts_banners(
 
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
+    measure_turn_diff(window, cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
+        return failures;
+    }
     let viewports = [(900.0f32, 640.0f32), (1024.0f32, 700.0f32), (1280.0f32, 800.0f32)];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
@@ -1654,6 +1741,12 @@ impl Render for AuditRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         canvas(
             |_bounds, window, cx| {
+                if std::env::args().any(|arg| arg == "workflow_progress") {
+                    if catch_unwind(AssertUnwindSafe(|| workflow_progress_layout::run(window, cx))).is_err() {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_audit(window, cx)));
                 match outcome {
                     Ok(failures) if failures.is_empty() => {

@@ -49,7 +49,6 @@ pub struct Batch3State {
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
     pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
-    pub global_kill_switch: Mutex<bool>,
     pub studios_loaded: AtomicBool,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

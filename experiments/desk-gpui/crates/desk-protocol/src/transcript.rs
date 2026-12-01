@@ -124,6 +124,16 @@ pub struct TextItemFields {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMessageFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_evidence: Option<std::sync::Arc<crate::file_evidence::FileEvidence>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReasoningItemFields {
@@ -181,6 +191,8 @@ pub struct ErrorItemFields {
     pub id: String,
     pub status: ItemStatus,
     pub error: ServerErrorInfo,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub file_evidence: Option<std::sync::Arc<crate::file_evidence::FileEvidence>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +210,7 @@ pub struct NoticeItemFields {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Item {
     UserMessage(UserMessageFields),
-    AssistantMessage(TextItemFields),
+    AssistantMessage(AssistantMessageFields),
     Reasoning(ReasoningItemFields),
     ToolCall(Box<ToolCallItemFields>),
     Plan(TextItemFields),
@@ -212,7 +224,8 @@ impl Item {
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::UserMessage(v) => Some(&v.id),
-            Self::AssistantMessage(v) | Self::Plan(v) => Some(&v.id),
+            Self::AssistantMessage(v) => Some(&v.id),
+            Self::Plan(v) => Some(&v.id),
             Self::Reasoning(v) => Some(&v.id),
             Self::ToolCall(v) => Some(&v.id),
             Self::Error(v) => Some(&v.id),
@@ -225,7 +238,8 @@ impl Item {
     pub fn status(&self) -> Option<ItemStatus> {
         match self {
             Self::UserMessage(v) => Some(v.status),
-            Self::AssistantMessage(v) | Self::Plan(v) => Some(v.status),
+            Self::AssistantMessage(v) => Some(v.status),
+            Self::Plan(v) => Some(v.status),
             Self::Reasoning(v) => Some(v.status),
             Self::ToolCall(v) => Some(v.status),
             Self::Error(v) => Some(v.status),
@@ -266,9 +280,14 @@ impl<'de> Deserialize<'de> for Item {
             "user_message" => serde_json::from_value::<UserMessageFields>(value.clone())
                 .ok()
                 .map(Self::UserMessage),
-            "assistant_message" => serde_json::from_value::<TextItemFields>(value.clone())
-                .ok()
-                .map(Self::AssistantMessage),
+            "assistant_message" => TextItemFields::deserialize(&value).ok().map(|fields| {
+                Self::AssistantMessage(AssistantMessageFields {
+                    id: fields.id,
+                    status: fields.status,
+                    text: fields.text,
+                    file_evidence: crate::file_evidence::FileEvidence::from_item(&value),
+                })
+            }),
             "reasoning" => serde_json::from_value::<ReasoningItemFields>(value.clone())
                 .ok()
                 .map(Self::Reasoning),
@@ -278,9 +297,10 @@ impl<'de> Deserialize<'de> for Item {
             "plan" => serde_json::from_value::<TextItemFields>(value.clone())
                 .ok()
                 .map(Self::Plan),
-            "error" => serde_json::from_value::<ErrorItemFields>(value.clone())
-                .ok()
-                .map(Self::Error),
+            "error" => ErrorItemFields::deserialize(&value).ok().map(|mut error| {
+                error.file_evidence = crate::file_evidence::FileEvidence::from_item(&value);
+                Self::Error(error)
+            }),
             "notice" => serde_json::from_value::<NoticeItemFields>(value.clone())
                 .ok()
                 .map(Self::Notice),

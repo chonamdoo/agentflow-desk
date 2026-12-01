@@ -375,7 +375,7 @@ impl ProviderAccountsViewState {
             .collect()
     }
 
-    fn account_windows(&self) -> AccountWindows<'_> {
+    fn account_windows(&self, now: i64) -> AccountWindows<'_> {
         let mut by_account = AccountWindows::new();
         for item in &self.accounts {
             for w in &item.status.quota_snapshot.windows {
@@ -383,7 +383,7 @@ impl ProviderAccountsViewState {
                     && w.account_id.as_deref().is_none_or(|id| id == item.account.id)
                 {
                     insert_quota_window(
-                        by_account.entry((&w.provider, Cow::Borrowed(item.account.id.as_str()))).or_default(), w,
+                        by_account.entry((&w.provider, Cow::Borrowed(item.account.id.as_str()))).or_default(), w, now,
                     );
                 }
             }
@@ -391,7 +391,7 @@ impl ProviderAccountsViewState {
         for w in &self.windows {
             let id = w.account_id.as_deref().map(Cow::Borrowed)
                 .unwrap_or_else(|| Cow::Owned(format!("default:{}", w.provider)));
-            insert_quota_window(by_account.entry((&w.provider, id)).or_default(), w);
+            insert_quota_window(by_account.entry((&w.provider, id)).or_default(), w, now);
         }
         by_account
     }
@@ -401,7 +401,7 @@ impl ProviderAccountsViewState {
     }
 
     fn status_bar_meters_at(&self, now: i64, offset: Option<chrono::FixedOffset>) -> Vec<StatusBarQuotaMeter> {
-        let mut by_account = self.account_windows();
+        let mut by_account = self.account_windows(now);
         let mut meters = Vec::new();
         for item in &self.accounts {
             let a = &item.account;
@@ -509,11 +509,14 @@ fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
         || quota_reset_passed(w.resets_at.as_deref(), now)
 }
 
-fn insert_quota_window<'a>(windows: &mut Vec<&'a RateLimitWindow>, new: &'a RateLimitWindow) {
+fn insert_quota_window<'a>(windows: &mut Vec<&'a RateLimitWindow>, new: &'a RateLimitWindow, now: i64) {
     let period = quota_period_name(&new.window_id);
     if let Some(prev) = windows.iter_mut().find(|w| quota_period_name(&w.window_id) == period) {
         let observed = |w: &RateLimitWindow| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
-        if observed(new) >= observed(prev) {
+        let preference = observed(new).cmp(&observed(prev))
+            .then_with(|| window_expired(prev, now).cmp(&window_expired(new, now)))
+            .then_with(|| prev.window_id.cmp(&new.window_id));
+        if preference.is_ge() {
             *prev = new;
         }
     } else {
@@ -944,8 +947,8 @@ fn render_provider_accounts_settings_observed_internal(
         }
         accounts_card = accounts_card.child(empty_row);
     } else {
-        let quota_windows = state.account_windows();
         let now = chrono::Utc::now().timestamp();
+        let quota_windows = state.account_windows(now);
         for (visible_pos, (idx, item)) in filtered_accounts.into_iter().enumerate() {
             let acct = &item.account;
             let status = &item.status;
@@ -2362,6 +2365,21 @@ mod tests {
         assert_eq!(merged[1].windows[0].remaining_percent, None);
         assert!(!merged[1].is_limited);
         assert!(!merged[1].is_warning);
+        for (fresh_id, stale_id) in [("weekly", "seven_day"), ("seven_day", "weekly")] {
+            let mut fresh = state.windows[2].clone();
+            fresh.window_id = fresh_id.into();
+            let mut stale = fresh.clone();
+            stale.window_id = stale_id.into();
+            stale.status = "stale".into();
+            for (snapshot, observation) in [(&fresh, &stale), (&stale, &fresh)] {
+                updated.accounts[1].status.quota_snapshot.windows = vec![snapshot.clone()];
+                updated.windows[2] = observation.clone();
+                let merged = updated.status_bar_meters_at(now, None);
+                assert_eq!(merged[1].windows.len(), 1);
+                assert_eq!(merged[1].windows[0].remaining_percent, Some(45));
+                assert_eq!(merged[1].windows[0].window_id, fresh_id);
+            }
+        }
         let detail = account_quota_detail(&[&state.windows[3], &state.windows[4]], true, now);
         assert!(detail.starts_with("주간 21% 남음"));
         assert!(detail.contains("5시간 74% 남음"));

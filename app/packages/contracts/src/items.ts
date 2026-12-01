@@ -23,11 +23,23 @@ export const UserMessageItem = z.object({
   input: UserInput,
 });
 
+export const TurnFileEvidence = z.object({
+  files: z.array(z.object({
+    path: z.string(),
+    action: z.enum(["read", "edit", "add", "delete", "rename"]),
+    state: z.enum(["requested", "proposed", "applied", "reported", "failed", "read"]),
+    patch: z.string().optional(),
+    patchTruncated: z.boolean().optional(),
+  })),
+  truncated: z.boolean(),
+});
+
 /** Assistant text (markdown). Streamed via `item.delta` `{ type: "text" }`. */
 export const AssistantMessageItem = z.object({
   ...itemBase,
   kind: z.literal("assistant_message"),
   text: z.string(),
+  fileEvidence: TurnFileEvidence.optional(),
 });
 
 /** Model reasoning, when the provider exposes it. */
@@ -411,6 +423,7 @@ export const ErrorItem = z.object({
   ...itemBase,
   kind: z.literal("error"),
   error: ErrorInfo,
+  fileEvidence: TurnFileEvidence.optional(),
 });
 
 /** Every item kind in a turn (§7.3). Discriminated on `kind` (tool calls also on `toolKind`). */
