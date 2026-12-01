@@ -2381,6 +2381,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
     | `wait(handoff_pending)` | 알림 — attestation detail 그대로(§35 4) |
     | `blocked(*)`·`pause`·`wait(no_handler)` | 알림 — 사유 + detail(없으면 `af status --worktree <ws>`) |
 
+  - **쓰기(2026-12-01, #238)**: "읽기 전용·쓰기 0"은 ledger·binding·ws spool·상태 루트 파일에 대한 말이고 §37.4 (2)의 진단 저장소 `diagnostics/**`는 예외다(분리 진단 writer가 쓴다; hook의 stdout·exit code는 진단 상태와 무관, §37.4 4).
   - **상한(루프 금지)**: 막기는 **한 stop 연쇄에 1회** — payload `stop_hook_active`가 `true`이거나 **없으면**(모르는 host 모양) 막지 않고 알림 "not blocking again (one block per stop) — run <id> is not finished: <이유>; `af continue --worktree <ws>`"로 바꾼다. 상태를 쓰지 않는 상한이라 경쟁·잔여 파일이 없다. 막은 뒤 세션이 `continue`를 부르면 run은 render·wait·blocked·done 중 하나로 가고(§6 continue는 사람·에이전트가 필요할 때까지 전진), 같은 연쇄의 다음 Stop은 `stop_hook_active: true`라 다시 막지 않는다. 사람 대기·attestation 대기·blocked는 처음부터 막지 않는다(사용자 확인 대기 상태에서 모델을 계속 돌려도 답이 생기지 않는다 — 자동 답은 §35 기각 (e)). 알림·막기 문장 어디에도 `EVAL-STATUS`·완료 주장이 없다(§17: Stop hook은 평가 결과를 바꿀 수 없다).
   - **출력 채널**: Claude·Codex 모두 stdout JSON 한 줄 + exit 0 — 막기 `{"decision": "block", "reason": "<문장>"}`, 알림 `{"systemMessage": "<문장>"}`(Codex는 Stop에서도 exit 2를 쓰지 않는다 — post 계열 규칙과 같게, 실측 1의 JSON 채널). OMP·Pi·generic = 등록 없음.
   - **시간 상한·부분 출력(#228)**: 프로세스를 띄우지 않고(git 포함) 크기 상한 안의 ledger·binding·HEAD 파일만 읽으므로 host timeout 안에서 끝난다(stalled `git`이 PATH에 있어도 무관 — guard); 출력은 판정이 끝난 뒤 한 번에 쓰고 실패하면 0이다. 쓰기 0(ledger·상태 루트·ws spool 모두).
@@ -3524,6 +3525,7 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 2. **명시적 쓰기 주체 (Writer ownership — stdout/stderr FD 분리 및 최종 반환 직전 비차단 인계)**:
    - 훅 실행 진단: `af hook <name>` 프로세스는 먼저 (a) stdout flush(필요 시) 및 (b) 기존 운영 스풀(`renders.jsonl`, `commands.jsonl`, `reads.jsonl`) 기록(`emit_submitted()` 등)을 모두 완료한 뒤, **최종 반환 직전에** 확정된 결과(`submitted_uncollected` vs `stdout_flushed_spool_append_failed` 등)를 담은 사건 페이로드를 **호스트의 `stdout`/`stderr` 쓰기 FD를 전혀 상속·보유하지 않는 분리 진단 writer**(표준 입출력을 `/dev/null`로 닫고 분리 실행하는 보조 writer 또는 비차단 인계 대상)에게 **지연 0 비차단 인계**만 수행하고 즉시 종료한다. 실제 진단 파일 잠금(`.lock`/`.lock_timeout.lock`), 4단계 `next_seq` 선행 `fsync` 영속화, append, 로컬 회전은 전부 **호스트 파이프와 단절된 해당 분리 진단 writer**가 전담한다.
    - 제어기 상태 전이 진단: 제어기 프로세스(`af`)가 전담한다.
+   - **쓰기 범위의 정본(2026-12-01, #238)**: 모든 `af hook`(stop-gate 포함)의 상태 루트 쓰기는 `<git common dir>/agent-flow/diagnostics/**`뿐이다 — 읽기 전용이라 선언한 hook(§32.x stop-gate 판정표의 "쓰기 0", 원장 #228)도 이 하위 트리만 예외이며 ledger·binding·ws spool·그 밖의 상태 루트 경로는 여전히 바이트 불변이다. 분리 진단 writer는 hook 종료 뒤에도 `.lock`·`.meta.json`·그 tmp 파일을 만들고 바꾸므로, "hook이 상태를 쓰지 않는다"를 확인하는 스냅숏 guard는 이 하위 트리를 **나열하기 전에 제외**(prune)하고 그 밖의 어떤 변화도 실패로 둔다(경합하는 tmp 파일을 읽다 실패하는 스냅숏은 계약 위반이 아니라 guard 결함이다).
 
 3. **수학적으로 엄밀한 전역 20,000건 및 50 MiB 절대 상한 보존 공식**:
    - **계정 규칙 및 갭 라인 수학**:

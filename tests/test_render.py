@@ -188,8 +188,8 @@ def test_the_golden_corpus_digest_is_pinned_to_the_render_format(af_bin: Path, t
     guards.mkdir(parents=True)
     for src in Path(__file__).resolve().parent.glob("*.py"):
         (guards / src.name).write_bytes(src.read_bytes())
-    for shared in ("assets", "tools"):  # read-only inputs the module resolves against its ROOT
-        (scratch / shared).symlink_to(ROOT / shared, target_is_directory=True)
+    for shared in ("assets", "tools", "Cargo.toml"):  # read-only inputs the modules resolve against their ROOT
+        (scratch / shared).symlink_to(ROOT / shared, target_is_directory=(ROOT / shared).is_dir())
     golden = guards / "golden" / "render"
     golden.mkdir(parents=True)
     for src in GOLDEN.iterdir():

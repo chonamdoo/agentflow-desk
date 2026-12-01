@@ -105,22 +105,35 @@ def ok_install(af_bin: Path, leader: Path, home: Path, *args: str, **kw) -> subp
 
 
 def tree_state(root: Path, *, skip: tuple[str, ...] = ()) -> dict[str, tuple[int, bytes | str | None]]:
-    """Every entry below ``root`` (mode, bytes or link target); ``skip`` names relative prefixes."""
+    """Every entry below ``root`` (mode, bytes or link target); ``skip`` names relative prefixes.
+
+    A skipped prefix is pruned before it is listed, so a writer that is still
+    creating or renaming files inside it (the detached §37 diagnostics writer)
+    cannot make the snapshot of the rest fail.
+    """
     state: dict[str, tuple[int, bytes | str | None]] = {}
     if not root.exists():
         return state
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root).as_posix()
-        if any(rel == s or rel.startswith(s + "/") for s in skip):
-            continue
-        st = path.lstat()
-        if path.is_symlink():
-            data: bytes | str | None = os.readlink(path)
-        elif path.is_file():
-            data = path.read_bytes()
-        else:
-            data = None
-        state[rel] = (st.st_mode, data)
+
+    def skipped(rel: str) -> bool:
+        return any(rel == s or rel.startswith(s + "/") for s in skip)
+
+    for top, dirnames, filenames in os.walk(root):
+        here = Path(top).relative_to(root)
+        dirnames[:] = sorted(d for d in dirnames if not skipped((here / d).as_posix()))
+        for name in sorted(dirnames + filenames):
+            rel = (here / name).as_posix()
+            if skipped(rel):
+                continue
+            path = root / rel
+            st = path.lstat()
+            if path.is_symlink():
+                data: bytes | str | None = os.readlink(path)
+            elif path.is_file():
+                data = path.read_bytes()
+            else:
+                data = None
+            state[rel] = (st.st_mode, data)
     return state
 
 
