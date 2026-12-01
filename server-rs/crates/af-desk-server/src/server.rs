@@ -29,7 +29,7 @@ use crate::auth::{
     is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
-use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
+use crate::boot_hold::{StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -86,6 +86,7 @@ pub struct ServerState {
     pub tailscale_serve: Arc<TailscaleServeManager>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
+    pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -158,7 +159,10 @@ impl ServerState {
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
-        let qa_browser = if upstream.is_none() {
+        let startup_plan = StartupPlan::for_mode(config.host_mode);
+        let mut executed_startup_steps = Vec::new();
+        let qa_browser = if upstream.is_none() && startup_plan.allows(StartupStep::StartQaBrowser) {
+            executed_startup_steps.push(StartupStep::StartQaBrowser);
             Some(QaBrowserManager::start(
                 data_dir.as_deref().unwrap_or(&config.lock_home),
                 shutdown_tx.subscribe(),
@@ -196,10 +200,22 @@ impl ServerState {
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
-            write_server_json_atomic(dir, bound_port, &config.version)?;
-            batch2_state.load_mobile_sessions(dir);
-            tailscale_serve.reconcile_stale_route().await;
-            if !model_discovery.is_live_discovery_disabled() {
+            if startup_plan.allows(StartupStep::WriteServerJson) {
+                executed_startup_steps.push(StartupStep::WriteServerJson);
+                write_server_json_atomic(dir, bound_port, &config.version)?;
+            }
+            if startup_plan.allows(StartupStep::LoadMobileSessions) {
+                executed_startup_steps.push(StartupStep::LoadMobileSessions);
+                batch2_state.load_mobile_sessions(dir);
+            }
+            if startup_plan.allows(StartupStep::ReconcileTailscaleServe) {
+                executed_startup_steps.push(StartupStep::ReconcileTailscaleServe);
+                tailscale_serve.reconcile_stale_route().await;
+            }
+            if startup_plan.allows(StartupStep::SpawnModelDiscovery)
+                && !model_discovery.is_live_discovery_disabled()
+            {
+                executed_startup_steps.push(StartupStep::SpawnModelDiscovery);
                 let cache = Arc::clone(&model_discovery);
                 let warmup_dir = dir.clone();
                 let warmup_db = db.clone();
@@ -239,9 +255,11 @@ impl ServerState {
                     }
                 });
             }
-            if std::env::var("AFDESK_DISABLE_ROUTINE_SCHEDULER").as_deref() != Ok("1")
+            if startup_plan.allows(StartupStep::SpawnRoutineScheduler)
+                && std::env::var("AFDESK_DISABLE_ROUTINE_SCHEDULER").as_deref() != Ok("1")
                 && let Some(sched_db) = &db
             {
+                executed_startup_steps.push(StartupStep::SpawnRoutineScheduler);
                 crate::schedule::spawn_routine_scheduler(
                     Arc::clone(sched_db),
                     Arc::clone(&batch3_state),
@@ -252,13 +270,17 @@ impl ServerState {
             }
         }
         let skills_sync = match (&data_dir, config.legacy_upstream.is_none()) {
-            (Some(dir), true) => {
+            (Some(dir), true) if startup_plan.allows(StartupStep::BuildSkillsSync) => {
+                executed_startup_steps.push(StartupStep::BuildSkillsSync);
                 let sync = crate::skills_sync::build(
                     dir,
                     trust_anchors,
                     tokio::runtime::Handle::current(),
                 );
-                crate::skills_sync::spawn_loop(Arc::clone(&sync), shutdown_tx.subscribe());
+                if startup_plan.allows(StartupStep::SpawnSkillsSyncLoop) {
+                    executed_startup_steps.push(StartupStep::SpawnSkillsSyncLoop);
+                    crate::skills_sync::spawn_loop(Arc::clone(&sync), shutdown_tx.subscribe());
+                }
                 Some(sync)
             }
             _ => None,
@@ -282,6 +304,7 @@ impl ServerState {
             tailscale_serve,
             skills_sync,
             qa_browser,
+            executed_startup_steps,
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -406,6 +429,18 @@ impl RunningServer {
 
     pub fn current_host_mode(&self) -> HostMode {
         self.state.host_state.current_mode()
+    }
+
+    pub fn executed_startup_steps(&self) -> &[StartupStep] {
+        &self.state.executed_startup_steps
+    }
+
+    pub fn has_qa_browser(&self) -> bool {
+        self.state.qa_browser.is_some()
+    }
+
+    pub fn mobile_session_count(&self) -> u32 {
+        self.state.batch2_state.mobile_session_count()
     }
 
     /// Configures an in-process provider CLI binary override for isolated test runs.

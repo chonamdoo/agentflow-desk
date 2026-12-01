@@ -3,7 +3,68 @@ use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 
+use crate::config::HostMode;
 use crate::routes_wave0::json_error_opts;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StartupStep {
+    WriteServerJson,
+    LoadMobileSessions,
+    ReconcileTailscaleServe,
+    BuildSkillsSync,
+    StartQaBrowser,
+    SpawnModelDiscovery,
+    SpawnRoutineScheduler,
+    SpawnSkillsSyncLoop,
+}
+
+pub const BOOT_HOLD_ALLOWED_STARTUP_STEPS: &[StartupStep] = &[
+    StartupStep::WriteServerJson,
+    StartupStep::LoadMobileSessions,
+    StartupStep::ReconcileTailscaleServe,
+    StartupStep::BuildSkillsSync,
+];
+
+pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
+    StartupStep::StartQaBrowser,
+    StartupStep::SpawnModelDiscovery,
+    StartupStep::SpawnRoutineScheduler,
+    StartupStep::SpawnSkillsSyncLoop,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupPlan {
+    pub mode: HostMode,
+}
+
+impl StartupPlan {
+    pub const fn for_mode(mode: HostMode) -> Self {
+        Self { mode }
+    }
+
+    pub const fn allows(self, step: StartupStep) -> bool {
+        match self.mode {
+            HostMode::Normal => true,
+            HostMode::BootHold => matches!(
+                step,
+                StartupStep::WriteServerJson
+                    | StartupStep::LoadMobileSessions
+                    | StartupStep::ReconcileTailscaleServe
+                    | StartupStep::BuildSkillsSync
+            ),
+            HostMode::Quarantine | HostMode::Adopting => false,
+        }
+    }
+
+    pub fn enabled_steps(self) -> Vec<StartupStep> {
+        BOOT_HOLD_ALLOWED_STARTUP_STEPS
+            .iter()
+            .chain(NORMAL_ONLY_STARTUP_STEPS.iter())
+            .copied()
+            .filter(|step| self.allows(*step))
+            .collect()
+    }
+}
 
 pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
@@ -39,6 +100,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     matches!(
         segments.as_slice(),
         ["automations", _, "run"]
+            | ["skills", "sync", "run" | "trust-key"]
             | [
                 "sessions",
                 _,
@@ -70,4 +132,58 @@ pub fn boot_hold_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Fu
         csp_host,
         skip_csp,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_hold_plan_matches_exact_allowlist() {
+        let plan = StartupPlan::for_mode(HostMode::BootHold);
+        assert_eq!(plan.enabled_steps(), BOOT_HOLD_ALLOWED_STARTUP_STEPS);
+        for step in NORMAL_ONLY_STARTUP_STEPS {
+            assert!(!plan.allows(*step), "expected {step:?} blocked in boot-hold");
+        }
+    }
+
+    #[test]
+    fn normal_plan_allows_all_startup_steps() {
+        let plan = StartupPlan::for_mode(HostMode::Normal);
+        for step in BOOT_HOLD_ALLOWED_STARTUP_STEPS
+            .iter()
+            .chain(NORMAL_ONLY_STARTUP_STEPS.iter())
+        {
+            assert!(plan.allows(*step), "expected {step:?} allowed in normal");
+        }
+    }
+
+    #[test]
+    fn quarantine_and_adopting_plans_block_all_startup_steps() {
+        for mode in [HostMode::Quarantine, HostMode::Adopting] {
+            let plan = StartupPlan::for_mode(mode);
+            assert!(plan.enabled_steps().is_empty(), "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn skills_sync_mutating_routes_blocked_in_boot_hold_reads_allowed() {
+        assert!(is_boot_hold_blocked_start_path("POST", "/api/skills/sync/run"));
+        assert!(is_boot_hold_blocked_start_path(
+            "POST",
+            "/api/skills/sync/trust-key"
+        ));
+        assert!(!is_boot_hold_blocked_start_path(
+            "GET",
+            "/api/skills/sync/status"
+        ));
+        assert!(!is_boot_hold_blocked_start_path(
+            "GET",
+            "/api/skills/sync/proposals"
+        ));
+        assert!(!is_boot_hold_blocked_start_path(
+            "GET",
+            "/api/skills/sync/run"
+        ));
+    }
 }
