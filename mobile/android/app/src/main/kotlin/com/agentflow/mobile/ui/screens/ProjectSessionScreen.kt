@@ -1,39 +1,27 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
@@ -48,14 +36,14 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
 @Composable
@@ -165,19 +153,44 @@ fun ProjectSessionScreen(
                 }
             }
         }
-        SessionComposerBar(
-            input = state.inputText,
-            sessionId = state.sessionId,
-            selectedModel = state.selectedModel,
-            onLoadModels = onLoadModels,
-            onSelectModel = onSelectModel,
-            canCompose = canSendRole,
-            isSending = state.isSending,
-            estopActive = estopActive,
-            hostMode = hostMode,
-            onEdit = onEditInput,
-            onSend = onSendMessage,
-        )
+        if (!canSendRole) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tokens.s1)
+                    .navigationBarsPadding(),
+            ) {
+                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                val noticeText = when {
+                    estopActive -> "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
+                    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+                        "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                    else -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
+                }
+                Text(
+                    text = noticeText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+        } else {
+            UnifiedChatComposer(
+                value = state.inputText,
+                placeholder = "프로젝트 대화에 메시지 보내기",
+                canSend = !state.isSending && state.inputText.trim().isNotEmpty(),
+                isSending = state.isSending,
+                onEdit = onEditInput,
+                onSend = onSendMessage,
+                modelTargetId = state.sessionId,
+                currentModel = session?.model,
+                selectedModel = state.selectedModel,
+                showModelPicker = true,
+                modelEnabled = !state.isSending && state.sessionId.isNotBlank(),
+                onLoadModels = onLoadModels,
+                onSelectModel = onSelectModel,
+            )
+        }
     }
 }
 
@@ -230,122 +243,6 @@ private fun SessionMessageRow(message: ProjectSessionMessage) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg,
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SessionComposerBar(
-    sessionId: String,
-    selectedModel: ChatModelOption?,
-    onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
-    onSelectModel: (ChatModelOption?) -> Unit,
-    input: String,
-    canCompose: Boolean,
-    isSending: Boolean,
-    estopActive: Boolean,
-    hostMode: HostMode,
-    onEdit: (String) -> Unit,
-    onSend: () -> Unit,
-) {
-    val tokens = AgentFlowTokens.colors
-    val inputShape = RoundedCornerShape(AgentFlowRadius.lg)
-    val buttonShape = RoundedCornerShape(AgentFlowRadius.md)
-    val canSend = canCompose && !isSending && input.trim().isNotEmpty()
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(tokens.s1)
-            .navigationBarsPadding(),
-    ) {
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
-        if (!canCompose) {
-            val noticeText = when {
-                estopActive -> "전체 멈춤 중에는 메시지를 보낼 수 없습니다."
-                hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
-                    "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                else -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
-            }
-            Text(
-                text = noticeText,
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.fg3,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            )
-            return@Column
-        }
-        ChatModelPicker(sessionId, selectedModel, !isSending, onLoadModels, onSelectModel)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clip(inputShape)
-                    .background(tokens.sunk, inputShape)
-                    .border(1.dp, tokens.line2, inputShape)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (input.isEmpty()) {
-                    Text(
-                        text = "프로젝트 대화에 메시지 보내기",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg4,
-                    )
-                }
-                BasicTextField(
-                    value = input,
-                    onValueChange = onEdit,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                )
-            }
-            val sendBg = if (canSend) tokens.action else tokens.s2
-            val sendFg = if (canSend) tokens.actionInk else tokens.fg4
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(buttonShape)
-                    .background(sendBg, buttonShape)
-                    .then(
-                        if (canSend) {
-                            Modifier.clickable(
-                                role = Role.Button,
-                                onClickLabel = "보내기",
-                                onClick = onSend,
-                            )
-                        } else {
-                            Modifier.border(1.dp, tokens.line, buttonShape)
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = sendFg,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowUpward,
-                        contentDescription = "보내기",
-                        tint = sendFg,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
             }
         }
     }

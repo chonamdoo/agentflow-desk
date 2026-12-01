@@ -2,6 +2,7 @@ package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
@@ -10,6 +11,8 @@ import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.domain.mvi.BriefingReducer
+import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.HomeStatusPillAction
@@ -200,5 +203,18 @@ class BriefingHelpersTest {
         assertEquals("확인 1 · 작업 1", section?.badgeText)
         assertEquals(2, section?.cards?.size)
         assertTrue(section?.summaryLines?.isNotEmpty() == true)
+    }
+
+    @Test
+    fun briefingUiStateExposesUnifiedModelLabelFallback() {
+        val base = BriefingUiState(currentModel = "claude-sonnet-4-5")
+        assertEquals("claude-sonnet-4-5", base.selectedModel?.label ?: base.currentModel ?: "기본 모델")
+
+        val selected = ChatModelOption("acc-1", "codex", "gpt-5", "Codex · gpt-5")
+        val updated = BriefingReducer.selectModel(base, selected)
+        assertEquals("Codex · gpt-5", updated.selectedModel?.label ?: updated.currentModel ?: "기본 모델")
+
+        val reset = BriefingReducer.selectModel(BriefingUiState(), null)
+        assertEquals("기본 모델", reset.selectedModel?.label ?: reset.currentModel ?: "기본 모델")
     }
 }

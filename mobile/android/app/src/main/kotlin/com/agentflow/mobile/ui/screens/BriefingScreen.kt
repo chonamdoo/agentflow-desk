@@ -19,7 +19,6 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,15 +28,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Mic
@@ -51,7 +45,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,14 +55,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,8 +76,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
@@ -94,6 +87,8 @@ import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -121,11 +116,14 @@ fun BriefingScreen(
     onOpenQaList: () -> Unit = {},
     onOpenProjects: () -> Unit = {},
     onOpenBots: () -> Unit = {},
+    onLoadModels: suspend (String) -> Result<List<ChatModelOption>> = { Result.success(emptyList()) },
+    onSelectModel: (ChatModelOption?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val contentState = HomeContentState.from(home)
-    val sessionId = (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
+    val sessionId = state.sessionId
+        ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
     val canSend = BriefingReducer.canSend(state, sessionId)
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
@@ -182,12 +180,14 @@ fun BriefingScreen(
         )
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null
+            val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
             if (hasConversation) {
                 HomeConversationStream(
+                    sessionId = sessionId,
                     messages = state.messages,
                     pendingPrompt = state.pendingPrompt,
                     isSending = state.isSending,
+                    isAwaitingReply = state.isAwaitingReply,
                     attentionSection = attentionSection,
                     hostStatus = hostStatus,
                     activeScope = activeScope,
@@ -215,23 +215,33 @@ fun BriefingScreen(
             }
         }
 
-        if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                NoticeBox(
-                    title = state.resultMessage.orEmpty(),
-                    body = "",
-                    tone = NoticeTone.DANGER,
-                )
-            }
-        }
-
-        HomeFloatingComposer(
+        val canSelectModel = MobileScope.isMobileOwner(activeScope)
+        UnifiedChatComposer(
             value = state.input,
+            placeholder = "무엇이든 물어보세요",
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
             onSend = { onSend(sessionId) },
             onOpenPlus = { showQuickActions = true },
+            modelTargetId = sessionId.orEmpty(),
+            currentModel = state.currentModel,
+            selectedModel = state.selectedModel,
+            showModelPicker = canSelectModel,
+            modelEnabled = canSelectModel && !state.isSending && !sessionId.isNullOrBlank(),
+            onLoadModels = onLoadModels,
+            onSelectModel = onSelectModel,
+            errorBanner = if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
+                {
+                    NoticeBox(
+                        title = state.resultMessage.orEmpty(),
+                        body = "",
+                        tone = NoticeTone.DANGER,
+                    )
+                }
+            } else {
+                null
+            },
         )
     }
 
@@ -572,9 +582,11 @@ private fun HeroActionPill(
 
 @Composable
 private fun HomeConversationStream(
+    sessionId: String?,
     messages: List<HomeChatMessage>,
     pendingPrompt: String?,
     isSending: Boolean,
+    isAwaitingReply: Boolean,
     attentionSection: HomeAttentionSectionModel?,
     hostStatus: HostStatus?,
     activeScope: String,
@@ -585,19 +597,12 @@ private fun HomeConversationStream(
     onOpenQaList: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(messages.size, pendingPrompt, isSending) {
-        val total = messages.size + (if (pendingPrompt != null) 1 else 0) + (if (attentionSection != null) 1 else 0)
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
-        }
-    }
-
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ChatScreenList(
+        conversationKey = sessionId,
+        hasMessages = messages.isNotEmpty() || pendingPrompt != null || isAwaitingReply,
+        modifier = modifier,
+        spacing = 14.dp,
+        bottomPadding = 16.dp,
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
             item(key = "host-banner") {
@@ -623,19 +628,24 @@ private fun HomeConversationStream(
             items = messages,
             key = { it.id },
         ) { message ->
-            when (message.role) {
-                HomeChatRole.USER -> HomeUserBubble(text = message.text)
-                HomeChatRole.ASSISTANT -> HomeAssistantProse(text = message.text)
+            when {
+                message.role == HomeChatRole.USER -> HomeUserBubble(text = message.text)
+                message.isError -> NoticeBox(
+                    title = "실행 오류",
+                    body = message.text,
+                    tone = NoticeTone.DANGER,
+                )
+                else -> HomeAssistantProse(text = message.text)
             }
         }
         if (pendingPrompt != null) {
-            item(key = "pending-turn") {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    HomeUserBubble(text = pendingPrompt)
-                    if (isSending) {
-                        HomeSendingIndicator()
-                    }
-                }
+            item(key = "pending-prompt") {
+                HomeUserBubble(text = pendingPrompt)
+            }
+        }
+        if (isSending || isAwaitingReply) {
+            item(key = "home-sending-indicator") {
+                HomeSendingIndicator(isSending = isSending)
             }
         }
     }
@@ -694,7 +704,7 @@ private fun HomeAssistantProse(text: String) {
 }
 
 @Composable
-private fun HomeSendingIndicator() {
+private fun HomeSendingIndicator(isSending: Boolean) {
     val tokens = AgentFlowTokens.colors
     Row(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -706,7 +716,7 @@ private fun HomeSendingIndicator() {
             color = tokens.ember,
         )
         Text(
-            text = "전달하는 중…",
+            text = if (isSending) "전달하는 중…" else "응답을 기다리는 중…",
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg3,
         )
@@ -868,150 +878,6 @@ private fun CompactSectionLink(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun HomeFloatingComposer(
-    value: String,
-    canSend: Boolean,
-    isSending: Boolean,
-    onEdit: (String) -> Unit,
-    onSend: () -> Unit,
-    onOpenPlus: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = AgentFlowTokens.colors
-    val pillShape = RoundedCornerShape(28.dp)
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val sendScale by animateFloatAsState(
-        targetValue = if (canSend && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
-        animationSpec = AgentFlowMotion.springSpec(),
-        label = "home-send-scale",
-    )
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .shadow(elevation = 8.dp, shape = pillShape, ambientColor = shadowColor, spotColor = shadowColor)
-                .clip(pillShape)
-                .background(tokens.s2, pillShape)
-                .innerTopHighlight(highlightColor = tokens.hl2, shape = pillShape, borderColor = tokens.line2)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button, onClickLabel = "빠른 동작", onClick = onOpenPlus),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(tokens.s3, CircleShape)
-                        .border(1.dp, tokens.line, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = DsIcons.Plus,
-                        contentDescription = "빠른 동작",
-                        tint = tokens.fg2,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) {
-                    Text(
-                        text = "메시지나 작업을 입력하세요",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg4,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = value,
-                    onValueChange = onEdit,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                )
-            }
-
-            val sendBg = if (canSend) tokens.action else tokens.s3
-            val sendFg = if (canSend) tokens.actionInk else tokens.fg4
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .graphicsLayer {
-                        scaleX = sendScale
-                        scaleY = sendScale
-                    }
-                    .clip(CircleShape)
-                    .then(
-                        if (canSend) {
-                            Modifier.clickable(
-                                interactionSource = interactionSource,
-                                indication = null,
-                                role = Role.Button,
-                                onClickLabel = "보내기",
-                                onClick = onSend,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(sendBg, CircleShape)
-                        .then(
-                            if (canSend) Modifier else Modifier.border(1.dp, tokens.line, CircleShape),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (isSending) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = sendFg,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = DsIcons.ArrowUp,
-                            contentDescription = "보내기",
-                            tint = sendFg,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 

@@ -1329,11 +1329,140 @@ class DevicesViewModel @Inject constructor(
 }
 
 @HiltViewModel
-class BriefingViewModel @Inject constructor(
+class BriefingViewModel internal constructor(
     private val quickInstruction: QuickInstructionRepository,
+    private val realtimeRepository: DeskRealtimeRepository = NoOpBriefingRealtimeRepository,
+    private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
+    private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
+    private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        quickInstruction: QuickInstructionRepository,
+        realtimeRepository: DeskRealtimeRepository,
+    ) : this(
+        quickInstruction = quickInstruction,
+        realtimeRepository = realtimeRepository,
+        activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
+        idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
+        maxActivePolls = MAX_ACTIVE_POLLS,
+    )
+
     private val mutableState = MutableStateFlow(BriefingUiState())
     val state: StateFlow<BriefingUiState> = mutableState.asStateFlow()
+
+    private var isVisible = true
+    private var isConnected = false
+    private var loadJob: Job? = null
+    private var pollJob: Job? = null
+    private var pollJobIsActiveMode: Boolean = false
+    private var nextSendId: Long = 0L
+    private var activeSendId: Long? = null
+    private var preSendMessageCount: Int = 0
+    private var lastSessionIsActiveTurn: Boolean = false
+
+    init {
+        viewModelScope.launch {
+            realtimeRepository.observeEvents().collect { event ->
+                val sessionId = mutableState.value.sessionId ?: return@collect
+                if (!isVisible || !isConnected) return@collect
+                when (event) {
+                    is DeskRealtimeEvent.AgentTurnProgress -> {
+                        if (event.sessionId == sessionId) {
+                            lastSessionIsActiveTurn = true
+                            if (!mutableState.value.isAwaitingReply) {
+                                mutableState.value = mutableState.value.copy(isAwaitingReply = true)
+                            }
+                            ensurePolling(sessionId, forceActive = true)
+                        }
+                    }
+                    is DeskRealtimeEvent.AgentTurnTerminal -> {
+                        if (event.sessionId == sessionId) {
+                            loadSessionInternal(sessionId, forcePoll = false)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun setVisible(visible: Boolean) {
+        if (!visible) {
+            isVisible = false
+            loadJob?.cancel()
+            loadJob = null
+            pollJob?.cancel()
+            pollJob = null
+            return
+        }
+        val wasVisible = isVisible
+        isVisible = true
+        if (!isConnected) return
+        val sessionId = mutableState.value.sessionId
+        if (sessionId != null) {
+            if (!wasVisible || mutableState.value.messages.isEmpty()) {
+                loadSessionInternal(sessionId, forcePoll = mutableState.value.isAwaitingReply || lastSessionIsActiveTurn)
+            } else {
+                ensurePolling(sessionId, forceActive = mutableState.value.isAwaitingReply || lastSessionIsActiveTurn)
+            }
+        } else {
+            resolveAndLoadSession()
+        }
+    }
+
+    fun syncSession(connected: Boolean, snapshotSessionId: String?) {
+        isConnected = connected
+        if (!connected) {
+            loadJob?.cancel()
+            loadJob = null
+            pollJob?.cancel()
+            pollJob = null
+            activeSendId = null
+            preSendMessageCount = 0
+            lastSessionIsActiveTurn = false
+            mutableState.value = BriefingUiState()
+            return
+        }
+        val current = mutableState.value
+        if (snapshotSessionId != null) {
+            val sessionChanged = current.sessionId != snapshotSessionId
+            if (sessionChanged) {
+                lastSessionIsActiveTurn = false
+                mutableState.value = current.copy(
+                    sessionId = snapshotSessionId,
+                    selectedModel = if (current.sessionId != null) null else current.selectedModel,
+                )
+            }
+            if (isVisible && (sessionChanged || current.messages.isEmpty())) {
+                loadSessionInternal(snapshotSessionId, forcePoll = current.isAwaitingReply || lastSessionIsActiveTurn)
+            }
+        } else if (current.sessionId == null) {
+            if (isVisible) {
+                resolveAndLoadSession()
+            }
+        } else if (isVisible && current.messages.isEmpty()) {
+            loadSessionInternal(current.sessionId!!, forcePoll = current.isAwaitingReply || lastSessionIsActiveTurn)
+        }
+    }
+
+    fun refresh() {
+        if (!isConnected && mutableState.value.sessionId == null) return
+        val sessionId = mutableState.value.sessionId
+        if (sessionId != null) {
+            loadSessionInternal(sessionId, forcePoll = mutableState.value.isAwaitingReply || lastSessionIsActiveTurn)
+        } else {
+            resolveAndLoadSession()
+        }
+    }
+
+    suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> =
+        quickInstruction.loadModels(sessionId)
+
+    fun selectModel(selection: ChatModelOption?) {
+        mutableState.value = BriefingReducer.selectModel(mutableState.value, selection)
+    }
 
     fun edit(text: String) {
         mutableState.value = BriefingReducer.edit(mutableState.value, text)
@@ -1341,13 +1470,159 @@ class BriefingViewModel @Inject constructor(
 
     fun send(sessionId: String?) {
         val current = mutableState.value
-        if (sessionId == null || !BriefingReducer.canSend(current, sessionId)) return
+        val targetSessionId = current.sessionId ?: sessionId
+        if (!BriefingReducer.canSend(current, targetSessionId)) return
+        val sentText = current.input.trim()
+        val sendId = ++nextSendId
+        activeSendId = sendId
+        isConnected = true
+        preSendMessageCount = current.messages.size
         mutableState.value = BriefingReducer.sending(current)
         viewModelScope.launch {
-            quickInstruction.send(sessionId, current.input)
-                .onSuccess { mutableState.value = BriefingReducer.sent(mutableState.value, it) }
-                .onFailure { mutableState.value = BriefingReducer.failed(mutableState.value, it.message ?: "지시 전송 실패") }
+            quickInstruction.send(targetSessionId, sentText, current.selectedModel)
+                .onSuccess { receipt ->
+                    val latest = mutableState.value
+                    if (activeSendId != sendId) return@onSuccess
+                    activeSendId = null
+                    val resolvedSessionId = receipt.sessionId?.takeIf { it.isNotBlank() } ?: targetSessionId
+                    val nextState = BriefingReducer.sent(latest, receipt.status, resolvedSessionId).let { sentState ->
+                        if (latest.input.trim() != sentText) sentState.copy(input = latest.input) else sentState
+                    }
+                    mutableState.value = nextState
+                    lastSessionIsActiveTurn = true
+                    if (resolvedSessionId != null && isVisible) {
+                        loadSessionInternal(resolvedSessionId, forcePoll = true)
+                    }
+                }
+                .onFailure { error ->
+                    val latest = mutableState.value
+                    if (activeSendId != sendId) return@onFailure
+                    activeSendId = null
+                    mutableState.value = BriefingReducer.failed(latest, error.message ?: "지시 전송 실패")
+                }
         }
+    }
+
+    private fun resolveAndLoadSession() {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            if (mutableState.value.messages.isEmpty()) {
+                mutableState.value = mutableState.value.copy(isLoading = true)
+            }
+            quickInstruction.resolveSession()
+                .onSuccess { session ->
+                    if (!isVisible || !isConnected) return@onSuccess
+                    mutableState.value = BriefingReducer.sessionResolved(mutableState.value, session)
+                    lastSessionIsActiveTurn = session.isActiveTurn
+                    loadSessionInternal(session.sessionId, forcePoll = session.isActiveTurn)
+                }
+                .onFailure { error ->
+                    if (!isVisible || !isConnected) return@onFailure
+                    mutableState.value = BriefingReducer.failed(
+                        mutableState.value,
+                        error.message ?: "홈 대화를 불러오지 못했습니다",
+                    )
+                }
+        }
+    }
+
+    private fun loadSessionInternal(sessionId: String, forcePoll: Boolean = false) {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            if (mutableState.value.messages.isEmpty()) {
+                mutableState.value = mutableState.value.copy(isLoading = true)
+            }
+            quickInstruction.loadSession(sessionId)
+                .onSuccess { detail ->
+                    if (!isVisible || !isConnected) return@onSuccess
+                    val nextState = BriefingReducer.messagesLoaded(
+                        mutableState.value,
+                        detail,
+                        preSendMessageCount = preSendMessageCount,
+                    )
+                    mutableState.value = nextState
+                    lastSessionIsActiveTurn = detail.session.isActiveTurn
+                    ensurePolling(sessionId, forceActive = forcePoll && nextState.isAwaitingReply)
+                }
+                .onFailure { error ->
+                    if (!isVisible || !isConnected) return@onFailure
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
+                        resultIsError = true,
+                    )
+                    ensurePolling(sessionId, forceActive = forcePoll)
+                }
+        }
+    }
+
+    private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {
+        if (!isVisible || !isConnected || mutableState.value.sessionId != sessionId) return
+        val desiredActiveMode = forceActive || lastSessionIsActiveTurn || mutableState.value.isAwaitingReply
+        if (pollJob?.isActive == true) {
+            if (!forceActive && pollJobIsActiveMode == desiredActiveMode) return
+            pollJob?.cancel()
+        }
+        pollJobIsActiveMode = desiredActiveMode
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch {
+            var activePolls = 0
+            var expectActive = forceActive
+            try {
+                while (isActive && isVisible && isConnected && mutableState.value.sessionId == sessionId) {
+                    val isTurnActive = expectActive || lastSessionIsActiveTurn || mutableState.value.isAwaitingReply
+                    pollJobIsActiveMode = isTurnActive
+                    val nextDelayMs = if (isTurnActive && activePolls < maxActivePolls) {
+                        activePolls += 1
+                        activePollIntervalMs
+                    } else {
+                        if (!isTurnActive) {
+                            activePolls = 0
+                        }
+                        idlePollIntervalMs
+                    }
+                    delay(nextDelayMs)
+                    if (!isActive || !isVisible || !isConnected || mutableState.value.sessionId != sessionId) break
+                    val result = quickInstruction.loadSession(sessionId)
+                    if (!isVisible || !isConnected || mutableState.value.sessionId != sessionId) break
+                    result.onSuccess { detail ->
+                        expectActive = false
+                        val nextState = BriefingReducer.messagesLoaded(
+                            mutableState.value,
+                            detail,
+                            preSendMessageCount = preSendMessageCount,
+                        )
+                        mutableState.value = nextState
+                        lastSessionIsActiveTurn = detail.session.isActiveTurn
+                        if (!nextState.isAwaitingReply) {
+                            activePolls = 0
+                        }
+                    }
+                }
+            } finally {
+                if (pollJob === launchedJob) {
+                    pollJob = null
+                }
+            }
+        }
+        pollJob = launchedJob
+    }
+
+    override fun onCleared() {
+        isVisible = false
+        loadJob?.cancel()
+        pollJob?.cancel()
+        super.onCleared()
+    }
+
+    private object NoOpBriefingRealtimeRepository : DeskRealtimeRepository {
+        override fun observeEvents(): Flow<DeskRealtimeEvent> = kotlinx.coroutines.flow.emptyFlow()
+    }
+
+    private companion object {
+        const val ACTIVE_POLL_INTERVAL_MS = 2_000L
+        const val IDLE_POLL_INTERVAL_MS = 5_000L
+        const val MAX_ACTIVE_POLLS = 310
     }
 }
 

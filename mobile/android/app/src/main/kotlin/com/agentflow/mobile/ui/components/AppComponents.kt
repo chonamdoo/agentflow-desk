@@ -69,6 +69,7 @@ fun ChatScreenList(
     conversationKey: String?,
     hasMessages: Boolean,
     modifier: Modifier = Modifier,
+    spacing: Dp = 12.dp,
     bottomPadding: Dp = 24.dp,
     content: LazyListScope.() -> Unit,
 ) {
@@ -98,6 +99,7 @@ fun ChatScreenList(
     ScreenList(
         modifier = modifier.nestedScroll(gestures),
         state = state,
+        spacing = spacing,
         bottomPadding = bottomPadding,
         applyImePadding = false,
     ) {

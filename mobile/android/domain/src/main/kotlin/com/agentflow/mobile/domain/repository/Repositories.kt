@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaNode
@@ -193,8 +194,20 @@ interface EvidenceImageRepository {
     suspend fun load(visual: VisualEvidence): Result<EvidenceImage>
 }
 
+data class HomeInstructionReceipt(
+    val status: String,
+    val sessionId: String? = null,
+)
+
 interface QuickInstructionRepository {
-    suspend fun send(sessionId: String, text: String): Result<String>
+    suspend fun resolveSession(): Result<ProjectSessionSummary>
+    suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
+    suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
+    suspend fun send(
+        sessionId: String?,
+        text: String,
+        selection: ChatModelOption? = null,
+    ): Result<HomeInstructionReceipt>
 }
 
 interface ProjectSessionRepository {

@@ -2,6 +2,8 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
@@ -68,6 +70,96 @@ class HostFeatureRepositoriesTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun quickInstructionResolvesHomeSessionLoadsHistoryModelsAndForwardsModelSelection() = runTest {
+        val json = NetworkModule.provideJson()
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"session":{"id":"orch-1","status":"idle","role":"orchestrator","provider":"claude","model":"claude-sonnet-4-5"},"seq":1}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"models":[{"accountId":"sub-home","provider":"codex","model":"gpt-home","label":"Codex · gpt-home"}]}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"status":"running","sessionId":"orch-1"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "session":{"id":"orch-1","status":"idle","role":"orchestrator","provider":"codex","model":"gpt-home"},
+                        "items":[
+                            {"sessionId":"orch-1","threadId":"t1","turnId":"turn-1","position":1,"item":{"id":"u1","kind":"user_message","input":{"text":"오늘 할 일 정리해 줘"}}},
+                            {"sessionId":"orch-1","threadId":"t1","turnId":"turn-1","position":2,"item":{"id":"a1","kind":"assistant_message","text":"1. PR 확인\n2. 테스트 점검"}}
+                        ]
+                    }""",
+                ),
+            )
+
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+
+            val resolved = repo.resolveSession().getOrThrow()
+            assertEquals("orch-1", resolved.sessionId)
+            assertEquals("claude-sonnet-4-5", resolved.model)
+
+            val models = repo.loadModels("orch-1").getOrThrow()
+            val selected = models.single()
+            assertEquals("Codex · gpt-home", selected.label)
+
+            val receipt = repo.send("orch-1", "오늘 할 일 정리해 줘", selected).getOrThrow()
+            assertEquals("running", receipt.status)
+            assertEquals("orch-1", receipt.sessionId)
+
+            val detail = repo.loadSession("orch-1").getOrThrow()
+            assertEquals(2, detail.messages.size)
+            assertEquals(BotChatRole.USER, detail.messages[0].role)
+            assertEquals("오늘 할 일 정리해 줘", detail.messages[0].content)
+            assertEquals(BotChatRole.ASSISTANT, detail.messages[1].role)
+            assertTrue(detail.messages[1].content.contains("PR 확인"))
+
+            assertEquals("/api/orchestration/orchestrator", server.takeRequest().path)
+            assertEquals("/api/sessions/orch-1/chat-models", server.takeRequest().path)
+            val sendReq = server.takeRequest()
+            assertEquals("/api/orchestration/orchestrator/messages", sendReq.path)
+            val sendBody = json.parseToJsonElement(sendReq.body.readUtf8()).jsonObject
+            assertEquals(
+                json.parseToJsonElement("""{"text":"오늘 할 일 정리해 줘"}"""),
+                sendBody["input"],
+            )
+            assertEquals(
+                json.parseToJsonElement("""{"accountId":"sub-home","model":"gpt-home"}"""),
+                sendBody["modelSelection"],
+            )
+            assertEquals("/api/sessions/orch-1", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun quickInstructionRefusesReadonlyMobileSessionWithoutCallingHost() = runTest {
+        val readonlyHost = FakeHostRepository().apply {
+            activeProfile.value = HostProfile(
+                id = "pair-ro",
+                displayName = "desk.tail9f.ts.net",
+                baseUrl = "https://desk.tail9f.ts.net",
+                transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+                scope = "mobile:readonly",
+                isActive = true,
+            )
+        }
+        val repo = QuickInstructionRepositoryImpl(readonlyHost, StubApiService())
+        val failure = repo.send("orch-1", "테스트 실행해 줘")
+        assertTrue(failure.isFailure)
+        assertTrue(failure.exceptionOrNull()!!.message!!.contains("보기만"))
     }
 
     @Test

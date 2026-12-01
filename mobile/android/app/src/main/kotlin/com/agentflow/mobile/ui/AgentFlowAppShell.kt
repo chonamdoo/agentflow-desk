@@ -370,6 +370,27 @@ fun AgentFlowAppShell(
                 .consumeWindowInsets(innerPadding),
             entryProvider = entryProvider {
                 entry<AppDestination.Home> {
+                    DisposableEffect(lifecycle, briefingViewModel) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            when (event) {
+                                Lifecycle.Event.ON_START -> briefingViewModel.setVisible(true)
+                                Lifecycle.Event.ON_STOP -> briefingViewModel.setVisible(false)
+                                else -> Unit
+                            }
+                        }
+                        briefingViewModel.setVisible(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                        lifecycle.addObserver(observer)
+                        onDispose {
+                            lifecycle.removeObserver(observer)
+                            briefingViewModel.setVisible(false)
+                        }
+                    }
+                    LaunchedEffect(connected, snapshot?.orchestratorSessionId) {
+                        briefingViewModel.syncSession(
+                            connected = connected,
+                            snapshotSessionId = snapshot?.orchestratorSessionId,
+                        )
+                    }
                     BriefingScreen(
                         home = homeState,
                         state = briefingState,
@@ -379,7 +400,10 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onEdit = briefingViewModel::edit,
                         onSend = briefingViewModel::send,
-                        onRetry = homeViewModel::refresh,
+                        onRetry = {
+                            homeViewModel.refresh()
+                            briefingViewModel.refresh()
+                        },
                         onOpenSettings = { push(AppDestination.Settings) },
                         onOpenNotifications = { push(AppDestination.Notifications) },
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
@@ -397,6 +421,8 @@ fun AgentFlowAppShell(
                         },
                         onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
                         onOpenBots = { selectTab(TopLevelTab.BOTS) },
+                        onLoadModels = briefingViewModel::loadModels,
+                        onSelectModel = briefingViewModel::selectModel,
                     )
                 }
                 entry<AppDestination.Approvals> {

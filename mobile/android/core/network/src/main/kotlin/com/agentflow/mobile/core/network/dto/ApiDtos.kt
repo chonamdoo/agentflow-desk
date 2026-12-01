@@ -309,6 +309,12 @@ data class SessionDetailResponseDto(
 )
 
 @Serializable
+data class OrchestratorSessionResponseDto(
+    val session: SessionDto? = null,
+    val seq: Long = 0L,
+)
+
+@Serializable
 data class InboxItemDto(
     val id: String,
     val kind: String = "approval",
@@ -659,6 +665,7 @@ data class SendMessageRequestDto(
 @Serializable
 data class SendMessageResponseDto(
     val status: String = "sent",
+    val sessionId: String? = null,
 )
 
 @Serializable

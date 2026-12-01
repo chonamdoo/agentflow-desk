@@ -1,7 +1,17 @@
 package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.mvi.HomeChatRole
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
+import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.ui.components.ChatFollowState
+import com.agentflow.mobile.viewmodel.BriefingViewModel
+import kotlinx.collections.immutable.toImmutableList
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -331,5 +341,130 @@ class AppViewModelsTest {
         assertTrue(debouncer.shouldAccept("https://invalid.example/not-pairing"))
         nowMs += 2_600L
         assertTrue(debouncer.shouldAccept("https://invalid.example/not-pairing"))
+    }
+
+    @Test
+    fun briefingViewModelResolvesSessionPollsRealRepliesAndForwardsSelectedModel() = runTest(mainDispatcher) {
+        var sessionStatus = "idle"
+        val messages = mutableListOf<ProjectSessionMessage>()
+        val sentSelections = mutableListOf<ChatModelOption?>()
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 4)
+        var loadCount = 0
+
+        val repo = object : QuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> = Result.success(
+                ProjectSessionSummary(
+                    sessionId = "orch-1",
+                    projectId = "",
+                    title = "홈",
+                    status = sessionStatus,
+                    model = "claude-sonnet-4-5",
+                ),
+            )
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCount += 1
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(
+                            sessionId = sessionId,
+                            projectId = "",
+                            title = "홈",
+                            status = sessionStatus,
+                            model = "claude-sonnet-4-5",
+                        ),
+                        messages = messages.toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> =
+                Result.success(listOf(ChatModelOption("acc-1", "codex", "gpt-5", "Codex · gpt-5")))
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> {
+                sentSelections += selection
+                sessionStatus = "running"
+                messages += ProjectSessionMessage("u1", BotChatRole.USER, text)
+                return Result.success(HomeInstructionReceipt(status = "running", sessionId = "orch-1"))
+            }
+        }
+        val realtimeRepo = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+
+        val vm = BriefingViewModel(
+            quickInstruction = repo,
+            realtimeRepository = realtimeRepo,
+            activePollIntervalMs = 2_000L,
+            idlePollIntervalMs = 5_000L,
+            maxActivePolls = 10,
+        )
+
+        try {
+            vm.syncSession(connected = true, snapshotSessionId = null)
+            runCurrent()
+            assertEquals("orch-1", vm.state.value.sessionId)
+            assertEquals("claude-sonnet-4-5", vm.state.value.currentModel)
+            assertEquals(1, loadCount)
+
+            val models = vm.loadModels("orch-1").getOrThrow()
+            vm.selectModel(models.single())
+            vm.edit("빌드 상태 확인해 줘")
+            vm.send(null)
+            runCurrent()
+
+            assertEquals(listOf(models.single()), sentSelections)
+            assertEquals("", vm.state.value.input)
+            assertFalse(vm.state.value.isSending)
+            assertTrue(vm.state.value.isAwaitingReply)
+            assertEquals(1, vm.state.value.messages.size)
+            assertEquals(HomeChatRole.USER, vm.state.value.messages.single().role)
+            assertFalse(vm.state.value.messages.any { it.text == "지시를 보냈습니다." })
+            assertEquals(2, loadCount)
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(3, loadCount)
+            assertTrue(vm.state.value.isAwaitingReply)
+
+            sessionStatus = "idle"
+            messages += ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "모든 빌드가 정상입니다.")
+            realtimeFlow.tryEmit(
+                DeskRealtimeEvent.AgentTurnTerminal(
+                    sessionId = "orch-1",
+                    turnId = "turn-1",
+                    status = "completed",
+                    timestampEpochMs = 1_000L,
+                ),
+            )
+            runCurrent()
+
+            assertFalse(vm.state.value.isAwaitingReply)
+            assertEquals(2, vm.state.value.messages.size)
+            assertEquals(HomeChatRole.ASSISTANT, vm.state.value.messages[1].role)
+            assertEquals("모든 빌드가 정상입니다.", vm.state.value.messages[1].text)
+            val countAtCompletion = loadCount
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(countAtCompletion, loadCount)
+
+            advanceTimeBy(3_000L)
+            runCurrent()
+            assertEquals(countAtCompletion + 1, loadCount)
+
+            vm.setVisible(false)
+            runCurrent()
+            advanceTimeBy(15_000L)
+            runCurrent()
+            assertEquals(countAtCompletion + 1, loadCount)
+        } finally {
+            vm.setVisible(false)
+            runCurrent()
+        }
     }
 }
