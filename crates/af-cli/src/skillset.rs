@@ -248,13 +248,14 @@ impl Skill {
     }
 
     pub(crate) fn managed_facts(&self, row: &mut Value) {
+        if !self.is_managed() {
+            return;
+        }
         row["origin"] = self.source["origin"].clone();
-        if self.is_managed() {
-            row["release"] = self.source["release"].clone();
-            row["signer"] = self.source["signer"].clone();
-            if self.shadows.iter().any(|s| s == "kit") {
-                row["replaces"] = json!(REPLACES_KIT);
-            }
+        row["release"] = self.source["release"].clone();
+        row["signer"] = self.source["signer"].clone();
+        if self.shadows.iter().any(|s| s == "kit") {
+            row["replaces"] = json!(REPLACES_KIT);
         }
     }
 

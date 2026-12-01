@@ -1014,7 +1014,7 @@ def test_untrusted_signer_is_ignored_and_a_hand_edited_managed_copy_is_placement
     [mismatch] = [w for w in edited["warnings"] if w["code"] == "W-S10"]
     assert mismatch["reason"] == "tree_mismatch" and "treated as hand-placed" in mismatch["message"]
     row = _row(edited, KIT_NAME)
-    assert row["tier"] == "user" and row["origin"] == "placement"
+    assert row["tier"] == "user" and "origin" not in row
     assert skill_md.read_bytes().endswith(b"hand edit\n")
 
 
@@ -1037,7 +1037,7 @@ def test_unreadable_managed_record_or_trust_file_is_never_read_as_empty(af_bin: 
     assert [r for r, _ in reasons] == ["record_unreadable", "record_unreadable"]
     assert "V23" not in _codes(checked["errors"]) and checked["errors"] == []
     assert _row(checked, "house-rules")["tier"] == "project"
-    assert _row(checked, "personal-skill")["tier"] == "user" and _row(checked, "personal-skill")["origin"] == "placement"
+    assert _row(checked, "personal-skill")["tier"] == "user" and "origin" not in _row(checked, "personal-skill")
     body, _ = sh.ok_start(rp)
     assert _pinned(rp, body["run"])["skills"]["house-rules"]["tier"] == "project"
     _abort(rp, body["run"])
