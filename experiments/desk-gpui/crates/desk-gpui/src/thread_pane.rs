@@ -1663,6 +1663,18 @@ impl ThreadPane {
         }
     }
 
+    pub(crate) fn retry_session_prompt(&mut self, connection: u64, session: &str, prompt: String, cx: &mut Context<Self>) -> bool {
+        if self.send_connection() != Some(connection) { return false; }
+        let Some(server) = self.send_server.clone() else { return false; };
+        let Some(intent) = self.outbox.capture_retry(server, session, prompt) else { return false; };
+        if self.outbox.active.as_ref() == Some(&intent.origin) {
+            self.dispatch_send(intent, cx);
+        } else {
+            (self.on_send)(intent);
+        }
+        true
+    }
+
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.error_message = None;

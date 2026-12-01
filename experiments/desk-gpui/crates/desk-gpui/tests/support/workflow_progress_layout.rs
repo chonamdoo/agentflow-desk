@@ -133,6 +133,16 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
         pane.begin_new_task_draft(Some("B".into()));
         assert!(pane.reopen_draft(*second));
         assert_eq!(pane.composer.text(), "keep typing");
+        assert!(!pane.retry_session_prompt(2, "original", "stale".into(), cx));
+        assert!(pane.retry_session_prompt(3, "original", "confirmed".into(), cx));
+        assert!(!pane.retry_session_prompt(3, "original", "duplicate".into(), cx));
+        let retry = requests.try_recv().unwrap();
+        assert_eq!(retry.origin.chat, thread_pane::chat_send::Chat::Existing(Arc::from("original")));
+        assert_eq!(retry.content.text.as_ref(), "confirmed");
+        assert!(requests.try_recv().is_err());
+        assert!(pane.finish_send(retry.id, Ok(()), cx).is_none());
+        assert_eq!(pane.composer.text(), "keep typing");
+        assert!(!pane.sending());
     });
 }
 
