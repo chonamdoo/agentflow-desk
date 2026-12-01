@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
@@ -10,9 +12,9 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba,
-    size,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Size,
+    Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb,
+    rgba, size,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -22,7 +24,7 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, danger_pill_colors,
     is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius, status_pill,
-    well_surface,
+    type_scale, well_surface,
 };
 use crate::ui_components::render_block_scroll_viewport;
 
@@ -36,6 +38,9 @@ const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
 
 /// Callback triggered when returning from `AgentConfigPane` to Settings.
 pub type BackToSettingsCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+/// Optional layout probe sink recording child element bounds during prepaint.
+pub type AgentConfigLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
 
 /// Bundle of fetched agent configuration data applied into `AgentConfigPane`.
 #[derive(Debug, Clone, Default)]
@@ -122,6 +127,209 @@ struct EditorPrepaint {
     lines: Vec<gpui::ShapedLine>,
     line_numbers: Vec<gpui::ShapedLine>,
     caret_pos: Option<Point<Pixels>>,
+}
+
+struct EditorLayoutState {
+    lines: Vec<gpui::ShapedLine>,
+    line_numbers: Vec<gpui::ShapedLine>,
+    line_metrics: Vec<EditorLineMetrics>,
+    content_width: f32,
+    content_height: f32,
+    caret_rel_pos: Option<Point<Pixels>>,
+}
+
+/// Structured MCP server entry extracted from `LoadedSessionAgentConfig.mcp_servers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedMcpEntry {
+    pub name: String,
+    pub transport: String,
+    pub target: String,
+    pub enabled: Option<bool>,
+}
+
+fn short_session_id_suffix(id: &str, len: usize) -> String {
+    let trimmed = id.trim();
+    let count = trimmed.chars().count();
+    if count <= len {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().skip(count - len).collect()
+    }
+}
+
+/// Formats session selector pill labels, disambiguating duplicate `(title, provider)` entries with a short session ID suffix.
+pub fn format_session_pill_labels(sessions: &[AgentConfigSessionRef]) -> Vec<String> {
+    let mut dup_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    for sess in sessions {
+        *dup_counts
+            .entry((sess.title.trim(), sess.provider.trim()))
+            .or_insert(0) += 1;
+    }
+
+    let mut suffix_counts: HashMap<(&str, &str, String), usize> = HashMap::new();
+    for sess in sessions {
+        let key = (
+            sess.title.trim(),
+            sess.provider.trim(),
+            short_session_id_suffix(&sess.id, 6),
+        );
+        *suffix_counts.entry(key).or_insert(0) += 1;
+    }
+
+    sessions
+        .iter()
+        .map(|sess| {
+            let title = sess.title.trim();
+            let provider = sess.provider.trim();
+            let display_title = if title.is_empty() {
+                "이름 없는 세션"
+            } else {
+                title
+            };
+            let is_dup = dup_counts.get(&(title, provider)).copied().unwrap_or(0) > 1;
+            if is_dup {
+                let short6 = short_session_id_suffix(&sess.id, 6);
+                let suffix = if suffix_counts
+                    .get(&(title, provider, short6.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    short_session_id_suffix(&sess.id, 12)
+                } else {
+                    short6
+                };
+                let id_tag = if suffix.is_empty() {
+                    "id 없음".to_string()
+                } else {
+                    format!("#{suffix}")
+                };
+                if provider.is_empty() {
+                    format!("{display_title} ({id_tag})")
+                } else {
+                    format!("{display_title} ({provider} · {id_tag})")
+                }
+            } else if provider.is_empty() {
+                display_title.to_string()
+            } else {
+                format!("{display_title} ({provider})")
+            }
+        })
+        .collect()
+}
+
+fn loaded_mcp_entry_from_spec(name: String, spec: &Value) -> LoadedMcpEntry {
+    let url = spec
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let command = spec
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let args: Vec<&str> = spec
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let transport = spec
+        .get("type")
+        .or_else(|| spec.get("transport"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !url.is_empty() {
+                "http".to_string()
+            } else if !command.is_empty() {
+                "stdio".to_string()
+            } else {
+                "미지정".to_string()
+            }
+        });
+    let target = if !url.is_empty() {
+        url
+    } else if !command.is_empty() {
+        if args.is_empty() {
+            command
+        } else {
+            format!("{command} {}", args.join(" "))
+        }
+    } else {
+        "대상 정보 없음".to_string()
+    };
+    let enabled = spec.get("enabled").and_then(Value::as_bool);
+    LoadedMcpEntry {
+        name,
+        transport,
+        target,
+        enabled,
+    }
+}
+
+/// Parses `LoadedSessionAgentConfig.mcp_servers` (`Array` or `Object`) into structured rows.
+pub fn parse_loaded_mcp_entries(value: &Value) -> Vec<LoadedMcpEntry> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| match item {
+                Value::String(name) => LoadedMcpEntry {
+                    name: name.clone(),
+                    transport: "미지정".to_string(),
+                    target: "대상 정보 없음".to_string(),
+                    enabled: None,
+                },
+                Value::Object(_) => {
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("서버 {}", idx + 1));
+                    let spec = item.get("spec").unwrap_or(item);
+                    loaded_mcp_entry_from_spec(name, spec)
+                }
+                other => LoadedMcpEntry {
+                    name: format!("서버 {}", idx + 1),
+                    transport: "기타".to_string(),
+                    target: other.to_string(),
+                    enabled: None,
+                },
+            })
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(name, spec)| loaded_mcp_entry_from_spec(name.clone(), spec))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn summarize_loaded_entry(item: &Value, fallback_label: &str) -> String {
+    if let Some(s) = item.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for key in ["path", "name", "title", "event", "command", "id"] {
+        if let Some(s) = item
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    fallback_label.to_string()
 }
 
 /// Builds a `PUT /api/agent-config/mcp` JSON payload inserting or updating one server entry.
@@ -238,14 +446,20 @@ pub struct AgentConfigPane {
     busy: bool,
     error_message: Option<String>,
     status_banner: Option<String>,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) editor_scroll: ScrollHandle,
+    editor_prepaint_scroll_offset: Point<Pixels>,
+    pub(crate) editor_content_size: Size<Pixels>,
+    editor_reveal_cursor: bool,
     active_field: Option<AgentFieldKey>,
     cursor_blink: CursorBlink,
     caret_visible: bool,
     field_geometry: HashMap<AgentFieldKey, (Bounds<Pixels>, Pixels)>,
-    editor_bounds: Option<Bounds<Pixels>>,
+    pub(crate) editor_bounds: Option<Bounds<Pixels>>,
     editor_caret_pos: Option<Point<Pixels>>,
     editor_lines: Vec<EditorLineMetrics>,
+    editor_lines_text: String,
+    pub(crate) layout_probe: Option<AgentConfigLayoutProbe>,
     request_generation: u64,
 }
 
@@ -300,6 +514,10 @@ impl AgentConfigPane {
             error_message: None,
             status_banner: None,
             scroll: ScrollHandle::new(),
+            editor_scroll: ScrollHandle::new(),
+            editor_prepaint_scroll_offset: Point::default(),
+            editor_content_size: Size::default(),
+            editor_reveal_cursor: false,
             active_field: None,
             cursor_blink: CursorBlink::default(),
             caret_visible: false,
@@ -307,8 +525,28 @@ impl AgentConfigPane {
             editor_bounds: None,
             editor_caret_pos: None,
             editor_lines: Vec::new(),
+            editor_lines_text: String::new(),
+            layout_probe: None,
             request_generation: 0,
         }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        if let Some(probe) = &self.layout_probe {
+            let cap = Rc::clone(probe);
+            el.on_children_prepainted(move |children, _, _| {
+                let mut sink = cap.borrow_mut();
+                for (ix, child) in children.iter().enumerate() {
+                    sink.push((format!("{tag}[{ix}]"), *child));
+                }
+            })
+        } else {
+            el
+        }
+    }
+
+    fn reset_editor_scroll(&self) {
+        self.editor_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
     pub fn set_on_back_to_settings(&mut self, cb: BackToSettingsCallback) {
@@ -318,7 +556,11 @@ impl AgentConfigPane {
     pub fn set_snapshot_data(&mut self, data: AgentConfigSnapshotData, cx: &mut Context<Self>) {
         self.files = data.files;
         if let Some(content) = data.loaded_file {
-            self.selected_file = Some((content.root.clone(), content.path.clone()));
+            let next = (content.root.clone(), content.path.clone());
+            if self.selected_file.as_ref() != Some(&next) {
+                self.reset_editor_scroll();
+            }
+            self.selected_file = Some(next);
             self.file_draft = seeded_buf(&content.content);
             self.loaded_file = Some(content);
         }
@@ -492,7 +734,11 @@ impl AgentConfigPane {
                 return;
             }
         };
-        self.selected_file = Some((root.clone(), path.clone()));
+        let next = (root.clone(), path.clone());
+        if self.selected_file.as_ref() != Some(&next) {
+            self.reset_editor_scroll();
+        }
+        self.selected_file = Some(next);
         self.confirm_delete_file = false;
         self.file_diff = None;
         self.error_message = None;
@@ -736,6 +982,7 @@ impl AgentConfigPane {
                         view.selected_file = None;
                         view.loaded_file = None;
                         view.file_draft.clear();
+                        view.reset_editor_scroll();
                         view.reload_all(cx);
                     }
                     Err(err) => {
@@ -975,6 +1222,165 @@ impl AgentConfigPane {
         cx.notify();
     }
 
+    fn editor_page_lines(&self) -> usize {
+        let vp_h = f32::from(self.editor_scroll.bounds().size.height);
+        if vp_h > EDITOR_LINE_HEIGHT_PX {
+            ((vp_h - EDITOR_TOP_PAD_PX * 2.0) / EDITOR_LINE_HEIGHT_PX)
+                .floor()
+                .max(1.0) as usize
+        } else {
+            ((420.0 - EDITOR_TOP_PAD_PX * 2.0) / EDITOR_LINE_HEIGHT_PX).floor() as usize
+        }
+    }
+
+    fn sync_editor_scroll_to_cursor(&mut self) {
+        let text = self.file_draft.text();
+        let cursor = floor_char_boundary(text, self.file_draft.selected_range().end);
+        let (row, col_bytes) = line_col_for_offset(text, cursor);
+        let line_count = text.split('\n').count().max(1);
+        let content_h = line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0;
+        let shaped_x = self
+            .editor_lines
+            .get(row)
+            .map(|line| {
+                let col = col_bytes.min(line.clean_len);
+                f32::from(line.shaped.x_for_index(col))
+            })
+            .unwrap_or(0.0);
+        let content_w = f32::from(self.editor_content_size.width);
+        self.reveal_editor_cursor(row, shaped_x, content_w, content_h);
+    }
+
+    fn reveal_editor_cursor(
+        &mut self,
+        row: usize,
+        shaped_x: f32,
+        content_w: f32,
+        content_h: f32,
+    ) {
+        let vp_size = self.editor_scroll.bounds().size;
+        let line_count = self.file_draft.text().split('\n').count().max(1);
+        let default_vp_h =
+            (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0).clamp(240.0, 420.0);
+        let vp_h = if f32::from(vp_size.height) > 0.0 {
+            f32::from(vp_size.height)
+        } else {
+            default_vp_h
+        };
+        let total_h = content_h.max(vp_h);
+        let max_scroll_y = (total_h - vp_h)
+            .max(f32::from(self.editor_scroll.max_offset().height))
+            .max(0.0);
+        let offset = self.editor_scroll.offset();
+        let mut scroll_top = (-f32::from(offset.y)).clamp(0.0, max_scroll_y);
+
+        let caret_top = EDITOR_TOP_PAD_PX + row as f32 * EDITOR_LINE_HEIGHT_PX;
+        let caret_bottom = caret_top + EDITOR_LINE_HEIGHT_PX;
+        if caret_top < scroll_top + EDITOR_TOP_PAD_PX {
+            scroll_top = if row == 0 {
+                0.0
+            } else {
+                (caret_top - EDITOR_TOP_PAD_PX).max(0.0)
+            };
+        } else if caret_bottom > scroll_top + vp_h - EDITOR_TOP_PAD_PX {
+            scroll_top = (caret_bottom + EDITOR_TOP_PAD_PX - vp_h).clamp(0.0, max_scroll_y);
+        }
+
+        let vp_w = f32::from(vp_size.width);
+        let mut next_x = f32::from(offset.x);
+        if vp_w > 0.0 {
+            let total_w = content_w.max(vp_w);
+            let max_scroll_x = (total_w - vp_w)
+                .max(f32::from(self.editor_scroll.max_offset().width))
+                .max(0.0);
+            let mut scroll_left = (-f32::from(offset.x)).clamp(0.0, max_scroll_x);
+            let caret_x = EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX + shaped_x;
+            if caret_x < scroll_left + EDITOR_TEXT_PAD_X_PX {
+                scroll_left = if shaped_x <= 0.0 {
+                    0.0
+                } else {
+                    (caret_x - EDITOR_TEXT_PAD_X_PX).max(0.0)
+                };
+            } else if caret_x + 2.0 > scroll_left + vp_w - EDITOR_TEXT_PAD_X_PX {
+                scroll_left = (caret_x + EDITOR_TEXT_PAD_X_PX - vp_w).clamp(0.0, max_scroll_x);
+            }
+            next_x = -scroll_left;
+        }
+
+        self.editor_scroll
+            .set_offset(gpui::point(px(next_x), px(-scroll_top)));
+    }
+
+    pub(crate) fn focus_editor_at_point(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_field(AgentFieldKey::FileEditor, window, cx);
+        if let Some(point) = pos
+            && let Some(offset) = self.editor_byte_offset_for_point(point)
+        {
+            self.file_draft.set_cursor_utf8(offset);
+            self.editor_reveal_cursor = true;
+            self.sync_editor_scroll_to_cursor();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_editor_scroll_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let max_offset = self.editor_scroll.max_offset();
+        let has_y_overflow = max_offset.height > px(0.0);
+        let has_x_overflow = max_offset.width > px(0.0);
+        let delta = event.delta.pixel_delta(window.line_height());
+
+        let mut clamped = self.editor_scroll.offset();
+        clamped.x = clamped.x.clamp(-max_offset.width, px(0.0));
+        clamped.y = clamped.y.clamp(-max_offset.height, px(0.0));
+        self.editor_scroll.set_offset(clamped);
+
+        let wants_y = delta.y != px(0.0);
+        let wants_x = delta.x != px(0.0);
+        let intercepted = (wants_y && has_y_overflow) || (wants_x && has_x_overflow);
+        if intercepted {
+            cx.stop_propagation();
+        }
+        intercepted
+    }
+
+    fn effective_editor_bounds(&self) -> Option<Bounds<Pixels>> {
+        let mut bounds = self.editor_bounds?;
+        bounds.origin += self.editor_scroll.offset() - self.editor_prepaint_scroll_offset;
+        Some(bounds)
+    }
+
+    pub fn editor_byte_offset_for_point(&self, point: Point<Pixels>) -> Option<usize> {
+        let bounds = self.effective_editor_bounds()?;
+        let text = self.file_draft.text();
+        if self.editor_lines.is_empty() {
+            return Some(0);
+        }
+        let rel_y = ((point.y - bounds.top() - px(EDITOR_TOP_PAD_PX)) / px(EDITOR_LINE_HEIGHT_PX))
+            .floor()
+            .max(0.0) as usize;
+        if rel_y >= self.editor_lines.len() {
+            return Some(text.len());
+        }
+        let line = &self.editor_lines[rel_y];
+        let rel_x = (point.x - bounds.left() - px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX))
+            .max(px(0.0));
+        let col = line
+            .shaped
+            .closest_index_for_x(rel_x)
+            .min(line.clean_len);
+        Some(floor_char_boundary(text, line.byte_start + col))
+    }
+
     fn on_paste(
         &mut self,
         _: &AgentConfigPaste,
@@ -992,6 +1398,10 @@ impl AgentConfigPane {
         };
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_text_in_range(None, &clean);
+            if is_multiline {
+                self.editor_reveal_cursor = true;
+                self.sync_editor_scroll_to_cursor();
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -1050,6 +1460,10 @@ impl AgentConfigPane {
                         };
                         if let Some(buf) = self.active_composer_mut() {
                             buf.replace_text_in_range(None, &clean);
+                            if active == AgentFieldKey::FileEditor {
+                                self.editor_reveal_cursor = true;
+                                self.sync_editor_scroll_to_cursor();
+                            }
                             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                             cx.notify();
                         }
@@ -1076,6 +1490,11 @@ impl AgentConfigPane {
             }
         }
 
+        let page_step = if active == AgentFieldKey::FileEditor {
+            self.editor_page_lines() as isize
+        } else {
+            1
+        };
         let handled = match event.keystroke.key.as_str() {
             "enter" if active == AgentFieldKey::FileEditor => {
                 if let Some(buf) = self.active_composer_mut() {
@@ -1097,6 +1516,26 @@ impl AgentConfigPane {
             "down" if active == AgentFieldKey::FileEditor => {
                 if let Some(buf) = self.active_composer_mut() {
                     let next = move_cursor_vertical(buf.text(), buf.selected_range().end, 1);
+                    buf.set_cursor_utf8(next);
+                    true
+                } else {
+                    false
+                }
+            }
+            "pageup" if active == AgentFieldKey::FileEditor => {
+                if let Some(buf) = self.active_composer_mut() {
+                    let next =
+                        move_cursor_vertical(buf.text(), buf.selected_range().end, -page_step);
+                    buf.set_cursor_utf8(next);
+                    true
+                } else {
+                    false
+                }
+            }
+            "pagedown" if active == AgentFieldKey::FileEditor => {
+                if let Some(buf) = self.active_composer_mut() {
+                    let next =
+                        move_cursor_vertical(buf.text(), buf.selected_range().end, page_step);
                     buf.set_cursor_utf8(next);
                     true
                 } else {
@@ -1148,6 +1587,10 @@ impl AgentConfigPane {
             _ => false,
         };
         if handled {
+            if active == AgentFieldKey::FileEditor && self.active_field == Some(AgentFieldKey::FileEditor) {
+                self.editor_reveal_cursor = true;
+                self.sync_editor_scroll_to_cursor();
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
             cx.stop_propagation();
@@ -1177,53 +1620,57 @@ impl AgentConfigPane {
             AgentFieldKey::McpArgs => &self.mcp_args,
             AgentFieldKey::LoadedSessionId => &self.loaded_session_id,
         };
-        div()
-            .flex_1()
-            .min_w(px(180.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .id(id)
-                    .w_full()
-                    .min_w_0()
-                    .h(px(34.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(if is_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .overflow_hidden()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.focus_field(key, window, cx);
+        self.probe_children(
+            "small-input",
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .w_full()
+                        .min_w_0()
+                        .h(px(34.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(if is_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .overflow_hidden()
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.focus_field(key, window, cx);
+                            }),
+                        )
+                        .child(AgentSingleLineInputHook {
+                            view: cx.entity(),
+                            key,
+                            palette,
+                            placeholder,
+                            text: buf.text().to_string(),
+                            selected: buf.selected_range(),
+                            marked: buf.marked_range(),
+                            is_active,
+                            focused: is_focused && self.caret_visible,
                         }),
-                    )
-                    .child(AgentSingleLineInputHook {
-                        view: cx.entity(),
-                        key,
-                        palette,
-                        placeholder,
-                        text: buf.text().to_string(),
-                        selected: buf.selected_range(),
-                        marked: buf.marked_range(),
-                        is_active,
-                        focused: is_focused && self.caret_visible,
-                    }),
-            )
+                ),
+        )
     }
 
     fn render_files_tab(
@@ -1333,18 +1780,25 @@ impl AgentConfigPane {
         let mut list_col = div()
             .w(px(230.0))
             .min_w(px(210.0))
+            .max_w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(
+            .child(self.probe_children(
+                "files-list-hdr",
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w_full()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg2))
@@ -1360,7 +1814,7 @@ impl AgentConfigPane {
                             cx.notify();
                         }),
                     )),
-            );
+            ));
 
         if self.files.is_empty() {
             list_col = list_col.child(
@@ -1404,8 +1858,11 @@ impl AgentConfigPane {
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
-                        .child(
+                        .child(self.probe_children(
+                            "files-row-hdr",
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1433,9 +1890,11 @@ impl AgentConfigPane {
                                         StatusTone::Idle
                                     },
                                 )),
-                        )
+                        ))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.fg4))
@@ -1452,6 +1911,8 @@ impl AgentConfigPane {
         if let Some(dir) = self.auto_memory_dir.as_deref() {
             list_col = list_col.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg4))
@@ -1461,7 +1922,8 @@ impl AgentConfigPane {
 
         let mut editor_col = card_surface(palette)
             .flex_1()
-            .min_w(px(310.0))
+            .min_w(px(280.0))
+            .max_w_full()
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -1469,114 +1931,126 @@ impl AgentConfigPane {
 
         if let Some((sel_root, sel_path)) = &self.selected_file {
             let header_label = format!("~/.{sel_root}/{sel_path}");
-            let mut toolbar = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(header_label),
-                        )
-                        .when(!exists, |row| row.child(neutral_chip(palette, "새 파일")))
-                        .when(dirty, |row| {
-                            row.child(status_pill(palette, "●", "수정됨", StatusTone::Needs))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(render_action_chip(
-                            "agent-file-revert",
-                            "되돌리기",
-                            dirty && !self.busy,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(loaded) = &this.loaded_file {
-                                    this.file_draft = seeded_buf(&loaded.content);
-                                    this.file_diff = None;
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                        .child(render_action_chip(
-                            "agent-file-diff",
-                            "변경 비교",
-                            !self.busy,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.preview_current_file_diff(cx);
-                            }),
-                        ))
-                        .when(exists, |row| {
-                            row.child(
+            let mut toolbar = self.probe_children(
+                "files-toolbar",
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(self.probe_children(
+                        "files-toolbar-left",
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
                                 div()
-                                    .id("agent-file-delete")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(header_label),
+                            )
+                            .when(!exists, |row| row.child(neutral_chip(palette, "새 파일")))
+                            .when(dirty, |row| {
+                                row.child(status_pill(palette, "●", "수정됨", StatusTone::Needs))
+                            }),
+                    ))
+                    .child(self.probe_children(
+                        "files-toolbar-actions",
+                        div()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(render_action_chip(
+                                "agent-file-revert",
+                                "되돌리기",
+                                dirty && !self.busy,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(loaded) = &this.loaded_file {
+                                        this.file_draft = seeded_buf(&loaded.content);
+                                        this.file_diff = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(render_action_chip(
+                                "agent-file-diff",
+                                "변경 비교",
+                                !self.busy,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.preview_current_file_diff(cx);
+                                }),
+                            ))
+                            .when(exists, |row| {
+                                row.child(
+                                    div()
+                                        .id("agent-file-delete")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(danger_fg)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .when(!self.busy, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    if this.confirm_delete_file {
+                                                        this.delete_current_file(cx);
+                                                    } else {
+                                                        this.confirm_delete_file = true;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child(if self.confirm_delete_file {
+                                            "삭제 확인"
+                                        } else {
+                                            "삭제"
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("agent-file-save")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .when(!self.busy, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                if this.confirm_delete_file {
-                                                    this.delete_current_file(cx);
-                                                } else {
-                                                    this.confirm_delete_file = true;
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
+                                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_current_file(cx);
+                                        }))
                                     })
-                                    .child(if self.confirm_delete_file {
-                                        "삭제 확인"
-                                    } else {
-                                        "삭제"
-                                    }),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("agent-file-save")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .when(!self.busy, |d| {
-                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_current_file(cx);
-                                    }))
-                                })
-                                .child("저장"),
-                        ),
-                );
+                                    .child("저장"),
+                            ),
+                    )),
+            );
             if self.confirm_delete_file {
                 toolbar = toolbar.child(render_action_chip(
                     "agent-file-delete-cancel",
@@ -1594,15 +2068,14 @@ impl AgentConfigPane {
             let editor_active = self.active_field == Some(AgentFieldKey::FileEditor);
             let editor_focused = self.focus_handle.is_focused(window);
             let line_count = self.file_draft.text().split('\n').count().max(1);
-            let editor_height = (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
-                .clamp(240.0, 420.0);
+            let viewport_height =
+                (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
+                    .clamp(240.0, 420.0);
 
             editor_col = editor_col.child(
                 div()
-                    .id("agent-markdown-editor")
                     .w_full()
                     .min_w_0()
-                    .h(px(editor_height))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1612,23 +2085,37 @@ impl AgentConfigPane {
                         rgba(palette.line2)
                     })
                     .overflow_hidden()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_field(AgentFieldKey::FileEditor, window, cx);
-                        }),
-                    )
-                    .child(AgentMultilineEditorHook {
-                        view: cx.entity(),
-                        palette,
-                        text: self.file_draft.text().to_string(),
-                        selected: self.file_draft.selected_range(),
-                        marked: self.file_draft.marked_range(),
-                        is_active: editor_active,
-                        focused: editor_focused && self.caret_visible,
-                        height_px: editor_height,
-                    }),
+                    .child(
+                        div()
+                            .id("agent-markdown-editor")
+                            .block()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(viewport_height))
+                            .overflow_scroll()
+                            .track_scroll(&self.editor_scroll)
+                            .cursor_text()
+                            .on_scroll_wheel(cx.listener(|this, event, window, cx| {
+                                let _ = this.handle_editor_scroll_wheel(event, window, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                    this.focus_editor_at_point(Some(event.position), window, cx);
+                                }),
+                            )
+                            .child(AgentMultilineEditorHook {
+                                view: cx.entity(),
+                                palette,
+                                text: self.file_draft.text().to_string(),
+                                selected: self.file_draft.selected_range(),
+                                marked: self.file_draft.marked_range(),
+                                is_active: editor_active,
+                                focused: editor_focused && self.caret_visible,
+                                viewport_height_px: viewport_height,
+                                reveal_cursor: self.editor_reveal_cursor,
+                            }),
+                    ),
             );
 
             if let Some(diff_resp) = &self.file_diff {
@@ -1640,6 +2127,7 @@ impl AgentConfigPane {
                 editor_col = editor_col.child(
                     well_surface(palette)
                         .w_full()
+                        .min_w_0()
                         .p(px(10.0))
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(11.0))
@@ -1658,16 +2146,18 @@ impl AgentConfigPane {
             );
         }
 
-        root.child(
+        root.child(self.probe_children(
+            "files-split",
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_start()
                 .gap(px(12.0))
                 .child(list_col)
                 .child(editor_col),
-        )
+        ))
     }
 
     fn render_mcp_tab(
@@ -1680,9 +2170,11 @@ impl AgentConfigPane {
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        root = root.child(
+        root = root.child(self.probe_children(
+            "mcp-hdr",
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -1690,11 +2182,16 @@ impl AgentConfigPane {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
                             div()
+                                .min_w_0()
+                                .max_w_full()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
@@ -1702,6 +2199,8 @@ impl AgentConfigPane {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .max_w_full()
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.fg3))
                                 .child("에이전트가 사용할 MCP 서버를 직접 추가·수정·제거합니다."),
@@ -1743,7 +2242,7 @@ impl AgentConfigPane {
                                 .child("+ MCP 서버 추가"),
                         ),
                 ),
-        );
+        ));
 
         if self.mcp_form_open {
             root = root.child(
@@ -1914,37 +2413,43 @@ impl AgentConfigPane {
                 };
                 let srv_edit = srv.clone();
                 let srv_del_name = srv.name.clone();
-                root = root.child(
+                root = root.child(self.probe_children(
+                    "mcp-card",
                     card_surface(palette)
                         .w_full()
+                        .min_w_0()
                         .p(px(14.0))
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
+                        .flex_col()
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(220.0))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(self.probe_children(
+                                    "mcp-card-hdr",
                                     div()
+                                        .max_w_full()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(
                                             div()
+                                                .flex_shrink_0()
+                                                .max_w_full()
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(srv.name.clone()),
                                         )
-                                        .child(neutral_chip(palette, srv.transport.clone()))
-                                        .child(neutral_chip(palette, srv.scope.clone()))
+                                        .child(wrapping_neutral_chip(palette, srv.transport.clone()))
+                                        .child(wrapping_neutral_chip(palette, srv.scope.clone()))
                                         .child(status_pill(
                                             palette,
                                             if srv.enabled { "✓" } else { "⏸" },
@@ -1955,72 +2460,81 @@ impl AgentConfigPane {
                                                 StatusTone::Idle
                                             },
                                         )),
-                                )
-                                .child(
+                                ))
+                                .child(self.probe_children(
+                                    "mcp-card-actions",
                                     div()
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(palette.fg2))
-                                        .child(summary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(palette.fg4))
-                                        .child(format!("출처: {} · {}", srv.provider, srv.file)),
-                                ),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .child(render_action_chip(
+                                            ("mcp-edit", ix),
+                                            "수정",
+                                            !self.busy,
+                                            palette,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.mcp_form_open = true;
+                                                this.mcp_name = seeded_buf(&srv_edit.name);
+                                                this.mcp_transport_http =
+                                                    srv_edit.transport == "http";
+                                                this.mcp_target =
+                                                    seeded_buf(if this.mcp_transport_http {
+                                                        &srv_edit.url
+                                                    } else {
+                                                        &srv_edit.command
+                                                    });
+                                                this.mcp_args =
+                                                    seeded_buf(&srv_edit.args.join(" "));
+                                                this.mcp_enabled = srv_edit.enabled;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id(("mcp-del-btn", ix))
+                                                .px(px(9.0))
+                                                .py(px(5.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .text_size(px(11.5))
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .flex_shrink_0()
+                                                .when(!self.busy, |d| {
+                                                    d.cursor_pointer().on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.delete_mcp_server(
+                                                                srv_del_name.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                })
+                                                .child("삭제"),
+                                        ),
+                                )),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .child(render_action_chip(
-                                    ("mcp-edit", ix),
-                                    "수정",
-                                    !self.busy,
-                                    palette,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.mcp_form_open = true;
-                                        this.mcp_name = seeded_buf(&srv_edit.name);
-                                        this.mcp_transport_http = srv_edit.transport == "http";
-                                        this.mcp_target = seeded_buf(if this.mcp_transport_http {
-                                            &srv_edit.url
-                                        } else {
-                                            &srv_edit.command
-                                        });
-                                        this.mcp_args = seeded_buf(&srv_edit.args.join(" "));
-                                        this.mcp_enabled = srv_edit.enabled;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .id(("mcp-del-btn", ix))
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(radius::MD))
-                                        .bg(danger_bg)
-                                        .border_1()
-                                        .border_color(danger_border)
-                                        .text_size(px(11.5))
-                                        .text_color(danger_fg)
-                                        .whitespace_nowrap()
-                                        .when(!self.busy, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    this.delete_mcp_server(
-                                                        srv_del_name.clone(),
-                                                        cx,
-                                                    );
-                                                },
-                                            ))
-                                        })
-                                        .child("삭제"),
-                                ),
+                                .w_full()
+                                .min_w_0()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg2))
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg4))
+                                .child(format!("출처: {} · {}", srv.provider, srv.file)),
                         ),
-                );
+                ));
             }
         }
         root
@@ -2035,13 +2549,27 @@ impl AgentConfigPane {
         let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
 
-        let mut session_pills = div().w_full().flex().flex_wrap().items_center().gap(px(6.0));
-        for (ix, sess) in self.sessions.iter().take(6).enumerate() {
+        let displayed_sessions: Vec<&AgentConfigSessionRef> = self.sessions.iter().take(6).collect();
+        let pill_labels = format_session_pill_labels(&self.sessions);
+        let mut session_pills = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (ix, sess) in displayed_sessions.iter().enumerate() {
             let sid = sess.id.clone();
             let active = self.loaded_session_id.text().trim() == sid;
+            let pill_label = pill_labels
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| format!("{} ({})", sess.title, sess.provider));
             session_pills = session_pills.child(
                 div()
                     .id(("loaded-sess-pill", ix))
+                    .flex_shrink_0()
+                    .max_w_full()
                     .px(px(9.0))
                     .py(px(4.5))
                     .rounded(px(radius::PILL))
@@ -2062,12 +2590,11 @@ impl AgentConfigPane {
                     } else {
                         rgb(palette.fg2)
                     })
-                    .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.load_session_config(sid.clone(), cx);
                     }))
-                    .child(format!("{} ({})", sess.title, sess.provider)),
+                    .child(pill_label),
             );
         }
 
@@ -2085,7 +2612,9 @@ impl AgentConfigPane {
                         .text_color(rgb(palette.fg))
                         .child("세션에 로드된 에이전트 구성 검사"),
                 )
-                .when(!self.sessions.is_empty(), |card| card.child(session_pills))
+                .when(!self.sessions.is_empty(), |card| {
+                    card.child(self.probe_children("loaded-pills", session_pills))
+                })
                 .child(
                     div()
                         .w_full()
@@ -2128,44 +2657,197 @@ impl AgentConfigPane {
         );
 
         if let Some(loaded) = &self.loaded_session_config {
-            let mcp_json = serde_json::to_string_pretty(&loaded.mcp_servers).unwrap_or_default();
-            root = root.child(
-                card_surface(palette)
+            let mcp_entries = parse_loaded_mcp_entries(&loaded.mcp_servers);
+            let session_title = self
+                .sessions
+                .iter()
+                .find(|s| s.id == loaded.session_id)
+                .map(|s| s.title.trim())
+                .filter(|t| !t.is_empty());
+            let session_heading = match session_title {
+                Some(title) => format!("세션: {title} ({})", loaded.session_id),
+                None => format!("세션: {}", loaded.session_id),
+            };
+            let provider_chip = if loaded.provider.trim().is_empty() {
+                "도구 미지정".to_string()
+            } else {
+                loaded.provider.clone()
+            };
+            let all_empty = mcp_entries.is_empty()
+                && loaded.files.is_empty()
+                && loaded.hooks.is_empty()
+                && loaded.skills.is_empty();
+
+            let mut card = card_surface(palette)
+                .w_full()
+                .min_w_0()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(self.probe_children(
+                    "loaded-summary-hdr",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(session_heading),
+                        )
+                        .child(wrapping_neutral_chip(palette, provider_chip))
+                        .child(wrapping_neutral_chip(
+                            palette,
+                            format!(
+                                "MCP {} · 파일 {} · 훅 {} · 스킬 {}",
+                                mcp_entries.len(),
+                                loaded.files.len(),
+                                loaded.hooks.len(),
+                                loaded.skills.len()
+                            ),
+                        )),
+                ));
+
+            if all_empty {
+                card = card.child(
+                    well_surface(palette)
+                        .w_full()
+                        .p(px(12.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("이 세션에 연결된 MCP 서버, 구성 파일, 훅, 스킬 설정이 아직 없습니다."),
+                );
+            } else {
+                let mut mcp_box = well_surface(palette)
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("연결된 MCP 서버 ({})", mcp_entries.len())),
+                    );
+                if mcp_entries.is_empty() {
+                    mcp_box = mcp_box.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("연결된 MCP 서버가 없습니다."),
+                    );
+                } else {
+                    for entry in &mcp_entries {
+                        mcp_box = mcp_box.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(8.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(self.probe_children(
+                                    "loaded-mcp-hdr",
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w_full()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .child(entry.name.clone()),
+                                        )
+                                        .child(wrapping_neutral_chip(palette, entry.transport.clone()))
+                                        .when_some(entry.enabled, |row, enabled| {
+                                            row.child(status_pill(
+                                                palette,
+                                                if enabled { "✓" } else { "⏸" },
+                                                if enabled { "활성" } else { "비활성" },
+                                                if enabled {
+                                                    StatusTone::Done
+                                                } else {
+                                                    StatusTone::Idle
+                                                },
+                                            ))
+                                        }),
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(entry.target.clone()),
+                                ),
+                        );
+                    }
+                }
+                card = card.child(mcp_box);
+
+                for (title, items, fallback_prefix) in [
+                    ("적용된 파일", &loaded.files, "파일"),
+                    ("적용된 훅", &loaded.hooks, "훅"),
+                    ("적용된 스킬", &loaded.skills, "스킬"),
+                ] {
+                    if !items.is_empty() {
+                        let mut list_box = div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!("세션: {}", loaded.session_id)),
-                            )
-                            .child(neutral_chip(palette, loaded.provider.clone()))
-                            .child(neutral_chip(
-                                palette,
-                                format!("파일 {} · 훅 {} · 스킬 {}", loaded.files.len(), loaded.hooks.len(), loaded.skills.len()),
-                            )),
-                    )
-                    .child(
-                        well_surface(palette)
-                            .w_full()
-                            .p(px(10.0))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.fg2))
-                            .child(format!("mcpServers:\n{mcp_json}")),
-                    ),
-            );
+                            .gap(px(6.0));
+                        for (idx, item) in items.iter().enumerate() {
+                            let label = summarize_loaded_entry(
+                                item,
+                                &format!("{fallback_prefix} {}", idx + 1),
+                            );
+                            list_box = list_box.child(wrapping_neutral_chip(palette, label));
+                        }
+                        card = card.child(
+                            well_surface(palette)
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{title} ({})", items.len())),
+                                )
+                                .child(self.probe_children("loaded-extra-chips", list_box)),
+                        );
+                    }
+                }
+            }
+            root = root.child(card);
         } else {
             root = root.child(
                 well_surface(palette)
@@ -2173,7 +2855,7 @@ impl AgentConfigPane {
                     .p(px(16.0))
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("세션을 선택하고 '적용된 설정 보기'를 누르면 사용 중인 AI 제공자와 MCP 서버 목록을 확인합니다."),
+                    .child("세션을 선택하고 '적용된 설정 보기'를 누르면 사용 중인 실행 도구와 MCP 서버 목록을 확인합니다."),
             );
         }
         root
@@ -2200,61 +2882,72 @@ impl AgentConfigPane {
         } else {
             for hook in &self.hooks {
                 let enabled = hook.enabled.unwrap_or(true);
-                root = root.child(
+                root = root.child(self.probe_children(
+                    "hooks-card",
                     card_surface(palette)
                         .w_full()
+                        .min_w_0()
                         .p(px(14.0))
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(200.0))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(self.probe_children(
+                                    "hooks-card-hdr",
                                     div()
+                                        .max_w_full()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(
                                             div()
+                                                .flex_shrink_0()
+                                                .max_w_full()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(hook.event.clone()),
                                         )
                                         .when_some(hook.matcher.clone(), |row, m| {
-                                            row.child(neutral_chip(palette, m))
+                                            row.child(wrapping_neutral_chip(palette, m))
                                         })
-                                        .child(neutral_chip(palette, hook.provider.clone())),
-                                )
-                                .when_some(hook.command.clone(), |col, cmd| {
-                                    col.child(
-                                        div()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(cmd),
-                                    )
-                                }),
+                                        .child(wrapping_neutral_chip(
+                                            palette,
+                                            hook.provider.clone(),
+                                        )),
+                                ))
+                                .child(status_pill(
+                                    palette,
+                                    if enabled { "✓" } else { "⏸" },
+                                    if enabled { "활성" } else { "비활성" },
+                                    if enabled {
+                                        StatusTone::Done
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )),
                         )
-                        .child(status_pill(
-                            palette,
-                            if enabled { "✓" } else { "⏸" },
-                            if enabled { "활성" } else { "비활성" },
-                            if enabled {
-                                StatusTone::Done
-                            } else {
-                                StatusTone::Idle
-                            },
-                        )),
-                );
+                        .when_some(hook.command.clone(), |col, cmd| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(cmd),
+                            )
+                        }),
+                ));
             }
         }
         root
@@ -2281,67 +2974,80 @@ impl AgentConfigPane {
         } else {
             for skill in &self.skills {
                 let enabled = skill.enabled.unwrap_or(true);
-                root = root.child(
+                root = root.child(self.probe_children(
+                    "skills-card",
                     card_surface(palette)
                         .w_full()
+                        .min_w_0()
                         .p(px(14.0))
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(200.0))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(self.probe_children(
+                                    "skills-card-hdr",
                                     div()
+                                        .max_w_full()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(
                                             div()
+                                                .flex_shrink_0()
+                                                .max_w_full()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
                                                 .child(skill.name.clone()),
                                         )
-                                        .child(neutral_chip(palette, skill.provider.clone()))
+                                        .child(wrapping_neutral_chip(
+                                            palette,
+                                            skill.provider.clone(),
+                                        ))
                                         .when_some(skill.visibility.clone(), |row, vis| {
-                                            row.child(neutral_chip(palette, vis))
+                                            row.child(wrapping_neutral_chip(palette, vis))
                                         }),
-                                )
-                                .when_some(skill.path.clone(), |col, p| {
-                                    col.child(
-                                        div()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(palette.fg4))
-                                            .child(p),
-                                    )
-                                }),
+                                ))
+                                .child(status_pill(
+                                    palette,
+                                    if enabled { "✓" } else { "○" },
+                                    if enabled { "켜짐" } else { "꺼짐" },
+                                    if enabled {
+                                        StatusTone::Done
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )),
                         )
-                        .child(status_pill(
-                            palette,
-                            if enabled { "✓" } else { "○" },
-                            if enabled { "켜짐" } else { "꺼짐" },
-                            if enabled {
-                                StatusTone::Done
-                            } else {
-                                StatusTone::Idle
-                            },
-                        )),
-                );
+                        .when_some(skill.path.clone(), |col, p| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg4))
+                                    .child(p),
+                            )
+                        }),
+                ));
             }
         }
 
-        root.child(
+        root.child(self.probe_children(
+            "skills-legend",
             well_surface(palette)
                 .w_full()
+                .min_w_0()
                 .p(px(12.0))
                 .flex()
                 .flex_wrap()
@@ -2354,11 +3060,11 @@ impl AgentConfigPane {
                         .text_color(rgb(palette.fg))
                         .child("스킬 공개 단계:"),
                 )
-                .child(neutral_chip(palette, "끔 · 에이전트/메뉴 숨김"))
-                .child(neutral_chip(palette, "이름만 · 설명 생략"))
-                .child(neutral_chip(palette, "사용자 전용 · /명령만 허용"))
-                .child(neutral_chip(palette, "켜짐 · 에이전트 전체 노출")),
-        )
+                .child(wrapping_neutral_chip(palette, "끔 · 에이전트/메뉴 숨김"))
+                .child(wrapping_neutral_chip(palette, "이름만 · 설명 생략"))
+                .child(wrapping_neutral_chip(palette, "사용자 전용 · /명령만 허용"))
+                .child(wrapping_neutral_chip(palette, "켜짐 · 에이전트 전체 노출")),
+        ))
     }
 
     /// Renders the complete pane tree inside an arbitrary window/test width without requiring live HTTP.
@@ -2377,104 +3083,123 @@ impl AgentConfigPane {
             .map(|p| format!("프로젝트: {}", p.name))
             .unwrap_or_else(|| "범위: 전체 (글로벌)".to_string());
 
-        let header = div()
-            .w_full()
-            .max_w(px(920.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(240.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icon_svg(
-                                IconName::Settings,
-                                16.0,
-                                Hsla::from(rgb(palette.fg2)),
+        let header = self.probe_children(
+            "body-header",
+            div()
+                .w_full()
+                .max_w(px(920.0))
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(240.0))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon_svg(
+                                    IconName::Settings,
+                                    16.0,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("에이전트 구성"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬을 직접 편집합니다."),
+                        ),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .when_some(on_back, |row, cb| {
+                            row.child(render_action_chip(
+                                "agent-cfg-back",
+                                "← 설정",
+                                true,
+                                palette,
+                                move |_, window, cx| cb(window, cx),
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("에이전트 구성"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.fg3))
-                            .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬을 직접 편집합니다."),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .when_some(on_back, |row, cb| {
-                        row.child(render_action_chip(
-                            "agent-cfg-back",
-                            "← 설정",
-                            true,
-                            palette,
-                            move |_, window, cx| cb(window, cx),
-                        ))
-                    })
-                    .child(render_action_chip(
-                        "agent-cfg-scope",
-                        &scope_label,
-                        !self.busy,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            if this.projects.is_empty() {
-                                this.selected_project_id = None;
-                            } else {
-                                this.selected_project_id = match this.selected_project_id.as_deref()
-                                {
-                                    None => Some(this.projects[0].id.clone()),
-                                    Some(cur) => {
-                                        let idx = this
-                                            .projects
-                                            .iter()
-                                            .position(|p| p.id == cur)
-                                            .unwrap_or(0);
-                                        if idx + 1 < this.projects.len() {
-                                            Some(this.projects[idx + 1].id.clone())
-                                        } else {
-                                            None
-                                        }
+                        })
+                        .child(
+                            render_action_chip(
+                                "agent-cfg-scope",
+                                &scope_label,
+                                !self.busy,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.projects.is_empty() {
+                                        this.selected_project_id = None;
+                                    } else {
+                                        this.selected_project_id =
+                                            match this.selected_project_id.as_deref() {
+                                                None => Some(this.projects[0].id.clone()),
+                                                Some(cur) => {
+                                                    let idx = this
+                                                        .projects
+                                                        .iter()
+                                                        .position(|p| p.id == cur)
+                                                        .unwrap_or(0);
+                                                    if idx + 1 < this.projects.len() {
+                                                        Some(this.projects[idx + 1].id.clone())
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            };
                                     }
-                                };
-                            }
-                            this.selected_file = None;
-                            this.loaded_file = None;
-                            this.reload_all(cx);
-                        }),
-                    ))
-                    .child(render_action_chip(
-                        "agent-cfg-refresh",
-                        "새로고침",
-                        !self.loading,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.reload_all(cx);
-                        }),
-                    )),
-            );
+                                    this.selected_file = None;
+                                    this.loaded_file = None;
+                                    this.reset_editor_scroll();
+                                    this.reload_all(cx);
+                                }),
+                            )
+                            .min_w_0()
+                            .max_w_full()
+                            .whitespace_normal(),
+                        )
+                        .child(render_action_chip(
+                            "agent-cfg-refresh",
+                            "새로고침",
+                            !self.loading,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.reload_all(cx);
+                            }),
+                        )),
+                ),
+        );
 
         let mut tab_strip = div()
             .w_full()
@@ -2536,35 +3261,43 @@ impl AgentConfigPane {
         if let Some(err) = self.error_message.as_deref() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             body_col = body_col.child(
-                div()
-                    .w_full()
-                    .max_w(px(920.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(radius::LG))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(12.0))
-                    .text_color(danger_fg)
-                    .child(err.to_string()),
+                self.probe_children(
+                    "err-banner",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(radius::LG))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(12.0))
+                        .text_color(danger_fg)
+                        .child(div().min_w_0().max_w_full().child(err.to_string())),
+                ),
             );
         }
 
         if let Some(msg) = self.status_banner.as_deref() {
             body_col = body_col.child(
-                div()
-                    .w_full()
-                    .max_w(px(920.0))
-                    .px(px(14.0))
-                    .py(px(9.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(palette.active_border())
-                    .text_size(px(12.0))
-                    .text_color(rgb(palette.fg))
-                    .child(msg.to_string()),
+                self.probe_children(
+                    "status-banner",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(palette.active_border())
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.fg))
+                        .child(div().min_w_0().max_w_full().child(msg.to_string())),
+                ),
             );
         }
 
@@ -2637,6 +3370,10 @@ impl EntityInputHandler for AgentConfigPane {
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_text_in_range(range_utf16, &clean);
             self.error_message = None;
+            if active == AgentFieldKey::FileEditor {
+                self.editor_reveal_cursor = true;
+                self.sync_editor_scroll_to_cursor();
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -2661,6 +3398,10 @@ impl EntityInputHandler for AgentConfigPane {
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_and_mark_text_in_range(range_utf16, &clean, new_selected_range);
             self.error_message = None;
+            if active == AgentFieldKey::FileEditor {
+                self.editor_reveal_cursor = true;
+                self.sync_editor_scroll_to_cursor();
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -2668,13 +3409,38 @@ impl EntityInputHandler for AgentConfigPane {
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if self.active_field == Some(AgentFieldKey::FileEditor) {
-            let pos = self.editor_caret_pos.unwrap_or(element_bounds.origin);
+            if let Some(bounds) = self.effective_editor_bounds() {
+                let text = self.file_draft.text();
+                let byte_range = self.file_draft.range_from_utf16(&range_utf16);
+                let (row, clean_line, clean_col) = live_editor_line_for_offset(text, byte_range.start);
+                let palette = ThemePalette::for_mode(self.theme_mode);
+                let cached = (self.editor_lines_text == text)
+                    .then(|| self.editor_lines.get(row))
+                    .flatten();
+                let x_offset = if let Some(line) = cached {
+                    line.shaped
+                        .x_for_index(clean_col.min(line.clean_len))
+                } else {
+                    let shaped = shape_editor_line_text(&clean_line, palette, window);
+                    shaped.x_for_index(clean_col)
+                };
+                let x = bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + x_offset;
+                let y = bounds.top()
+                    + px(EDITOR_TOP_PAD_PX)
+                    + px(row as f32 * EDITOR_LINE_HEIGHT_PX);
+                return Some(Bounds::new(gpui::point(x, y), size(px(10.0), px(18.0))));
+            }
+            let delta = self.editor_scroll.offset() - self.editor_prepaint_scroll_offset;
+            let pos = self
+                .editor_caret_pos
+                .map(|p| p + delta)
+                .unwrap_or(element_bounds.origin);
             return Some(Bounds::new(pos, size(px(10.0), px(18.0))));
         }
         let (bounds, caret_x) = self
@@ -2696,18 +3462,12 @@ impl EntityInputHandler for AgentConfigPane {
         if self.active_field != Some(AgentFieldKey::FileEditor) {
             return None;
         }
-        let bounds = self.editor_bounds?;
-        let rel_y = ((point.y - bounds.top() - px(EDITOR_TOP_PAD_PX)) / px(EDITOR_LINE_HEIGHT_PX))
-            .floor()
-            .max(0.0) as usize;
-        let line = self.editor_lines.get(rel_y)?;
-        let rel_x = (point.x - bounds.left() - px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX))
-            .max(px(0.0));
-        let col = line
-            .shaped
-            .closest_index_for_x(rel_x)
-            .min(line.clean_len);
-        Some(line.byte_start + col)
+        let byte_offset = self.editor_byte_offset_for_point(point)?;
+        Some(
+            self.file_draft
+                .range_to_utf16(&(byte_offset..byte_offset))
+                .start,
+        )
     }
 }
 
@@ -2739,6 +3499,62 @@ impl Render for AgentConfigPane {
             .bg(rgb(palette.bg))
             .child(scroll)
     }
+}
+
+fn live_editor_line_for_offset(text: &str, target: usize) -> (usize, String, usize) {
+    let clamped = floor_char_boundary(text, target);
+    let (row, raw_col) = line_col_for_offset(text, clamped);
+    let raw_line = text.split('\n').nth(row).unwrap_or("");
+    let clean_line = raw_line.trim_end_matches('\r').replace('\r', " ");
+    let clean_col = if clean_line.is_empty() {
+        0
+    } else {
+        floor_char_boundary(&clean_line, raw_col.min(clean_line.len()))
+    };
+    (row, clean_line, clean_col)
+}
+
+fn shape_editor_line_text(
+    clean_line: &str,
+    palette: &ThemePalette,
+    window: &mut Window,
+) -> gpui::ShapedLine {
+    let font = gpui::font(MONO_FONT_FAMILY);
+    let color: Hsla = rgb(palette.fg).into();
+    let display: SharedString = if clean_line.is_empty() {
+        " ".into()
+    } else {
+        clean_line.to_string().into()
+    };
+    let runs = [TextRun {
+        len: display.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    window
+        .text_system()
+        .shape_line(display, px(11.5), &runs, None)
+}
+
+fn wrapping_neutral_chip(palette: &'static ThemePalette, label: impl Into<SharedString>) -> gpui::Div {
+    let (fg, bg, border) = palette.chip_colors();
+    div()
+        .flex_shrink_0()
+        .max_w_full()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
 }
 
 fn render_action_chip(
@@ -2787,9 +3603,14 @@ impl IntoElement for AgentSingleLineInputHook {
     }
 }
 
+struct SingleLinePrepaint {
+    line: gpui::ShapedLine,
+    scroll_x: Pixels,
+}
+
 impl gpui::Element for AgentSingleLineInputHook {
     type RequestLayoutState = ();
-    type PrepaintState = Option<gpui::ShapedLine>;
+    type PrepaintState = Option<SingleLinePrepaint>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -2892,12 +3713,22 @@ impl gpui::Element for AgentSingleLineInputHook {
         } else {
             floor_char_boundary(&clean, self.selected.end)
         };
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let caret_rel_x = shaped.x_for_index(cursor_utf8);
+        let inner_w = (bounds.size.width - px(20.0)).max(px(1.0));
+        let scroll_x = if self.is_active && caret_rel_x > inner_w {
+            caret_rel_x - inner_w
+        } else {
+            px(0.0)
+        };
+        let caret_x = bounds.left() + px(10.0) + caret_rel_x - scroll_x;
         let key = self.key;
         self.view.update(cx, |view, _| {
             view.field_geometry.insert(key, (bounds, caret_x));
         });
-        Some(shaped)
+        Some(SingleLinePrepaint {
+            line: shaped,
+            scroll_x,
+        })
     }
 
     fn paint(
@@ -2918,9 +3749,12 @@ impl gpui::Element for AgentSingleLineInputHook {
                 cx,
             );
         }
-        if let Some(line) = prepaint.take() {
+        if let Some(SingleLinePrepaint { line, scroll_x }) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
+                let origin = gpui::point(
+                    bounds.left() + px(10.0) - scroll_x,
+                    bounds.top() + px(8.0),
+                );
                 let _ = line.paint(origin, px(18.0), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
@@ -2947,7 +3781,8 @@ struct AgentMultilineEditorHook {
     marked: Option<Range<usize>>,
     is_active: bool,
     focused: bool,
-    height_px: f32,
+    viewport_height_px: f32,
+    reveal_cursor: bool,
 }
 
 impl IntoElement for AgentMultilineEditorHook {
@@ -2959,7 +3794,7 @@ impl IntoElement for AgentMultilineEditorHook {
 }
 
 impl gpui::Element for AgentMultilineEditorHook {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Option<EditorLayoutState>;
     type PrepaintState = EditorPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -2977,28 +3812,16 @@ impl gpui::Element for AgentMultilineEditorHook {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut style = gpui::Style::default();
-        style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(self.height_px).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&gpui::GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
         let font = gpui::font(MONO_FONT_FAMILY);
         let color: Hsla = rgb(self.palette.fg).into();
         let cursor_utf8 = floor_char_boundary(&self.text, self.selected.end);
         let mut shaped_lines = Vec::new();
         let mut shaped_numbers = Vec::new();
         let mut line_metrics = Vec::new();
-        let mut caret_pos = None;
+        let mut caret_rel_pos = None;
+        let mut cursor_row = 0usize;
+        let mut cursor_shaped_x = 0.0f32;
+        let mut max_line_width = 0.0f32;
         let mut offset = 0usize;
 
         for (line_idx, raw_line) in self.text.split('\n').enumerate() {
@@ -3073,6 +3896,7 @@ impl gpui::Element for AgentMultilineEditorHook {
             let shaped = window
                 .text_system()
                 .shape_line(display, px(11.5), &runs, None);
+            max_line_width = max_line_width.max(f32::from(shaped.width));
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
                 len: num_text.len(),
@@ -3085,16 +3909,15 @@ impl gpui::Element for AgentMultilineEditorHook {
             let num_shaped = window
                 .text_system()
                 .shape_line(num_text, px(10.5), &num_runs, None);
-            if caret_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
+            if caret_rel_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
                 let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
                 let col = floor_char_boundary(&clean_line, raw_col);
-                let x = bounds.left()
-                    + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX)
-                    + shaped.x_for_index(col);
-                let y = bounds.top()
-                    + px(EDITOR_TOP_PAD_PX)
-                    + px(line_idx as f32 * EDITOR_LINE_HEIGHT_PX);
-                caret_pos = Some(gpui::point(x, y));
+                let shaped_x = shaped.x_for_index(col);
+                let x = px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + shaped_x;
+                let y = px(EDITOR_TOP_PAD_PX) + px(line_idx as f32 * EDITOR_LINE_HEIGHT_PX);
+                cursor_row = line_idx;
+                cursor_shaped_x = f32::from(shaped_x);
+                caret_rel_pos = Some(gpui::point(x, y));
             }
             line_metrics.push(EditorLineMetrics {
                 byte_start: line_start,
@@ -3106,15 +3929,79 @@ impl gpui::Element for AgentMultilineEditorHook {
             offset = line_end + 1;
         }
 
+        let line_count = shaped_lines.len().max(1);
+        let content_width =
+            max_line_width + EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX * 2.0;
+        let content_height =
+            (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
+                .max(self.viewport_height_px);
+
+        if self.reveal_cursor {
+            self.view.update(cx, |v, _| {
+                v.reveal_editor_cursor(
+                    cursor_row,
+                    cursor_shaped_x,
+                    content_width,
+                    content_height,
+                );
+                v.editor_reveal_cursor = false;
+            });
+        }
+
+        let mut style = gpui::Style {
+            flex_shrink: 0.0,
+            ..Default::default()
+        };
+        style.size.width = gpui::relative(1.0).into();
+        style.min_size.width = px(content_width).into();
+        style.size.height = px(content_height).into();
+
+        let layout_id = window.request_layout(style, [], cx);
+
+        let state = EditorLayoutState {
+            lines: shaped_lines,
+            line_numbers: shaped_numbers,
+            line_metrics,
+            content_width,
+            content_height,
+            caret_rel_pos,
+        };
+        (layout_id, Some(state))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some(state) = request_layout.take() else {
+            return EditorPrepaint {
+                lines: Vec::new(),
+                line_numbers: Vec::new(),
+                caret_pos: None,
+            };
+        };
+        let caret_pos = state.caret_rel_pos.map(|rel| bounds.origin + rel);
+        let content_size = size(
+            px(state.content_width).max(bounds.size.width),
+            px(state.content_height).max(bounds.size.height),
+        );
         self.view.update(cx, |v, _| {
             v.editor_bounds = Some(bounds);
+            v.editor_prepaint_scroll_offset = v.editor_scroll.offset();
+            v.editor_content_size = content_size;
             v.editor_caret_pos = caret_pos;
-            v.editor_lines = line_metrics;
+            v.editor_lines = state.line_metrics;
+            v.editor_lines_text = self.text.clone();
         });
 
         EditorPrepaint {
-            lines: shaped_lines,
-            line_numbers: shaped_numbers,
+            lines: state.lines,
+            line_numbers: state.line_numbers,
             caret_pos,
         }
     }
@@ -3137,6 +4024,17 @@ impl gpui::Element for AgentMultilineEditorHook {
                 cx,
             );
         }
+        let viewport_bounds = self.view.read(cx).editor_scroll.bounds();
+        let visible_top = if viewport_bounds.size.height > px(0.0) {
+            viewport_bounds.top().max(bounds.top())
+        } else {
+            bounds.top()
+        };
+        let visible_bottom = if viewport_bounds.size.height > px(0.0) {
+            viewport_bounds.bottom().min(bounds.bottom())
+        } else {
+            bounds.bottom()
+        };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(gpui::fill(
                 Bounds::new(bounds.origin, size(px(EDITOR_GUTTER_WIDTH_PX), bounds.size.height)),
@@ -3151,7 +4049,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                 let y = bounds.top()
                     + px(EDITOR_TOP_PAD_PX)
                     + px(idx as f32 * EDITOR_LINE_HEIGHT_PX);
-                if y + px(EDITOR_LINE_HEIGHT_PX) < bounds.top() || y > bounds.bottom() {
+                if y + px(EDITOR_LINE_HEIGHT_PX) < visible_top || y > visible_bottom {
                     continue;
                 }
                 let _ = num.paint(
@@ -3214,6 +4112,80 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_session_pills_disambiguate_with_short_id_suffix() {
+        let sessions = vec![
+            AgentConfigSessionRef {
+                id: "sess-1111aaaa".to_string(),
+                title: "하잉".to_string(),
+                provider: "codex".to_string(),
+            },
+            AgentConfigSessionRef {
+                id: "sess-2222bbbb".to_string(),
+                title: "하잉".to_string(),
+                provider: "codex".to_string(),
+            },
+            AgentConfigSessionRef {
+                id: "sess-3333cccc".to_string(),
+                title: "단독 세션".to_string(),
+                provider: "claude".to_string(),
+            },
+        ];
+        let labels = format_session_pill_labels(&sessions);
+        assert_eq!(labels[0], "하잉 (codex · #11aaaa)");
+        assert_eq!(labels[1], "하잉 (codex · #22bbbb)");
+        assert_eq!(labels[2], "단독 세션 (claude)");
+    }
+
+    #[test]
+    fn loaded_mcp_parser_handles_empty_array_and_object_shapes() {
+        assert!(parse_loaded_mcp_entries(&json!([])).is_empty());
+        assert!(parse_loaded_mcp_entries(&json!({})).is_empty());
+        assert!(parse_loaded_mcp_entries(&Value::Null).is_empty());
+
+        let from_arr = parse_loaded_mcp_entries(&json!([
+            { "name": "fs", "transport": "stdio", "command": "npx", "args": ["-y", "pkg"], "enabled": true }
+        ]));
+        assert_eq!(from_arr.len(), 1);
+        assert_eq!(from_arr[0].name, "fs");
+        assert_eq!(from_arr[0].transport, "stdio");
+        assert_eq!(from_arr[0].target, "npx -y pkg");
+        assert_eq!(from_arr[0].enabled, Some(true));
+
+        let from_obj = parse_loaded_mcp_entries(&json!({
+            "docs": { "type": "http", "url": "https://mcp.localhost/sse", "enabled": false }
+        }));
+        assert_eq!(from_obj.len(), 1);
+        assert_eq!(from_obj[0].name, "docs");
+        assert_eq!(from_obj[0].transport, "http");
+        assert_eq!(from_obj[0].target, "https://mcp.localhost/sse");
+        assert_eq!(from_obj[0].enabled, Some(false));
+    }
+
+    #[test]
+    fn live_editor_line_handles_crlf_and_bounds_safely() {
+        let text = "한글abc\r\n둘째줄\r\n";
+        let (row0, clean0, col0) = live_editor_line_for_offset(text, 9);
+        assert_eq!(row0, 0);
+        assert_eq!(clean0, "한글abc");
+        assert_eq!(col0, 9);
+
+        let (row0_cr, clean0_cr, col0_cr) = live_editor_line_for_offset(text, 10);
+        assert_eq!(row0_cr, 0);
+        assert_eq!(clean0_cr, "한글abc");
+        assert_eq!(col0_cr, 9);
+
+        let (row1, clean1, col1) = live_editor_line_for_offset(text, 11);
+        assert_eq!(row1, 1);
+        assert_eq!(clean1, "둘째줄");
+        assert_eq!(col1, 0);
+
+        let (row_end, clean_end, col_end) = live_editor_line_for_offset(text, 999);
+        assert_eq!(row_end, 2);
+        assert_eq!(clean_end, "");
+        assert_eq!(col_end, 0);
+    }
+
+    #[test]
     fn agent_config_pane_source_has_no_raw_hex_or_forbidden_brands() {
         let prod_source = include_str!("agent_config_pane.rs")
             .split("#[cfg(test)]")
@@ -3225,6 +4197,8 @@ mod tests {
             concat!("open", "bot"),
             concat!("code", "den"),
             concat!("open", "design"),
+            "ai 제공자",
+            "제공자",
         ];
         for token in forbidden {
             assert!(!prod_source.contains(token), "forbidden token: {token}");
