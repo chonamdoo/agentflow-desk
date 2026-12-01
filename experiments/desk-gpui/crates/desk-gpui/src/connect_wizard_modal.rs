@@ -149,7 +149,7 @@ impl Default for ConnectWizardState {
             kind: ExternalConnectorKind::Slack,
             use_oauth_paste: false,
             show_advanced: false,
-            owner_only_chat: false,
+            owner_only_chat: true,
             policy_acknowledged: false,
             active_field: WizardField::PrimarySecret,
             label_composer: ComposerBuffer::default(),
@@ -180,7 +180,7 @@ impl ConnectWizardState {
         self.kind = kind;
         self.use_oauth_paste = is_remote;
         self.show_advanced = false;
-        self.owner_only_chat = false;
+        self.owner_only_chat = true;
         self.policy_acknowledged = false;
         self.active_field = WizardField::PrimarySecret;
         self.loaded_credentials_filename = None;
@@ -2342,5 +2342,28 @@ mod tests {
             Some("sec-from-file")
         );
         assert_eq!(imported_req.mode, "loopback");
+    }
+
+    #[test]
+    fn owner_only_chat_defaults_to_true_on_init_and_reset() {
+        let mut state = ConnectWizardState::default();
+        assert!(state.owner_only_chat);
+
+        state.owner_only_chat = false;
+        state.reset_for_kind(ExternalConnectorKind::Slack, false);
+        assert!(state.owner_only_chat);
+
+        state
+            .primary_secret_composer
+            .replace_text_in_range(None, "xoxb-111");
+        state
+            .secondary_secret_composer
+            .replace_text_in_range(None, "xapp-222");
+        let req = state.build_upsert_request().expect("valid slack request");
+        assert!(
+            req.allowlist
+                .as_ref()
+                .is_some_and(|rule| rule.owner_only_chat)
+        );
     }
 }

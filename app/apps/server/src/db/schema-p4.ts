@@ -968,7 +968,7 @@ export const botChannelBindings = sqliteTable(
       .notNull()
       .references(() => externalConnectors.id),
     mode: text("mode").notNull().default("read_only"),
-    ownerOnlyChat: integer("owner_only_chat").notNull().default(0),
+    ownerOnlyChat: integer("owner_only_chat").notNull().default(1),
     allowlistJson: text("allowlist_json").notNull().default("{}"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),

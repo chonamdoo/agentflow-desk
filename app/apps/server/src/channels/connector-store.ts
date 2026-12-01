@@ -4,6 +4,8 @@ import {
   type BotChannelBindingMode,
   BotChannelBindingModeSchema,
   type ChannelAllowlistRule,
+  type ChannelAllowlistRuleInput,
+  ChannelAllowlistRuleInputSchema,
   ChannelAllowlistRuleSchema,
   type ConnectorTransportMode,
   ConnectorTransportModeSchema,
@@ -46,7 +48,7 @@ const CONNECTOR_SCHEMA_STATEMENTS: readonly string[] = [
     bot_id TEXT NOT NULL REFERENCES bots(bot_id),
     connector_id TEXT NOT NULL REFERENCES external_connectors(id),
     mode TEXT NOT NULL DEFAULT 'read_only' CHECK (mode IN ('read_only','draft_only','owner_chat','send_with_approval')),
-    owner_only_chat INTEGER NOT NULL DEFAULT 0 CHECK (owner_only_chat IN (0, 1)),
+    owner_only_chat INTEGER NOT NULL DEFAULT 1 CHECK (owner_only_chat IN (0, 1)),
     allowlist_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(allowlist_json)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -157,11 +159,43 @@ function safeParseJsonObject(raw: string): Record<string, unknown> {
   return {};
 }
 
+export class ConnectorBindingPolicyError extends Error {
+  readonly status: 400 | 403;
+  readonly code: string;
+
+  constructor(status: 400 | 403, code: string, message: string) {
+    super(message);
+    this.name = "ConnectorBindingPolicyError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const LOCAL_NON_SUBSCRIPTION_HARNESSES = new Set([
+  "ollama",
+  "lmstudio",
+  "openai-compat",
+  "http-media",
+]);
+
+function hasTable(db: DatabaseSync, name: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{
+    readonly name: string;
+  }>;
+  return rows.some((row) => row.name === column);
+}
+
 function parseAllowlist(raw: string): ChannelAllowlistRule {
   const parsed = ChannelAllowlistRuleSchema.safeParse(safeParseJsonObject(raw));
   return parsed.success
     ? parsed.data
-    : { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: false };
+    : { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true };
 }
 
 function mapConnectorRow(row: ConnectorRow): PersistedConnectorRecord {
@@ -361,16 +395,130 @@ export class ConnectorStore {
     };
   }
 
+  isSubscriptionLoginBot(botId: string): boolean {
+    if (!hasTable(this.db, "bots") || !hasTable(this.db, "provider_bindings")) {
+      return true;
+    }
+    const botRow = this.db.prepare("SELECT binding_id FROM bots WHERE bot_id = ?").get(botId) as
+      | { readonly binding_id: string | null }
+      | undefined;
+    if (!botRow) {
+      return true;
+    }
+
+    const bindingIdSet = new Set<string>();
+    if (botRow.binding_id) {
+      bindingIdSet.add(botRow.binding_id);
+    }
+    if (hasTable(this.db, "bot_route_steps")) {
+      const stepRows = this.db
+        .prepare("SELECT DISTINCT binding_id FROM bot_route_steps WHERE bot_id = ?")
+        .all(botId) as unknown as Array<{ readonly binding_id: string }>;
+      for (const step of stepRows) {
+        if (step.binding_id) {
+          bindingIdSet.add(step.binding_id);
+        }
+      }
+    }
+
+    const bindingIds = [...bindingIdSet];
+    if (bindingIds.length === 0) {
+      return true;
+    }
+
+    const hasAccountIdCol = hasColumn(this.db, "provider_bindings", "account_id");
+    const hasAccountsTable = hasAccountIdCol && hasTable(this.db, "provider_accounts");
+    const placeholders = bindingIds.map(() => "?").join(", ");
+    const querySql = hasAccountsTable
+      ? `SELECT pb.binding_id, pb.harness, pb.auth_mode AS binding_auth_mode, pb.account_id,
+                pa.auth_mode AS account_auth_mode, pa.enabled AS account_enabled,
+                pa.archived_at AS account_archived_at
+           FROM provider_bindings pb
+           LEFT JOIN provider_accounts pa ON pa.id = pb.account_id
+          WHERE pb.binding_id IN (${placeholders})`
+      : hasAccountIdCol
+        ? `SELECT pb.binding_id, pb.harness, pb.auth_mode AS binding_auth_mode, pb.account_id,
+                  NULL AS account_auth_mode, NULL AS account_enabled, NULL AS account_archived_at
+             FROM provider_bindings pb
+            WHERE pb.binding_id IN (${placeholders})`
+        : `SELECT pb.binding_id, pb.harness, pb.auth_mode AS binding_auth_mode, NULL AS account_id,
+                  NULL AS account_auth_mode, NULL AS account_enabled, NULL AS account_archived_at
+             FROM provider_bindings pb
+            WHERE pb.binding_id IN (${placeholders})`;
+
+    const rows = this.db.prepare(querySql).all(...bindingIds) as unknown as Array<{
+      readonly binding_id: string;
+      readonly harness: string;
+      readonly binding_auth_mode: string;
+      readonly account_id: string | null;
+      readonly account_auth_mode: string | null;
+      readonly account_enabled: number | null;
+      readonly account_archived_at: string | null;
+    }>;
+
+    if (rows.length !== bindingIds.length) {
+      return true;
+    }
+
+    for (const row of rows) {
+      if (row.binding_auth_mode !== "vault_ref" && row.binding_auth_mode !== "none") {
+        return true;
+      }
+      if (row.account_id !== null) {
+        const verifiedAccount =
+          hasAccountsTable &&
+          Number(row.account_enabled) === 1 &&
+          row.account_archived_at === null &&
+          (row.account_auth_mode === "api_key" || row.account_auth_mode === "local_none");
+        if (!verifiedAccount) {
+          return true;
+        }
+      } else if (
+        row.binding_auth_mode === "none" &&
+        !LOCAL_NON_SUBSCRIPTION_HARNESSES.has(row.harness)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   upsertBotBinding(input: {
     readonly botId: string;
     readonly connectorId: string;
     readonly mode: BotChannelBindingMode;
     readonly ownerOnlyChat?: boolean;
-    readonly allowlist?: ChannelAllowlistRule;
+    readonly allowlist?: ChannelAllowlistRuleInput;
   }): BotChannelBinding {
     const mode = BotChannelBindingModeSchema.parse(input.mode);
-    const ownerOnlyChat = input.ownerOnlyChat === true;
-    const allowlist = ChannelAllowlistRuleSchema.parse(input.allowlist ?? {});
+    const parsedAllowlistInput =
+      input.allowlist !== undefined
+        ? ChannelAllowlistRuleInputSchema.parse(input.allowlist)
+        : undefined;
+    if (
+      input.ownerOnlyChat !== undefined &&
+      parsedAllowlistInput?.ownerOnlyChat !== undefined &&
+      input.ownerOnlyChat !== parsedAllowlistInput.ownerOnlyChat
+    ) {
+      throw new ConnectorBindingPolicyError(
+        400,
+        "invalid_allowlist",
+        "Binding ownerOnlyChat conflicts with allowlist.ownerOnlyChat",
+      );
+    }
+    const ownerOnlyChat = input.ownerOnlyChat ?? parsedAllowlistInput?.ownerOnlyChat ?? true;
+    const allowlist = ChannelAllowlistRuleSchema.parse({
+      allowlistedSenders: parsedAllowlistInput?.allowlistedSenders ?? [],
+      allowlistedChannels: parsedAllowlistInput?.allowlistedChannels ?? [],
+      ownerOnlyChat,
+    });
+    if (this.isSubscriptionLoginBot(input.botId) && (!ownerOnlyChat || !allowlist.ownerOnlyChat)) {
+      throw new ConnectorBindingPolicyError(
+        403,
+        "subscription_owner_only_required",
+        `Subscription-login bot ${input.botId} requires ownerOnlyChat=true`,
+      );
+    }
     const nowMs = this.now();
     this.db
       .prepare(

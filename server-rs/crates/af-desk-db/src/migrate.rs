@@ -49,7 +49,10 @@ impl DeskDb {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
-        init_connection(&conn, migrations_dir)?;
+        let data_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        init_connection(&conn, migrations_dir, data_dir)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
@@ -58,7 +61,7 @@ impl DeskDb {
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
-        init_connection(&conn, migrations_dir)?;
+        init_connection(&conn, migrations_dir, None)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
@@ -126,7 +129,11 @@ pub fn find_migrations_dir(explicit: Option<&Path>) -> Result<PathBuf, DbError> 
     Err(DbError::MigrationsNotFound)
 }
 
-fn init_connection(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(), DbError> {
+fn init_connection(
+    conn: &Connection,
+    migrations_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<(), DbError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -158,6 +165,7 @@ fn init_connection(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
+    crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
     Ok(())
 }
 

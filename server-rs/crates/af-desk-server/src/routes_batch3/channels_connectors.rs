@@ -316,11 +316,40 @@ async fn handle_connectors(
                 .and_then(Value::as_str)
                 .unwrap_or("read_only")
                 .to_string();
-            let owner_only = body
-                .get("ownerOnlyChat")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let allowlist = body.get("allowlist").cloned().unwrap_or_else(|| json!({}));
+            let explicit_owner_only = match body.get("ownerOnlyChat") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(v)) => Some(*v),
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_owner_only_chat",
+                        "ownerOnlyChat must be a boolean",
+                    ));
+                }
+            };
+            let allowlist = match body.get("allowlist") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_allowlist",
+                        "allowlist must be a JSON object",
+                    ));
+                }
+            };
+            let allowlist_owner_only = match allowlist.get("ownerOnlyChat") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(v)) => Some(*v),
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_allowlist",
+                        "allowlist.ownerOnlyChat must be a boolean",
+                    ));
+                }
+            };
+            let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
             let res = run_db(ctx.db, move |db| {
                 db.upsert_bot_channel_binding(&bid, &cid, &mode, owner_only, &allowlist)
             })

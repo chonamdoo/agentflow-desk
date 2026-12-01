@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import {
   type BotChannelBinding,
   type BotChannelBindingMode,
+  ConnectorApiError,
   deleteBotChannelBinding,
   type ExternalConnectorStatus,
   fetchBotChannelBindings,
@@ -28,7 +29,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   const [bindings, setBindings] = useState<BotChannelBinding[]>([]);
   const [selectedConnectorId, setSelectedConnectorId] = useState("");
   const [mode, setMode] = useState<BotChannelBindingMode>("read_only");
-  const [ownerOnlyChat, setOwnerOnlyChat] = useState(false);
+  const [ownerOnlyChat, setOwnerOnlyChat] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,7 +59,11 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
       });
       await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "바인딩 저장 실패");
+      if (err instanceof ConnectorApiError && err.code === "subscription_owner_only_required") {
+        setError("구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
+      } else {
+        setError(err instanceof Error ? err.message : "바인딩 저장에 실패했습니다.");
+      }
     } finally {
       setBusy(false);
     }
@@ -84,7 +89,11 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
         <h3 className="text-sm font-semibold text-foreground">봇별 채널 · 계정 연결</h3>
       </div>
 
-      {error ? <p className="text-xs text-[var(--failed)]">{error}</p> : null}
+      {error ? (
+        <p data-testid="binding-error-banner" className="text-xs text-[var(--failed)]">
+          {error}
+        </p>
+      ) : null}
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div className="flex flex-col gap-1">

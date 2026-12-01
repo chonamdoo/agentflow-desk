@@ -13,6 +13,17 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn null_as_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalConnectorKind {
@@ -140,15 +151,25 @@ impl BotChannelBindingMode {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelAllowlistRule {
     #[serde(default, deserialize_with = "null_as_default")]
     pub allowlisted_senders: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub allowlisted_channels: Vec<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub owner_only_chat: bool,
+}
+
+impl Default for ChannelAllowlistRule {
+    fn default() -> Self {
+        Self {
+            allowlisted_senders: Vec::new(),
+            allowlisted_channels: Vec::new(),
+            owner_only_chat: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +313,7 @@ pub struct BotChannelBinding {
     #[serde(default)]
     pub label: Option<String>,
     pub mode: BotChannelBindingMode,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub owner_only_chat: bool,
     #[serde(default)]
     pub allowlist: ChannelAllowlistRule,
@@ -750,5 +771,39 @@ mod tests {
         assert_eq!(dispatch["kind"], "ticket");
         assert_eq!(dispatch["ticket"], ticket);
         assert_eq!(dispatch["reason"], "rejected_from_gpui");
+    }
+
+    #[test]
+    fn owner_only_chat_defaults_to_true_when_omitted_or_null() {
+        assert!(ChannelAllowlistRule::default().owner_only_chat);
+
+        let omitted_rule: ChannelAllowlistRule = serde_json::from_value(json!({})).unwrap();
+        assert!(omitted_rule.owner_only_chat);
+
+        let null_rule: ChannelAllowlistRule =
+            serde_json::from_value(json!({ "ownerOnlyChat": null })).unwrap();
+        assert!(null_rule.owner_only_chat);
+
+        let explicit_false_rule: ChannelAllowlistRule =
+            serde_json::from_value(json!({ "ownerOnlyChat": false })).unwrap();
+        assert!(!explicit_false_rule.owner_only_chat);
+
+        let omitted_binding: BotChannelBinding = serde_json::from_value(json!({
+            "botId": "bot-1",
+            "connectorId": "slack-primary",
+            "mode": "read_only"
+        }))
+        .unwrap();
+        assert!(omitted_binding.owner_only_chat);
+        assert!(omitted_binding.allowlist.owner_only_chat);
+
+        let explicit_false_binding: BotChannelBinding = serde_json::from_value(json!({
+            "botId": "bot-1",
+            "connectorId": "slack-primary",
+            "mode": "read_only",
+            "ownerOnlyChat": false
+        }))
+        .unwrap();
+        assert!(!explicit_false_binding.owner_only_chat);
     }
 }

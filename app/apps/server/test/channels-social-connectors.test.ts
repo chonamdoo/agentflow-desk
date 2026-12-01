@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
-import { buildOutboundSendPreview } from "@codeden/contracts";
+import { buildOutboundSendPreview, ChannelAllowlistRuleSchema } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { approveRequestRecord } from "../src/bots/core/bot-approvals-store";
@@ -220,6 +220,7 @@ describe("CH-1~CH-3 Channels, Vault, Runtime Gate, OAuth/IMAP/Social & Outbound 
       pairingId: req.pairingId,
       confirmationCode: pairingCode,
       approval: approvalCap,
+      isOwner: true,
     });
 
     const wssSlack = new WebSocketServer({ port: 0, host: "127.0.0.1" });
@@ -1020,5 +1021,880 @@ describe("CH-1~CH-3 Channels, Vault, Runtime Gate, OAuth/IMAP/Social & Outbound 
 
     const delRes = await routes.request("/x-primary", { method: "DELETE" }, localEnv);
     expect(delRes.status).toBe(200);
+  });
+
+  it("P5: enforces ownerOnlyChat fail-closed defaults, blocks unpaired allowlist bypass, filters per-bot bindings, and rejects subscription bots with ownerOnlyChat=false", async () => {
+    expect(ChannelAllowlistRuleSchema.parse({})).toEqual({
+      allowlistedSenders: [],
+      allowlistedChannels: [],
+      ownerOnlyChat: true,
+    });
+
+    const homeDir = makeTempDir("af-p5-owner-only-");
+    const { opened, bot } = seedBotAndRun(homeDir);
+    const botStore = new BotStore(opened.client);
+    const vault = new ConnectorSecretVault({ homeDir });
+    const store = new ConnectorStore(opened.client);
+    const gate = new ConnectorRuntimeGate({ db: opened.client, getHostMode: () => "normal" });
+    const pairingStore = new ChannelPairingStore();
+    const nowIso = new Date().toISOString();
+
+    opened.client
+      .prepare(
+        `INSERT INTO provider_accounts (
+           id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+           vault_secret_ref, endpoint_url, enabled, priority, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 1, 0, ?, ?)`,
+      )
+      .run(
+        "acc-sub-cli",
+        "claude",
+        "Claude Subscription",
+        "subscription_cli",
+        "host_default",
+        null,
+        nowIso,
+        nowIso,
+      );
+    opened.client
+      .prepare(
+        `INSERT INTO provider_accounts (
+           id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+           vault_secret_ref, endpoint_url, enabled, priority, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 1, 0, ?, ?)`,
+      )
+      .run(
+        "acc-api-key",
+        "claude",
+        "Claude API Key",
+        "api_key",
+        "host_default",
+        "vault:provider.claude.apiKey",
+        nowIso,
+        nowIso,
+      );
+
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run("pb-host-cli", "agy", "gemini-2.5-pro", "host_cli_login", null, null, null);
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run("pb-sub-acc", "claude-code", "claude-sonnet-4", "none", null, null, "acc-sub-cli");
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(
+        "pb-api-key",
+        "claude-code",
+        "claude-sonnet-4",
+        "vault_ref",
+        "vault:provider.claude.apiKey",
+        null,
+        "acc-api-key",
+      );
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run("pb-local-none", "ollama", "llama3", "none", null, "http://127.0.0.1:11434", null);
+
+    const subHostBot = botStore.createBot({
+      botId: "bot-sub-host",
+      slug: "sub-host-bot",
+      displayName: "Sub Host Bot",
+      kind: "specialist",
+      role: "owner assistant",
+      soulSha256: sha256Hex("sub-host-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-host-cli",
+    }).bot;
+
+    const subAccBot = botStore.createBot({
+      botId: "bot-sub-acc",
+      slug: "sub-acc-bot",
+      displayName: "Sub Account Bot",
+      kind: "specialist",
+      role: "owner assistant",
+      soulSha256: sha256Hex("sub-acc-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-sub-acc",
+    }).bot;
+
+    const apiKeyBot = botStore.createBot({
+      botId: "bot-api-key",
+      slug: "api-key-bot",
+      displayName: "API Key Bot",
+      kind: "specialist",
+      role: "team assistant",
+      soulSha256: sha256Hex("api-key-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-api-key",
+    }).bot;
+
+    const localNoneBot = botStore.createBot({
+      botId: "bot-local-none",
+      slug: "local-none-bot",
+      displayName: "Local None Bot",
+      kind: "specialist",
+      role: "local assistant",
+      soulSha256: sha256Hex("local-none-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-local-none",
+    }).bot;
+
+    const routeStepSubBot = botStore.createBot({
+      botId: "bot-route-step-sub",
+      slug: "route-step-sub-bot",
+      displayName: "Route Step Sub Bot",
+      kind: "specialist",
+      role: "hybrid assistant",
+      soulSha256: sha256Hex("route-step-sub-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-api-key",
+    }).bot;
+    const nowMs = Date.now();
+    opened.client
+      .prepare(
+        `INSERT INTO bot_route_steps (
+           bot_id, routine_key, seq, step_key, slot, binding_id,
+           required_caps_json, params_json, created_at, updated_at
+         ) VALUES (?, '', 1, 'turn', 'bot_turn', ?, '[]', '{}', ?, ?)`,
+      )
+      .run(routeStepSubBot.botId, "pb-host-cli", nowMs, nowMs);
+
+    const savedConnector = store.upsertConnector({
+      id: "slack-p5",
+      kind: "slack",
+      label: "Slack P5",
+      transportMode: "socket",
+      state: "connected",
+      vaultRef: "vault:connector.slack-p5",
+    });
+    expect(savedConnector.allowlist.ownerOnlyChat).toBe(true);
+
+    opened.client
+      .prepare("UPDATE external_connectors SET allowlist_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ownerOnlyChat: "not-a-boolean" }), "slack-p5");
+    expect(store.getConnector("slack-p5")?.allowlist.ownerOnlyChat).toBe(true);
+    opened.client
+      .prepare("UPDATE external_connectors SET allowlist_json = ? WHERE id = ?")
+      .run(
+        JSON.stringify({ allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true }),
+        "slack-p5",
+      );
+
+    const defaultBinding = store.upsertBotBinding({
+      botId: bot.botId,
+      connectorId: "slack-p5",
+      mode: "owner_chat",
+    });
+    expect(defaultBinding.ownerOnlyChat).toBe(true);
+    expect(defaultBinding.allowlist.ownerOnlyChat).toBe(true);
+
+    expect(() =>
+      store.upsertBotBinding({
+        botId: subHostBot.botId,
+        connectorId: "slack-p5",
+        mode: "owner_chat",
+        ownerOnlyChat: false,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ status: 403, code: "subscription_owner_only_required" }),
+    );
+
+    expect(() =>
+      store.upsertBotBinding({
+        botId: routeStepSubBot.botId,
+        connectorId: "slack-p5",
+        mode: "owner_chat",
+        ownerOnlyChat: false,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ status: 403, code: "subscription_owner_only_required" }),
+    );
+
+    const routes = createConnectorsRoutes({
+      db: opened.client,
+      vault,
+      store,
+      runtimeGate: gate,
+      allowLoopbackForTests: true,
+    });
+    const localEnv = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+
+    const subHostRejected = await routes.request(
+      `/bots/${subHostBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "owner_chat", ownerOnlyChat: false }),
+      },
+      localEnv,
+    );
+    expect(subHostRejected.status).toBe(403);
+    expect(await subHostRejected.json()).toMatchObject({
+      error: { code: "subscription_owner_only_required" },
+    });
+
+    const subHostAllowlistRejected = await routes.request(
+      `/bots/${subHostBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "owner_chat",
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: false },
+        }),
+      },
+      localEnv,
+    );
+    expect(subHostAllowlistRejected.status).toBe(403);
+    expect(await subHostAllowlistRejected.json()).toMatchObject({
+      error: { code: "subscription_owner_only_required" },
+    });
+
+    const subAccRejected = await routes.request(
+      `/bots/${subAccBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "owner_chat", ownerOnlyChat: false }),
+      },
+      localEnv,
+    );
+    expect(subAccRejected.status).toBe(403);
+    expect(await subAccRejected.json()).toMatchObject({
+      error: { code: "subscription_owner_only_required" },
+    });
+
+    const subHostDefaultOk = await routes.request(
+      `/bots/${subHostBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "owner_chat" }),
+      },
+      localEnv,
+    );
+    expect(subHostDefaultOk.status).toBe(200);
+    const subHostDefaultJson = (await subHostDefaultOk.json()) as {
+      binding: { ownerOnlyChat: boolean; allowlist: { ownerOnlyChat: boolean } };
+    };
+    expect(subHostDefaultJson.binding.ownerOnlyChat).toBe(true);
+    expect(subHostDefaultJson.binding.allowlist.ownerOnlyChat).toBe(true);
+
+    const apiKeyDefaultOk = await routes.request(
+      `/bots/${apiKeyBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "read_only" }),
+      },
+      localEnv,
+    );
+    expect(apiKeyDefaultOk.status).toBe(200);
+    const apiKeyDefaultJson = (await apiKeyDefaultOk.json()) as {
+      binding: { ownerOnlyChat: boolean; allowlist: { ownerOnlyChat: boolean } };
+    };
+    expect(apiKeyDefaultJson.binding.ownerOnlyChat).toBe(true);
+
+    const apiKeyExplicitFalseOk = await routes.request(
+      `/bots/${apiKeyBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "read_only", ownerOnlyChat: false }),
+      },
+      localEnv,
+    );
+    expect(apiKeyExplicitFalseOk.status).toBe(200);
+    const apiKeyExplicitFalseJson = (await apiKeyExplicitFalseOk.json()) as {
+      binding: { ownerOnlyChat: boolean; allowlist: { ownerOnlyChat: boolean } };
+    };
+    expect(apiKeyExplicitFalseJson.binding.ownerOnlyChat).toBe(false);
+    expect(apiKeyExplicitFalseJson.binding.allowlist.ownerOnlyChat).toBe(false);
+
+    const localNoneExplicitFalseOk = await routes.request(
+      `/bots/${localNoneBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "read_only", ownerOnlyChat: false }),
+      },
+      localEnv,
+    );
+    expect(localNoneExplicitFalseOk.status).toBe(200);
+
+    const apiKeyNormalizedAllowlistOk = await routes.request(
+      `/bots/${apiKeyBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "read_only",
+          ownerOnlyChat: false,
+          allowlist: { allowlistedSenders: ["U_PAIRED_OTHER"], allowlistedChannels: [] },
+        }),
+      },
+      localEnv,
+    );
+    expect(apiKeyNormalizedAllowlistOk.status).toBe(200);
+    const apiKeyNormalizedAllowlistJson = (await apiKeyNormalizedAllowlistOk.json()) as {
+      binding: {
+        ownerOnlyChat: boolean;
+        allowlist: { ownerOnlyChat: boolean; allowlistedSenders: string[] };
+      };
+    };
+    expect(apiKeyNormalizedAllowlistJson.binding.ownerOnlyChat).toBe(false);
+    expect(apiKeyNormalizedAllowlistJson.binding.allowlist.ownerOnlyChat).toBe(false);
+    expect(apiKeyNormalizedAllowlistJson.binding.allowlist.allowlistedSenders).toEqual([
+      "U_PAIRED_OTHER",
+    ]);
+
+    const conflictTrueFalse = await routes.request(
+      `/bots/${apiKeyBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "read_only",
+          ownerOnlyChat: true,
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: false },
+        }),
+      },
+      localEnv,
+    );
+    expect(conflictTrueFalse.status).toBe(400);
+    expect(await conflictTrueFalse.json()).toMatchObject({
+      error: { code: "invalid_allowlist" },
+    });
+
+    const conflictFalseTrue = await routes.request(
+      `/bots/${apiKeyBot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "read_only",
+          ownerOnlyChat: false,
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+        }),
+      },
+      localEnv,
+    );
+    expect(conflictFalseTrue.status).toBe(400);
+    expect(await conflictFalseTrue.json()).toMatchObject({
+      error: { code: "invalid_allowlist" },
+    });
+
+    const unboundBotRejected = await routes.request(
+      `/bots/${bot.botId}/bindings/slack-p5`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "read_only", ownerOnlyChat: false }),
+      },
+      localEnv,
+    );
+    expect(unboundBotRejected.status).toBe(403);
+    expect(await unboundBotRejected.json()).toMatchObject({
+      error: { code: "subscription_owner_only_required" },
+    });
+
+    opened.client
+      .prepare(
+        `INSERT INTO provider_accounts (
+           id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+           vault_secret_ref, endpoint_url, enabled, priority, created_at, updated_at, archived_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, 0, ?, ?, ?)`,
+      )
+      .run(
+        "acc-api-disabled",
+        "claude",
+        "Disabled API Key",
+        "api_key",
+        "host_default",
+        "vault:provider.claude.disabled",
+        0,
+        nowIso,
+        nowIso,
+        null,
+      );
+    opened.client
+      .prepare(
+        `INSERT INTO provider_accounts (
+           id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+           vault_secret_ref, endpoint_url, enabled, priority, created_at, updated_at, archived_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, 0, ?, ?, ?)`,
+      )
+      .run(
+        "acc-api-archived",
+        "claude",
+        "Archived API Key",
+        "api_key",
+        "host_default",
+        "vault:provider.claude.archived",
+        1,
+        nowIso,
+        nowIso,
+        nowIso,
+      );
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .run(
+        "pb-api-disabled",
+        "claude-code",
+        "claude-sonnet-4",
+        "vault_ref",
+        "vault:provider.claude.disabled",
+        "acc-api-disabled",
+      );
+    opened.client
+      .prepare(
+        `INSERT INTO provider_bindings (
+           binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id
+         ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .run(
+        "pb-api-archived",
+        "claude-code",
+        "claude-sonnet-4",
+        "vault_ref",
+        "vault:provider.claude.archived",
+        "acc-api-archived",
+      );
+    const disabledApiBot = botStore.createBot({
+      botId: "bot-api-disabled",
+      slug: "api-disabled-bot",
+      displayName: "Disabled API Bot",
+      kind: "specialist",
+      role: "assistant",
+      soulSha256: sha256Hex("api-disabled-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-api-disabled",
+    }).bot;
+    const archivedApiBot = botStore.createBot({
+      botId: "bot-api-archived",
+      slug: "api-archived-bot",
+      displayName: "Archived API Bot",
+      kind: "specialist",
+      role: "assistant",
+      soulSha256: sha256Hex("api-archived-soul"),
+      autonomyLevel: 1,
+      execTier: 1,
+      bindingId: "pb-api-archived",
+    }).bot;
+
+    expect(store.isSubscriptionLoginBot(disabledApiBot.botId)).toBe(true);
+    expect(store.isSubscriptionLoginBot(archivedApiBot.botId)).toBe(true);
+    expect(store.isSubscriptionLoginBot("non-existent-bot")).toBe(true);
+    expect(() =>
+      store.upsertBotBinding({
+        botId: disabledApiBot.botId,
+        connectorId: "slack-p5",
+        mode: "read_only",
+        ownerOnlyChat: false,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ status: 403, code: "subscription_owner_only_required" }),
+    );
+    expect(() =>
+      store.upsertBotBinding({
+        botId: archivedApiBot.botId,
+        connectorId: "slack-p5",
+        mode: "read_only",
+        ownerOnlyChat: false,
+      }),
+    ).toThrowError(
+      expect.objectContaining({ status: 403, code: "subscription_owner_only_required" }),
+    );
+
+    const legacyPairingsPath = join(homeDir, "legacy-pairings.json");
+    writeFileSync(
+      legacyPairingsPath,
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            id: "legacy-rec-1",
+            provider: "slack",
+            senderId: "U_LEGACY_PAIRED",
+            displayName: "Legacy Paired",
+            provenance: "channel:slack",
+            scopes: ["board:read"],
+            tokenHash: sha256Hex("legacy-token"),
+            createdAt: nowIso,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+            revokedAt: null,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(legacyPairingsPath, 0o600);
+    const reloadedPairingStore = new ChannelPairingStore({ filePath: legacyPairingsPath });
+    const legacyRecord = reloadedPairingStore.findActiveBySender("slack", "U_LEGACY_PAIRED");
+    expect(legacyRecord).not.toBeNull();
+    expect(legacyRecord?.isOwner).toBe(false);
+
+    const ingestedCalls: Array<{ readonly senderId: string; readonly pairedOwner: boolean }> = [];
+    const router = new ChannelInboundRouter({
+      runtimeGate: gate,
+      pairingStore,
+      connectorStore: store,
+      triggerPipeline: {
+        ingest: async (input: { readonly senderId: string; readonly pairedOwner: boolean }) => {
+          ingestedCalls.push({ senderId: input.senderId, pairedOwner: input.pairedOwner });
+          return { accepted: true };
+        },
+      } as never,
+    });
+
+    const unpairedAllowlistedOwnerOnly = await router.routeInboundMessage({
+      connectorId: "slack-p5",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_UNPAIRED_LISTED",
+          channelId: "C100",
+          messageId: "m-unpaired-1",
+          text: "Trying allowlist bypass",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: ["U_UNPAIRED_LISTED"],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: true,
+      },
+    });
+    expect(unpairedAllowlistedOwnerOnly).toEqual({
+      outcome: "quarantined_guest",
+      reason: "owner_pairing_required",
+    });
+
+    const unpairedAllowlistedNonOwner = await router.routeInboundMessage({
+      connectorId: "slack-p5",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_UNPAIRED_LISTED",
+          channelId: "C100",
+          messageId: "m-unpaired-2",
+          text: "Trying allowlist bypass with ownerOnlyChat=false",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: ["U_UNPAIRED_LISTED"],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(unpairedAllowlistedNonOwner).toEqual({
+      outcome: "quarantined_guest",
+      reason: "unpaired_guest_sender",
+    });
+
+    const pairSender = (senderId: string, isOwner?: boolean) => {
+      let code = "";
+      const req = pairingStore.requestPairing(
+        {
+          provider: "slack",
+          senderId,
+          displayName: senderId,
+          requestedScopes: ["board:read"],
+        },
+        (d) => {
+          code = d.confirmationCode;
+        },
+      );
+      const approval = pairingStore.issueLocalApprovalCapability(req.pairingId);
+      return pairingStore.confirmPairingLocally({
+        pairingId: req.pairingId,
+        confirmationCode: code,
+        approval,
+        ...(isOwner !== undefined ? { isOwner } : {}),
+      });
+    };
+    const ownerPaired = pairSender("U_OWNER", true);
+    const otherPaired = pairSender("U_PAIRED_OTHER");
+    expect(ownerPaired.record.isOwner).toBe(true);
+    expect(otherPaired.record.isOwner).toBe(false);
+
+    const pairedNonOwnerBlockedOnOwnerOnly = await router.routeInboundMessage({
+      connectorId: "slack-p5",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_PAIRED_OTHER",
+          channelId: "C100",
+          messageId: "m-paired-other-owner-only",
+          text: "Paired non-owner must be blocked when ownerOnlyChat=true even with empty allowlistedSenders",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: true,
+      },
+    });
+    expect(pairedNonOwnerBlockedOnOwnerOnly).toEqual({
+      outcome: "quarantined_guest",
+      reason: "owner_pairing_required",
+    });
+
+    const pairedNotAllowlisted = await router.routeInboundMessage({
+      connectorId: "slack-p5",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_PAIRED_OTHER",
+          channelId: "C100",
+          messageId: "m-paired-other",
+          text: "Paired non-owner not in allowlistedSenders on non-ownerOnly connector",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: ["U_OWNER"],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(pairedNotAllowlisted).toEqual({
+      outcome: "quarantined_guest",
+      reason: "sender_not_allowlisted",
+    });
+
+    store.upsertConnector({
+      id: "slack-per-bot",
+      kind: "slack",
+      label: "Slack Per Bot",
+      transportMode: "socket",
+      state: "connected",
+      vaultRef: "vault:connector.slack-per-bot",
+    });
+    store.upsertBotBinding({
+      botId: subHostBot.botId,
+      connectorId: "slack-per-bot",
+      mode: "owner_chat",
+      ownerOnlyChat: true,
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: true,
+      },
+    });
+    store.upsertBotBinding({
+      botId: apiKeyBot.botId,
+      connectorId: "slack-per-bot",
+      mode: "read_only",
+      ownerOnlyChat: false,
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: ["C100"],
+        ownerOnlyChat: false,
+      },
+    });
+
+    const nonOwnerReachesOnlyApiKeyBot = await router.routeInboundMessage({
+      connectorId: "slack-per-bot",
+      kind: "slack",
+      routineId: "routine-p5-1",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_PAIRED_OTHER",
+          channelId: "C100",
+          messageId: "m-per-bot-non-owner",
+          text: "Non-owner paired sender should reach only API key bot",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(nonOwnerReachesOnlyApiKeyBot.outcome).toBe("framed_trigger");
+    if (nonOwnerReachesOnlyApiKeyBot.outcome === "framed_trigger") {
+      expect(nonOwnerReachesOnlyApiKeyBot.botIds).toEqual([apiKeyBot.botId]);
+    }
+    expect(ingestedCalls.at(-1)).toEqual({ senderId: "U_PAIRED_OTHER", pairedOwner: false });
+
+    const ownerReachesBothBots = await router.routeInboundMessage({
+      connectorId: "slack-per-bot",
+      kind: "slack",
+      routineId: "routine-p5-1",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_OWNER",
+          channelId: "C100",
+          messageId: "m-per-bot-owner",
+          text: "Owner reaches both bound bots",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(ownerReachesBothBots.outcome).toBe("framed_trigger");
+    if (ownerReachesBothBots.outcome === "framed_trigger") {
+      expect([...ownerReachesBothBots.botIds].sort()).toEqual(
+        [apiKeyBot.botId, subHostBot.botId].sort(),
+      );
+    }
+    expect(ingestedCalls.at(-1)).toEqual({ senderId: "U_OWNER", pairedOwner: true });
+
+    store.upsertConnector({
+      id: "slack-legacy-open-sub",
+      kind: "slack",
+      label: "Slack Legacy Open Sub",
+      transportMode: "socket",
+      state: "connected",
+      vaultRef: "vault:connector.slack-legacy-open-sub",
+    });
+    store.upsertBotBinding({
+      botId: subHostBot.botId,
+      connectorId: "slack-legacy-open-sub",
+      mode: "owner_chat",
+      ownerOnlyChat: true,
+    });
+    opened.client
+      .prepare(
+        `UPDATE bot_channel_bindings
+            SET owner_only_chat = 0,
+                allowlist_json = ?
+          WHERE bot_id = ? AND connector_id = ?`,
+      )
+      .run(
+        JSON.stringify({ allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: false }),
+        subHostBot.botId,
+        "slack-legacy-open-sub",
+      );
+
+    const legacyOpenSubBlocksNonOwner = await router.routeInboundMessage({
+      connectorId: "slack-legacy-open-sub",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_PAIRED_OTHER",
+          channelId: "C100",
+          messageId: "m-legacy-open-sub-1",
+          text: "Legacy owner_only_chat=0 row must still block non-owner for subscription bot",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(legacyOpenSubBlocksNonOwner).toEqual({
+      outcome: "quarantined_guest",
+      reason: "owner_pairing_required",
+    });
+
+    const legacyOpenSubAllowsOwner = await router.routeInboundMessage({
+      connectorId: "slack-legacy-open-sub",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_OWNER",
+          channelId: "C100",
+          messageId: "m-legacy-open-sub-2",
+          text: "Owner still reaches subscription bot",
+        },
+        replyTarget: { channelId: "C100" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: false,
+      },
+    });
+    expect(legacyOpenSubAllowsOwner.outcome).toBe("framed_trigger");
+    if (legacyOpenSubAllowsOwner.outcome === "framed_trigger") {
+      expect(legacyOpenSubAllowsOwner.botIds).toEqual([subHostBot.botId]);
+    }
+
+    const allBindingsExcluded = await router.routeInboundMessage({
+      connectorId: "slack-per-bot",
+      kind: "slack",
+      message: {
+        kind: "message",
+        payload: {
+          provider: "slack",
+          senderId: "U_OWNER",
+          channelId: "C999",
+          messageId: "m-per-bot-2",
+          text: "Channel C999 excluded by all bindings",
+        },
+        replyTarget: { channelId: "C999" },
+        rawEventType: "message",
+      },
+      allowlist: {
+        allowlistedSenders: [],
+        allowlistedChannels: [],
+        ownerOnlyChat: true,
+      },
+    });
+    expect(allBindingsExcluded).toEqual({
+      outcome: "quarantined_guest",
+      reason: "channel_not_allowlisted",
+    });
   });
 });

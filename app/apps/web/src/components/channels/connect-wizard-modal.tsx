@@ -375,7 +375,7 @@ export function ConnectWizardModal({
         allowlist: {
           allowlistedSenders: senders,
           allowlistedChannels: [],
-          ownerOnlyChat: senders.length === 0,
+          ownerOnlyChat: true,
         },
         secrets: { accessToken: accessToken.trim() },
       });
@@ -423,7 +423,7 @@ export function ConnectWizardModal({
         allowlist: {
           allowlistedSenders: senders,
           allowlistedChannels: [],
-          ownerOnlyChat: senders.length === 0,
+          ownerOnlyChat: true,
         },
         secrets,
       });
@@ -1005,7 +1005,7 @@ export function ConnectWizardModal({
 
                 <div className="flex flex-col gap-1">
                   <Label className="text-xs">
-                    허용 발신자 ID (쉼표 구분, 비우면 소유자 페어링만 허용)
+                    허용 발신자 ID (쉼표 구분, 소유자 페어링에 추가 제한)
                   </Label>
                   <Input
                     data-testid="wizard-allowlist-input"
