@@ -13,13 +13,15 @@
 //! key by key, lists and scalars are replaced, and the canonical digest of
 //! the merged profile is `local_override_digest`.
 
+use af_core::lint::{DIFF_CHECK_RULES, KINDS, LIMIT_MAX, SIZE_LIMIT_KEYS};
 use af_core::secret::{SECRET_MARKER, secret_shaped};
 use serde_json::Value as J;
 
 use crate::canonical_digest;
 use crate::error::DeclError;
 use crate::schema::{
-    Cx, R, boolean, index, mapping, obj, one_of, positive, rel_glob, seq, text, text_list, uint,
+    Cx, R, boolean, index, int_range, mapping, obj, one_of, positive, rel_glob, seq, text,
+    text_list, uint,
 };
 use crate::sha256_hex;
 use crate::yaml::{self, Node, Value};
@@ -69,13 +71,20 @@ pub fn uses_gate_mode(profile: &J) -> bool {
             .and_then(J::as_array)
             .is_some_and(|list| list.iter().any(|g| g.get("mode").is_some()))
     };
-    if has_mode(profile.get("gates")) {
+    if has_mode(profile.get("gates")) || lint_uses_mode(profile) {
         return true;
     }
     profile
         .get("gate_variants")
         .and_then(J::as_array)
         .is_some_and(|variants| variants.iter().any(|v| has_mode(v.get("gates"))))
+}
+
+fn lint_uses_mode(profile: &J) -> bool {
+    profile
+        .get("lint")
+        .and_then(J::as_object)
+        .is_some_and(|kinds| kinds.values().any(|entry| entry.get("mode").is_some()))
 }
 
 /// `gates[].network` values (§9 G-P8); omitted = `none`.
@@ -87,6 +96,7 @@ const TOP: &[&str] = &[
     "gate_variants",
     "branching",
     "gates",
+    "lint",
     "execution",
     "review",
     "review_angles",
@@ -111,6 +121,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "commit_convention",
     "execution",
     "gates",
+    "lint",
     "pr",
     "provision",
     "review",
@@ -354,6 +365,107 @@ fn gates(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
         out.push(normalized);
     }
     Ok(J::Array(out))
+}
+
+fn lint_entry(cx: &Cx, kind: &str, node: &Node, path: &str) -> R<J> {
+    let mut allowed = vec!["mode", "required", "exclude"];
+    match kind {
+        "diff-check" => allowed.push("rules"),
+        "size-limits" => allowed.extend(SIZE_LIMIT_KEYS),
+        _ => {}
+    }
+    let mut out = serde_json::Map::new();
+    let o = if matches!(node.value, Value::Null) {
+        None
+    } else {
+        Some(obj(cx, node, path, &allowed)?)
+    };
+    let get = |key: &str| o.as_ref().and_then(|o| o.get(key));
+    let at = |key: &str| format!("{path}.{key}");
+    let required = match get("required") {
+        Some(n) => boolean(cx, n, &at("required"))?,
+        None => true,
+    };
+    if let Some(n) = get("mode") {
+        let mode = one_of(cx, n, &at("mode"), GATE_MODES)?;
+        if mode == "observe" && get("required").is_some() {
+            cx.warn(format!(
+                "lint '{kind}' has mode: observe but required is also set (required is ignored in observe mode)"
+            ));
+        }
+        out.insert("mode".into(), J::from(mode));
+    }
+    out.insert("required".into(), J::from(required));
+    let exclude = match get("exclude") {
+        Some(n) => {
+            let mut globs = Vec::new();
+            for (i, item) in seq(cx, n, &at("exclude"))?.iter().enumerate() {
+                globs.push(rel_glob(cx, item, &index(&at("exclude"), i))?);
+            }
+            globs
+        }
+        None => Vec::new(),
+    };
+    out.insert("exclude".into(), J::from(exclude));
+    if kind == "diff-check" {
+        let rules = match get("rules") {
+            Some(n) => lint_rules(cx, n, &at("rules"))?,
+            None => DIFF_CHECK_RULES.to_vec(),
+        };
+        out.insert("rules".into(), J::from(rules));
+    }
+    if kind == "size-limits" {
+        for key in SIZE_LIMIT_KEYS {
+            if let Some(n) = get(key) {
+                out.insert(key.into(), J::from(int_range(cx, n, &at(key), 1, LIMIT_MAX)?));
+            }
+        }
+    }
+    Ok(J::Object(out))
+}
+
+fn lint_rules(cx: &Cx, node: &Node, path: &str) -> R<Vec<&'static str>> {
+    let items = seq(cx, node, path)?;
+    if items.is_empty() {
+        return Err(cx.err(node, path, "must be a non-empty list"));
+    }
+    let mut chosen = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let rule = one_of(cx, item, &index(path, i), &DIFF_CHECK_RULES)?;
+        if chosen.contains(&rule) {
+            return Err(cx.err(item, &index(path, i), format_args!("duplicate rule '{rule}'")));
+        }
+        chosen.push(rule);
+    }
+    Ok(DIFF_CHECK_RULES
+        .into_iter()
+        .filter(|rule| chosen.contains(rule))
+        .collect())
+}
+
+fn lint(cx: &Cx, node: &Node, path: &str) -> R<J> {
+    let o = obj(cx, node, path, &KINDS)?;
+    let mut out = serde_json::Map::new();
+    for kind in KINDS {
+        if let Some(entry) = o.get(kind) {
+            out.insert(kind.into(), lint_entry(cx, kind, entry, &o.at(kind))?);
+        }
+    }
+    Ok(J::Object(out))
+}
+
+fn lint_complete(cx: &Cx, node: &Node) -> R<()> {
+    let Some(entry) = node.get("lint").and_then(|l| l.get("size-limits")) else {
+        return Ok(());
+    };
+    if SIZE_LIMIT_KEYS.iter().any(|key| entry.get(key).is_some()) {
+        return Ok(());
+    }
+    Err(cx.err(
+        entry,
+        "lint.size-limits",
+        format_args!("declare at least one of {}", SIZE_LIMIT_KEYS.join(", ")),
+    ))
 }
 
 fn gate_variants(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
@@ -714,6 +826,7 @@ fn section(cx: &Cx, key: &str, node: &Node, pid: &str) -> R<J> {
     let path = key;
     match key {
         "gates" => return gates(cx, node, path, pid),
+        "lint" => return lint(cx, node, path),
         "gate_variants" => return gate_variants(cx, node, path, pid),
         "id" => {
             text(cx, node, path)?;
@@ -852,6 +965,7 @@ pub fn validate(cx: &Cx, node: &Node, expect_id: Option<&str>) -> R<J> {
         );
     }
     cross_checks(cx, node)?;
+    lint_complete(cx, node)?;
     Ok(J::Object(out))
 }
 
@@ -1135,6 +1249,86 @@ mod tests {
             let text = format!("id: p\nprovision:\n  gradle: {{init_scripts: {bad}}}\n");
             assert!(check(&text).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn lint_is_absent_from_the_normal_form_unless_declared() {
+        let plain = check("id: p\ngates: [{id: a, command: [x]}]\n").unwrap();
+        assert!(plain.get("lint").is_none());
+        assert!(!uses_gate_mode(&plain));
+    }
+
+    #[test]
+    fn lint_entries_spell_every_pinned_parameter_out() {
+        let text = "id: p\nlint:\n  diff-check: {}\n  size-limits: {max_line_length: 120}\n  secret-scan:\n";
+        let got = check(text).unwrap();
+        assert_eq!(
+            got["lint"],
+            serde_json::json!({
+                "diff-check": {"required": true, "exclude": [],
+                    "rules": ["trailing_whitespace", "space_before_tab", "conflict_marker",
+                              "missing_final_newline", "crlf"]},
+                "size-limits": {"required": true, "exclude": [], "max_line_length": 120},
+                "secret-scan": {"required": true, "exclude": []},
+            })
+        );
+    }
+
+    #[test]
+    fn lint_rules_are_normalized_to_the_canonical_order_and_mode_marks_gate_mode_use() {
+        let text = "id: p\nlint:\n  diff-check:\n    mode: observe\n    rules: [crlf, trailing_whitespace]\n";
+        let got = check(text).unwrap();
+        assert_eq!(
+            got["lint"]["diff-check"]["rules"],
+            serde_json::json!(["trailing_whitespace", "crlf"])
+        );
+        assert!(uses_gate_mode(&got));
+    }
+
+    #[test]
+    fn lint_is_closed_unknown_kinds_keys_rules_and_bad_limits_are_refused() {
+        for (text, needle) in [
+            ("id: p\nlint:\n  style: {}\n", "style"),
+            ("id: p\nlint:\n  diff-check: {command: [x]}\n", "command"),
+            ("id: p\nlint:\n  secret-scan: {max_line_length: 5}\n", "max_line_length"),
+            ("id: p\nlint:\n  diff-check: {rules: [tabs]}\n", "must be one of"),
+            ("id: p\nlint:\n  diff-check: {rules: []}\n", "non-empty"),
+            ("id: p\nlint:\n  diff-check: {rules: [crlf, crlf]}\n", "duplicate rule"),
+            ("id: p\nlint:\n  size-limits: {max_file_lines: 0}\n", "between"),
+            ("id: p\nlint:\n  size-limits: {max_file_lines: -1}\n", "between"),
+            ("id: p\nlint:\n  size-limits: {max_file_lines: many}\n", "integer"),
+            ("id: p\nlint:\n  size-limits: {}\n", "at least one"),
+            ("id: p\nlint:\n  diff-check: {exclude: [/abs]}\n", "relative"),
+            ("id: p\nlint:\n  diff-check: {required: maybe}\n", "true or false"),
+            ("id: p\nlint:\n  diff-check: {mode: shadow}\n", "must be one of"),
+        ] {
+            let err = check(text).expect_err(text);
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_local_override_adds_lint_without_restating_gates_and_merges_per_kind() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "p",
+            None,
+            Some(src("p.yaml", "id: p\ngates: [{id: a, command: [x]}]\nlint:\n  size-limits: {max_file_lines: 500}\n")),
+            Some(src("p.local.yaml", "lint:\n  size-limits: {max_line_length: 100, mode: observe}\n  secret-scan: {}\n")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.profile["gates"][0]["id"], "a");
+        assert_eq!(
+            resolved.profile["lint"]["size-limits"],
+            serde_json::json!({"required": true, "exclude": [], "mode": "observe",
+                               "max_file_lines": 500, "max_line_length": 100})
+        );
+        assert!(resolved.profile["lint"]["secret-scan"].is_object());
+        assert!(resolved.uses_gate_mode);
     }
 
     #[test]
