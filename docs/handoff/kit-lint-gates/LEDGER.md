@@ -1,4 +1,4 @@
-# 회귀 원장 대조 — `feat/kit-lint-gates` (설계 §32.x, v2.10.34)
+# 회귀 원장 대조 — `feat/kit-lint-gates` (설계 §32.x, v2.10.35)
 
 절차: `references/v1@b421c977/README.md` 1–4. 변경 영역(`gates`·`evidence-recording`·`installer`의 profile 스키마 항목)의 `regression-ledger/ledger.md` 항목을 읽고 이 변경이 닿는 계약만 적는다. 유지 항목의 "v1 guard"는 `guards-index.md`의 원문이고 같은 의미의 v2 시험은 `docs/regression-ledger/v2-mapping.md`에 이미 있다 — 이 변경은 새 gate 원천(`lint:`)이 같은 계약을 깨지 않는다는 것을 `tests/test_kit_lint_gates.py`로 먼저(RED) 고정했다. 변경 항목은 없다.
 
