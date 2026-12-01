@@ -1050,3 +1050,81 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn ssh_attach_live_ws_closes_when_session_ttl_expires() {
+    let root = temp_dir("ws-ttl");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-ws-ttl",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_attach_session_ttl(Duration::from_millis(250));
+
+    let (attach_port, _code, _exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let mut ws_req = format!("ws://127.0.0.1:{attach_port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    ws_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().expect("host"));
+    ws_req
+        .headers_mut()
+        .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+    ws_req
+        .headers_mut()
+        .insert(COOKIE, cookie_pair.parse().expect("cookie"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect on ssh-attach");
+    let first_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws hello timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let hello: Value = serde_json::from_str(&first_msg.into_text().expect("text")).expect("json");
+    assert_eq!(hello["type"].as_str(), Some("hello"));
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Close(_)) | Err(_) => return true,
+                _ => {}
+            }
+        }
+        true
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "live attach WS must close automatically when session TTL expires"
+    );
+
+    let after_ttl = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", FORWARD_ORIGIN),
+            ("cookie", cookie_pair.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(after_ttl.status, StatusCode::UNAUTHORIZED);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

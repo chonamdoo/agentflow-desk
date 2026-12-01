@@ -520,6 +520,14 @@ impl RunningServer {
         self.state.tailscale_serve.set_test_binary(bin);
     }
 
+    pub fn set_test_attach_session_ttl(&self, ttl: Duration) {
+        self.state.ssh_attach.set_session_ttl(ttl);
+    }
+
+    pub fn state(&self) -> Arc<ServerState> {
+        Arc::clone(&self.state)
+    }
+
     /// Configures isolated setup CLI probe paths and cache TTL for tests.
     pub fn set_test_setup_probe_env(
         &self,

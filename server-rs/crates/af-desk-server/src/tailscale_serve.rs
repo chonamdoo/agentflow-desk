@@ -1191,6 +1191,7 @@ impl TailscaleServeManager {
                     desired: true,
                     serve_port: snap.serve_port,
                 }) {
+                    let _ = self.teardown_active().await;
                     if let Ok(mut guard) = self.runtime.lock() {
                         guard.last_error = Some(TailscaleLastError {
                             code: err.code.to_string(),
@@ -1520,27 +1521,20 @@ impl TailscaleServeManager {
             .map(|snap| snap.serve_port)
             .or_else(|| self.read_desired_state().map(|s| s.serve_port))
             .unwrap_or(DEFAULT_TAILSCALE_SERVE_PORT);
-        if let Err(err) = self.write_desired_state(TailscaleServeDesiredState {
-            desired: false,
-            serve_port: desired_port,
-        }) {
+        let persist_err = self
+            .write_desired_state(TailscaleServeDesiredState {
+                desired: false,
+                serve_port: desired_port,
+            })
+            .err();
+        let teardown_err = self.teardown_active().await;
+        if let Some(err) = teardown_err.or(persist_err) {
             if let Ok(mut guard) = self.runtime.lock() {
                 guard.last_error = Some(TailscaleLastError {
                     code: err.code.to_string(),
                     message: err.message.clone(),
                 });
                 guard.last_error_serve_port = Some(desired_port);
-            }
-            return Err(err);
-        }
-        let err_opt = self.teardown_active().await;
-        if let Some(err) = err_opt {
-            if let Ok(mut guard) = self.runtime.lock() {
-                guard.last_error = Some(TailscaleLastError {
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-                guard.last_error_serve_port = None;
             }
             return Err(err);
         }
@@ -1558,28 +1552,21 @@ impl TailscaleServeManager {
         mut shutdown_rx: watch::Receiver<bool>,
         retry_delays: &[Duration],
     ) -> bool {
-        let Some(desired_state) = self.read_desired_state() else {
-            return false;
-        };
-        if !desired_state.desired {
-            return false;
-        }
-
         let mut retry_idx = 0usize;
         loop {
             if *shutdown_rx.borrow() {
                 return false;
             }
-            if !self
-                .read_desired_state()
-                .is_some_and(|current| current.desired)
-            {
+            let Some(current) = self.read_desired_state() else {
+                return false;
+            };
+            if !current.desired {
                 return false;
             }
             match self
                 .enable(
                     Arc::clone(&server_state),
-                    desired_state.serve_port,
+                    current.serve_port,
                     paired_device_count,
                 )
                 .await

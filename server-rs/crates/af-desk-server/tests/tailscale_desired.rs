@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -585,6 +586,47 @@ async fn desired_state_persist_failure_fails_enable_and_disable() {
     assert!(srv.tailscale_enabled());
 
     fs::remove_file(&desired_path).expect("remove desired file");
+    fs::create_dir_all(&desired_path).expect("create blocking dir before fast-path enable");
+
+    let (st, err_fast_enable) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "fast-path enable: {err_fast_enable}"
+    );
+    assert_eq!(
+        err_fast_enable["error"]["code"].as_str(),
+        Some("tailscale_desired_persist_failed")
+    );
+    assert!(
+        !srv.tailscale_enabled(),
+        "failed fast-path enable must tear down active serve"
+    );
+
+    fs::remove_dir(&desired_path).expect("remove blocking dir before re-enable");
+    let (st, ok_reenable) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "re-enable ok: {ok_reenable}");
+    assert!(srv.tailscale_enabled());
+
+    fs::remove_file(&desired_path).expect("remove desired file");
     fs::create_dir_all(&desired_path).expect("create blocking dir before disable");
 
     let (st, err_disable) = send_http(
@@ -605,6 +647,14 @@ async fn desired_state_persist_failure_fails_enable_and_disable() {
     assert_eq!(
         err_disable["error"]["code"].as_str(),
         Some("tailscale_desired_persist_failed")
+    );
+    assert!(
+        !srv.tailscale_enabled(),
+        "disable must still tear down live serve even when desired-state persist fails"
+    );
+    assert!(
+        !state_file.exists(),
+        "live tailscale serve route must be removed on failed-persist disable"
     );
 
     fs::remove_dir(&desired_path).expect("remove blocking dir after check");
@@ -707,5 +757,61 @@ async fn restore_retries_after_transient_boot_failure_and_recovers() {
     .await;
     assert_eq!(st, StatusCode::OK);
     srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn restore_backoff_cancels_immediately_on_shutdown() {
+    let root = temp_dir("restore-cancel");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::write(
+        data_dir.join(TAILSCALE_DESIRED_FILE),
+        json!({ "desired": true, "servePort": 443 }).to_string(),
+    )
+    .expect("write desired");
+
+    let failing_bin = root.join("tailscale-always-down");
+    fs::write(
+        &failing_bin,
+        "#!/bin/sh\nprintf 'tailscaled unavailable\\n' >&2\nexit 1\n",
+    )
+    .expect("write failing stub");
+    let mut perms = fs::metadata(&failing_bin).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&failing_bin, perms).expect("chmod");
+
+    let srv = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-cancel"),
+        None,
+        Some(failing_bin),
+    )
+    .await
+    .expect("spawn server");
+
+    let state = srv.state();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let restore_task = tokio::spawn(async move {
+        state
+            .tailscale_serve
+            .restore_desired_serve(Arc::clone(&state), 0, cancel_rx, &[Duration::from_secs(30)])
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancel_start = Instant::now();
+    let _ = cancel_tx.send(true);
+    let restored = tokio::time::timeout(Duration::from_secs(1), restore_task)
+        .await
+        .expect("restore backoff did not cancel on shutdown_rx")
+        .expect("restore task join");
+    assert!(!restored);
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(1),
+        "restore cancellation should not wait for 30s backoff"
+    );
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

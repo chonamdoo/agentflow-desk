@@ -121,15 +121,30 @@ impl Drop for ActiveListenerHandle {
     }
 }
 
-#[derive(Default)]
 struct AttachRuntime {
     listener: Option<ActiveListenerHandle>,
     active_grants: HashMap<String, ActiveAttachGrant>,
     sessions: HashMap<String, AttachSessionRecord>,
+    session_ttl: Duration,
     consecutive_failures: u32,
     burned_until: Option<Instant>,
     exchange_timestamps: Vec<Instant>,
     exchange_timestamps_by_peer: HashMap<String, Vec<Instant>>,
+}
+
+impl Default for AttachRuntime {
+    fn default() -> Self {
+        Self {
+            listener: None,
+            active_grants: HashMap::new(),
+            sessions: HashMap::new(),
+            session_ttl: Duration::from_secs(SSH_ATTACH_SESSION_TTL_SECS),
+            consecutive_failures: 0,
+            burned_until: None,
+            exchange_timestamps: Vec::new(),
+            exchange_timestamps_by_peer: HashMap::new(),
+        }
+    }
 }
 
 pub struct SshAttachManager {
@@ -209,6 +224,12 @@ impl SshAttachManager {
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
         self.revoked_tx.subscribe()
+    }
+
+    pub fn set_session_ttl(&self, ttl: Duration) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.session_ttl = ttl;
+        }
     }
 
     pub fn issue_code(
@@ -433,12 +454,13 @@ impl SshAttachManager {
         let token = format!("{ATTACH_TOKEN_PREFIX}{}", generate_random_b64url(32)?);
         let token_digest = sha256_digest(token.as_bytes());
         let session_id = Uuid::new_v4().to_string();
+        let session_ttl = rt.session_ttl;
         let now_utc = Utc::now();
         let created_at = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
-        let expires_at_iso = (now_utc
-            + chrono::Duration::seconds(SSH_ATTACH_SESSION_TTL_SECS as i64))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let expires_at_inst = now + Duration::from_secs(SSH_ATTACH_SESSION_TTL_SECS);
+        let ttl_ms = i64::try_from(session_ttl.as_millis()).unwrap_or(i64::MAX);
+        let expires_at_iso = (now_utc + chrono::Duration::milliseconds(ttl_ms))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_at_inst = now + session_ttl;
         let label = input
             .device_label
             .map(str::trim)
