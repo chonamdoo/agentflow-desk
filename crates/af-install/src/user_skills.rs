@@ -819,6 +819,13 @@ fn exchange(
     rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::EXCHANGE)
 }
 
+fn is_rename_flag_unsupported(e: rustix::io::Errno) -> bool {
+    e == rustix::io::Errno::NOSYS
+        || e == rustix::io::Errno::INVAL
+        || e == rustix::io::Errno::OPNOTSUPP
+        || e == rustix::io::Errno::NOTSUP
+}
+
 fn swap(
     state: &Path,
     staged: &Stage,
@@ -831,6 +838,7 @@ fn swap(
     let skills_fd = open_dir(&skills)?;
     let tmp_fd = open_dir(&tmp)?;
     let staged_name = staged.relative.file_name().unwrap_or_default().to_owned();
+
     if !exists(&skills.join(name))? {
         crate::fsutil::mutation_point()?;
         match rustix::fs::renameat_with(
@@ -841,12 +849,9 @@ fn swap(
             RenameFlags::NOREPLACE,
         ) {
             Ok(()) => {}
-            Err(
-                rustix::io::Errno::NOSYS
-                | rustix::io::Errno::INVAL
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::NOTSUP,
-            ) => rustix::fs::renameat(&tmp_fd, &staged_name, &skills_fd, name)?,
+            Err(e) if is_rename_flag_unsupported(e) => {
+                rustix::fs::renameat(&tmp_fd, &staged_name, &skills_fd, name)?
+            }
             Err(e) => return Err(e.into()),
         }
         rustix::fs::fsync(&skills_fd)?;
@@ -860,12 +865,7 @@ fn swap(
             rustix::fs::fsync(&tmp_fd)?;
             Ok(None)
         }
-        Err(
-            rustix::io::Errno::NOSYS
-            | rustix::io::Errno::INVAL
-            | rustix::io::Errno::OPNOTSUPP
-            | rustix::io::Errno::NOTSUP,
-        ) => {
+        Err(e) if is_rename_flag_unsupported(e) => {
             let old_name = format!("{name}.old.{}", fresh_nonce());
             rustix::fs::renameat(&skills_fd, name, &tmp_fd, old_name.as_str())?;
             hook("put.old_moved")?;

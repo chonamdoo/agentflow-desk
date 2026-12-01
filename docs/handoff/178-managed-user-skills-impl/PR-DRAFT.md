@@ -34,12 +34,24 @@
 
 변경 항목 없음(설계 §18 표 수정 없음).
 
-## 수락 확인 (Phase 2 실행 후 채움)
+## 수락 확인 (macOS arm64, `cargo clean -p af-install -p af-cli` + `--release` 후 재빌드 검증)
 
-- `cargo build --release --locked`
-- `AF_BIN=$PWD/target/release/af uv run --python 3.13 --project tests --locked pytest -q -p no:cacheprovider tests/test_skill_user.py`
-- `AF_BIN=$PWD/target/release/af uv run --python 3.13 --project tests --locked pytest -q -p no:cacheprovider tests`
-- `cargo test --locked`
-- `cargo test -p af-sandbox --test worker_profile -- --ignored --exact a_landlocked_profile_cannot_write_the_user_skills_state_files`
-- `cargo clippy --locked --all-targets -- -D warnings`
-- `sh tools/lint-diff.sh origin/main..HEAD`
+- `cargo build --release --locked` → PASS (exit 0)
+- `cargo fmt --all --check` → PASS (exit 0)
+- `cargo clippy --locked --all-targets -- -D warnings` → PASS (0 warnings, exit 0)
+- `cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings` → PASS (0 warnings, exit 0)
+- `cargo deny check` → PASS (`advisories ok, bans ok, licenses ok, sources ok`; `ed25519-compact =2.6.1` 확인)
+- `sh tools/lint-diff.sh --staged` 및 `sh tools/lint-diff.sh origin/main..HEAD` → PASS (exit 0)
+- `cargo test --locked`:
+  - 변경·관련 크레이트:
+    - `af-install --lib skill_release`: **9 passed, 0 failed**
+    - `af-install --lib user_skills`: **13 passed, 0 failed**
+    - `af-cli` (기본): **531 passed, 0 failed, 1 ignored** (`af` unit 520 + `core_kit_skills` 4 + `diag_e2e` 2 + `registry_cli` 3 + `s3_skip_when_playbooks` 2)
+    - `af-sandbox`: **50 passed, 0 failed, 5 ignored** (`af_sandbox` 38 + `launch_admission` 7 + `new_session` 1 + `worker_profile` 4, `a_profile_names_no_writable_rule_over_the_user_skills_state_files` 포함)
+  - 비변경 통과 크레이트: `af-boundary` 33, `af-core` 181, `af-decl` 47, `af-evidence` 63, `af-git --lib` 2, `af-host` 44, `af-review` 35 (0 failed)
+  - 기존 macOS 베이스라인 실패(`origin/main` `31627745` 동일, 본 브랜치 미변경): `af-install --lib` 6건(`install::tests::every_*` 4·`uninstall::tests::every_*` 2 — 비-Linux `probe_install_location` exit 127), `af-git` 35건(`task_git` 23·`task_journal` 6·`task_launch` 6 — `Os { code: 20, kind: NotADirectory }`), `af-sandbox --test worker_profile -- --ignored --exact a_landlocked_profile_cannot_write_the_user_skills_state_files`(`verify`·`reviewer` 통과, `managed-worker` macOS Seatbelt `SIGABRT`는 기존 `managed_worker_profile_confines_private_data_and_owner_first`와 동일).
+- `AF_BIN=$PWD/target/release/af AF_SEAM_BIN=<test-seams release af> uv run --python 3.13 --project tests --locked pytest -q -p no:cacheprovider tests/test_skill_user.py` → **29 passed, 0 failed**
+- 관련 회귀 pytest(동일 바이너리):
+  - `test_skill_apply.py` **23/23**, `test_skill_bundle_add.py` **23/23**, `test_skill_bundle_add_review.py` **3/3**, `test_skill_index.py` **6/6**, `test_skill_sources.py` **19/19**, `test_lint_gates.py` **156/156**, `test_package.py` **17/17** 전부 PASS
+  - `LEDGER.md` 관련 가드(`test_install.py` 5건·`test_boundary.py` 2건·`test_cli_lifecycle.py` 1건·`test_recovery_matrix.py` 1건·`test_composition.py` 1건·`test_worktree.py::test_creation_refuses_symlinked_or_shared_write_state_root`) 전부 PASS
+  - 기존 macOS/main 베이스라인 실패(본 브랜치 무관): `test_skills.py` 1/19(`assets/skills/` 18개), `test_skill_attach.py` 2/27(`.lock.anchor`·`diagnostics/..meta.json.tmp`), `test_uninstall.py` 3/20(`stat -c`·APFS `.Codex`·`control.lock`)

@@ -10443,11 +10443,9 @@ mod tests {
         let state = base.join("state");
         fs::create_dir_all(&common).unwrap();
         fs::create_dir_all(&state).unwrap();
-        let held_writer = af_install::user_skills::lock_exclusive(
-            &state,
-            std::time::Duration::from_millis(50),
-        )
-        .unwrap();
+        let held_writer =
+            af_install::user_skills::lock_exclusive(&state, std::time::Duration::from_millis(50))
+                .unwrap();
         drop(held_writer);
         let mut decls = declarations_at(&leader, &common).unwrap();
         decls.user_root = Some(state.clone());

@@ -1030,8 +1030,7 @@ pub fn run(verb: &Verb) -> Outcome {
                     (d_exp, w)
                 };
                 if decls.user_lock.is_none()
-                    && let Some(lock) =
-                        start::lock_user_skills().map_err(|message| (message, 2))?
+                    && let Some(lock) = start::lock_user_skills().map_err(|message| (message, 2))?
                 {
                     decls.user_lock = Some(lock);
                     let reloaded = decls_with(h, &files, &check_staging);
