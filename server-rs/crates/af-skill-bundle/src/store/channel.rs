@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 
 use crate::SkillBundleError;
+use crate::lock::is_lower_hex;
 use crate::store::fsio::atomic_write;
 use crate::store::paths::{validate_channel_name, validate_skill_name, validate_version};
-use crate::store::{ChannelState, STORE_SCHEMA, SkillStore, retained_key};
+use crate::store::{CHANNEL_SCHEMA, ChannelState, RetainedRelease, SkillStore, retained_key};
 
 const MAX_CHANNEL_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -16,16 +18,29 @@ fn invalid_channel(channel: &str, reason: impl std::fmt::Display) -> SkillBundle
 }
 
 fn validate_state(channel: &str, state: &ChannelState) -> Result<(), SkillBundleError> {
-    if state.schema != STORE_SCHEMA {
-        return Err(invalid_channel(channel, "unsupported schema"));
+    if state.schema != CHANNEL_SCHEMA {
+        return Err(invalid_channel(
+            channel,
+            format!(
+                "schema {} is not supported; this store needs schema {CHANNEL_SCHEMA}",
+                state.schema
+            ),
+        ));
     }
+    let mut seen = BTreeSet::new();
     for entry in &state.retained {
-        let Some((name, version)) = entry.split_once('@') else {
+        let Some((name, version)) = entry.release.split_once('@') else {
             return Err(invalid_channel(
                 channel,
-                format!("malformed retained entry '{entry}'"),
+                format!("malformed retained entry '{}'", entry.release),
             ));
         };
+        if !seen.insert(entry.release.as_str()) || !is_lower_hex(&entry.manifest_sha256, 64) {
+            return Err(invalid_channel(
+                channel,
+                format!("duplicate or unanchored retained entry '{}'", entry.release),
+            ));
+        }
         validate_skill_name(name).map_err(|err| invalid_channel(channel, err))?;
         validate_version(version).map_err(|err| invalid_channel(channel, err))?;
     }
@@ -72,6 +87,7 @@ impl SkillStore {
         validate_channel_name(channel)?;
         validate_skill_name(name)?;
         validate_version(version)?;
+        let loaded = self.load_manifest(name, version)?;
         self.verify_release(name, version)?;
 
         let dir = self.channels_dir();
@@ -95,8 +111,20 @@ impl SkillStore {
         }
         let mut next = current;
         next.active.insert(name.to_string(), version.to_string());
-        if !next.is_retained(name, version) {
-            next.retained.push(retained_key(name, version));
+        match next.retained_entry(name, version) {
+            Some(entry) if entry.manifest_sha256 != loaded.sha256 => {
+                return Err(SkillBundleError::rejected(
+                    "integrity_mismatch",
+                    format!(
+                        "Release {name}@{version} release.json no longer matches the digest recorded on channel '{channel}'"
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => next.retained.push(RetainedRelease {
+                release: retained_key(name, version),
+                manifest_sha256: loaded.sha256.clone(),
+            }),
         }
         next.revision += 1;
         let encoded = serde_json::to_vec_pretty(&next)?;

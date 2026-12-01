@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 use crate::support::{
-    CHANNEL, TestDir, channel_set, cli, digest_of, make_skill, path_str, release_add, skill_md,
-    stderr_text, stdout_json, tree_snapshot,
+    CHANNEL, TestDir, channel_set, cli, digest_of, make_skill, overwrite, path_str, release_add,
+    skill_md, stderr_text, stdout_json, tree_snapshot,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -253,6 +253,58 @@ fn allowlist_naming_and_version_violations_are_refused_without_writing() {
             "invalid_skill_markdown",
         ),
         (
+            "right-to-left override in SKILL.md",
+            Box::new(|d| {
+                let src = make_skill(&d.source_root(), "demo", "b", &[]);
+                fs::write(src.join("SKILL.md"), skill_md("demo", "x \u{202E} y")).expect("write");
+                src
+            }),
+            "1.0.0",
+            "invalid_skill_markdown",
+        ),
+        (
+            "zero-width space in the description",
+            Box::new(|d| {
+                let src = make_skill(&d.source_root(), "demo", "b", &[]);
+                fs::write(
+                    src.join("SKILL.md"),
+                    "---\nname: demo\ndescription: pay\u{200B}load\n---\nbody\n",
+                )
+                .expect("write");
+                src
+            }),
+            "1.0.0",
+            "invalid_skill_markdown",
+        ),
+        (
+            "flow sequence in the frontmatter",
+            Box::new(|d| {
+                let src = make_skill(&d.source_root(), "demo", "b", &[]);
+                fs::write(
+                    src.join("SKILL.md"),
+                    "---\nname: demo\ndescription: d\nallowed-tools: [Read]\n---\nbody\n",
+                )
+                .expect("write");
+                src
+            }),
+            "1.0.0",
+            "invalid_frontmatter",
+        ),
+        (
+            "non-string name",
+            Box::new(|d| {
+                let src = make_skill(&d.source_root(), "demo", "b", &[]);
+                fs::write(
+                    src.join("SKILL.md"),
+                    "---\nname: 123\ndescription: d\n---\nbody\n",
+                )
+                .expect("write");
+                src
+            }),
+            "1.0.0",
+            "invalid_frontmatter",
+        ),
+        (
             "two-part version",
             Box::new(|d| make_skill(&d.source_root(), "demo", "b", &[])),
             "1.0",
@@ -276,6 +328,49 @@ fn allowlist_naming_and_version_violations_are_refused_without_writing() {
         let src = build(&dir);
         assert_refused_without_writing(&dir, &src, version, code, label);
     }
+}
+
+#[test]
+fn published_files_are_read_only_on_disk() {
+    let dir = TestDir::new("read-only");
+    let src = make_skill(
+        &dir.source_root(),
+        "demo",
+        "b",
+        &[("references/a.md", b"x")],
+    );
+    assert!(release_add(&dir.store(), &src, "1.0.0").status.success());
+    let base = dir.store().join("releases/demo/1.0.0");
+    for path in [
+        base.join("release.json"),
+        base.join("files/SKILL.md"),
+        base.join("files/references/a.md"),
+    ] {
+        assert!(
+            fs::metadata(&path).expect("meta").permissions().readonly(),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn channel_files_with_the_old_schema_are_refused_without_migration() {
+    let dir = TestDir::new("old-schema");
+    let src = make_skill(&dir.source_root(), "demo", "b", &[]);
+    assert!(release_add(&dir.store(), &src, "1.0.0").status.success());
+    fs::create_dir_all(dir.store().join("channels")).expect("channels");
+    let legacy = "{\"schema\":1,\"revision\":1,\"active\":{\"demo\":\"1.0.0\"},\"retained\":[\"demo@1.0.0\"]}";
+    let channel_file = dir.store().join("channels").join(format!("{CHANNEL}.json"));
+    overwrite(&channel_file, legacy).expect("legacy channel");
+    let out = channel_set(&dir.store(), "demo", "1.0.0", 1);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_text(&out).contains("invalid_channel"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert_eq!(fs::read_to_string(&channel_file).expect("channel"), legacy);
 }
 
 #[cfg(unix)]
@@ -428,7 +523,7 @@ fn channel_set_requires_an_existing_intact_release() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr_text(&missing).contains("unknown_release"));
 
-    fs::write(
+    overwrite(
         dir.store().join("releases/demo/1.0.0/files/SKILL.md"),
         b"tampered",
     )
@@ -461,12 +556,22 @@ fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
     };
     assert_eq!(
         show(CHANNEL),
-        json!({"schema": 1, "revision": 0, "active": {}, "retained": []})
+        json!({"schema": 2, "revision": 0, "active": {}, "retained": []})
     );
     activate_one(&dir);
+    let release_json =
+        fs::read(dir.store().join("releases/demo/1.0.0/release.json")).expect("release.json");
     assert_eq!(
         show(CHANNEL),
-        json!({"schema": 1, "revision": 1, "active": {"demo": "1.0.0"}, "retained": ["demo@1.0.0"]})
+        json!({
+            "schema": 2,
+            "revision": 1,
+            "active": {"demo": "1.0.0"},
+            "retained": [{
+                "release": "demo@1.0.0",
+                "manifestSha256": af_skill_bundle::tree::sha256_lower_hex(&release_json)
+            }]
+        })
     );
 }
 

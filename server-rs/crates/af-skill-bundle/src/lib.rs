@@ -8,6 +8,7 @@ pub mod registry;
 pub mod skill_md;
 pub mod store;
 pub mod tree;
+pub mod yaml_scalar;
 
 use thiserror::Error;
 

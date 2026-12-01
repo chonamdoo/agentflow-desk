@@ -4,14 +4,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
 use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
 use af_skill_bundle::store::intake::AddOutcome;
-use af_skill_bundle::store::paths::{validate_rel_path, validate_version};
+use af_skill_bundle::store::paths::{
+    validate_channel_name, validate_rel_path, validate_skill_name, validate_version,
+};
 use af_skill_bundle::store::{ChannelState, SkillStore};
 use af_skill_bundle::tree::sha256_lower_hex;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+const SETTLE: Duration = Duration::from_millis(2300);
 
 struct TestDir(PathBuf);
 
@@ -36,6 +40,27 @@ impl Drop for TestDir {
     }
 }
 
+#[cfg(unix)]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+}
+
+#[cfg(not(unix))]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
+fn overwrite(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    if path.exists() {
+        make_writable(path)?;
+    }
+    fs::write(path, bytes)
+}
+
 fn skill_md(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Test skill {name}\n---\n{body}\n")
 }
@@ -43,11 +68,11 @@ fn skill_md(name: &str, body: &str) -> String {
 fn write_skill(parent: &Path, name: &str, body: &str, extra: &[(&str, &[u8])]) -> PathBuf {
     let dir = parent.join(name);
     fs::create_dir_all(&dir).expect("skill dir");
-    fs::write(dir.join("SKILL.md"), skill_md(name, body)).expect("SKILL.md");
+    overwrite(dir.join("SKILL.md"), skill_md(name, body)).expect("SKILL.md");
     for (rel, bytes) in extra {
         let path = dir.join(rel);
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        fs::write(path, bytes).expect("write extra");
+        overwrite(path, bytes).expect("write extra");
     }
     dir
 }
@@ -56,41 +81,187 @@ fn open_store(dir: &TestDir) -> SkillStore {
     SkillStore::new(dir.path().join("store"))
 }
 
-#[test]
-fn frontmatter_passes_scalars_and_one_nested_mapping_through_as_strings() {
-    let parsed = parse_skill_frontmatter(
-        "---\nname: demo\ndescription: \"A \\\"quoted\\\" text\"\nlicense: 'it''s MIT'\nmetadata:\n  version: \"2\"\n  owner: qa # trailing\n---\nbody\n",
-    )
-    .expect("parse");
-    assert_eq!(parsed.name, "demo");
-    assert_eq!(parsed.description, "A \"quoted\" text");
-    assert_eq!(parsed.fields["license"], "it's MIT");
-    assert_eq!(parsed.fields["metadata"]["version"], "2");
-    assert_eq!(parsed.fields["metadata"]["owner"], "qa");
+fn parse_ok(frontmatter: &str) -> serde_json::Map<String, serde_json::Value> {
+    let text = format!("---\nname: demo\ndescription: d\n{frontmatter}---\nbody\n");
+    parse_skill_frontmatter(&text)
+        .unwrap_or_else(|err| panic!("must accept {frontmatter:?}: {err}"))
+        .fields
+}
+
+fn parse_err(frontmatter: &str) -> String {
+    let text = format!("---\nname: demo\ndescription: d\n{frontmatter}---\nbody\n");
+    match parse_skill_frontmatter(&text) {
+        Ok(parsed) => panic!("must reject {frontmatter:?}, got {:?}", parsed.fields),
+        Err(err) => err.code().to_string(),
+    }
 }
 
 #[test]
-fn frontmatter_rejects_missing_fields_bad_names_and_unsupported_yaml() {
+fn frontmatter_scalars_are_typed_exactly_as_the_yaml_core_schema_does() {
+    let fields = parse_ok(
+        "a: true\nb: False\nc: TRUE\nd: null\ne: ~\nf: Null\ng: 42\nh: -7\ni: +3\nj: 0x1F\nk: 0o17\nl: 1.0\nm: 2.5e3\nn: .5\no: 007\np: 1_000\nq: yes\nr: v1.2.3\ns: http://example.com/x\nt: 0x\nv:\nw: 3.\n",
+    );
+    let expected = serde_json::json!({
+        "name": "demo", "description": "d",
+        "a": true, "b": false, "c": true, "d": null, "e": null, "f": null,
+        "g": 42, "h": -7, "i": 3, "j": 31, "k": 15, "l": 1.0, "m": 2500.0, "n": 0.5,
+        "o": 7, "p": "1_000", "q": "yes", "r": "v1.2.3", "s": "http://example.com/x",
+        "t": "0x", "v": null, "w": 3.0
+    });
+    assert_eq!(serde_json::Value::Object(fields), expected);
+}
+
+#[test]
+fn frontmatter_quoted_scalars_are_decoded_and_trailing_comments_dropped() {
+    let fields = parse_ok(
+        "q1: \"quoted\" # comment\nq2: 'it''s' # c\nq3: \"tabless \\u00e9 \\x41 \\\" \\\\ \\/\"\nq4: \"true\"\nq5: '42'\nq6: \"\"\nq7: plain text # dropped\nq8: has#hash\nq9: \"a: b\"\n",
+    );
+    assert_eq!(fields["q1"], "quoted");
+    assert_eq!(fields["q2"], "it's");
+    assert_eq!(fields["q3"], "tabless \u{e9} A \" \\ /");
+    assert_eq!(fields["q4"], "true");
+    assert_eq!(fields["q5"], "42");
+    assert_eq!(fields["q6"], "");
+    assert_eq!(fields["q7"], "plain text");
+    assert_eq!(fields["q8"], "has#hash");
+    assert_eq!(fields["q9"], "a: b");
+}
+
+#[test]
+fn frontmatter_nested_mappings_and_sequences_round_trip_exactly() {
+    let fields = parse_ok(
+        "# leading comment\nmetadata:\n  version: \"2\"\n  owner: qa # trailing\n  deep:\n    flag: yes\n    n: 3\ntools:\n  - Read\n  - \"Grep\"\n  - 5\n  - true\nsame:\n- a\n- b\nitems:\n  - id: 1\n    name: first\n  - id: 2\n    tags:\n      - x\n      - y\n  -\n    solo: 1\nnested:\n  - - a\n    - b\n  - - c\nempty_seq_item:\n  -\n  - ~\nafter: done\n",
+    );
+    let expected = serde_json::json!({
+        "metadata": {"version": "2", "owner": "qa", "deep": {"flag": "yes", "n": 3}},
+        "tools": ["Read", "Grep", 5, true],
+        "same": ["a", "b"],
+        "items": [
+            {"id": 1, "name": "first"},
+            {"id": 2, "tags": ["x", "y"]},
+            {"solo": 1}
+        ],
+        "nested": [["a", "b"], ["c"]],
+        "empty_seq_item": [null, null],
+        "after": "done"
+    });
+    for (key, want) in expected.as_object().expect("object") {
+        assert_eq!(&fields[key], want, "{key}");
+    }
+}
+
+#[test]
+fn frontmatter_rejects_everything_outside_the_documented_subset() {
     let cases = [
-        "no frontmatter\n",
-        "---\nname: demo\n---\n",
-        "---\ndescription: only\n---\n",
-        "---\nname: Demo\ndescription: x\n---\n",
-        "---\nname: demo\ndescription: x\n",
-        "---\nname: demo\nname: demo\ndescription: x\n---\n",
-        "---\nname: demo\ndescription: >\n  folded\n---\n",
-        "---\nname: demo\ndescription: x\nallowed-tools: [Read]\n---\n",
-        "---\nname: demo\ndescription: x\n  stray: 1\n---\n",
-        "---\nname: demo\ndescription:\n---\n",
+        ("flow sequence", "k: [a, b]\n"),
+        ("flow mapping", "k: {a: b}\n"),
+        ("flow in a sequence item", "k:\n  - [a]\n"),
+        ("literal block scalar", "k: |\n  text\n"),
+        ("folded block scalar", "k: >\n  text\n"),
+        ("anchor", "k: &a value\n"),
+        ("alias", "k: *a\n"),
+        ("tag", "k: !!str 1\n"),
+        ("directive-like", "k: %x\n"),
+        ("colon inside a plain scalar", "k: a: b\n"),
+        ("trailing colon in a plain scalar", "k: a:\n"),
+        ("duplicate key", "k: 1\nk: 2\n"),
+        ("duplicate nested key", "m:\n  a: 1\n  a: 2\n"),
+        ("tab indentation", "m:\n\ta: 1\n"),
+        ("complex key", "? a\n: b\n"),
+        ("key with spaces", "two words: 1\n"),
+        ("bool key", "true: 1\n"),
+        ("numeric key", "1: x\n"),
+        ("document end marker", "k: 1\n...\n"),
+        ("infinity", "k: .inf\n"),
+        ("negative infinity", "k: -.Inf\n"),
+        ("nan", "k: .nan\n"),
+        ("integer overflow", "k: 99999999999999999999\n"),
+        ("float overflow", "k: 1e999\n"),
+        ("hex overflow", "k: 0xFFFFFFFFFFFFFFFFF\n"),
+        ("unterminated quote", "k: \"abc\n"),
+        ("text after quote", "k: \"abc\" tail\n"),
+        ("comment without space after quote", "k: \"abc\"#c\n"),
+        ("unknown escape", "k: \"\\q\"\n"),
+        ("bad hex escape", "k: \"\\xZZ\"\n"),
+        ("control escape", "k: \"a\\u202Eb\"\n"),
+        ("nul escape", "k: \"a\\0b\"\n"),
+        ("multi-line plain scalar", "k: first\n  second\n"),
+        ("sequence inside mapping", "k: 1\n- a\n"),
+        ("mixed mapping in sequence", "k:\n  - a\n  b: 1\n"),
+        ("inconsistent indentation", "m:\n    a: 1\n  b: 2\n"),
+        ("indicator start", "k: - a\n"),
+        ("lone dash", "k: -\n"),
+        ("tab escape", "k: \"a\\tb\"\n"),
+        ("reserved comma start", "k: ,a\n"),
+        (
+            "too deep",
+            "a:\n b:\n  c:\n   d:\n    e:\n     f:\n      g:\n       h:\n        i:\n         j: 1\n",
+        ),
     ];
-    for case in cases {
+    for (label, input) in cases {
+        let code = parse_err(input);
         assert!(
-            parse_skill_frontmatter(case).is_err(),
-            "must reject {case:?}"
+            code.starts_with("invalid_"),
+            "{label}: unexpected code {code}"
         );
     }
-    let long = format!("---\nname: demo\ndescription: {}\n---\n", "x".repeat(1025));
-    assert!(parse_skill_frontmatter(&long).is_err());
+}
+
+#[test]
+fn frontmatter_requires_string_name_and_description() {
+    let wrap = |body: &str| format!("---\n{body}---\nbody\n");
+    for bad in [
+        "name: 123\ndescription: d\n",
+        "name: true\ndescription: d\n",
+        "name: null\ndescription: d\n",
+        "name:\ndescription: d\n",
+        "name: demo\ndescription: 7\n",
+        "name: demo\ndescription: false\n",
+        "name: demo\ndescription:\n",
+        "name: demo\ndescription: \"\"\n",
+        "name: demo\ndescription:\n  - a\n",
+        "name: demo\n",
+        "description: only\n",
+        "name: Demo\ndescription: d\n",
+        "name: con\ndescription: d\n",
+    ] {
+        assert!(
+            parse_skill_frontmatter(&wrap(bad)).is_err(),
+            "must reject {bad:?}"
+        );
+    }
+    let long = format!("name: demo\ndescription: {}\n", "x".repeat(1025));
+    assert!(parse_skill_frontmatter(&wrap(&long)).is_err());
+    for missing in ["no frontmatter\n", "---\nname: demo\ndescription: d\n"] {
+        assert!(parse_skill_frontmatter(missing).is_err(), "{missing:?}");
+    }
+    let quoted = parse_skill_frontmatter(&wrap("name: \"demo\"\ndescription: 'ok'\n"))
+        .expect("quoted strings");
+    assert_eq!(
+        (quoted.name.as_str(), quoted.description.as_str()),
+        ("demo", "ok")
+    );
+}
+
+#[test]
+fn skill_md_with_hidden_or_control_characters_is_rejected_everywhere() {
+    for (label, bad) in [
+        ("right-to-left override in the body", "\u{202E}"),
+        ("zero-width space", "\u{200B}"),
+        ("zero-width joiner", "\u{200D}"),
+        ("byte order mark", "\u{FEFF}"),
+        ("word joiner", "\u{2060}"),
+        ("delete", "\u{7f}"),
+        ("carriage return", "\r"),
+        ("tab", "\t"),
+    ] {
+        let in_body = format!("---\nname: demo\ndescription: d\n---\nbody {bad} text\n");
+        let in_value = format!("---\nname: demo\ndescription: d {bad}\n---\nbody\n");
+        for text in [in_body, in_value] {
+            let err = parse_skill_frontmatter(&text).expect_err(label);
+            assert_eq!(err.code(), "invalid_skill_markdown", "{label}");
+        }
+    }
 }
 
 #[test]
@@ -154,7 +325,7 @@ fn identical_readd_is_a_noop_and_different_bytes_are_refused_without_writing() {
     assert!(matches!(again, AddOutcome::AlreadyPresent(_)));
     assert_eq!(fs::read(&release_json).expect("release.json"), before);
 
-    fs::write(src.join("references/a.md"), b"changed").expect("modify source");
+    overwrite(src.join("references/a.md"), b"changed").expect("modify source");
     let err = store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect_err("conflict");
@@ -183,7 +354,7 @@ fn identical_readd_of_a_tampered_release_is_refused() {
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect("add");
-    fs::write(
+    overwrite(
         store.release_path("demo", "1.0.0").join("files/SKILL.md"),
         b"tampered",
     )
@@ -211,9 +382,9 @@ fn verification_detects_same_size_edits_truncation_deletion_and_replacement() {
     let mutations: [(&str, Mutation<'_>); 4] = [
         (
             "same-size edit",
-            Box::new(|| fs::write(&target, b"abce").unwrap()),
+            Box::new(|| overwrite(&target, b"abce").unwrap()),
         ),
-        ("truncate", Box::new(|| fs::write(&target, b"abc").unwrap())),
+        ("truncate", Box::new(|| overwrite(&target, b"abc").unwrap())),
         ("delete", Box::new(|| fs::remove_file(&target).unwrap())),
         (
             "replace with directory",
@@ -225,7 +396,7 @@ fn verification_detects_same_size_edits_truncation_deletion_and_replacement() {
     ];
     for (label, mutate) in mutations {
         let _ = fs::remove_dir(&target);
-        fs::write(&target, b"abcd").expect("restore");
+        overwrite(&target, b"abcd").expect("restore");
         store.verify_release("demo", "1.0.0").expect("restored");
         mutate();
         let err = store.verify_release("demo", "1.0.0").expect_err(label);
@@ -246,7 +417,7 @@ fn verification_refuses_a_symlink_even_to_identical_bytes() {
         .release_path("demo", "1.0.0")
         .join("files/references/a.md");
     let copy = dir.path().join("copy.md");
-    fs::write(&copy, b"abcd").expect("copy");
+    overwrite(&copy, b"abcd").expect("copy");
     fs::remove_file(&target).expect("remove");
     std::os::unix::fs::symlink(&copy, &target).expect("symlink");
     let err = store.verify_release("demo", "1.0.0").expect_err("symlink");
@@ -254,23 +425,318 @@ fn verification_refuses_a_symlink_even_to_identical_bytes() {
 }
 
 #[test]
-fn cached_manifest_is_reloaded_when_release_json_changes() {
-    let dir = TestDir::new("cache");
+fn manifest_cache_is_dropped_when_release_json_changes() {
+    let dir = TestDir::new("cache-manifest");
     let store = open_store(&dir);
     let src = write_skill(dir.path(), "demo", "body", &[]);
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect("add");
+    thread::sleep(SETTLE);
     let first = store.manifest("demo", "1.0.0").expect("manifest");
     let again = store.manifest("demo", "1.0.0").expect("manifest");
-    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    assert!(
+        Arc::ptr_eq(&first, &again),
+        "settled manifest comes from the cache"
+    );
 
-    fs::write(
+    overwrite(
         store.release_path("demo", "1.0.0").join("release.json"),
         b"{\"schema\":1}",
     )
     .expect("rewrite release.json");
     assert!(store.manifest("demo", "1.0.0").is_err());
+}
+
+#[test]
+fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
+    let dir = TestDir::new("cache-files");
+    let store = open_store(&dir);
+    let blob: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let src = write_skill(dir.path(), "demo", "body", &[("assets/blob.bin", &blob)]);
+    store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let loaded = store.load_manifest("demo", "1.0.0").expect("manifest");
+    let anchor = loaded.sha256.as_str();
+    let skill_md_len = loaded.manifest.file("SKILL.md").expect("entry").size;
+    let manifest_len = fs::metadata(store.release_path("demo", "1.0.0").join("release.json"))
+        .expect("meta")
+        .len();
+    let total = skill_md_len + blob.len() as u64;
+
+    let measure = |work: &dyn Fn()| {
+        let before = store.hashed_bytes();
+        work();
+        store.hashed_bytes() - before
+    };
+    let verify = || {
+        store
+            .verify_release_anchored("demo", "1.0.0", anchor)
+            .expect("verify");
+    };
+
+    assert_eq!(
+        measure(&verify),
+        total + manifest_len,
+        "fresh files are fully hashed"
+    );
+    assert_eq!(
+        measure(&verify),
+        total + manifest_len,
+        "files changed within the settle window are never trusted from the cache"
+    );
+
+    thread::sleep(SETTLE);
+    assert_eq!(
+        measure(&verify),
+        total + manifest_len,
+        "the first settled pass hashes everything and fills the cache"
+    );
+    assert_eq!(
+        measure(&verify),
+        skill_md_len,
+        "a settled release re-hashes only SKILL.md"
+    );
+    assert_eq!(
+        measure(&|| {
+            store
+                .read_verified_file(&loaded.manifest, "assets/blob.bin")
+                .expect("read");
+        }),
+        blob.len() as u64,
+        "bytes returned by a read are always hashed in full"
+    );
+
+    let target = store
+        .release_path("demo", "1.0.0")
+        .join("files/assets/blob.bin");
+    let original_mtime = fs::metadata(&target)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+    let mut edited = blob.clone();
+    edited[1234] ^= 0xff;
+    overwrite(&target, &edited).expect("tamper");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .expect("open")
+        .set_modified(original_mtime)
+        .expect("restore mtime");
+    let err = store
+        .verify_release_anchored("demo", "1.0.0", anchor)
+        .expect_err("same-size edit with the mtime put back");
+    assert_eq!(err.code(), "integrity_mismatch");
+}
+
+#[test]
+fn the_manifest_digest_recorded_on_the_channel_anchors_release_json() {
+    let dir = TestDir::new("anchor");
+    let store = open_store(&dir);
+    let src = write_skill(dir.path(), "demo", "honest", &[]);
+    store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let state = store
+        .set_channel("stable", "demo", "1.0.0", 0)
+        .expect("set");
+    let anchor = state.retained[0].manifest_sha256.clone();
+    let loaded = store.load_manifest("demo", "1.0.0").expect("manifest");
+    assert_eq!(anchor, loaded.sha256);
+    assert_eq!(
+        anchor,
+        sha256_lower_hex(
+            &fs::read(store.release_path("demo", "1.0.0").join("release.json")).expect("bytes")
+        )
+    );
+    store
+        .verify_release_anchored("demo", "1.0.0", &anchor)
+        .expect("anchored verify");
+
+    let forged_md = skill_md("demo", "forged").into_bytes();
+    let mut forged = (*loaded.manifest).clone();
+    forged.files[0].sha256 = sha256_lower_hex(&forged_md);
+    forged.files[0].size = forged_md.len() as u64;
+    overwrite(
+        store.release_path("demo", "1.0.0").join("files/SKILL.md"),
+        &forged_md,
+    )
+    .expect("forge file");
+    overwrite(
+        store.release_path("demo", "1.0.0").join("release.json"),
+        serde_json::to_vec_pretty(&forged).expect("encode"),
+    )
+    .expect("forge manifest");
+
+    store
+        .verify_release("demo", "1.0.0")
+        .expect("a consistent forgery passes unanchored verification");
+    let err = store
+        .verify_release_anchored("demo", "1.0.0", &anchor)
+        .expect_err("the channel digest rejects the forged manifest");
+    assert_eq!(err.code(), "integrity_mismatch");
+    let err = store
+        .anchored_manifest("demo", "1.0.0", &anchor)
+        .expect_err("anchored manifest load");
+    assert_eq!(err.code(), "integrity_mismatch");
+    let err = store
+        .set_channel("stable", "demo", "1.0.0", 1)
+        .expect_err("re-activation refuses a changed manifest");
+    assert_eq!(err.code(), "integrity_mismatch");
+}
+
+#[test]
+fn published_files_and_release_json_are_read_only() {
+    let dir = TestDir::new("readonly");
+    let store = open_store(&dir);
+    let src = write_skill(dir.path(), "demo", "body", &[("references/a.md", b"a")]);
+    let outcome = store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let base = store.release_path("demo", "1.0.0");
+    let mut paths = vec![base.join("release.json")];
+    paths.extend(
+        outcome
+            .manifest()
+            .files
+            .iter()
+            .map(|f| base.join("files").join(&f.path)),
+    );
+    assert_eq!(paths.len(), 3);
+    for path in paths {
+        assert!(
+            fs::metadata(&path).expect("meta").permissions().readonly(),
+            "{} must be read-only",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn windows_reserved_and_trailing_dot_names_are_refused() {
+    for ok in [
+        "references/console.md",
+        "references/a.b.md",
+        "scripts/comma.sh",
+        "assets/lpt10.bin",
+    ] {
+        validate_rel_path(ok).expect(ok);
+    }
+    for bad in [
+        "references/con",
+        "references/CON.md",
+        "references/nul.txt",
+        "references/Aux.tar.gz",
+        "references/prn.md",
+        "references/com1.md",
+        "references/COM9",
+        "references/lpt1.sh",
+        "references/LPT9.txt",
+        "references/name.",
+        "references/dir./x.md",
+    ] {
+        assert!(validate_rel_path(bad).is_err(), "must reject {bad:?}");
+    }
+    for bad in ["con", "aux", "com1", "lpt9", "nul"] {
+        assert!(validate_skill_name(bad).is_err(), "skill name {bad}");
+        assert!(validate_channel_name(bad).is_err(), "channel name {bad}");
+    }
+    validate_skill_name("console").expect("console is fine");
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_never_follows_a_symlink_and_reads_are_bounded() {
+    use af_skill_bundle::fs_no_follow::{open_dir_no_follow, open_regular_no_follow, read_bounded};
+
+    let dir = TestDir::new("nofollow");
+    let real = dir.path().join("real.txt");
+    fs::write(&real, b"0123456789").expect("real");
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let err = open_regular_no_follow(&link).expect_err("symlink to a file");
+    assert_eq!(err.code(), "symlink_rejected");
+
+    let real_dir = dir.path().join("real-dir");
+    fs::create_dir(&real_dir).expect("dir");
+    let dir_link = dir.path().join("dir-link");
+    std::os::unix::fs::symlink(&real_dir, &dir_link).expect("dir symlink");
+    assert_eq!(
+        open_dir_no_follow(&dir_link)
+            .expect_err("symlink to a dir")
+            .code(),
+        "symlink_rejected"
+    );
+    assert!(open_dir_no_follow(&real_dir).is_ok());
+    assert_eq!(
+        open_regular_no_follow(&real_dir)
+            .expect_err("dir as file")
+            .code(),
+        "non_regular_file"
+    );
+
+    let (file, meta) = open_regular_no_follow(&real).expect("regular");
+    assert_eq!(meta.len(), 10);
+    fs::write(&real, b"0123456789 and then it grew").expect("grow after open");
+    let err = read_bounded(file, meta.len(), &real).expect_err("grew past the limit");
+    assert_eq!(err.code(), "file_too_large");
+    let (file, _) = open_regular_no_follow(&real).expect("reopen");
+    assert_eq!(
+        read_bounded(file, 100, &real).expect("within limit").len(),
+        27
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_release_add_never_publishes_bytes_reached_through_a_swapped_symlink() {
+    let dir = TestDir::new("swap");
+    let store = open_store(&dir);
+    let secret = b"TOP SECRET OUTSIDE THE SKILL TREE";
+    let secret_path = dir.path().join("secret.txt");
+    fs::write(&secret_path, secret).expect("secret");
+    let secret_hash = sha256_lower_hex(secret);
+    let src = write_skill(
+        dir.path(),
+        "demo",
+        "body",
+        &[("references/x.md", b"benign\n")],
+    );
+    let target = src.join("references/x.md");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = {
+        let stop = Arc::clone(&stop);
+        let target = target.clone();
+        let secret_path = secret_path.clone();
+        let staging = src.join("references");
+        thread::spawn(move || {
+            let (link, plain) = (staging.join("a.tmp"), staging.join("b.tmp"));
+            while !stop.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&link);
+                if std::os::unix::fs::symlink(&secret_path, &link).is_ok() {
+                    let _ = fs::rename(&link, &target);
+                }
+                if fs::write(&plain, b"benign\n").is_ok() {
+                    let _ = fs::rename(&plain, &target);
+                }
+            }
+        })
+    };
+    let mut published = 0;
+    for round in 0..400 {
+        let version = format!("1.0.{round}");
+        if let Ok(outcome) = store.add_release(&src, &version, BTreeMap::new()) {
+            published += 1;
+            for file in &outcome.manifest().files {
+                assert_ne!(file.sha256, secret_hash, "published the outside file");
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper");
+    assert!(published > 0, "the race must let some adds through");
 }
 
 #[test]
@@ -301,7 +767,12 @@ fn channel_set_is_compare_and_swap_and_keeps_every_activated_version() {
         .expect("rollback");
     assert_eq!(rollback.revision, 3);
     assert_eq!(rollback.active["demo"], "1.0.0");
-    assert_eq!(rollback.retained, ["demo@1.0.0", "demo@2.0.0"]);
+    let retained: Vec<&str> = rollback
+        .retained
+        .iter()
+        .map(|r| r.release.as_str())
+        .collect();
+    assert_eq!(retained, ["demo@1.0.0", "demo@2.0.0"]);
 
     let channel_file = store.root().join("channels/stable.json");
     let before = fs::read(&channel_file).expect("channel file");
@@ -326,7 +797,7 @@ fn channel_set_refuses_a_release_that_fails_verification() {
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect("add");
-    fs::write(
+    overwrite(
         store.release_path("demo", "1.0.0").join("files/SKILL.md"),
         b"tampered",
     )
@@ -344,13 +815,18 @@ fn inconsistent_channel_files_are_rejected() {
     let store = open_store(&dir);
     fs::create_dir_all(store.root().join("channels")).expect("channels dir");
     let cases = [
-        "{\"schema\":1,\"revision\":1,\"active\":{\"demo\":\"1.0.0\"},\"retained\":[]}",
-        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[]}",
-        "{\"schema\":1,\"revision\":1,\"active\":{},\"retained\":[\"nover\"]}",
+        "{\"schema\":2,\"revision\":1,\"active\":{\"demo\":\"1.0.0\"},\"retained\":[]}",
+        "{\"schema\":1,\"revision\":1,\"active\":{},\"retained\":[]}",
+        "{\"schema\":1,\"revision\":1,\"active\":{},\"retained\":[\"demo@1.0.0\"]}",
+        "{\"schema\":3,\"revision\":1,\"active\":{},\"retained\":[]}",
+        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[\"demo@1.0.0\"]}",
+        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"nover\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"}]}",
+        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"short\"}]}",
+        "{\"schema\":2,\"revision\":1,\"active\":{},\"retained\":[{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"},{\"release\":\"demo@1.0.0\",\"manifestSha256\":\"00000000000000000000000000000000000000000000000000000000000000aa\"}]}",
         "not json",
     ];
     for case in cases {
-        fs::write(store.root().join("channels/stable.json"), case).expect("write");
+        overwrite(store.root().join("channels/stable.json"), case).expect("write");
         assert!(store.read_channel("stable").is_err(), "must reject {case}");
     }
 }
@@ -438,7 +914,7 @@ fn a_manifest_that_lists_paths_outside_the_allowlist_is_not_trusted() {
             "size": 1
         }));
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-        fs::write(
+        overwrite(
             &release_json,
             serde_json::to_vec(&manifest).expect("encode"),
         )
@@ -446,4 +922,54 @@ fn a_manifest_that_lists_paths_outside_the_allowlist_is_not_trusted() {
         let err = store.verify_release("demo", "1.0.0").expect_err(forbidden);
         assert_eq!(err.code(), "invalid_release", "{forbidden}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_release_add_never_publishes_bytes_reached_through_a_swapped_directory() {
+    let dir = TestDir::new("swap-dir");
+    let store = open_store(&dir);
+    let secret = b"TOP SECRET OUTSIDE THE SKILL TREE";
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("outside");
+    fs::write(outside.join("x.md"), secret).expect("secret");
+    let secret_hash = sha256_lower_hex(secret);
+    let src = write_skill(
+        dir.path(),
+        "demo",
+        "body",
+        &[("references/x.md", b"benign\n")],
+    );
+    let stash = dir.path().join("stash");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = {
+        let stop = Arc::clone(&stop);
+        let live = src.join("references");
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if fs::rename(&live, &stash).is_err() {
+                    continue;
+                }
+                if std::os::unix::fs::symlink(&outside, &live).is_ok() {
+                    thread::yield_now();
+                    let _ = fs::remove_file(&live);
+                }
+                let _ = fs::rename(&stash, &live);
+            }
+        })
+    };
+    let mut attempts = 0;
+    for round in 0..400 {
+        attempts += 1;
+        let version = format!("1.0.{round}");
+        if let Ok(outcome) = store.add_release(&src, &version, BTreeMap::new()) {
+            for file in &outcome.manifest().files {
+                assert_ne!(file.sha256, secret_hash, "published the outside file");
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper");
+    assert_eq!(attempts, 400);
 }

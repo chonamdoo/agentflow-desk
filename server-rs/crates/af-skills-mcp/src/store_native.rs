@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::beta_sep2640::mark_cacheable;
 use crate::catalog::{RpcErr, native_resource_uri, native_skill_uri, page_bounds};
-use crate::store_source::{LIST_PAGE_SIZE, StoreSource, VerifiedSkill, parse_native_uri};
+use crate::store_source::{StoreSource, VerifiedSkill, parse_native_uri};
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -72,8 +72,13 @@ fn native_skill_json(skill: &VerifiedSkill) -> Value {
     })
 }
 
-fn paged_result(key: &str, mut items: Vec<Value>, cursor: Option<&str>) -> Result<Value, RpcErr> {
-    let (start, end, next_cursor) = page_bounds(items.len(), LIST_PAGE_SIZE, cursor)?;
+fn paged_result(
+    key: &str,
+    mut items: Vec<Value>,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<Value, RpcErr> {
+    let (start, end, next_cursor) = page_bounds(items.len(), page_size, cursor)?;
     let page: Vec<Value> = items.drain(start..end).collect();
     let mut obj = Map::new();
     obj.insert(key.to_string(), Value::Array(page));
@@ -105,7 +110,7 @@ pub fn skills_list(source: &StoreSource, params: &Value) -> Result<Value, RpcErr
         .iter()
         .map(native_skill_json)
         .collect();
-    paged_result("skills", skills, cursor)
+    paged_result("skills", skills, source.page_size(), cursor)
 }
 
 /// Serves native `skills/get` for any retained release.
@@ -131,7 +136,7 @@ pub fn resources_list(source: &StoreSource, params: &Value) -> Result<Value, Rpc
         .iter()
         .flat_map(resource_list_entries)
         .collect();
-    paged_result("resources", resources, cursor)
+    paged_result("resources", resources, source.page_size(), cursor)
 }
 
 fn resource_list_entries(skill: &VerifiedSkill) -> Vec<Value> {

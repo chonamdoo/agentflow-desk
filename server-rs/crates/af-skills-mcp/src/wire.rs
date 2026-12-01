@@ -9,7 +9,7 @@ use crate::catalog::{RpcErr, SkillCatalog};
 use crate::mcp_standard;
 #[cfg(feature = "sep2640-beta")]
 use crate::store_native;
-use crate::store_source::{LIST_PAGE_SIZE, StoreSource};
+use crate::store_source::StoreSource;
 
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -142,9 +142,10 @@ impl SkillsWireState {
 
     /// Sets pagination page size.
     pub fn with_page_size(mut self, page_size: usize) -> Self {
-        if let Source::Embedded(catalog) = self.source {
-            self.source = Source::Embedded(catalog.with_page_size(page_size));
-        }
+        self.source = match self.source {
+            Source::Embedded(catalog) => Source::Embedded(catalog.with_page_size(page_size)),
+            Source::Store(store) => Source::Store(store.with_page_size(page_size)),
+        };
         self
     }
 
@@ -161,13 +162,10 @@ impl SkillsWireState {
     }
 
     /// Returns ordered canonical URIs currently served by this instance.
-    pub fn uris(&self) -> Vec<String> {
+    pub fn uris(&self) -> Result<Vec<String>, RpcErr> {
         match &self.source {
-            Source::Embedded(catalog) => catalog.uris().to_vec(),
-            Source::Store(store) => store
-                .snapshot()
-                .map(|snapshot| snapshot.legacy_catalog().uris().to_vec())
-                .unwrap_or_default(),
+            Source::Embedded(catalog) => Ok(catalog.uris().to_vec()),
+            Source::Store(store) => Ok(store.snapshot()?.legacy_catalog().uris().to_vec()),
         }
     }
 
@@ -256,7 +254,7 @@ impl SkillsWireState {
         let catalog = if SKILL_READING_METHODS.contains(&method) {
             store.snapshot()?.legacy_catalog()
         } else {
-            SkillCatalog::from_entries(Vec::new(), LIST_PAGE_SIZE)
+            SkillCatalog::from_entries(Vec::new(), store.page_size())
         };
         self.dispatch_core(&catalog, method, params)
     }

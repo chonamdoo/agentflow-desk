@@ -4,23 +4,26 @@ mod fsio;
 pub mod intake;
 pub mod paths;
 pub mod reader;
+mod safe_fs;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
 
 pub const STORE_SCHEMA: u32 = 1;
+pub const CHANNEL_SCHEMA: u32 = 2;
 pub const SKILL_MD: &str = "SKILL.md";
 pub const MAX_FILES: usize = 512;
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TEXT_FILE_BYTES: u64 = 100_000;
 pub const MAX_TEXT_TOTAL_BYTES: u64 = 400_000;
 pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
 
 /// One file of an immutable release as recorded in `release.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,30 +59,44 @@ impl ReleaseManifest {
 }
 
 /// Contents of `channels/<channel>.json`.
+/// One version ever activated on a channel, with the digest of its `release.json` at that moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RetainedRelease {
+    pub release: String,
+    pub manifest_sha256: String,
+}
+
+/// Contents of `channels/<channel>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelState {
     pub schema: u32,
     pub revision: u64,
     pub active: BTreeMap<String, String>,
-    pub retained: Vec<String>,
+    pub retained: Vec<RetainedRelease>,
 }
 
 impl ChannelState {
     /// Returns the state of a channel that has never been written.
     pub fn empty() -> Self {
         Self {
-            schema: STORE_SCHEMA,
+            schema: CHANNEL_SCHEMA,
             revision: 0,
             active: BTreeMap::new(),
             retained: Vec::new(),
         }
     }
 
+    /// Returns the retained entry for `name@version`, if it was ever activated on this channel.
+    pub fn retained_entry(&self, name: &str, version: &str) -> Option<&RetainedRelease> {
+        let key = retained_key(name, version);
+        self.retained.iter().find(|entry| entry.release == key)
+    }
+
     /// Returns true when `name@version` was ever activated on this channel.
     pub fn is_retained(&self, name: &str, version: &str) -> bool {
-        let key = retained_key(name, version);
-        self.retained.contains(&key)
+        self.retained_entry(name, version).is_some()
     }
 }
 
@@ -90,18 +107,32 @@ pub fn retained_key(name: &str, version: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedManifest {
-    pub(crate) len: u64,
-    pub(crate) modified: Option<SystemTime>,
+    pub(crate) stamp: safe_fs::FileStamp,
+    pub(crate) sha256: String,
     pub(crate) manifest: Arc<ReleaseManifest>,
 }
 
-pub(crate) type ManifestCache = Arc<Mutex<BTreeMap<(String, String), CachedManifest>>>;
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFile {
+    pub(crate) stamp: safe_fs::FileStamp,
+    pub(crate) sha256: String,
+    pub(crate) binary: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct VerificationCache {
+    pub(crate) manifests: BTreeMap<(String, String), CachedManifest>,
+    pub(crate) files: BTreeMap<(String, String, String), CachedFile>,
+}
+
+pub(crate) type SharedCache = Arc<Mutex<VerificationCache>>;
 
 /// File-based immutable release store with channel pointers.
 #[derive(Debug, Clone)]
 pub struct SkillStore {
     root: PathBuf,
-    manifests: ManifestCache,
+    cache: SharedCache,
+    hashed_bytes: Arc<AtomicU64>,
 }
 
 impl SkillStore {
@@ -131,7 +162,8 @@ impl SkillStore {
     fn at(root: PathBuf) -> Self {
         Self {
             root,
-            manifests: ManifestCache::default(),
+            cache: SharedCache::default(),
+            hashed_bytes: Arc::default(),
         }
     }
 
@@ -143,6 +175,11 @@ impl SkillStore {
     /// Returns the directory that holds one release (`files/` and `release.json`).
     pub fn release_path(&self, name: &str, version: &str) -> PathBuf {
         self.root.join("releases").join(name).join(version)
+    }
+
+    /// Returns how many bytes this handle (and its clones) have hashed, for diagnostics.
+    pub fn hashed_bytes(&self) -> u64 {
+        self.hashed_bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn channels_dir(&self) -> PathBuf {

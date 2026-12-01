@@ -3,7 +3,8 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::support::{
-    CHANNEL, Rpc, StdioServer, TestDir, activate, cli, path_str, publish, stderr_text, stdout_json,
+    CHANNEL, Rpc, StdioServer, TestDir, activate, cli, overwrite, path_str, publish, stderr_text,
+    stdout_json,
 };
 
 fn tool(server: &mut StdioServer, name: &str, arguments: Value) -> Value {
@@ -102,7 +103,7 @@ fn tampered_active_release_disappears_from_standard_tools_and_errors_on_get() {
         2
     );
 
-    fs::write(
+    overwrite(
         dir.store()
             .join("releases/alpha/1.0.0/files/references/a.md"),
         b"abce",
@@ -135,7 +136,7 @@ fn an_empty_or_unwritten_channel_serves_nothing_and_a_corrupt_one_is_an_internal
 
     fs::create_dir_all(dir.store().join("channels")).expect("channels");
     let channel_file = dir.store().join("channels").join(format!("{CHANNEL}.json"));
-    fs::write(&channel_file, "{ not json").expect("corrupt");
+    overwrite(&channel_file, "{ not json").expect("corrupt");
     assert_eq!(
         server.error_code(
             "tools/call",
@@ -210,4 +211,80 @@ fn store_mode_is_read_only_for_the_server_process() {
         json!({"uri": "skill://desk/demo/1.0.0/SKILL.md"}),
     );
     assert_eq!(crate::support::tree_snapshot(&dir.store()), before);
+}
+
+#[test]
+fn an_excluded_active_release_is_reported_once_on_stderr_without_file_contents() {
+    let dir = TestDir::new("exclusion-log");
+    let secret: &[u8] = b"classified reference body";
+    publish(
+        &dir,
+        "alpha",
+        "1.0.0",
+        "alpha",
+        &[("references/a.md", secret)],
+    );
+    publish(&dir, "beta", "1.0.0", "beta", &[]);
+    activate(&dir, "alpha", "1.0.0", 0);
+    activate(&dir, "beta", "1.0.0", 1);
+    let mut server = StdioServer::start(&dir, &[]);
+    let target = dir
+        .store()
+        .join("releases/alpha/1.0.0/files/references/a.md");
+
+    let _ = tool(&mut server, "skills_list", json!({}));
+    overwrite(&target, b"tampered body......!!!!").expect("tamper");
+    for _ in 0..3 {
+        let _ = tool(&mut server, "skills_list", json!({}));
+    }
+    overwrite(&target, secret).expect("restore");
+    let _ = tool(&mut server, "skills_list", json!({}));
+    overwrite(&target, b"tampered again....!!!!").expect("tamper again");
+    let _ = tool(&mut server, "skills_list", json!({}));
+
+    let log = server.finish_and_collect_stderr();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "release alpha@1.0.0 excluded: integrity_mismatch",
+            "release alpha@1.0.0 excluded: integrity_mismatch"
+        ],
+        "one line per exclusion episode, none for healthy releases"
+    );
+    assert!(!log.contains("tampered") && !log.contains("classified"));
+}
+
+#[test]
+fn page_size_applies_to_store_sources_and_uris_surface_store_errors() {
+    use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
+
+    let dir = TestDir::new("page-size");
+    for (index, name) in ["aa", "bb", "cc"].into_iter().enumerate() {
+        publish(&dir, name, "1.0.0", name, &[]);
+        activate(&dir, name, "1.0.0", index as u64);
+    }
+    let wire =
+        SkillsWireState::from_store(&dir.store(), CHANNEL, None, ProtocolMode::compile_default())
+            .expect("wire")
+            .with_page_size(2);
+    let call = |method: &str, params: Value| {
+        wire.dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .expect("response")
+    };
+    let first = call(
+        "tools/call",
+        json!({"name": "skills_list", "arguments": {}}),
+    );
+    let page = &first["result"]["structuredContent"];
+    assert_eq!(page["skills"].as_array().expect("skills").len(), 2);
+    assert_eq!(page["nextCursor"], "2");
+    assert_eq!(wire.uris().expect("uris").len(), 3);
+
+    let channel_file = dir.store().join("channels").join(format!("{CHANNEL}.json"));
+    overwrite(&channel_file, "{ not json").expect("corrupt");
+    let err = wire
+        .uris()
+        .expect_err("uris must not hide a broken channel");
+    assert_eq!(err.0, -32603);
 }

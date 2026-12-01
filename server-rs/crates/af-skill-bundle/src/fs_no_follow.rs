@@ -173,39 +173,115 @@ pub fn read_single_desk_skill_dir_no_follow(dir: &Path) -> Result<Vec<u8>, Skill
     read_regular_file_no_follow(dir, "SKILL.md", MAX_DESK_SKILL_MD_BYTES)
 }
 
-/// Reads a regular file via `O_NOFOLLOW` on Unix and enforces `max_bytes`.
-pub fn read_opened_regular_no_follow(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<Vec<u8>, SkillBundleError> {
+#[cfg(windows)]
+const WINDOWS_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WINDOWS_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+fn no_follow_options(directory: bool) -> OpenOptions {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        let flags = if directory {
+            libc::O_NOFOLLOW | libc::O_DIRECTORY
+        } else {
+            libc::O_NOFOLLOW
+        };
+        opts.custom_flags(flags);
     }
-    let mut file: File = opts.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let flags = if directory {
+            WINDOWS_OPEN_REPARSE_POINT | WINDOWS_BACKUP_SEMANTICS
+        } else {
+            WINDOWS_OPEN_REPARSE_POINT
+        };
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = directory;
+    opts
+}
+
+fn open_no_follow(path: &Path, directory: bool) -> Result<(File, fs::Metadata), SkillBundleError> {
+    let file = match no_follow_options(directory).open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            let swapped_for_symlink = fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if swapped_for_symlink {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected: {}", path.display()),
+                ));
+            }
+            return Err(err.into());
+        }
+    };
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() {
         return Err(SkillBundleError::rejected(
-            "non_regular_file",
-            format!("Opened path is not a regular file: {}", path.display()),
+            "symlink_rejected",
+            format!("Symlink rejected: {}", path.display()),
         ));
     }
+    let kind_ok = if directory {
+        meta.file_type().is_dir()
+    } else {
+        meta.file_type().is_file()
+    };
+    if !kind_ok {
+        return Err(SkillBundleError::rejected(
+            if directory {
+                "not_a_directory"
+            } else {
+                "non_regular_file"
+            },
+            format!("Opened path has the wrong file type: {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Opens a regular file without following a symlink at the last segment and returns the handle's own metadata.
+pub fn open_regular_no_follow(path: &Path) -> Result<(File, fs::Metadata), SkillBundleError> {
+    open_no_follow(path, false)
+}
+
+/// Opens a directory without following a symlink at the last segment and returns the handle's own metadata.
+pub fn open_dir_no_follow(path: &Path) -> Result<(File, fs::Metadata), SkillBundleError> {
+    open_no_follow(path, true)
+}
+
+/// Reads at most `max_bytes` from an opened file and fails if the file holds more.
+pub fn read_bounded(file: File, max_bytes: u64, label: &Path) -> Result<Vec<u8>, SkillBundleError> {
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(SkillBundleError::rejected(
+            "file_too_large",
+            format!("File exceeds {max_bytes} bytes: {}", label.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a regular file via `O_NOFOLLOW` on Unix and enforces `max_bytes`.
+pub fn read_opened_regular_no_follow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SkillBundleError> {
+    let (file, meta) = open_regular_no_follow(path)?;
     if meta.len() > max_bytes {
         return Err(SkillBundleError::rejected(
             "file_too_large",
             format!("File exceeds {max_bytes} bytes: {}", path.display()),
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(SkillBundleError::rejected(
-            "file_too_large",
-            format!("File exceeds {max_bytes} bytes: {}", path.display()),
-        ));
-    }
-    Ok(buf)
+    read_bounded(file, max_bytes, path)
 }

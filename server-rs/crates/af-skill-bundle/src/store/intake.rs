@@ -3,13 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use crate::SkillBundleError;
+use crate::fs_no_follow::{open_regular_no_follow, read_bounded};
 use crate::store::frontmatter::parse_skill_frontmatter;
 use crate::store::fsio::{
-    DirGuard, atomic_write, sync_dir, sync_tree, unique_suffix, write_new_synced,
+    DirGuard, atomic_write, make_read_only, sync_dir, sync_tree, unique_suffix, write_new_synced,
 };
 use crate::store::paths::{
     is_allowed_top_entry, is_safe_segment, validate_rel_path, validate_version,
 };
+use crate::store::safe_fs::HeldDir;
 use crate::store::{
     MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TEXT_TOTAL_BYTES, MAX_TOTAL_BYTES, ReleaseFileEntry,
     ReleaseManifest, SKILL_MD, STORE_SCHEMA, SkillStore,
@@ -62,7 +64,7 @@ fn reject(code: &'static str, message: impl Into<String>) -> SkillBundleError {
 }
 
 fn collect_files(
-    dir: &Path,
+    dir: &HeldDir,
     prefix: &str,
     depth: usize,
     out: &mut Vec<SourceFile>,
@@ -71,12 +73,7 @@ fn collect_files(
     if depth > MAX_DEPTH {
         return Err(reject("path_not_allowed", "Directory nesting is too deep"));
     }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        entries.push(entry?);
-    }
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
+    for entry in dir.entries()? {
         let file_name = entry.file_name();
         let segment = file_name
             .to_str()
@@ -84,11 +81,7 @@ fn collect_files(
             .ok_or_else(|| {
                 reject(
                     "path_not_allowed",
-                    format!(
-                        "Unsafe or hidden file name {:?} under {}",
-                        file_name,
-                        dir.display()
-                    ),
+                    format!("Unsafe or hidden file name {file_name:?}"),
                 )
             })?;
         let rel = if prefix.is_empty() {
@@ -110,7 +103,7 @@ fn collect_files(
                     format!("Top-level directory not allowed: {rel}"),
                 ));
             }
-            collect_files(&entry.path(), &rel, depth + 1, out, total)?;
+            collect_files(&dir.open_child(segment)?, &rel, depth + 1, out, total)?;
             continue;
         }
         if !file_type.is_file() {
@@ -126,20 +119,27 @@ fn collect_files(
                 format!("A release may hold at most {MAX_FILES} files"),
             ));
         }
-        let len = entry.metadata()?.len();
-        *total = total.saturating_add(len);
-        if *total > MAX_TOTAL_BYTES {
-            return Err(reject(
-                "release_too_large",
-                format!("A release may hold at most {MAX_TOTAL_BYTES} bytes in total"),
-            ));
+        let access = dir.child_access(segment);
+        let (file, meta) = open_regular_no_follow(&access)?;
+        let budget = MAX_TOTAL_BYTES - *total;
+        if meta.len() > budget {
+            return Err(too_large());
         }
-        out.push(SourceFile {
-            path: rel,
-            bytes: fs::read(entry.path())?,
-        });
+        let bytes = read_bounded(file, budget, &access).map_err(|err| match err.code() {
+            "file_too_large" => too_large(),
+            _ => err,
+        })?;
+        *total += bytes.len() as u64;
+        out.push(SourceFile { path: rel, bytes });
     }
-    Ok(())
+    dir.ensure_unmoved()
+}
+
+fn too_large() -> SkillBundleError {
+    reject(
+        "release_too_large",
+        format!("A release may hold at most {MAX_TOTAL_BYTES} bytes in total"),
+    )
 }
 
 fn enforce_text_limits(files: &[SourceFile]) -> Result<(), SkillBundleError> {
@@ -167,13 +167,7 @@ fn enforce_text_limits(files: &[SourceFile]) -> Result<(), SkillBundleError> {
 }
 
 fn read_source_tree(from: &Path) -> Result<SourceTree, SkillBundleError> {
-    let meta = fs::symlink_metadata(from)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(reject(
-            "symlink_rejected",
-            format!("Source {} must be a real directory", from.display()),
-        ));
-    }
+    let root = HeldDir::open(from)?;
     let dir_name = from
         .canonicalize()?
         .file_name()
@@ -183,7 +177,7 @@ fn read_source_tree(from: &Path) -> Result<SourceTree, SkillBundleError> {
 
     let mut files = Vec::new();
     let mut total = 0u64;
-    collect_files(from, "", 0, &mut files, &mut total)?;
+    collect_files(&root, "", 0, &mut files, &mut total)?;
 
     let skill_md = files
         .iter()
@@ -263,10 +257,13 @@ fn stage_release(
             fs::create_dir_all(parent)?;
         }
         write_new_synced(&target, &file.bytes)?;
+        make_read_only(&target)?;
     }
     sync_tree(&files_dir)?;
     let encoded = serde_json::to_vec_pretty(manifest)?;
-    atomic_write(&staging.join("release.json"), &encoded)?;
+    let release_json = staging.join("release.json");
+    atomic_write(&release_json, &encoded)?;
+    make_read_only(&release_json)?;
     sync_dir(staging)?;
     Ok(())
 }
@@ -288,7 +285,8 @@ impl SkillStore {
             return self.reconcile_existing(&manifest);
         }
 
-        let name_dir = self.root().join("releases").join(&tree.name);
+        let releases_dir = self.root().join("releases");
+        let name_dir = releases_dir.join(&tree.name);
         fs::create_dir_all(&name_dir)?;
         let staging = name_dir.join(format!(".staging-{}", unique_suffix()));
         let mut guard = DirGuard::new(&staging);
@@ -298,6 +296,8 @@ impl SkillStore {
             Ok(()) => {
                 guard.disarm();
                 sync_dir(&name_dir)?;
+                sync_dir(&releases_dir)?;
+                sync_dir(self.root())?;
                 Ok(AddOutcome::Created(manifest))
             }
             Err(_) if final_dir.exists() => self.reconcile_existing(&manifest),
@@ -309,7 +309,7 @@ impl SkillStore {
         &self,
         incoming: &ReleaseManifest,
     ) -> Result<AddOutcome, SkillBundleError> {
-        let existing = self.read_manifest_uncached(&incoming.name, &incoming.version)?;
+        let existing = self.manifest(&incoming.name, &incoming.version)?;
         if !existing.same_files_as(incoming) {
             return Err(reject(
                 "release_conflict",
@@ -322,6 +322,6 @@ impl SkillStore {
             ));
         }
         self.verify_release(&incoming.name, &incoming.version)?;
-        Ok(AddOutcome::AlreadyPresent(existing))
+        Ok(AddOutcome::AlreadyPresent((*existing).clone()))
     }
 }

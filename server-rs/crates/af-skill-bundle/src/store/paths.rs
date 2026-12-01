@@ -8,11 +8,29 @@ const MAX_SEGMENT_BYTES: usize = 100;
 const MAX_PATH_BYTES: usize = 240;
 const MAX_VERSION_PART_DIGITS: usize = 9;
 
-/// Returns true for a segment made only of ASCII letters, digits, `.`, `_` and `-` that is not hidden.
+const WINDOWS_RESERVED_STEMS: &[&str] = &["con", "prn", "aux", "nul"];
+
+fn is_windows_reserved(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+    };
+    WINDOWS_RESERVED_STEMS.contains(&stem.as_str()) || numbered("com") || numbered("lpt")
+}
+
+/// Returns true for a segment made only of ASCII letters, digits, `.`, `_` and `-` that is not hidden,
+/// does not end in a dot, and is not a Windows reserved device name.
 pub fn is_safe_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment.len() <= MAX_SEGMENT_BYTES
         && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && !is_windows_reserved(segment)
         && segment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -57,23 +75,27 @@ pub fn validate_rel_path(path: &str) -> Result<(), SkillBundleError> {
 
 /// Validates a skill name against the Agent Skills naming rule.
 pub fn validate_skill_name(name: &str) -> Result<(), SkillBundleError> {
-    if is_valid_skill_name(name) {
+    if is_valid_skill_name(name) && !is_windows_reserved(name) {
         return Ok(());
     }
     Err(SkillBundleError::rejected(
         "invalid_skill_name",
-        format!("Skill name '{name}' must be 1-64 lowercase letters, digits or hyphens"),
+        format!(
+            "Skill name '{name}' must be 1-64 lowercase letters, digits or hyphens and not a reserved device name"
+        ),
     ))
 }
 
 /// Validates a channel name (same character rule as skill names).
 pub fn validate_channel_name(channel: &str) -> Result<(), SkillBundleError> {
-    if is_valid_skill_name(channel) {
+    if is_valid_skill_name(channel) && !is_windows_reserved(channel) {
         return Ok(());
     }
     Err(SkillBundleError::rejected(
         "invalid_channel_name",
-        format!("Channel name '{channel}' must be 1-64 lowercase letters, digits or hyphens"),
+        format!(
+            "Channel name '{channel}' must be 1-64 lowercase letters, digits or hyphens and not a reserved device name"
+        ),
     ))
 }
 

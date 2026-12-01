@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::tree::sha256_lower_hex;
@@ -47,6 +47,27 @@ impl Drop for TestDir {
     }
 }
 
+#[cfg(unix)]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+}
+
+#[cfg(not(unix))]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
+pub fn overwrite(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    if path.exists() {
+        make_writable(path)?;
+    }
+    fs::write(path, bytes)
+}
+
 pub fn skill_md(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Skill {name} for store tests\n---\n# {name}\n{body}\n")
 }
@@ -61,6 +82,15 @@ pub fn make_skill(root: &Path, name: &str, body: &str, extra: &[(&str, &[u8])]) 
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(path, bytes).expect("write extra");
     }
+    dir
+}
+
+#[cfg(feature = "sep2640-beta")]
+pub fn make_skill_with_md(root: &Path, name: &str, markdown: &str) -> PathBuf {
+    let dir = root.join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("skill dir");
+    fs::write(dir.join("SKILL.md"), markdown).expect("SKILL.md");
     dir
 }
 
@@ -232,6 +262,7 @@ pub struct StdioServer {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr: ChildStderr,
 }
 
 impl StdioServer {
@@ -242,16 +273,26 @@ impl StdioServer {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn desk-skills");
         let stdin = child.stdin.take().expect("stdin");
+        let stderr = child.stderr.take().expect("stderr");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         Self {
             child,
             stdin,
             stdout,
+            stderr,
         }
+    }
+
+    pub fn finish_and_collect_stderr(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut rest = String::new();
+        let _ = self.stderr.read_to_string(&mut rest);
+        rest
     }
 }
 

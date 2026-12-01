@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use af_skill_bundle::SkillBundleError;
 use af_skill_bundle::store::frontmatter::{SkillFrontmatter, parse_skill_frontmatter};
@@ -20,6 +21,8 @@ pub struct StoreSource {
     store: SkillStore,
     channel: String,
     only: Option<String>,
+    page_size: usize,
+    excluded: Arc<Mutex<BTreeMap<(String, String), String>>>,
 }
 
 /// One consistent view of a channel taken at the start of a request.
@@ -101,7 +104,41 @@ impl StoreSource {
             store,
             channel: channel.to_string(),
             only: only.map(ToString::to_string),
+            page_size: LIST_PAGE_SIZE,
+            excluded: Arc::default(),
         })
+    }
+
+    /// Sets the number of entries per list page (minimum 1).
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size.max(1);
+        self
+    }
+
+    /// Returns the number of entries per list page.
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    fn note_verified(&self, name: &str, version: &str, outcome: Result<(), &SkillBundleError>) {
+        let key = (name.to_string(), version.to_string());
+        let Ok(mut excluded) = self.excluded.lock() else {
+            return;
+        };
+        match outcome {
+            Ok(()) => {
+                excluded.remove(&key);
+            }
+            Err(err) => {
+                let code = err.code().to_string();
+                if excluded.insert(key, code.clone()).as_ref() != Some(&code) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "release {name}@{version} excluded: {code}"
+                    );
+                }
+            }
+        }
     }
 
     /// Reads the channel pointer once and returns the snapshot every part of one request must use.
@@ -122,8 +159,24 @@ impl StoreSource {
 }
 
 impl StoreSnapshot<'_> {
+    fn anchor(&self, name: &str, version: &str) -> Result<&str, SkillBundleError> {
+        self.state
+            .retained_entry(name, version)
+            .map(|entry| entry.manifest_sha256.as_str())
+            .ok_or_else(|| {
+                SkillBundleError::rejected(
+                    "unknown_release",
+                    format!("{name}@{version} is not retained on this channel"),
+                )
+            })
+    }
+
     fn load(&self, name: &str, version: &str) -> Result<VerifiedSkill, SkillBundleError> {
-        let release = self.source.store.verify_release(name, version)?;
+        let anchor = self.anchor(name, version)?;
+        let release = self
+            .source
+            .store
+            .verify_release_anchored(name, version, anchor)?;
         let text = std::str::from_utf8(&release.skill_md).map_err(|_| {
             SkillBundleError::rejected(
                 "invalid_release",
@@ -156,7 +209,12 @@ impl StoreSnapshot<'_> {
             .active
             .iter()
             .filter(|(name, _)| self.source.serves(name))
-            .filter_map(|(name, version)| self.load(name, version).ok())
+            .filter_map(|(name, version)| {
+                let loaded = self.load(name, version);
+                self.source
+                    .note_verified(name, version, loaded.as_ref().map(|_| ()));
+                loaded.ok()
+            })
             .collect()
     }
 
@@ -170,8 +228,11 @@ impl StoreSnapshot<'_> {
     pub fn read_file(&self, uri: &NativeUri<'_>) -> Result<Vec<u8>, RpcErr> {
         self.ensure_retained(uri.name, uri.version)?;
         let store = &self.source.store;
+        let anchor = self
+            .anchor(uri.name, uri.version)
+            .map_err(|e| rpc_error_from(&e))?;
         let manifest = store
-            .manifest(uri.name, uri.version)
+            .anchored_manifest(uri.name, uri.version, anchor)
             .map_err(|e| rpc_error_from(&e))?;
         store
             .read_verified_file(&manifest, uri.rel_path)
@@ -197,7 +258,7 @@ impl StoreSnapshot<'_> {
             .into_iter()
             .filter_map(legacy_entry)
             .collect();
-        SkillCatalog::from_entries(entries, LIST_PAGE_SIZE)
+        SkillCatalog::from_entries(entries, self.source.page_size)
     }
 }
 
