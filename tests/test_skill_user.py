@@ -213,6 +213,8 @@ def test_put_killed_at_each_step_converges_on_rerun_and_never_v23s_a_declared_na
     def no_v23() -> None:
         checked = _check(rp)
         assert "V23" not in _codes(checked["errors"]) and checked["errors"] == []
+        started, _ = sh.ok_start(rp)
+        _abort(rp, started["run"])
 
     def rerun_converges(release: uh.Release) -> None:
         if (root / "skills-managed.json").exists():
@@ -360,7 +362,7 @@ def test_put_refuses_an_invalid_signature_and_writes_nothing(af_bin: Path, tmp_p
     for mutate in (flip_signature, swap_digest, bump_version, grow_size):
         release = _release(tmp_path, version="1.0.0", mutate=mutate)
         refused = uh.change(uh.put(af_bin, home, release, env=uh.HUMAN), 2)
-        assert refused["status"] == "refused" and refused["errors"][0]["code"] in ("signature", "manifest_mismatch"), (
+        assert refused["status"] == "refused" and refused["errors"][0]["code"] == "signature", (
             mutate.__name__, refused)
         assert _snapshot(home) == before, mutate.__name__
 
@@ -372,6 +374,7 @@ def test_put_refuses_a_signer_that_is_not_trusted(af_bin: Path, tmp_path: Path):
     before = _snapshot(home)
     none_yet = uh.change(uh.put(af_bin, home, release, env=uh.CI), 2)
     assert none_yet["errors"][0]["code"] == "signer" and "not a trusted key" in none_yet["errors"][0]["message"]
+    assert _snapshot(home) == before
     _trust(af_bin, home, tmp_path, seed=1)
     before = _snapshot(home)
     for env in (uh.CI, uh.HUMAN):
@@ -430,7 +433,7 @@ def test_a_worker_scope_is_refused_for_every_user_skill_verb(af_bin: Path, tmp_p
     leaf = {"AF_SCOPE_LEAF": "worker-1", "CLAUDECODE": "1", "AF_HUMAN_SURFACE": "1"}
     other = _release(tmp_path, "other-skill", "1.0.0")
     key = uh.key_file(tmp_path, 2)
-    before = _snapshot(uh.state_root(home) / "skills")
+    before = _snapshot(uh.state_root(home))
     attempts = [
         ("put", other.name, "--from", str(other.directory), "--signature", str(other.signature)),
         ("remove", NAME),
@@ -439,9 +442,10 @@ def test_a_worker_scope_is_refused_for_every_user_skill_verb(af_bin: Path, tmp_p
     ]
     for args in attempts:
         result = uh.user(af_bin, home, *args, env=leaf)
-        assert result.returncode == 2, (args, result.stdout + result.stderr)
-        assert "forbidden_in_leaf" in result.stdout + result.stderr, (args, result.stdout + result.stderr)
-    assert _snapshot(uh.state_root(home) / "skills") == before
+        refused = uh.change(result, 2)
+        assert refused["status"] == "refused" and refused["errors"][0]["code"] == "principal", (args, refused)
+        assert "forbidden_in_leaf" in refused["errors"][0]["message"], (args, refused)
+    assert _snapshot(uh.state_root(home)) == before
     assert (uh.state_root(home) / "skills" / NAME).is_dir()
     assert uh.change(uh.user(af_bin, home, "trust-key", "list", "--json", env=leaf))["keys"][0]["id"] == release.signer
 
@@ -450,8 +454,9 @@ def test_trust_key_add_and_remove_are_human_only(af_bin: Path, tmp_path: Path):
     """원장 #152 — 유지(신뢰 기록의 쓰기는 사람의 단계 — `check_apply_principal`의 같은 거부) — 설계 §32.x `feat/178-managed-user-skills` 2·7."""
     home = _home(tmp_path)
     key = uh.key_file(tmp_path, 1)
-    refused = uh.user(af_bin, home, "trust-key", "add", str(key), env=uh.CI)
-    assert refused.returncode == 2 and "CI" in refused.stdout + refused.stderr
+    refused = uh.change(uh.user(af_bin, home, "trust-key", "add", str(key), env=uh.CI), 2)
+    assert refused["status"] == "refused" and refused["errors"][0]["code"] == "principal"
+    assert "CI" in refused["errors"][0]["message"]
     assert not (uh.state_root(home) / "skills-trust.json").exists()
     added = uh.change(uh.user(af_bin, home, "trust-key", "add", str(key), env=uh.HUMAN))
     assert added["status"] == "added" and len(added["id"]) == 16 and added["ed25519"] == uh.public_key(uh.seed_of(1)).hex()
@@ -461,8 +466,9 @@ def test_trust_key_add_and_remove_are_human_only(af_bin: Path, tmp_path: Path):
         assert listed["keys"] == [{"id": added["id"], "ed25519": added["ed25519"]}]
     text = uh.user(af_bin, home, "trust-key", "list", env=uh.CI)
     assert text.returncode == 0 and added["id"] in text.stdout
-    denied = uh.user(af_bin, home, "trust-key", "remove", added["id"], env=uh.CI)
-    assert denied.returncode == 2 and "CI" in denied.stdout + denied.stderr
+    denied = uh.change(uh.user(af_bin, home, "trust-key", "remove", added["id"], env=uh.CI), 2)
+    assert denied["status"] == "refused" and denied["errors"][0]["code"] == "principal"
+    assert "CI" in denied["errors"][0]["message"]
     assert uh.change(uh.user(af_bin, home, "trust-key", "list", "--json", env=uh.CI))["keys"]
     gone = uh.change(uh.user(af_bin, home, "trust-key", "remove", added["id"], env=uh.HUMAN))
     assert gone["status"] == "removed" and gone["affected"] == []
@@ -585,8 +591,13 @@ def test_an_active_run_keeps_its_bundle_when_user_skills_change(af_bin: Path, tm
     v1, v2 = _release(tmp_path, version="1.0.0"), _release(tmp_path, version="2.0.0")
     _put(af_bin, rp.home, v1)
     assert uh.change(_skill(rp, "attach", NAME, "--node", "work"))["errors"] == []
-    body, _ = sh.ok_start(rp)
-    run = body["run"]
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    emitted = sh.of_type(rp, run, "render.emitted")[-1]["payload"]
+    rendered = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_bytes()
+    assert v1.files["SKILL.md"] in rendered and v2.files["SKILL.md"] not in rendered
+    token = sh.attempt_token(rp, run)
     pinned_before = _pinned(rp, run)
     listed_before = uh.change(_skill(rp, "list", "--run", run, "--json"))
     copy = lf.run_dir(rp.common, run) / "bundle" / f"skill-{NAME}.md"
@@ -601,6 +612,10 @@ def test_an_active_run_keeps_its_bundle_when_user_skills_change(af_bin: Path, tm
         assert _pinned(rp, run) == pinned_before, step
         assert copy.read_bytes() == v1.files["SKILL.md"], step
         assert uh.change(_skill(rp, "list", "--run", run, "--json")) == listed_before, step
+        cont = sh.cont(rp, run)
+        assert cont.returncode == 0 and sh.report(cont)["decision"] == {"decision": "render"}, (step, cont.stdout + cont.stderr)
+        rendered_now = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token})
+        assert rendered_now.returncode == 0 and rendered_now.stdout.encode() == rendered, step
         status = sh.af(rp, "status", "--run", run)
         assert status.returncode == 0, status.stdout + status.stderr
     _abort(rp, run)
@@ -705,9 +720,11 @@ def test_lost_names_whose_directory_is_gone_are_dropped_and_a_removing_entry_is_
     assert "제거 중(중단됨)" in text.stdout and NAME in text.stdout
     shown = _skill(rp, "show", NAME)
     assert "제거 중(중단됨)" in shown.stdout + shown.stderr
+    assert sh.report(sh.af(rp, "status"))["user_skills_removing"] == [{"name": NAME, "state": "제거 중(중단됨)"}]
     done = uh.change(uh.user(af_bin, home, "remove", NAME, env=uh.CI))
     assert done["status"] == "removed" and NAME not in uh.record(home)["skills"]
     assert uh.change(_skill(rp, "list", "--json"))["user_tier"]["removing"] == []
+    assert sh.report(sh.af(rp, "status"))["user_skills_removing"] == []
     assert uh.leftovers(home) == []
 
 
@@ -881,6 +898,7 @@ def test_put_refuses_unsafe_trees_and_budget_overflow(af_bin: Path, tmp_path: Pa
     refuse(make("sum", {**base, **{f"references/s{k}.md": b"y" * (200 * 1024) for k in range(6)}}), "budget", "1 MiB")
     refuse(make("latin", {**base, "SKILL.md": b"---\nname: qa-summary\n---\n\xff\xfe\n"}), "format", "UTF-8")
     refuse(make("name", {**base, "SKILL.md": b"---\nname: other-name\n---\nbody\n"}), "format", "other-name")
+    refuse(make("bad-frontmatter", {**base, "SKILL.md": b"---\nname: qa-summary\n"}), "format", "frontmatter")
     refuse(make("manifest", {**base, "manifest.yaml": b"inject: not-a-list\n"}), "format", "inject")
     refuse(make("missing-inject", {**base, "manifest.yaml": b"inject: [references/missing.md]\n"}), "format",
            "references/missing.md")

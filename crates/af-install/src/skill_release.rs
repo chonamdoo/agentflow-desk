@@ -790,6 +790,8 @@ mod tests {
         };
         let zero = [0u8; 32];
         let junk = hex_encode(&[0u8; 64]);
+        let forged_identity = format!("58{}01{}", "66".repeat(31), "00".repeat(31));
+        assert!(verify(&identity, b"m", &forged_identity).is_err());
         for key in [identity, order_two, non_canonical_identity, zero] {
             assert!(
                 public_key(&hex_encode(&key)).is_err(),
@@ -805,27 +807,55 @@ mod tests {
     #[test]
     fn the_file_count_bound_follows_the_envelope_limit() {
         assert_eq!(max_files(30, 5), 498);
-        let alphabet: Vec<char> = ('a'..='z')
+        let seg_chars: Vec<char> = ('a'..='z')
             .chain('A'..='Z')
             .chain('0'..='9')
-            .chain(['.', '_', '/', '-'])
+            .chain(['_', '-'])
             .collect();
-        let mut paths: Vec<String> = alphabet.iter().map(char::to_string).collect();
-        for a in &alphabet {
-            for b in &alphabet {
+        let mut paths: Vec<String> = seg_chars.iter().map(char::to_string).collect();
+        for a in &seg_chars {
+            for b in &seg_chars {
                 paths.push(format!("{a}{b}"));
             }
         }
         let mut used = ENVELOPE_FIXED;
         let mut count = 0;
         for path in &paths {
-            used += FILE_FIXED + path.len() + 8;
+            used += FILE_FIXED + path.len() + 1;
             if used > ENVELOPE_MAX {
                 break;
             }
             count += 1;
         }
-        assert_eq!(count, 616);
+        assert_eq!(count, 660);
+        let short_envelope = |n: usize| {
+            let mut sub: Vec<String> = paths[..n].to_vec();
+            sub.sort();
+            compact(&Envelope {
+                manifest: Manifest {
+                    name: "a".into(),
+                    version: "0.0.0".into(),
+                    files: sub
+                        .into_iter()
+                        .map(|path| ManifestFile {
+                            path,
+                            sha256: sha256_hex(b"x"),
+                            size: 1,
+                        })
+                        .collect(),
+                },
+                signer: "0".repeat(16),
+                sig: "0".repeat(128),
+            })
+        };
+        let at_limit = short_envelope(count);
+        assert!(at_limit.len() <= ENVELOPE_MAX);
+        let parsed = parse_envelope(at_limit.as_bytes()).unwrap();
+        assert!(parsed.manifest.check().is_ok());
+        let over_limit = short_envelope(count + 1);
+        assert!(over_limit.len() > ENVELOPE_MAX);
+        assert!(parse_envelope(over_limit.as_bytes()).is_err());
+
         let files = |n: usize| -> Vec<ManifestFile> {
             (0..n)
                 .map(|k| ManifestFile {

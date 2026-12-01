@@ -744,14 +744,16 @@ pub fn run(verb: &Verb) -> Outcome {
         team_trees: BTreeMap::new(),
         stacks: None,
     };
-    let decls = start::declarations_with(&h.leader, &h.common, Some(&over))
+    let mut decls = start::declarations_with(&h.leader, &h.common, Some(&over))
         .map_err(|e| (e.to_string(), 2))?;
+    decls.user_lock = start::lock_user_skills().map_err(|message| (message, 2))?;
     let composition = match verb {
         Verb::Apply { composition, .. } => composition.as_deref(),
         Verb::Remove { .. } => None,
     };
     let t = skill_cmd::target(&decls, composition)?;
-    let before = skill_cmd::full(h, &decls, &t, &staged);
+    let before = start::settle_user_skills(&mut decls, |d| skill_cmd::full(h, d, &t, &staged))
+        .map_err(|message| (message, 2))?;
 
     let mut errors: Vec<Finding> = Vec::new();
     let mut warnings: Vec<Finding> = Vec::new();
@@ -1022,7 +1024,29 @@ pub fn run(verb: &Verb) -> Outcome {
         let d = new_decls.as_ref().expect("decls");
         match verb_name {
             "apply" => {
-                let desired = desired_exports(h, d, &r.record, &after, &mut warnings);
+                let (mut desired, mut export_warnings) = {
+                    let mut w = Vec::new();
+                    let d_exp = desired_exports(h, d, &r.record, &after, &mut w);
+                    (d_exp, w)
+                };
+                if decls.user_lock.is_none()
+                    && let Some(lock) =
+                        start::lock_user_skills().map_err(|message| (message, 2))?
+                {
+                    decls.user_lock = Some(lock);
+                    let reloaded = decls_with(h, &files, &check_staging);
+                    if let Ok(mut d2) = reloaded {
+                        d2.user_view = d2
+                            .user_root
+                            .as_deref()
+                            .map(af_install::user_skills::View::load);
+                        let after2 = skill_cmd::full(h, &d2, &t, &check_staging);
+                        let mut w = Vec::new();
+                        desired = desired_exports(h, &d2, &r.record, &after2, &mut w);
+                        export_warnings = w;
+                    }
+                }
+                warnings.extend(export_warnings);
                 exports = plan_exports(&r.root, &journal, &owned, desired, &mut warnings);
             }
             "remove" => {

@@ -2749,13 +2749,14 @@ fn index_rows(h: &Here, decls: &Decls) -> Vec<Value> {
 
 fn search(term: Option<&str>, names: bool, nodes: bool, as_json: bool) -> Outcome {
     let h = skill_cmd::here()?;
-    let decls = decls_of(&h)?;
+    let mut decls = decls_of(&h)?;
     if nodes {
         let t = skill_cmd::target(&decls, None)?;
         let list = skill_cmd::attachable_nodes(&t);
         return Ok((list.iter().map(|n| format!("{n}\n")).collect(), 0));
     }
-    let rows = index_rows(&h, &decls);
+    let rows = crate::start::settle_user_skills(&mut decls, |d| index_rows(&h, d))
+        .map_err(|message| (message, 2))?;
     if names {
         let prefix = term.unwrap_or("");
         let mut out: Vec<String> = rows

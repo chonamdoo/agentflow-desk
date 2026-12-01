@@ -204,7 +204,9 @@ fn put(name: &str, from: &str, signature: &str) -> Outcome {
         Ok(state) => state,
         Err(why) => return refused(VERB, Some(name), "state_root", &why),
     };
-    principal::check_user_skill_principal("skill user put")?;
+    if let Err((why, _)) = principal::check_user_skill_principal("skill user put") {
+        return refused(VERB, Some(name), "principal", &why);
+    }
     let envelope = match read_capped(signature, release::ENVELOPE_MAX as u64)
         .and_then(|bytes| release::parse_envelope(&bytes).map(|e| (bytes, e)))
     {
@@ -264,7 +266,10 @@ fn remove(name: &str) -> Outcome {
         Ok(state) => state,
         Err(why) => return refused(VERB, Some(name), "state_root", &why),
     };
-    let principal = principal::check_user_skill_principal("skill user remove")?;
+    let principal = match principal::check_user_skill_principal("skill user remove") {
+        Ok(p) => p,
+        Err((why, _)) => return refused(VERB, Some(name), "principal", &why),
+    };
     let done = if state.exists() {
         match store::remove(
             &state,
@@ -300,7 +305,9 @@ fn trust_add(file: &str) -> Outcome {
         Ok(state) => state,
         Err(why) => return refused(VERB, None, "state_root", &why),
     };
-    principal::check_apply_principal("skill user trust-key")?;
+    if let Err((why, _)) = principal::check_apply_principal("skill user trust-key") {
+        return refused(VERB, None, "principal", &why);
+    }
     let public = match read_capped(file, 4096).and_then(|bytes| release::parse_key_file(&bytes)) {
         Ok(public) => public,
         Err(why) => return refused(VERB, None, "key_file", &why),
@@ -323,7 +330,9 @@ fn trust_remove(id: &str) -> Outcome {
         Ok(state) => state,
         Err(why) => return refused(VERB, None, "state_root", &why),
     };
-    principal::check_apply_principal("skill user trust-key")?;
+    if let Err((why, _)) = principal::check_apply_principal("skill user trust-key") {
+        return refused(VERB, None, "principal", &why);
+    }
     if id.len() != 16
         || !id
             .bytes()
@@ -360,8 +369,15 @@ fn trust_list(as_json: bool) -> Outcome {
         Ok(state) => state,
         Err(why) => return refused(VERB, None, "state_root", &why),
     };
-    let _lock = crate::start::lock_user_skills().map_err(|message| (message, 2))?;
-    let keys = match store::load_trust(&state) {
+    let mut _lock = crate::start::lock_user_skills().map_err(|message| (message, 2))?;
+    let mut loaded = store::load_trust(&state);
+    if _lock.is_none()
+        && let Some(new_lock) = crate::start::lock_user_skills().map_err(|message| (message, 2))?
+    {
+        _lock = Some(new_lock);
+        loaded = store::load_trust(&state);
+    }
+    let keys = match loaded {
         store::Loaded::Ok(trust) => trust.keys,
         store::Loaded::Absent => Vec::new(),
         store::Loaded::Unreadable(why) => {

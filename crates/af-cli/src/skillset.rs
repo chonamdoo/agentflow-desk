@@ -547,6 +547,52 @@ pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Findin
         manifest.required_read,
     ))
 }
+
+fn injected_tree(
+    name: &str,
+    prefix: Option<&str>,
+    tree: &af_install::skill_source::Tree,
+    require_skill_md: bool,
+) -> Result<Injected, Finding> {
+    let label = |file: &str| match prefix {
+        Some(dir) => format!("{dir}/{file}"),
+        None => file.to_owned(),
+    };
+    let body = match tree.get("SKILL.md") {
+        Some(bytes) => bytes.clone(),
+        None if require_skill_md => {
+            return Err(finding("V22", format!("skill {name:?}: no SKILL.md")));
+        }
+        None => Vec::new(),
+    };
+    plain_text(name, &label("SKILL.md"), &body)?;
+    let manifest = match tree.get("manifest.yaml") {
+        Some(m) => manifest_bytes(name, &label("manifest.yaml"), m)?,
+        None => ParsedManifest::default(),
+    };
+    let mut inject = Vec::new();
+    for file in manifest.inject {
+        let part = tree.get(&file).cloned().ok_or_else(|| {
+            refusing(
+                "V22",
+                "unsupported_manifest",
+                format!(
+                    "skill {name:?}: manifest.yaml inject file {} does not exist",
+                    label(&file)
+                ),
+            )
+        })?;
+        plain_text(name, &format!("{} (inject)", label(&file)), &part)?;
+        inject.push((file, part));
+    }
+    Ok((
+        body,
+        manifest.requires,
+        inject,
+        manifest.skip_when,
+        manifest.required_read,
+    ))
+}
 fn team_skills(decls: &Decls) -> Vec<Value> {
     decls
         .team
@@ -955,24 +1001,8 @@ fn team_source(
             &pinned[..pinned.len().min(12)]
         )));
     }
-    let body = tree.get("SKILL.md").cloned().unwrap_or_default();
-    plain_text(name, &format!("{dir}/SKILL.md"), &body)?;
-    let manifest = match tree.get("manifest.yaml") {
-        Some(m) => manifest_bytes(name, &format!("{dir}/manifest.yaml"), m)?,
-        None => ParsedManifest::default(),
-    };
-    let mut inject = Vec::new();
-    for file in manifest.inject {
-        let part = tree.get(&file).cloned().ok_or_else(|| {
-            refusing(
-                "V22",
-                "unsupported_manifest",
-                format!("skill {name:?}: manifest.yaml inject file {dir}/{file} does not exist"),
-            )
-        })?;
-        plain_text(name, &format!("{dir}/{file} (inject)"), &part)?;
-        inject.push((file, part));
-    }
+    let (body, requires, inject, skip_when, required_read) =
+        injected_tree(name, Some(&dir), &tree, false)?;
     Ok(Skill {
         name: name.to_owned(),
         tier: "team",
@@ -980,10 +1010,10 @@ fn team_source(
         sha256: af_core::ledger::sha256_hex(&body),
         bytes: body,
         source: json!({"kind": "team", "source": source, "path": decl["path"], "commit": decl["commit"], "digest": pinned}),
-        requires: manifest.requires,
+        requires,
         inject,
-        skip_when: manifest.skip_when,
-        required_read: manifest.required_read,
+        skip_when,
+        required_read,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
@@ -1699,27 +1729,11 @@ pub(crate) fn release_problem(
     name: &str,
     tree: &af_install::skill_source::Tree,
 ) -> Result<(), ReleaseProblem> {
-    let format = |f: Finding| ReleaseProblem::Format(f.message);
-    let body = tree
-        .get("SKILL.md")
-        .ok_or_else(|| ReleaseProblem::Format("no SKILL.md".to_owned()))?;
-    plain_text(name, "SKILL.md", body).map_err(format)?;
-    let parsed = match tree.get("manifest.yaml") {
-        Some(m) => manifest_bytes(name, "manifest.yaml", m).map_err(format)?,
-        None => ParsedManifest::default(),
-    };
-    let mut injected = body.len();
-    for file in &parsed.inject {
-        let part = tree.get(file).ok_or_else(|| {
-            ReleaseProblem::Format(format!(
-                "manifest.yaml inject file {file} is not in the release"
-            ))
-        })?;
-        plain_text(name, &format!("{file} (inject)"), part).map_err(format)?;
-        injected += part.len();
-    }
-    if let Ok(text) = std::str::from_utf8(body)
-        && let Ok(Some(front)) = af_install::frontmatter::parse_frontmatter(text)
+    let (body, _, inject, _, _) =
+        injected_tree(name, None, tree, true).map_err(|f| ReleaseProblem::Format(f.message))?;
+    let text = std::str::from_utf8(&body).map_err(|e| ReleaseProblem::Format(e.to_string()))?;
+    if let Some(front) = af_install::frontmatter::parse_frontmatter(text)
+        .map_err(|e| ReleaseProblem::Format(format!("SKILL.md frontmatter does not read ({e})")))?
         && let Some(declared) = front.get("name")
         && declared != name
     {
@@ -1727,6 +1741,7 @@ pub(crate) fn release_problem(
             "SKILL.md frontmatter name {declared:?} is not {name:?}"
         )));
     }
+    let injected = body.len() + inject.iter().map(|(_, b)| b.len()).sum::<usize>();
     if injected as u64 > PER_SKILL_DEFAULT {
         return Err(ReleaseProblem::Budget(format!(
             "V24: the injected bytes ({injected}) are over the {PER_SKILL_DEFAULT}-byte per-skill budget"
@@ -1735,27 +1750,16 @@ pub(crate) fn release_problem(
     let mut count = 0usize;
     let mut total = 0usize;
     for (path, bytes) in tree {
-        if path == "SKILL.md" || path == "manifest.yaml" || parsed.inject.contains(path) {
+        if path == "SKILL.md" || path == "manifest.yaml" || inject.iter().any(|(p, _)| p == path) {
             continue;
         }
-        count += 1;
-        total += bytes.len();
-        let why = if bytes.len() > COMPANION_MAX_FILE {
-            Some("is over the 256 KiB companion file limit")
-        } else if text_problem(bytes).is_some() {
-            Some("is not plain UTF-8 text")
-        } else if count > COMPANION_MAX_COUNT {
-            Some("is past the 64 companion file limit")
-        } else if total > COMPANION_MAX_TOTAL {
-            Some("is past the 1 MiB companion total limit")
-        } else {
-            None
-        };
-        if let Some(why) = why {
+        if let Some((_, why)) = companion_problem(bytes, count, total) {
             return Err(ReleaseProblem::Budget(format!(
                 "companion file {path} {why} — `start` would skip it"
             )));
         }
+        count += 1;
+        total += bytes.len();
     }
     Ok(())
 }
@@ -1774,6 +1778,24 @@ pub const COMPANION_MAX_TOTAL: usize = 1024 * 1024;
 /// exact same size and plain-text guards.
 pub type Companions = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
 
+fn companion_problem(
+    bytes: &[u8],
+    kept_count: usize,
+    total: usize,
+) -> Option<(&'static str, &'static str)> {
+    if bytes.len() > COMPANION_MAX_FILE {
+        Some(("too_large", "is over the 256 KiB companion file limit"))
+    } else if text_problem(bytes).is_some() {
+        Some(("not_text", "is not plain UTF-8 text"))
+    } else if kept_count >= COMPANION_MAX_COUNT {
+        Some(("too_many", "is past the 64 companion file limit"))
+    } else if total + bytes.len() > COMPANION_MAX_TOTAL {
+        Some(("total_too_large", "is past the 1 MiB companion total limit"))
+    } else {
+        None
+    }
+}
+
 fn collect_companion(
     path: String,
     bytes: Option<Vec<u8>>,
@@ -1781,19 +1803,16 @@ fn collect_companion(
     kept: &mut Vec<(String, Vec<u8>)>,
     skipped: &mut Vec<(String, String)>,
 ) {
-    let reason = match bytes {
-        Some(bytes) if bytes.len() > COMPANION_MAX_FILE => "too_large",
-        Some(bytes) if text_problem(&bytes).is_some() => "not_text",
-        Some(_) if kept.len() == COMPANION_MAX_COUNT => "too_many",
-        Some(bytes) if *total + bytes.len() > COMPANION_MAX_TOTAL => "total_too_large",
-        Some(bytes) => {
-            *total += bytes.len();
-            kept.push((path, bytes));
-            return;
-        }
-        None => "unreadable",
-    };
-    skipped.push((path, reason.to_owned()));
+    match bytes {
+        Some(bytes) => match companion_problem(&bytes, kept.len(), *total) {
+            Some((reason, _)) => skipped.push((path, reason.to_owned())),
+            None => {
+                *total += bytes.len();
+                kept.push((path, bytes));
+            }
+        },
+        None => skipped.push((path, "unreadable".to_owned())),
+    }
 }
 
 fn is_kit_companion_path(path: &str) -> bool {

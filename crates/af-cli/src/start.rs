@@ -889,11 +889,33 @@ pub(crate) fn lock_user_skills() -> Result<Option<af_install::user_skills::Lock>
     else {
         return Ok(None);
     };
+    if unsafe_dir(&root).is_some() {
+        return Ok(None);
+    }
     af_install::user_skills::lock_shared_if_present(&root, af_install::user_skills::READ_WAIT)
         .map_err(|failure| match failure {
             af_install::user_skills::Failure::Busy => USER_SKILLS_BUSY.to_owned(),
             other => format!("user skills lock: {other}"),
         })
+}
+
+pub(crate) fn settle_user_skills<T>(
+    decls: &mut Decls,
+    mut read: impl FnMut(&Decls) -> T,
+) -> Result<T, String> {
+    let first = read(decls);
+    if decls.user_lock.is_some() {
+        return Ok(first);
+    }
+    let Some(lock) = lock_user_skills()? else {
+        return Ok(first);
+    };
+    decls.user_lock = Some(lock);
+    decls.user_view = decls
+        .user_root
+        .as_deref()
+        .map(af_install::user_skills::View::load);
+    Ok(read(decls))
 }
 
 fn locked_declarations(leader: &Path, common: &Path) -> R<Decls> {
@@ -2621,6 +2643,22 @@ fn index_overlay(overlay: &mut Overlay, loaded: &crate::compose::Loaded) {
     overlay.banners.extend(banners);
 }
 
+fn overlay_with_experiences(
+    ctx: &Ctx,
+    decls: &Decls,
+    comp: &Composition,
+    skip_ctx: Option<&crate::skillset::SkipContext>,
+) -> R<Overlay> {
+    let mut ov = overlay(ctx, decls, comp, skip_ctx)?;
+    for exp_file in crate::playbook::discover_experience(&ctx.leader) {
+        ov.copies.push((
+            format!("experience/{}/{}", exp_file.domain, exp_file.rel_in_domain),
+            exp_file.bytes,
+        ));
+    }
+    Ok(ov)
+}
+
 /// The attach overlay of `comp` (the resolver `af skill` shares,
 /// `crate::skillset`): V22–V28 errors refuse the start, warnings are banners.
 fn overlay(
@@ -3940,7 +3978,7 @@ fn plan(
     scope_delegated: bool,
 ) -> R<Plan> {
     verify_opened_checkout(ctx)?;
-    let decls = locked_declarations(&ctx.leader, &ctx.common)?;
+    let mut decls = locked_declarations(&ctx.leader, &ctx.common)?;
     let route = start_route(opts, ctx)?;
     let comp = plan_inputs(opts, ctx, &decls, route.as_ref())?;
     if let Some(min) = decls
@@ -4282,13 +4320,23 @@ fn plan(
         architecture: decls.team.as_ref().and_then(|t| t.architecture.clone()),
         stacks: pinned.iter().map(|p| p.stack.profile.clone()).collect(),
     };
-    let mut overlay = overlay(ctx, &decls, &comp, Some(&skip_ctx))?;
-    for exp_file in crate::playbook::discover_experience(&ctx.leader) {
-        overlay.copies.push((
-            format!("experience/{}/{}", exp_file.domain, exp_file.rel_in_domain),
-            exp_file.bytes,
-        ));
-    }
+    let mut overlay = match overlay_with_experiences(ctx, &decls, &comp, Some(&skip_ctx)) {
+        Ok(ov) => ov,
+        Err(first_err) => {
+            if decls.user_lock.is_none()
+                && let Some(lock) = lock_user_skills().map_err(|m| refuse("user_skills_busy", m))?
+            {
+                decls.user_lock = Some(lock);
+                decls.user_view = decls
+                    .user_root
+                    .as_deref()
+                    .map(af_install::user_skills::View::load);
+                overlay_with_experiences(ctx, &decls, &comp, Some(&skip_ctx))?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
     if let Some((path, _, _)) = &reused
         && let Some(b) = reuse_spec_banner(&views, path, spec.as_ref().map(|s| s.0.as_slice()))
     {
@@ -4312,6 +4360,17 @@ fn plan(
         policy_pinned["max_parallel"] = json!(2);
     }
     index_overlay(&mut overlay, &loaded);
+    if decls.user_lock.is_none()
+        && let Some(lock) = lock_user_skills().map_err(|m| refuse("user_skills_busy", m))?
+    {
+        decls.user_lock = Some(lock);
+        decls.user_view = decls
+            .user_root
+            .as_deref()
+            .map(af_install::user_skills::View::load);
+        overlay = overlay_with_experiences(ctx, &decls, &comp, Some(&skip_ctx))?;
+        index_overlay(&mut overlay, &loaded);
+    }
     banners.extend(overlay.banners.iter().cloned());
     // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
     // profile angle would never be delivered, so it is refused (V26).
@@ -10372,6 +10431,56 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn start_holds_user_skills_shared_lock_across_overlay_and_companions() {
+        let base = std::env::temp_dir().join(format!("af-start-user-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let leader = base.join("leader");
+        let common = leader.join(".git");
+        let state = base.join("state");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let held_writer = af_install::user_skills::lock_exclusive(
+            &state,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        drop(held_writer);
+        let mut decls = declarations_at(&leader, &common).unwrap();
+        decls.user_root = Some(state.clone());
+        decls.user_view = Some(af_install::user_skills::View::load(&state));
+        decls.user_lock = af_install::user_skills::lock_shared_if_present(
+            &state,
+            af_install::user_skills::READ_WAIT,
+        )
+        .unwrap();
+        assert!(decls.user_lock.is_some());
+        assert!(matches!(
+            af_install::user_skills::lock_exclusive(&state, std::time::Duration::from_millis(20)),
+            Err(af_install::user_skills::Failure::Busy)
+        ));
+        let set = crate::skillset::overlay_with_context(
+            &leader,
+            &decls,
+            &decls.skills_staging,
+            "core-stage1@1",
+            None,
+        );
+        for s in set.skills.values() {
+            let _ = set.companions_in(s);
+        }
+        assert!(matches!(
+            af_install::user_skills::lock_exclusive(&state, std::time::Duration::from_millis(20)),
+            Err(af_install::user_skills::Failure::Busy)
+        ));
+        drop(decls);
+        assert!(
+            af_install::user_skills::lock_exclusive(&state, std::time::Duration::from_millis(20))
+                .is_ok()
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

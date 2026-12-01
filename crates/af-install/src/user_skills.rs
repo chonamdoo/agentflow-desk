@@ -5,7 +5,7 @@
 //!
 //! The record and the trust file are written only through the verbs here,
 //! under the exclusive `skills.lock`, each write a temporary file + rename +
-//! fsync. Nothing in this module reads the environment or a clock.
+//! fsync. Nothing in this module reads the environment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -833,13 +833,22 @@ fn swap(
     let staged_name = staged.relative.file_name().unwrap_or_default().to_owned();
     if !exists(&skills.join(name))? {
         crate::fsutil::mutation_point()?;
-        rustix::fs::renameat_with(
+        match rustix::fs::renameat_with(
             &tmp_fd,
             &staged_name,
             &skills_fd,
             name,
             RenameFlags::NOREPLACE,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(
+                rustix::io::Errno::NOSYS
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NOTSUP,
+            ) => rustix::fs::renameat(&tmp_fd, &staged_name, &skills_fd, name)?,
+            Err(e) => return Err(e.into()),
+        }
         rustix::fs::fsync(&skills_fd)?;
         rustix::fs::fsync(&tmp_fd)?;
         return Ok(None);
@@ -851,7 +860,12 @@ fn swap(
             rustix::fs::fsync(&tmp_fd)?;
             Ok(None)
         }
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP) => {
+        Err(
+            rustix::io::Errno::NOSYS
+            | rustix::io::Errno::INVAL
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::NOTSUP,
+        ) => {
             let old_name = format!("{name}.old.{}", fresh_nonce());
             rustix::fs::renameat(&skills_fd, name, &tmp_fd, old_name.as_str())?;
             hook("put.old_moved")?;
@@ -1093,7 +1107,7 @@ mod tests {
     use super::*;
     use crate::fsutil::faults;
     use crate::skill_release::fixtures::{compact, manifest_of, public_of, signed_by};
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     thread_local! {
         pub static FORCE_FALLBACK: Cell<bool> = const { Cell::new(false) };
@@ -1240,15 +1254,7 @@ mod tests {
                     if replaced {
                         put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
                     }
-                    let crashed = put_version(
-                        &dir,
-                        NAME,
-                        "2.0.0",
-                        &crash_at(match point {
-                            "put.stage_created" => "put.stage_created",
-                            other => other,
-                        }),
-                    );
+                    let crashed = put_version(&dir, NAME, "2.0.0", &crash_at(point));
                     if point == "put.old_moved" && !replaced {
                         assert!(crashed.is_ok());
                         continue;
@@ -1389,12 +1395,11 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
-        for (first, second) in [("remove.marked", "put"), ("remove.moved", "put")] {
+        for first in ["remove.marked", "remove.moved"] {
             let dir = state(&format!("rm-seq-{first}"));
             trusted(&dir, 1);
             put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
             assert!(remove(&dir, NAME, false, WRITE_WAIT, &crash_at(first)).is_err());
-            assert_eq!(second, "put");
             put_version(&dir, NAME, "3.0.0", &no_hook).unwrap();
             assert_settled(&dir, NAME, "3.0.0");
             assert!(matches!(
@@ -1559,20 +1564,20 @@ mod tests {
     fn every_durable_mutation_of_put_and_remove_can_fail_and_the_rerun_converges() {
         let _serial = faults::serial();
         for corrupted in [false, true] {
-            for removal in [false, true] {
+            for target in [None, Some("1.0.0"), Some("2.0.0")] {
                 let mut crashed = 0;
                 for n in 1..80 {
-                    let dir = state(&format!("sweep-{corrupted}-{removal}-{n}"));
+                    let label = target.unwrap_or("remove");
+                    let dir = state(&format!("sweep-{corrupted}-{label}-{n}"));
                     trusted(&dir, 1);
                     put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
                     if corrupted {
                         fs::write(dir.join(RECORD_FILE), b"{broken").unwrap();
                     }
                     faults::arm(Some(n));
-                    let attempt = if removal {
-                        remove(&dir, NAME, true, WRITE_WAIT, &no_hook).map(drop)
-                    } else {
-                        put_version(&dir, NAME, "1.0.0", &no_hook).map(drop)
+                    let attempt = match target {
+                        None => remove(&dir, NAME, true, WRITE_WAIT, &no_hook).map(drop),
+                        Some(version) => put_version(&dir, NAME, version, &no_hook).map(drop),
                     };
                     faults::arm(None);
                     if attempt.is_ok() {
@@ -1584,22 +1589,32 @@ mod tests {
                     if !corrupted && dir.join(SKILLS_DIR).join(NAME).exists() {
                         assert_convergent(&dir, NAME);
                     }
-                    if removal {
-                        let done = remove(&dir, NAME, true, WRITE_WAIT, &no_hook).unwrap();
-                        assert!(matches!(
-                            done,
-                            RemoveStatus::Removed { .. } | RemoveStatus::Absent
-                        ));
-                        assert_eq!(tree_digest_of(&dir, NAME), None);
-                    } else {
-                        put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
-                        assert_settled(&dir, NAME, "1.0.0");
+                    match target {
+                        None => {
+                            let done = remove(&dir, NAME, true, WRITE_WAIT, &no_hook).unwrap();
+                            assert!(matches!(
+                                done,
+                                RemoveStatus::Removed { .. } | RemoveStatus::Absent
+                            ));
+                            assert_eq!(tree_digest_of(&dir, NAME), None);
+                        }
+                        Some(version) => {
+                            if corrupted && version != "1.0.0" {
+                                assert!(matches!(
+                                    put_version(&dir, NAME, version, &no_hook),
+                                    Err(Failure::Refused(_))
+                                ));
+                            } else {
+                                put_version(&dir, NAME, version, &no_hook).unwrap();
+                                assert_settled(&dir, NAME, version);
+                            }
+                        }
                     }
                     fs::remove_dir_all(&dir).unwrap();
                 }
                 assert!(
                     crashed >= 3,
-                    "{corrupted} {removal}: {crashed} crash points"
+                    "{corrupted} {target:?}: {crashed} crash points"
                 );
             }
         }
@@ -1707,8 +1722,6 @@ mod tests {
             Loaded::Ok(trust) => assert_eq!(trust.keys.len(), 1),
             other => panic!("{other:?}"),
         }
-        let cell: RefCell<Vec<&str>> = RefCell::new(Vec::new());
-        let _ = &cell;
         fs::remove_dir_all(&dir).unwrap();
     }
 }

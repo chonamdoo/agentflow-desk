@@ -1051,9 +1051,10 @@ pub(crate) fn check_report(
     composition: Option<&str>,
 ) -> Result<(Value, Map<String, Value>), (String, u8)> {
     let h = here()?;
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, composition)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let set = start::settle_user_skills(&mut decls, |d| full(&h, d, &t, &d.skills_staging))
+        .map_err(|m| (m, 2))?;
     let ok = set.errors.is_empty();
     let (render, mut hook_warnings) = render_preview(&t, &set, &h.common);
     let mut warnings = set.warnings.clone();
@@ -1088,36 +1089,33 @@ fn unattached_count(h: &Here, decls: &Decls, set: &Set) -> usize {
 
 fn show(name: &str) -> Outcome {
     let h = here()?;
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, None)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
-    let mut warnings = Vec::new();
-    let skill = match set.skills.get(name) {
-        Some(s) => s.clone(),
-        None => skillset::resolve(
-            &h.leader,
-            &decls,
-            &decls.skills_staging,
-            name,
-            false,
-            &mut warnings,
-        )
-        .map_err(|f| {
-            let removing = decls
-                .user_view
-                .as_ref()
-                .is_some_and(|v| v.removing().iter().any(|n| n == name));
-            let note = if removing {
-                format!(
-                    " — {}: `af skill user remove {name}` finishes it",
-                    skillset::REMOVING
-                )
-            } else {
-                String::new()
-            };
-            (format!("{}: {}{note}", f.code, f.message), 2)
-        })?,
-    };
+    let (set, skill, warnings) = start::settle_user_skills(&mut decls, |d| {
+        let set = full(&h, d, &t, &d.skills_staging);
+        let mut warnings = Vec::new();
+        let skill = match set.skills.get(name) {
+            Some(s) => Ok(s.clone()),
+            None => skillset::resolve(&h.leader, d, &d.skills_staging, name, false, &mut warnings)
+                .map_err(|f| {
+                    let removing = d
+                        .user_view
+                        .as_ref()
+                        .is_some_and(|v| v.removing().iter().any(|n| n == name));
+                    let note = if removing {
+                        format!(
+                            " — {}: `af skill user remove {name}` finishes it",
+                            skillset::REMOVING
+                        )
+                    } else {
+                        String::new()
+                    };
+                    (format!("{}: {}{note}", f.code, f.message), 2)
+                }),
+        };
+        skill.map(|s| (set, s, warnings))
+    })
+    .map_err(|m| (m, 2))??;
     let attached: Vec<Value> = set
         .nodes
         .iter()
@@ -1300,17 +1298,22 @@ fn list(
         text.push_str(&text_nodes(&out["nodes"]));
         return Ok((text, 0));
     }
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, composition)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let (set, registered, user_tier) = start::settle_user_skills(&mut decls, |d| {
+        let set = full(&h, d, &t, &d.skills_staging);
+        let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+        let registered: Vec<Value> = skillset::registered(&h.leader, d, &d.skills_staging)
+            .into_iter()
+            .map(|(name, tier, path)| {
+                let on = attached.contains(&&name);
+                json!({"name": name, "tier": tier, "path": path, "attached": on})
+            })
+            .collect();
+        (set, registered, skillset::user_tier_summary(d))
+    })
+    .map_err(|m| (m, 2))?;
     let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
-    let registered: Vec<Value> = skillset::registered(&h.leader, &decls, &decls.skills_staging)
-        .into_iter()
-        .map(|(name, tier, path)| {
-            let on = attached.contains(&&name);
-            json!({"name": name, "tier": tier, "path": path, "attached": on})
-        })
-        .collect();
     let unattached = registered
         .iter()
         .filter(|r| r["attached"] == json!(false) && r["tier"] != "kit")
@@ -1329,7 +1332,7 @@ fn list(
         "warnings": values(&set.warnings),
         "index": "recomputed",
         "exported": exported,
-        "user_tier": skillset::user_tier_summary(&decls),
+        "user_tier": user_tier,
     });
     if all {
         // `host` tier (r1 §2.1, B M-10): observed, never attached.
