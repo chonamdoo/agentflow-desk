@@ -36,6 +36,13 @@ pub const PUBLISH_CREDENTIAL_REDACTION: &str = "[REDACTED]";
 
 const INLINE_CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; printf 'username=%s\npassword=%s\n' "$AF_PUBLISH_GIT_USERNAME" "$AF_PUBLISH_GIT_PASSWORD"; }; f"#;
 
+const STRIPPED_PUBLISH_ENV_KEYS: [&str; 4] = [
+    CODEDEN_GIT_CREDENTIAL_FILE_ENV,
+    PUBLISH_GIT_USERNAME_ENV,
+    PUBLISH_GIT_PASSWORD_ENV,
+    "GH_TOKEN",
+];
+
 /// Machine-readable error codes for publish credential validation and loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishCredentialErrorCode {
@@ -100,8 +107,6 @@ pub struct PublishCredentialOptions {
     pub scope: Option<String>,
     pub username: Option<String>,
     pub env_override: Option<BTreeMap<String, String>>,
-    pub skip_permission_check: bool,
-    pub check_git_ancestor: Option<bool>,
 }
 
 /// Canonicalized path record produced after static validation of a credential file.
@@ -233,9 +238,9 @@ impl PublishCredentialHandle {
 
 /// Strips publish-credential environment variables from non-publish child commands.
 pub fn strip_publish_credential_env(cmd: &mut Command) {
-    cmd.env_remove(CODEDEN_GIT_CREDENTIAL_FILE_ENV)
-        .env_remove(PUBLISH_GIT_USERNAME_ENV)
-        .env_remove(PUBLISH_GIT_PASSWORD_ENV);
+    for key in STRIPPED_PUBLISH_ENV_KEYS {
+        cmd.env_remove(key);
+    }
 }
 
 /// Resolves the configured publish credential file path from explicit options or `CODEDEN_GIT_CREDENTIAL_FILE`.
@@ -321,31 +326,29 @@ pub fn validate_publish_credential_path(
     let all_forbidden = collect_static_forbidden_roots(opts);
     assert_paths_not_forbidden(&trimmed, &lexical_path, &resolved_path, &all_forbidden)?;
 
-    if opts.check_git_ancestor != Some(false) {
-        if let Some(parent) = lexical_path.parent()
-            && let Some(git_root) = find_git_ancestor(parent)
-        {
-            return Err(PublishCredentialError::new(
-                PublishCredentialErrorCode::ForbiddenPath,
-                format!(
-                    "Refusing publish credential file \"{}\" inside git repository \"{}\".",
-                    trimmed.display(),
-                    git_root.display()
-                ),
-            ));
-        }
-        if let Some(parent) = resolved_path.parent()
-            && let Some(git_root) = find_git_ancestor(parent)
-        {
-            return Err(PublishCredentialError::new(
-                PublishCredentialErrorCode::ForbiddenPath,
-                format!(
-                    "Refusing publish credential file \"{}\" inside git repository \"{}\".",
-                    resolved_path.display(),
-                    git_root.display()
-                ),
-            ));
-        }
+    if let Some(parent) = lexical_path.parent()
+        && let Some(git_root) = find_git_ancestor(parent)
+    {
+        return Err(PublishCredentialError::new(
+            PublishCredentialErrorCode::ForbiddenPath,
+            format!(
+                "Refusing publish credential file \"{}\" inside git repository \"{}\".",
+                trimmed.display(),
+                git_root.display()
+            ),
+        ));
+    }
+    if let Some(parent) = resolved_path.parent()
+        && let Some(git_root) = find_git_ancestor(parent)
+    {
+        return Err(PublishCredentialError::new(
+            PublishCredentialErrorCode::ForbiddenPath,
+            format!(
+                "Refusing publish credential file \"{}\" inside git repository \"{}\".",
+                resolved_path.display(),
+                git_root.display()
+            ),
+        ));
     }
 
     Ok(ValidatedPublishCredentialPath {
@@ -406,7 +409,7 @@ pub fn load_publish_credential(
     }
 
     #[cfg(unix)]
-    if !opts.skip_permission_check {
+    {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
@@ -476,60 +479,184 @@ pub fn load_publish_credential(
 }
 
 /// Collects registered project paths and session worktree paths from `DeskDb` as forbidden roots.
-pub fn collect_db_forbidden_roots(db: &DeskDb) -> Vec<PathBuf> {
+///
+/// Fails closed if project or session records cannot be read.
+pub fn collect_db_forbidden_roots(db: &DeskDb) -> Result<Vec<PathBuf>, PublishCredentialError> {
     let mut roots = Vec::new();
-    if let Ok(projects) = db.list_projects(true) {
-        for project in projects {
-            if let Some(p) = trimmed_non_empty_str(&project.path) {
-                roots.push(PathBuf::from(p));
+    let projects = db.list_projects(true).map_err(|err| {
+        PublishCredentialError::new(
+            PublishCredentialErrorCode::Unreadable,
+            format!("Failed to list registered projects for publish credential validation: {err}"),
+        )
+    })?;
+    for project in projects {
+        if let Some(p) = trimmed_non_empty_str(&project.path) {
+            roots.push(PathBuf::from(p));
+        }
+    }
+    let sessions = db.list_sessions(None, None, None, true).map_err(|err| {
+        PublishCredentialError::new(
+            PublishCredentialErrorCode::Unreadable,
+            format!("Failed to list sessions for publish credential validation: {err}"),
+        )
+    })?;
+    for session in sessions {
+        if let Some(wt) = session
+            .worktree_path
+            .as_deref()
+            .and_then(trimmed_non_empty_str)
+        {
+            roots.push(PathBuf::from(wt));
+        }
+    }
+    Ok(roots)
+}
+
+/// Collects projected project paths and run worktree paths from `projection.db` as forbidden roots.
+///
+/// Allows only a missing `projection.db`; fails closed if the database exists but cannot be opened or queried.
+pub fn collect_projection_forbidden_roots(
+    data_dir: &Path,
+) -> Result<Vec<PathBuf>, PublishCredentialError> {
+    let db_path = data_dir.join("projection.db");
+    match fs::symlink_metadata(&db_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(PublishCredentialError::with_source(
+                PublishCredentialErrorCode::Unreadable,
+                format!(
+                    "Failed to inspect projection database \"{}\" for publish credential validation: {err}",
+                    db_path.display()
+                ),
+                err,
+            ));
+        }
+    }
+
+    let reader = ProjectionReader::for_data_dir(data_dir);
+    let conn = reader.open_readonly().ok_or_else(|| {
+        PublishCredentialError::new(
+            PublishCredentialErrorCode::Unreadable,
+            format!(
+                "Failed to open projection database \"{}\" for publish credential validation.",
+                db_path.display()
+            ),
+        )
+    })?;
+
+    let table_exists = |table_name: &str| -> Result<bool, PublishCredentialError> {
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+            .map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to inspect projection database \"{}\" schema: {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+        stmt.exists([table_name]).map_err(|err| {
+            PublishCredentialError::new(
+                PublishCredentialErrorCode::Unreadable,
+                format!(
+                    "Failed to inspect projection database \"{}\" schema: {err}",
+                    db_path.display()
+                ),
+            )
+        })
+    };
+
+    let mut roots = Vec::new();
+    if table_exists("projects")? {
+        let mut stmt = conn.prepare("SELECT path FROM projects").map_err(|err| {
+            PublishCredentialError::new(
+                PublishCredentialErrorCode::Unreadable,
+                format!(
+                    "Failed to query projected projects in \"{}\": {err}",
+                    db_path.display()
+                ),
+            )
+        })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to iterate projected projects in \"{}\": {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+        for row in rows {
+            let path = row.map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to read projected project path in \"{}\": {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+            if let Some(trimmed) = trimmed_non_empty_str(&path) {
+                roots.push(PathBuf::from(trimmed));
             }
         }
     }
-    if let Ok(sessions) = db.list_sessions(None, None, None, true) {
-        for session in sessions {
-            if let Some(wt) = session
-                .worktree_path
-                .as_deref()
+
+    if table_exists("runs")? {
+        let mut stmt = conn.prepare("SELECT row_json FROM runs").map_err(|err| {
+            PublishCredentialError::new(
+                PublishCredentialErrorCode::Unreadable,
+                format!(
+                    "Failed to query projected runs in \"{}\": {err}",
+                    db_path.display()
+                ),
+            )
+        })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to iterate projected runs in \"{}\": {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+        for row in rows {
+            let raw_json = row.map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to read projected run row in \"{}\": {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+            let val: Value = serde_json::from_str(&raw_json).map_err(|err| {
+                PublishCredentialError::new(
+                    PublishCredentialErrorCode::Unreadable,
+                    format!(
+                        "Failed to parse projected run JSON in \"{}\": {err}",
+                        db_path.display()
+                    ),
+                )
+            })?;
+            if let Some(wt) = val
+                .get("worktree")
+                .and_then(Value::as_str)
                 .and_then(trimmed_non_empty_str)
             {
                 roots.push(PathBuf::from(wt));
             }
         }
     }
-    roots
-}
 
-/// Collects projected project paths and run worktree paths from `projection.db` as forbidden roots.
-pub fn collect_projection_forbidden_roots(data_dir: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let reader = ProjectionReader::for_data_dir(data_dir);
-    let Some(conn) = reader.open_readonly() else {
-        return roots;
-    };
-    if let Ok(mut stmt) = conn.prepare("SELECT path FROM projects")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for path in rows.flatten() {
-            if let Some(trimmed) = trimmed_non_empty_str(&path) {
-                roots.push(PathBuf::from(trimmed));
-            }
-        }
-    }
-    if let Ok(mut stmt) = conn.prepare("SELECT row_json FROM runs")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for raw_json in rows.flatten() {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw_json)
-                && let Some(wt) = val
-                    .get("worktree")
-                    .and_then(Value::as_str)
-                    .and_then(trimmed_non_empty_str)
-            {
-                roots.push(PathBuf::from(wt));
-            }
-        }
-    }
-    roots
+    Ok(roots)
 }
 
 fn append_git_config_entries(

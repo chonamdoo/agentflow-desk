@@ -177,14 +177,17 @@ impl ServerState {
             None => (None, None),
         };
         if let Some(ref cred) = publish_credential {
-            let mut runtime_roots = Vec::new();
-            if let Some(ref opened_db) = db {
-                runtime_roots.extend(collect_db_forbidden_roots(opened_db));
-            }
-            if let Some(ref dir) = data_dir {
-                runtime_roots.extend(collect_projection_forbidden_roots(dir));
-            }
-            if let Err(err) = cred.assert_paths_allowed(&runtime_roots) {
+            let validation = (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
+                let mut runtime_roots = Vec::new();
+                if let Some(ref opened_db) = db {
+                    runtime_roots.extend(collect_db_forbidden_roots(opened_db)?);
+                }
+                if let Some(ref dir) = data_dir {
+                    runtime_roots.extend(collect_projection_forbidden_roots(dir)?);
+                }
+                cred.assert_paths_allowed(&runtime_roots)
+            })();
+            if let Err(err) = validation {
                 if let Some(ref opened_db) = db {
                     let _ = opened_db.close();
                 }

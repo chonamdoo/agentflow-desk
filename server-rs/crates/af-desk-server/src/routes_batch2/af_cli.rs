@@ -57,6 +57,13 @@ pub struct AfInvokeOptions<'a> {
     pub timeout_override: Option<Duration>,
     pub kill_grace_override: Option<Duration>,
     pub state_root_override: Option<&'a Path>,
+    pub publish_credential: Option<&'a PublishCredentialHandle>,
+}
+
+fn ctx_publish_credential<'a>(ctx: &'a Batch2Context<'_>) -> Option<&'a PublishCredentialHandle> {
+    ctx.server_state
+        .as_deref()
+        .and_then(|state| state.publish_credential.as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -141,10 +148,6 @@ pub async fn handle(
     }
 
     if path == "/af/diagnostics/compare" && *method == Method::POST {
-        let publish_cred = ctx
-            .server_state
-            .as_deref()
-            .and_then(|s| s.publish_credential.as_deref());
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -155,19 +158,17 @@ pub async fn handle(
             .unwrap_or_default();
         let cwd = resolve_af_project_cwd(ctx.data_dir, project_id)
             .unwrap_or_else(|| ctx.data_dir.to_path_buf());
-        let res = invoke_af_with_credential(
-            AfInvokeOptions {
-                home_dir: ctx.data_dir,
-                cwd: &cwd,
-                argv: &["board".to_string(), "--json".to_string()],
-                kind: AfCallKind::Read,
-                human: false,
-                timeout_override: None,
-                kill_grace_override: None,
-                state_root_override: None,
-            },
-            publish_cred,
-        )
+        let res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &["board".to_string(), "--json".to_string()],
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: ctx_publish_credential(ctx),
+        })
         .await;
         return Some(af_result_response(res, ctx));
     }
@@ -259,27 +260,21 @@ pub async fn handle(
     if path == "/af/retro/proposals" {
         return match *method {
             Method::GET => {
-                let publish_cred = ctx
-                    .server_state
-                    .as_deref()
-                    .and_then(|s| s.publish_credential.as_deref());
                 let q = parse_query_map(ctx.raw_query);
                 let project = q.get("project").cloned().unwrap_or_default();
                 let cwd = resolve_af_project_cwd(ctx.data_dir, &project)
                     .unwrap_or_else(|| ctx.data_dir.to_path_buf());
-                let res = invoke_af_with_credential(
-                    AfInvokeOptions {
-                        home_dir: ctx.data_dir,
-                        cwd: &cwd,
-                        argv: &["retro".to_string(), "--json".to_string()],
-                        kind: AfCallKind::Read,
-                        human: false,
-                        timeout_override: None,
-                        kill_grace_override: None,
-                        state_root_override: None,
-                    },
-                    publish_cred,
-                )
+                let res = invoke_af_with_options(AfInvokeOptions {
+                    home_dir: ctx.data_dir,
+                    cwd: &cwd,
+                    argv: &["retro".to_string(), "--json".to_string()],
+                    kind: AfCallKind::Read,
+                    human: false,
+                    timeout_override: None,
+                    kill_grace_override: None,
+                    state_root_override: None,
+                    publish_credential: ctx_publish_credential(ctx),
+                })
                 .await;
                 Some(af_result_response(res, ctx))
             }
@@ -380,12 +375,37 @@ pub async fn handle(
         };
         let human = body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
-        let publish_cred = ctx
-            .server_state
-            .as_deref()
-            .and_then(|s| s.publish_credential.as_deref());
-        let mut res = invoke_af_with_credential(
-            AfInvokeOptions {
+        let publish_cred = ctx_publish_credential(ctx);
+        let mut res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &argv,
+            kind,
+            human,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: publish_cred,
+        })
+        .await;
+        if op == "project-remove"
+            && let Ok(ref out) = res
+            && should_reconcile_project_remove(out, force_cleanup)
+        {
+            let reconcile_argv = vec!["reconcile".to_string()];
+            let _ = invoke_af_with_options(AfInvokeOptions {
+                home_dir: ctx.data_dir,
+                cwd: &cwd,
+                argv: &reconcile_argv,
+                kind,
+                human,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+                publish_credential: publish_cred,
+            })
+            .await;
+            res = invoke_af_with_options(AfInvokeOptions {
                 home_dir: ctx.data_dir,
                 cwd: &cwd,
                 argv: &argv,
@@ -394,42 +414,8 @@ pub async fn handle(
                 timeout_override: None,
                 kill_grace_override: None,
                 state_root_override: None,
-            },
-            publish_cred,
-        )
-        .await;
-        if op == "project-remove"
-            && let Ok(ref out) = res
-            && should_reconcile_project_remove(out, force_cleanup)
-        {
-            let reconcile_argv = vec!["reconcile".to_string()];
-            let _ = invoke_af_with_credential(
-                AfInvokeOptions {
-                    home_dir: ctx.data_dir,
-                    cwd: &cwd,
-                    argv: &reconcile_argv,
-                    kind,
-                    human,
-                    timeout_override: None,
-                    kill_grace_override: None,
-                    state_root_override: None,
-                },
-                publish_cred,
-            )
-            .await;
-            res = invoke_af_with_credential(
-                AfInvokeOptions {
-                    home_dir: ctx.data_dir,
-                    cwd: &cwd,
-                    argv: &argv,
-                    kind,
-                    human,
-                    timeout_override: None,
-                    kill_grace_override: None,
-                    state_root_override: None,
-                },
-                publish_cred,
-            )
+                publish_credential: publish_cred,
+            })
             .await;
         }
         if op == "project-remove"
@@ -1226,7 +1212,6 @@ fn append_af_call_audit(
     exe: &str,
     code: Option<i32>,
     stdout: &str,
-    publish_credential: Option<&PublishCredentialHandle>,
 ) -> Result<(), AfInvokeError> {
     let lock = AF_CALLS_LOG_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| AfInvokeError {
@@ -1251,12 +1236,12 @@ fn append_af_call_audit(
         }
     };
     let seq = existing_count + 1;
-    let redacted_argv = redact_cli_argv(opts.argv, code, stdout, publish_credential);
+    let redacted_argv = redact_cli_argv(opts.argv, code, stdout, opts.publish_credential);
     let mut redacted_exe = redact_text_secrets_untruncated_json(exe);
     if inspect_text_for_persistence(&redacted_exe) != SecretVerdict::Clean {
         redacted_exe = redacted_marker(exe);
     }
-    if let Some(cred) = publish_credential {
+    if let Some(cred) = opts.publish_credential {
         redacted_exe = cred.redact(&redacted_exe);
     }
     let entry = json!({
@@ -1318,14 +1303,6 @@ fn default_xdg_af_state_root_if_locked() -> Option<String> {
 pub async fn invoke_af_with_options(
     opts: AfInvokeOptions<'_>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
-    invoke_af_with_credential(opts, None).await
-}
-
-/// Invokes the locked `af` executable, injecting `publish_credential` exclusively for `af publish`.
-pub async fn invoke_af_with_credential(
-    opts: AfInvokeOptions<'_>,
-    publish_credential: Option<&PublishCredentialHandle>,
-) -> Result<AfInvokeResult, AfInvokeError> {
     let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
     let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
     let effective_state_root_env = if opts.state_root_override.is_none()
@@ -1337,11 +1314,10 @@ pub async fn invoke_af_with_credential(
     } else {
         state_root_env
     };
-    invoke_af_with_env_and_credential(
+    invoke_af_with_env(
         opts,
         af_bin_env.as_deref(),
         effective_state_root_env.as_deref(),
-        publish_credential,
     )
     .await
 }
@@ -1351,16 +1327,7 @@ pub async fn invoke_af_with_env(
     af_bin_env: Option<&str>,
     state_root_env: Option<&str>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
-    invoke_af_with_env_and_credential(opts, af_bin_env, state_root_env, None).await
-}
-
-/// Invokes `af` with explicit environment overrides and optional publish-only Git credential injection.
-pub async fn invoke_af_with_env_and_credential(
-    opts: AfInvokeOptions<'_>,
-    af_bin_env: Option<&str>,
-    state_root_env: Option<&str>,
-    publish_credential: Option<&PublishCredentialHandle>,
-) -> Result<AfInvokeResult, AfInvokeError> {
+    let publish_credential = opts.publish_credential;
     let explicit_root =
         resolve_explicit_state_root_with_env(opts.state_root_override, state_root_env)?;
     let mut exe_path = resolve_af_executable_with_env(
@@ -1483,7 +1450,7 @@ pub async fn invoke_af_with_env_and_credential(
         None => (raw_stdout, raw_stderr),
     };
 
-    append_af_call_audit(&opts, &exe_str, code, &stdout, publish_credential)?;
+    append_af_call_audit(&opts, &exe_str, code, &stdout)?;
 
     Ok(AfInvokeResult {
         code,

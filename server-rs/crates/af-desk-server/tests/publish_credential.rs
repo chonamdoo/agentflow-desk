@@ -2,20 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
-use af_desk_server::config::{Config, ConfigError, HostMode};
+use af_desk_server::config::{Config, HostMode};
 use af_desk_server::publish_credential::{
-    CODEDEN_GIT_CREDENTIAL_FILE_ENV, PUBLISH_CREDENTIAL_REDACTION, PUBLISH_GIT_PASSWORD_ENV,
-    PUBLISH_GIT_USERNAME_ENV, PublishCredentialError, PublishCredentialErrorCode,
-    PublishCredentialOptions, load_publish_credential,
+    AFDESK_DATA_VOLUME_ROOT_ENV, CODEDEN_GIT_CREDENTIAL_FILE_ENV, PUBLISH_CREDENTIAL_REDACTION,
+    PUBLISH_GIT_PASSWORD_ENV, PUBLISH_GIT_USERNAME_ENV, PublishCredentialError,
+    PublishCredentialErrorCode, PublishCredentialOptions, load_publish_credential,
 };
 use af_desk_server::routes_batch2::af_cli::{
-    AfCallKind, AfInvokeOptions, invoke_af_with_env_and_credential, is_publish_af_call,
+    AfCallKind, AfInvokeOptions, invoke_af_with_env, is_publish_af_call,
 };
 use af_desk_server::server::{ServerState, spawn_server_with_publish_credential};
 use http::StatusCode;
@@ -410,10 +411,6 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
         assert!(!env_map.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV));
     }
 
-    if let Ok(sr_env) = fs::read_to_string(capture_dir.join("state-root-env.txt")) {
-        assert!(!sr_env.contains(SYNTHETIC_TOKEN));
-    }
-
     let handle = load_publish_credential(&PublishCredentialOptions {
         file: Some(etc_dir.join("git-credential")),
         data_volume_root: Some(data_vol.clone()),
@@ -450,7 +447,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
         "--reason".to_string(),
         format!("echo-{SYNTHETIC_TOKEN}"),
     ];
-    let inc_res = invoke_af_with_env_and_credential(
+    let inc_res = invoke_af_with_env(
         AfInvokeOptions {
             home_dir: &home_dir,
             cwd: &repo_dir,
@@ -459,11 +456,11 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             human: false,
             timeout_override: None,
             kill_grace_override: None,
-            state_root_override: Some(&state_root),
+            state_root_override: None,
+            publish_credential: Some(&handle),
         },
         None,
         None,
-        Some(&handle),
     )
     .await
     .expect("invoke incident publish");
@@ -471,6 +468,15 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
     let incident_env =
         fs::read_to_string(capture_dir.join("incident-env.txt")).expect("read incident env");
     assert!(!incident_env.contains(SYNTHETIC_TOKEN));
+
+    let sr_env = fs::read_to_string(capture_dir.join("state-root-env.txt"))
+        .expect("state-root probe must run when state_root is unspecified");
+    let sr_map = parse_env_dump(&sr_env);
+    assert!(!sr_env.contains(SYNTHETIC_TOKEN));
+    assert!(!sr_map.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV));
+    assert!(!sr_map.contains_key(PUBLISH_GIT_PASSWORD_ENV));
+    assert!(!sr_map.contains_key(PUBLISH_GIT_USERNAME_ENV));
+    assert!(!sr_map.contains_key("GH_TOKEN"));
 
     let scope_argv = vec![
         "scope".to_string(),
@@ -481,7 +487,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
         "echo".to_string(),
         "hi".to_string(),
     ];
-    let scope_res = invoke_af_with_env_and_credential(
+    let scope_res = invoke_af_with_env(
         AfInvokeOptions {
             home_dir: &home_dir,
             cwd: &repo_dir,
@@ -491,23 +497,16 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: Some(&state_root),
+            publish_credential: Some(&handle),
         },
         None,
         None,
-        Some(&handle),
     )
     .await
     .expect("invoke scope exec");
     assert_eq!(scope_res.code, Some(0));
     let scope_env = fs::read_to_string(capture_dir.join("scope-env.txt")).expect("read scope env");
     assert!(!scope_env.contains(SYNTHETIC_TOKEN));
-
-    let detached_runner_out = StdCommand::new("env")
-        .output()
-        .expect("spawn simulated detached runner");
-    let runner_env_text = String::from_utf8_lossy(&detached_runner_out.stdout);
-    assert!(!runner_env_text.contains(SYNTHETIC_TOKEN));
-    assert!(!runner_env_text.contains(PUBLISH_GIT_PASSWORD_ENV));
 
     let calls_log =
         fs::read_to_string(home_dir.join("af-calls.jsonl")).expect("read af-calls.jsonl");
@@ -882,6 +881,7 @@ async fn refuses_startup_on_bad_permissions_non_regular_files_relative_paths_and
 #[cfg(unix)]
 #[tokio::test]
 async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credential() {
+    let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let guard = TempGuard::new("host-modes");
     let root = guard.path();
     let etc_dir = root.join("etc-afdesk");
@@ -902,20 +902,30 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     let mode_file = root.join("host-mode");
     fs::write(&mode_file, "quarantine\n").expect("write quarantine mode");
 
-    let quarantine_err = Config::from_args([
-        "af-desk-server".to_string(),
-        "--port".to_string(),
-        "0".to_string(),
-        "--token-file".to_string(),
-        token_file.display().to_string(),
-        "--lock-home".to_string(),
-        lock_home.display().to_string(),
-        "--headless-host".to_string(),
-        "--host-mode-file".to_string(),
-        mode_file.display().to_string(),
-    ])
-    .expect_err("quarantine mode must refuse startup");
-    assert!(matches!(quarantine_err, ConfigError::RefusedHostMode(ref m) if m == "quarantine"));
+    let quarantine_out = StdCommand::new(bin)
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            &token_file.display().to_string(),
+            "--lock-home",
+            &lock_home.display().to_string(),
+            "--data-dir",
+            &home_dir.display().to_string(),
+            "--migrations-dir",
+            &migrations_dir().display().to_string(),
+            "--headless-host",
+            "--host-mode-file",
+            &mode_file.display().to_string(),
+        ])
+        .env(CODEDEN_GIT_CREDENTIAL_FILE_ENV, &cred_file)
+        .env(AFDESK_DATA_VOLUME_ROOT_ENV, &data_vol)
+        .output()
+        .expect("spawn quarantine binary");
+    assert!(!quarantine_out.status.success());
+    let q_stderr = String::from_utf8_lossy(&quarantine_out.stderr);
+    assert!(q_stderr.contains("quarantine"), "stderr: {q_stderr}");
+    assert!(!q_stderr.contains(SYNTHETIC_TOKEN));
 
     let publish_marker = root.join("publish-should-not-run");
     let fake_af = write_executable(
@@ -959,6 +969,269 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     assert!(!publish_marker.exists());
 
     server.shutdown().await;
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_binary_strips_ambient_credential_envs_from_non_publish_af_probe_and_worker_children() {
+    let bin = env!("CARGO_BIN_EXE_af-desk-server");
+    let guard = TempGuard::new("live-bin-isolation");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let home_dir = data_vol.join("desk-home");
+    let lock_home = data_vol.join("lock-home");
+    let state_root = data_vol.join("af-state");
+    let repo_dir = data_vol.join("repos").join("demo");
+    let capture_dir = root.join("captures");
+    let bin_dir = root.join("bin");
+    for dir in [&etc_dir, &home_dir, &lock_home, &state_root, &capture_dir, &bin_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    init_git_repo(&repo_dir);
+
+    let cred_file = write_credential_file(
+        &etc_dir.join("git-credential"),
+        &format!("{SYNTHETIC_TOKEN}\n"),
+        0o400,
+    );
+    let token_file = write_credential_file(&etc_dir.join("install-token"), INSTALL_TOKEN, 0o600);
+
+    let fake_af = write_executable(
+        &bin_dir.join("af"),
+        &format!(
+            r#"#!/bin/sh
+set -u
+CAPTURE_DIR="{capture_dir}"
+VERB="${{1:-unknown}}"
+if [ "$VERB" = "state-root" ]; then
+  env > "$CAPTURE_DIR/state-root-env.txt"
+  printf '{{"resolved":"%s"}}\n' "{state_root}"
+  exit 0
+fi
+env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "publish" ]; then
+  printf 'published ok raw=%s\n' "${{GH_TOKEN:-}}"
+  exit 0
+fi
+printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
+"#,
+            capture_dir = capture_dir.display(),
+            state_root = state_root.display(),
+        ),
+    );
+    write_tools_lock(&home_dir, &fake_af);
+    write_tools_lock(&state_root, &fake_af);
+
+    let worker_env_file = capture_dir.join("live-worker-env.txt");
+    write_executable(
+        &bin_dir.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+env > "{env_out}"
+printf '{{"type":"thread.started","thread_id":"t-live-cd5"}}\n'
+printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}}\n'
+printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
+"#,
+            env_out = worker_env_file.display(),
+        ),
+    );
+
+    let ambient_user = "ambient-leaked-user";
+    let ambient_pass = "ambient-leaked-password";
+    let ambient_gh = "ambient-leaked-gh-token";
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let server_path = format!("{}:{base_path}", bin_dir.display());
+
+    let mut child = StdCommand::new(bin)
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            &token_file.display().to_string(),
+            "--lock-home",
+            &lock_home.display().to_string(),
+            "--data-dir",
+            &home_dir.display().to_string(),
+            "--migrations-dir",
+            &migrations_dir().display().to_string(),
+        ])
+        .env("PATH", &server_path)
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
+        .env_remove("AF_BIN")
+        .env(CODEDEN_GIT_CREDENTIAL_FILE_ENV, &cred_file)
+        .env(AFDESK_DATA_VOLUME_ROOT_ENV, &data_vol)
+        .env(PUBLISH_GIT_USERNAME_ENV, ambient_user)
+        .env(PUBLISH_GIT_PASSWORD_ENV, ambient_pass)
+        .env("GH_TOKEN", ambient_gh)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn live af-desk-server");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let _child_guard = ChildGuard(child);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim())
+        .unwrap_or_else(|err| panic!("invalid ready line '{ready_line}': {err}"));
+    let port = ready
+        .get("port")
+        .and_then(Value::as_u64)
+        .expect("bound port") as u16;
+
+    let (pub_status, pub_body) = send_json_request(
+        port,
+        "POST",
+        "/api/af/publish",
+        &json!({
+            "project": repo_dir.display().to_string(),
+            "run": "run-live-1"
+        }),
+    )
+    .await;
+    assert_eq!(pub_status, StatusCode::OK);
+    assert_eq!(pub_body.get("code").and_then(Value::as_i64), Some(0));
+    let pub_stdout = pub_body
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(!pub_stdout.contains(SYNTHETIC_TOKEN));
+    assert!(pub_stdout.contains(PUBLISH_CREDENTIAL_REDACTION));
+
+    let publish_env_raw =
+        fs::read_to_string(capture_dir.join("publish-env.txt")).expect("read publish env");
+    let publish_env = parse_env_dump(&publish_env_raw);
+    assert_eq!(
+        publish_env.get("GH_TOKEN").map(String::as_str),
+        Some(SYNTHETIC_TOKEN)
+    );
+    assert_eq!(
+        publish_env.get(PUBLISH_GIT_PASSWORD_ENV).map(String::as_str),
+        Some(SYNTHETIC_TOKEN)
+    );
+    assert_eq!(
+        publish_env.get(PUBLISH_GIT_USERNAME_ENV).map(String::as_str),
+        Some("x-access-token")
+    );
+    assert!(!publish_env.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV));
+    assert!(!publish_env_raw.contains(ambient_user));
+    assert!(!publish_env_raw.contains(ambient_pass));
+    assert!(!publish_env_raw.contains(ambient_gh));
+
+    let (pause_status, _) = send_json_request(
+        port,
+        "POST",
+        "/api/af/pause",
+        &json!({
+            "project": repo_dir.display().to_string(),
+            "run": "run-live-1"
+        }),
+    )
+    .await;
+    assert_eq!(pause_status, StatusCode::OK);
+
+    let (sess_status, _) = send_json_request(
+        port,
+        "POST",
+        "/api/sessions",
+        &json!({
+            "provider": "codex",
+            "text": "live worker env check",
+            "cwd": repo_dir.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(sess_status, StatusCode::CREATED);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !worker_env_file.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    for (label, path) in [
+        ("state-root-probe", capture_dir.join("state-root-env.txt")),
+        ("pause-af", capture_dir.join("pause-env.txt")),
+        ("provider-worker", worker_env_file),
+    ] {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("expected {label} env dump at {}: {err}", path.display()));
+        let map = parse_env_dump(&raw);
+        assert!(!raw.contains(SYNTHETIC_TOKEN), "{label} leaked publish token");
+        assert!(!raw.contains(ambient_user), "{label} inherited ambient user");
+        assert!(!raw.contains(ambient_pass), "{label} inherited ambient password");
+        assert!(!raw.contains(ambient_gh), "{label} inherited ambient GH_TOKEN");
+        assert!(
+            !map.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV),
+            "{label} inherited CODEDEN_GIT_CREDENTIAL_FILE"
+        );
+        assert!(
+            !map.contains_key(PUBLISH_GIT_USERNAME_ENV),
+            "{label} inherited AF_PUBLISH_GIT_USERNAME"
+        );
+        assert!(
+            !map.contains_key(PUBLISH_GIT_PASSWORD_ENV),
+            "{label} inherited AF_PUBLISH_GIT_PASSWORD"
+        );
+        assert!(!map.contains_key("GH_TOKEN"), "{label} inherited GH_TOKEN");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_startup_when_projection_db_is_corrupt_and_credential_is_configured() {
+    let guard = TempGuard::new("corrupt-projection");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let home_dir = data_vol.join("desk-home");
+    let lock_home = data_vol.join("lock-home");
+    for dir in [&etc_dir, &home_dir, &lock_home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let cred_file = write_credential_file(
+        &etc_dir.join("git-credential"),
+        &format!("{SYNTHETIC_TOKEN}\n"),
+        0o400,
+    );
+    fs::write(home_dir.join("projection.db"), b"not-a-valid-sqlite-database")
+        .expect("write corrupt projection.db");
+
+    let res = ServerState::from_config_with_publish_credential(
+        test_config(home_dir, lock_home, HostMode::Normal),
+        0,
+        None,
+        Some(PublishCredentialOptions {
+            file: Some(cred_file),
+            data_volume_root: Some(data_vol),
+            ..PublishCredentialOptions::default()
+        }),
+    )
+    .await;
+    let err = match res {
+        Ok(state) => {
+            state.release_lock();
+            panic!("corrupt projection.db must fail closed on startup");
+        }
+        Err(err) => err,
+    };
+    let cred_err = err
+        .downcast_ref::<PublishCredentialError>()
+        .unwrap_or_else(|| panic!("expected PublishCredentialError, got {err}"));
+    assert_eq!(cred_err.code, PublishCredentialErrorCode::Unreadable);
 }
 
 #[cfg(unix)]
