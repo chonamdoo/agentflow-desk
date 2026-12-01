@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agy_account::resolve_user_home_dir;
+use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::model_discovery::subscription_env_removals;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
@@ -31,9 +33,9 @@ use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     InvocationTrace, MAX_HANDOFF_TURNS, ProviderCli, ProviderCliOutput, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, build_cli_turn_invocation, emit_turn_progress,
-    format_conversation_handoff, format_utc_date_instruction, isolated_subscription_env_removals,
-    merge_activity_events, persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
-    resolve_isolated_profile_env,
+    format_conversation_handoff, format_utc_date_instruction, is_agy_provider,
+    isolated_subscription_env_removals, merge_activity_events, persist_usage_snapshot,
+    push_activity_event, resolve_agy_env_for_session, resolve_isolated_profile_env,
 };
 
 /// Default maximum number of concurrent bot CLI executions allowed across the server.
@@ -1149,22 +1151,40 @@ impl BotCliTurn {
         .await;
     }
 
-    async fn run_cancellable_pass_with_profile(
+    async fn run_pass_output(
         &self,
         cancel_ctx: BotPassCancel<'_>,
         pass: BotPassParams<'_>,
         tool_profile: ToolProfile,
+        subagent_roster: Option<&[ResolvedSubagentSlot]>,
         on_progress: impl FnMut(CliProgressSignal),
-    ) -> Result<(String, Vec<Value>), CliTurnError> {
+    ) -> Result<BotPassOutput, CliTurnError> {
         let mut cancel_rx = cancel_ctx.cancel;
-        check_bots_active(cancel_ctx.runtime, cancel_ctx.estop_epoch, &cancel_ctx.targets).await?;
+        check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await?;
         if matches!(
             cancel_rx.as_deref_mut().map(oneshot::Receiver::try_recv),
             Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed))
         ) {
-            return Err(CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."));
+            return Err(CliTurnError::new(
+                "turn_cancelled",
+                "봇 실행이 취소되었습니다.",
+            ));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
+        let roster = subagent_roster.filter(|slots| !slots.is_empty());
+        let role_prompt = match roster {
+            Some(slots) => Cow::Owned(format!(
+                "{}\n\n{}",
+                pass.role_prompt,
+                build_subagent_roster_prompt(slots, is_agy_provider(&self.provider))
+            )),
+            None => Cow::Borrowed(pass.role_prompt),
+        };
         let mut invocation = build_bot_pass_invocation_with_input(&CliTurnInvocationInput {
             provider: &self.provider,
             prompt: pass.prompt,
@@ -1172,11 +1192,16 @@ impl BotCliTurn {
             model: self.model.as_deref(),
             effort: self.effort.as_deref(),
             agy_env: self.agy_env.as_ref(),
-            role_prompt: Some(pass.role_prompt),
+            role_prompt: Some(&role_prompt),
             handoff_context: self.context.as_deref(),
             tool_profile,
         })
         .with_trace(&self.trace);
+        if let (Some(plan), Some(slots)) = (invocation.acp_turn.as_mut(), roster) {
+            plan.routing = Some(RoutingToolset::Subagents {
+                slot_count: slots.len(),
+            });
+        }
         for (k, v) in &self.extra_env {
             invocation.env.insert(k.clone(), v.clone());
         }
@@ -1276,13 +1301,18 @@ impl BotCliTurn {
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
-                if output.machine_fallback || output.parsed.text.trim().is_empty() {
+                let empty_reply = output.machine_fallback || output.parsed.text.trim().is_empty();
+                if empty_reply && output.routing_call.is_none() {
                     return Err(CliTurnError::new(
                         "empty_cli_response",
                         "모델이 답변을 반환하지 않았습니다.",
                     ));
                 }
-                Ok((output.parsed.text, output.parsed.tool_events))
+                Ok(BotPassOutput {
+                    text: output.parsed.text,
+                    tool_events: output.parsed.tool_events,
+                    routing_call: output.routing_call.map(|call| *call),
+                })
             }
             BotPassOutcome::Finished(Err(err)) => {
                 let fallback = err
@@ -1300,6 +1330,18 @@ impl BotCliTurn {
         }
     }
 
+    async fn run_cancellable_pass_with_profile(
+        &self,
+        cancel_ctx: BotPassCancel<'_>,
+        pass: BotPassParams<'_>,
+        tool_profile: ToolProfile,
+        on_progress: impl FnMut(CliProgressSignal),
+    ) -> Result<(String, Vec<Value>), CliTurnError> {
+        self.run_pass_output(cancel_ctx, pass, tool_profile, None, on_progress)
+            .await
+            .map(|output| (output.text, output.tool_events))
+    }
+
     async fn run_cancellable_pass(
         &self,
         cancel_ctx: BotPassCancel<'_>,
@@ -1309,6 +1351,12 @@ impl BotCliTurn {
         self.run_cancellable_pass_with_profile(cancel_ctx, pass, self.tool_profile, on_progress)
             .await
     }
+}
+
+struct BotPassOutput {
+    text: String,
+    tool_events: Vec<Value>,
+    routing_call: Option<RoutingCall>,
 }
 
 struct BotPassParams<'a> {
@@ -2166,7 +2214,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
         || contains_standalone_429(&lower)
 }
 
-fn build_subagent_roster_prompt(slots: &[ResolvedSubagentSlot]) -> String {
+fn build_subagent_roster_prompt(slots: &[ResolvedSubagentSlot], via_routing_tool: bool) -> String {
     let mut lines = vec![
         "Available Sub-Agents (max 3 tasks, depth=1 only; sub-agents cannot delegate further):"
             .to_string(),
@@ -2180,10 +2228,12 @@ fn build_subagent_roster_prompt(slots: &[ResolvedSubagentSlot]) -> String {
             slot.slot, slot.harness, model, effort, role
         ));
     }
-    lines.push(
+    let instruction = if via_routing_tool {
+        "If parallel sub-agent delegation helps, call the `delegate_subagents` tool of the `afdesk` MCP server with 1 to 3 tasks, each naming a listed slot number. One decision is recorded per turn: if the tool reports an argument error, fix the arguments and call it again; once it succeeds, do not call it again and end your turn without further output. AgentFlow runs the sub-agents and sends you their results in a new message. Otherwise answer the user directly without calling the tool."
+    } else {
         "If parallel sub-agent delegation helps, reply ONLY with a `<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"...\"}]}</subagent_plan>` block (1 to 3 tasks, matching by slot, harness, model, or role). Otherwise answer the user directly without `<subagent_plan>`."
-            .to_string(),
-    );
+    };
+    lines.push(instruction.to_string());
     lines.join("\n")
 }
 
@@ -2290,6 +2340,13 @@ fn parse_subagent_plan(
         .get("tasks")
         .and_then(Value::as_array)
         .or_else(|| parsed.as_array())?;
+    subagent_tasks_from_items(items, slots)
+}
+
+fn subagent_tasks_from_items(
+    items: &[Value],
+    slots: &[ResolvedSubagentSlot],
+) -> Option<Vec<SubagentTaskCall>> {
     let mut tasks = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         if tasks.len() >= SUBAGENT_MAX_SLOTS {
@@ -2313,6 +2370,22 @@ fn parse_subagent_plan(
         });
     }
     (!tasks.is_empty()).then_some(tasks)
+}
+
+fn planned_subagent_tasks(
+    out: &PassOutputWithFailover,
+    slots: &[ResolvedSubagentSlot],
+) -> Option<Vec<SubagentTaskCall>> {
+    if slots.is_empty() {
+        return None;
+    }
+    if !is_agy_provider(&out.used_provider) {
+        return parse_subagent_plan(&out.text, slots);
+    }
+    match &out.routing_call {
+        Some(RoutingCall::Subagents(items)) => subagent_tasks_from_items(items, slots),
+        _ => None,
+    }
 }
 
 fn strip_subagent_plan_tags(text: &str) -> String {
@@ -2538,6 +2611,7 @@ async fn resolve_cli_for_slot(
 struct PassOutputWithFailover {
     text: String,
     cli_events: Vec<Value>,
+    routing_call: Option<RoutingCall>,
     used_provider: String,
     used_model: Option<String>,
     used_account_id: Option<String>,
@@ -2551,6 +2625,7 @@ struct PassExecRequest<'a> {
     prompt: &'a str,
     role_prompt: &'a str,
     tool_profile: ToolProfile,
+    subagent_roster: Option<&'a [ResolvedSubagentSlot]>,
     phase: &'static str,
     label: &'a str,
 }
@@ -2565,7 +2640,7 @@ async fn run_pass_with_failover(
 ) -> Result<PassOutputWithFailover, CliTurnError> {
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
     let first_attempt = primary_cli
-        .run_cancellable_pass_with_profile(
+        .run_pass_output(
             BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
             BotPassParams {
                 thread_id: req.thread_id,
@@ -2575,15 +2650,17 @@ async fn run_pass_with_failover(
                 heartbeat_interval,
             },
             req.tool_profile,
+            req.subagent_roster,
             |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
         )
         .await;
 
     let first_err = match first_attempt {
-        Ok((text, cli_events)) => {
+        Ok(output) => {
             return Ok(PassOutputWithFailover {
-                text,
-                cli_events,
+                text: output.text,
+                cli_events: output.tool_events,
+                routing_call: output.routing_call,
                 used_provider: primary_cli.provider.clone(),
                 used_model: primary_cli.model.clone(),
                 used_account_id: primary_cli.account_id.clone(),
@@ -2627,7 +2704,7 @@ async fn run_pass_with_failover(
         };
         let failover_turn_id = format!("{}:failover", req.turn_id);
         let backup_attempt = backup_cli
-            .run_cancellable_pass_with_profile(
+            .run_pass_output(
                 BotPassCancel::for_turn(runtime, turn, cancel),
                 BotPassParams {
                     thread_id: req.thread_id,
@@ -2637,11 +2714,14 @@ async fn run_pass_with_failover(
                     heartbeat_interval,
                 },
                 req.tool_profile,
-                |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
+                req.subagent_roster,
+                |signal| {
+                    emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
+                },
             )
             .await;
         match backup_attempt {
-            Ok((text, cli_events)) => {
+            Ok(output) => {
                 let failover_event = build_failover_tool_event(
                     &primary_cli.provider,
                     primary_cli.model.as_deref(),
@@ -2651,8 +2731,9 @@ async fn run_pass_with_failover(
                     backup_cli.account_id.as_deref(),
                 );
                 return Ok(PassOutputWithFailover {
-                    text,
-                    cli_events,
+                    text: output.text,
+                    cli_events: output.tool_events,
+                    routing_call: output.routing_call,
                     used_provider: backup_cli.provider.clone(),
                     used_model: backup_cli.model.clone(),
                     used_account_id: backup_cli.account_id.clone(),
@@ -3070,6 +3151,7 @@ async fn run_subagent_fanout_and_synthesis(
             prompt: &synthesis_prompt,
             role_prompt: req.base_role_prompt,
             tool_profile: primary_cli.tool_profile,
+            subagent_roster: None,
             phase: "synthesis",
             label: &synthesis_label,
         },
@@ -3082,6 +3164,25 @@ async fn run_subagent_fanout_and_synthesis(
     Ok(redact_bot_response(&strip_subagent_plan_tags(
         &strip_rewritten_prompt_tags(&synth_out.text),
     )))
+}
+
+fn direct_pass_answer(
+    out: &PassOutputWithFailover,
+    slots: &[ResolvedSubagentSlot],
+    tool_events: &mut Vec<Value>,
+    display_name: &str,
+) -> Result<String, CliTurnError> {
+    let answer = if is_agy_provider(&out.used_provider) {
+        visible_bot_answer(&out.text)?
+    } else if slots.is_empty() {
+        redact_bot_response(&out.text)
+    } else {
+        redact_bot_response(&strip_subagent_plan_tags(&out.text))
+    };
+    if !slots.is_empty() {
+        record_direct_pool_response_event(tool_events, display_name, out);
+    }
+    Ok(answer)
 }
 
 fn record_direct_pool_response_event(
@@ -3189,14 +3290,6 @@ async fn run_bot_passes(
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
         let base_role_prompt = format!("{identity}\n\n{instructions}");
-        let role_prompt = if pool.slots.is_empty() {
-            base_role_prompt.clone()
-        } else {
-            format!(
-                "{base_role_prompt}\n\n{}",
-                build_subagent_roster_prompt(&pool.slots)
-            )
-        };
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,
@@ -3216,8 +3309,9 @@ async fn run_bot_passes(
                 thread_id: &turn.conversation_id,
                 turn_id: turn.base_turn_id(),
                 prompt: &turn.prompt,
-                role_prompt: &role_prompt,
+                role_prompt: &base_role_prompt,
                 tool_profile: cli.tool_profile,
+                subagent_roster: Some(&pool.slots),
                 phase: "single",
                 label: &single_label,
             },
@@ -3228,9 +3322,7 @@ async fn run_bot_passes(
             tool_events.push(failover_ev.clone());
         }
         let active_cli = first_out.failover_cli.as_ref().unwrap_or(&cli);
-        if !pool.slots.is_empty()
-            && let Some(tasks) = parse_subagent_plan(&first_out.text, &pool.slots)
-        {
+        if let Some(tasks) = planned_subagent_tasks(&first_out, &pool.slots) {
             return Box::pin(run_subagent_fanout_and_synthesis(
                 runtime,
                 turn,
@@ -3246,13 +3338,7 @@ async fn run_bot_passes(
             ))
             .await;
         }
-        let clean_text = if pool.slots.is_empty() {
-            first_out.text
-        } else {
-            record_direct_pool_response_event(tool_events, &display_name, &first_out);
-            strip_subagent_plan_tags(&first_out.text)
-        };
-        return Ok(redact_bot_response(&clean_text));
+        return direct_pass_answer(&first_out, &pool.slots, tool_events, &display_name);
     }
 
     publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
@@ -3280,6 +3366,7 @@ async fn run_bot_passes(
             prompt: &turn.prompt,
             role_prompt: &rewrite_prompt,
             tool_profile: ToolProfile::NoTools,
+            subagent_roster: None,
             phase: "pass1",
             label: &pass1_label,
         },
@@ -3306,14 +3393,6 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let base_pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
-    let pass2_role_prompt = if pool.slots.is_empty() {
-        base_pass2_role_prompt.clone()
-    } else {
-        format!(
-            "{base_pass2_role_prompt}\n\n{}",
-            build_subagent_roster_prompt(&pool.slots)
-        )
-    };
     let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
     let pass2_out = run_pass_with_failover(
         runtime,
@@ -3325,8 +3404,9 @@ async fn run_bot_passes(
             thread_id: &turn.conversation_id,
             turn_id: &pass2_turn_id,
             prompt: &rewritten,
-            role_prompt: &pass2_role_prompt,
+            role_prompt: &base_pass2_role_prompt,
             tool_profile: cli.tool_profile,
+            subagent_roster: Some(&pool.slots),
             phase: "pass2",
             label: &pass2_label,
         },
@@ -3337,9 +3417,7 @@ async fn run_bot_passes(
         tool_events.push(failover_ev.clone());
     }
     let active_cli = pass2_out.failover_cli.as_ref().unwrap_or(&cli);
-    if !pool.slots.is_empty()
-        && let Some(tasks) = parse_subagent_plan(&pass2_out.text, &pool.slots)
-    {
+    if let Some(tasks) = planned_subagent_tasks(&pass2_out, &pool.slots) {
         let synthesized = Box::pin(run_subagent_fanout_and_synthesis(
             runtime,
             turn,
@@ -3356,13 +3434,8 @@ async fn run_bot_passes(
         .await?;
         return Ok(combine_passes(analysis, &synthesized));
     }
-    let clean_pass2 = if pool.slots.is_empty() {
-        pass2_out.text
-    } else {
-        record_direct_pool_response_event(tool_events, &display_name, &pass2_out);
-        strip_subagent_plan_tags(&pass2_out.text)
-    };
-    Ok(combine_passes(analysis, &redact_bot_response(&clean_pass2)))
+    let answer = direct_pass_answer(&pass2_out, &pool.slots, tool_events, &display_name)?;
+    Ok(combine_passes(analysis, &answer))
 }
 
 fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
@@ -3370,6 +3443,16 @@ fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
         redact_bot_response(&extract_rewritten_prompt(raw_analysis)),
         redact_bot_response(raw_analysis),
     )
+}
+
+fn visible_bot_answer(text: &str) -> Result<String, CliTurnError> {
+    if text.trim().is_empty() {
+        return Err(CliTurnError::new(
+            "empty_cli_response",
+            "모델이 답변을 반환하지 않았습니다.",
+        ));
+    }
+    Ok(redact_bot_response(text))
 }
 
 fn redact_bot_response(text: &str) -> String {
@@ -4274,6 +4357,51 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(tasks[1].slot.harness, "claude");
         assert_eq!(tasks[1].task, "Verify B");
         assert_eq!(tasks[2].task, "Extra C");
+
+        let pass_out = |provider: &str, text: &str, routing_call: Option<RoutingCall>| {
+            PassOutputWithFailover {
+                text: text.to_string(),
+                cli_events: Vec::new(),
+                routing_call,
+                used_provider: provider.to_string(),
+                used_model: None,
+                used_account_id: None,
+                failover_event: None,
+                failover_cli: None,
+            }
+        };
+        let tagged =
+            "<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"Check A\"}]}</subagent_plan>";
+        assert!(planned_subagent_tasks(&pass_out("agy", tagged, None), &slots).is_none());
+        let claude_tasks = planned_subagent_tasks(&pass_out("claude", tagged, None), &slots)
+            .expect("claude keeps the tag plan");
+        assert_eq!(claude_tasks[0].task, "Check A");
+        let routed = RoutingCall::Subagents(vec![json!({ "slot": 1, "task": "Verify B" })]);
+        let agy_tasks = planned_subagent_tasks(&pass_out("agy", "", Some(routed)), &slots)
+            .expect("agy plans through the routing tool");
+        assert_eq!(agy_tasks.len(), 1);
+        assert_eq!(agy_tasks[0].slot.harness, "claude");
+        assert_eq!(agy_tasks[0].task, "Verify B");
+
+        let mut events = Vec::new();
+        let fenced = "```rust\nfn a() {}\n```\n\n```python\nprint(1)\n```";
+        assert_eq!(
+            direct_pass_answer(&pass_out("agy", fenced, None), &[], &mut events, "봇")
+                .expect("plain agy answer"),
+            fenced
+        );
+        assert!(events.is_empty());
+        let tagged = format!("<subagent_plan>{{\"tasks\":[]}}</subagent_plan>\n{fenced}");
+        assert_eq!(
+            direct_pass_answer(&pass_out("agy", &tagged, None), &slots, &mut events, "봇")
+                .expect("agy text is shown verbatim"),
+            tagged
+        );
+        assert_eq!(events.len(), 1);
+        let empty = direct_pass_answer(&pass_out("agy", " \n", None), &slots, &mut events, "봇")
+            .expect_err("empty agy answer");
+        assert_eq!(empty.code, "empty_cli_response");
+        assert_eq!(events.len(), 1);
 
         let stripped = strip_subagent_plan_tags(
             "Direct answer.\n<subagent_plan>{\"tasks\":[]}</subagent_plan>\nMore notes.",

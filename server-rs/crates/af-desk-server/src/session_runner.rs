@@ -840,6 +840,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                     model: clean_model.map(str::to_string),
                     effort: clean_effort.map(str::to_string),
                     tool_profile: input.tool_profile,
+                    routing: None,
                 },
                 input.agy_env,
             );
@@ -3399,6 +3400,7 @@ pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
     pub(crate) machine_fallback: bool,
     pub(crate) usage: Option<CliUsageSnapshot>,
+    pub(crate) routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
 }
 
 /// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
@@ -3751,7 +3753,7 @@ impl ProviderCli {
                 if let Some(terminal) = claude_terminal.as_ref() {
                     let parsed = parse_claude_output(&stdout, Some(terminal));
                     if !parsed.text.is_empty() {
-                        return Ok(ProviderCliOutput { parsed, machine_fallback: false, usage });
+                        return Ok(ProviderCliOutput { parsed, machine_fallback: false, usage, routing_call: None });
                     }
                 }
                 let mut err = CliTurnError::new("cli_missing_result", "Claude did not return a final answer.");
@@ -3773,6 +3775,7 @@ impl ProviderCli {
                 parsed,
                 machine_fallback,
                 usage,
+                routing_call: None,
             });
         }
         let mut err = classify_cli_turn_error(

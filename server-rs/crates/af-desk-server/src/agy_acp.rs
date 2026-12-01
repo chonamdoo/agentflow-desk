@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::agy_routing::{
+    DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
+    is_routing_tool_call,
+};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, MAX_CLI_STDERR_BYTES,
     MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProcessGroupGuard,
@@ -41,6 +45,13 @@ const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
 const MAX_TOOL_CALL_ID_CHARS: usize = 256;
+const ACP_STOP_REASONS: [&str; 5] = [
+    "end_turn",
+    "max_tokens",
+    "max_turn_requests",
+    "refusal",
+    "cancelled",
+];
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
@@ -63,6 +74,7 @@ pub struct AcpTurnPlan {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub tool_profile: ToolProfile,
+    pub routing: Option<RoutingToolset>,
 }
 
 /// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
@@ -395,6 +407,17 @@ fn select_permission_option<'a>(options: &'a [Value], kinds: &[&str]) -> Option<
     })
 }
 
+fn select_permission(params: &Value, kinds: &[&str]) -> Value {
+    let options: &[Value] = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    select_permission_option(options, kinds).map_or_else(
+        || json!({ "outcome": "cancelled" }),
+        |option_id| json!({ "outcome": "selected", "optionId": option_id }),
+    )
+}
+
 fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let tool_call_id = tool_call
@@ -406,23 +429,16 @@ fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let is_interaction = tool_call_id.starts_with(INTERACTION_TOOL_PREFIX);
-    let options: &[Value] = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice);
-    let cancelled = json!({ "outcome": "cancelled" });
     let kinds: &[&str] = match profile {
         ToolProfile::NoTools => &["reject_once"],
         ToolProfile::ReadOnlyExplorer if !is_interaction && READ_ONLY_TOOL_KINDS.contains(&kind) => {
             &["allow_once"]
         }
         ToolProfile::ReadOnlyExplorer => &["reject_once"],
-        ToolProfile::WriteWorker if is_interaction => return cancelled,
+        ToolProfile::WriteWorker if is_interaction => return json!({ "outcome": "cancelled" }),
         ToolProfile::WriteWorker => &["allow_once", "allow_always"],
     };
-    select_permission_option(options, kinds).map_or(cancelled, |option_id| {
-        json!({ "outcome": "selected", "optionId": option_id })
-    })
+    select_permission(params, kinds)
 }
 
 fn json_i64_field(obj: &Value, key: &str) -> i64 {
@@ -454,8 +470,43 @@ impl AgentCapabilities {
     }
 }
 
+struct RoutingAttachment {
+    server_entry: Value,
+    tool_name: &'static str,
+    gate: DecisionGate,
+    decision: Option<RoutingCall>,
+}
+
+impl RoutingAttachment {
+    fn new(server: &RoutingMcpServer) -> Self {
+        Self {
+            server_entry: server.acp_server_entry(),
+            tool_name: server.tool_name(),
+            gate: server.decision_gate(),
+            decision: None,
+        }
+    }
+
+    fn session_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
+        let http_supported = init
+            .pointer("/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !http_supported {
+            return Err(AcpFailure::Protocol(
+                "설치된 agy가 HTTP MCP 연결을 지원하지 않아 하위 에이전트 위임·룸 전달을 할 수 없습니다. agy를 업데이트하세요".to_string(),
+            ));
+        }
+        Ok(json!({
+            "mcpServers": [self.server_entry],
+            "_meta": { "antigravity": { "eagerMcpServers": [ROUTING_SERVER_NAME] } },
+        }))
+    }
+}
+
 struct TurnState<F> {
     tool_profile: ToolProfile,
+    routing: Option<RoutingAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
@@ -464,6 +515,7 @@ struct TurnState<F> {
     capture_updates: bool,
     text_bytes: Vec<u8>,
     text_truncated: bool,
+    text_has_content: bool,
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
     seen_tool_calls: HashSet<String>,
@@ -485,6 +537,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         Self {
             tool_profile,
+            routing: None,
             session_id: None,
             resumed_session: false,
             active_mode: None,
@@ -493,6 +546,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             capture_updates: false,
             text_bytes: Vec::new(),
             text_truncated: false,
+            text_has_content: false,
             tool_events: Vec::new(),
             file_sink: None,
             seen_tool_calls: HashSet::new(),
@@ -540,11 +594,28 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn is_routing_permission(&self, params: &Value) -> bool {
+        let (Some(routing), Some(session_id)) = (&self.routing, self.session_id.as_deref()) else {
+            return false;
+        };
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let addressable = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && !id.starts_with(INTERACTION_TOOL_PREFIX));
+        self.capture_updates
+            && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+            && addressable
+            && is_routing_tool_call(tool_call, routing.tool_name)
+    }
+
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
         let reply = match method {
             "session/request_permission" => {
                 let outcome = if self.cancelling {
                     json!({ "outcome": "cancelled" })
+                } else if self.is_routing_permission(params) {
+                    select_permission(params, &["allow_once", "reject_once"])
                 } else {
                     permission_outcome(self.tool_profile, params)
                 };
@@ -597,6 +668,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             if block.get("type").and_then(Value::as_str) == Some("text")
                 && let Some(text) = block.get("text").and_then(Value::as_str)
             {
+                self.text_has_content = self.text_has_content || !text.trim().is_empty();
                 append_capped_chunk(
                     &mut self.text_bytes,
                     &mut self.text_truncated,
@@ -629,6 +701,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         };
         let bounded_id = truncate_utf8_chars(raw_id, MAX_TOOL_CALL_ID_CHARS);
         if self.seen_tool_calls.contains(bounded_id) {
+            return;
+        }
+        if self
+            .routing
+            .as_ref()
+            .is_some_and(|routing| is_routing_tool_call(update, routing.tool_name))
+        {
+            self.seen_tool_calls.insert(bounded_id.to_string());
             return;
         }
         let Some(name) = update
@@ -667,6 +747,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             self.usage.acp_session_id = self.session_id.clone();
             self.usage.acp_is_resumed = self.resumed_session;
             self.publish_usage();
+        }
+    }
+
+    fn seal_routing_decision(&mut self) {
+        if let Some(routing) = self.routing.as_mut() {
+            routing.decision = routing.gate.close_and_take();
         }
     }
 
@@ -714,13 +800,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             ))),
             _ => {
                 let usage = self.usage_snapshot();
-                let text = finalize_capped_stream_bytes(
-                    &self.text_bytes,
-                    MAX_CLI_STDOUT_BYTES,
-                    self.text_truncated,
-                    "stdout",
-                );
-                let machine_fallback = text.trim().is_empty();
+                let machine_fallback = !self.text_has_content;
+                let text = if machine_fallback {
+                    String::new()
+                } else {
+                    finalize_capped_stream_bytes(
+                        &self.text_bytes,
+                        MAX_CLI_STDOUT_BYTES,
+                        self.text_truncated,
+                        "stdout",
+                    )
+                };
                 Ok(ProviderCliOutput {
                     parsed: ParsedCliOutput {
                         text,
@@ -729,6 +819,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     },
                     machine_fallback,
                     usage,
+                    routing_call: None,
                 })
             }
         }
@@ -808,6 +899,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         params: Value,
         state: &mut TurnState<F>,
     ) -> Result<Value, AcpFailure> {
+        let id = self.send_request(method, params).await?;
+        self.await_response(id, state, |_| {}).await
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<u64, AcpFailure> {
         let id = self.next_id;
         self.next_id += 1;
         let line = format!(
@@ -815,6 +911,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             Value::from(method)
         );
         self.write_line(&line).await?;
+        Ok(id)
+    }
+
+    async fn await_response<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        id: u64,
+        state: &mut TurnState<F>,
+        on_match: impl FnOnce(&mut TurnState<F>),
+    ) -> Result<Value, AcpFailure> {
         loop {
             let incoming = tokio::select! {
                 line = read_bounded_line(&mut self.reader, &mut self.partial) => {
@@ -846,6 +951,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            on_match(state);
             if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
                 return Err(AcpFailure::from_rpc_error(error));
             }
@@ -1013,12 +1119,24 @@ where
     })
 }
 
+fn with_session_fields(mut params: Value, session_fields: &Value) -> Value {
+    if let (Value::Object(params), Value::Object(fields)) = (&mut params, session_fields) {
+        params.extend(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    params
+}
+
 async fn open_session<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     state: &mut TurnState<F>,
     plan: &AcpTurnPlan,
     cwd: &str,
     caps: AgentCapabilities,
+    session_fields: &Value,
 ) -> Result<OpenedSession, AcpFailure>
 where
     W: AsyncWrite + Unpin,
@@ -1028,7 +1146,10 @@ where
     if let Some(resume_id) = plan.resume_session_id.as_deref()
         && (caps.can_resume || caps.can_load)
     {
-        let params = json!({ "sessionId": resume_id, "cwd": cwd, "mcpServers": [] });
+        let params = with_session_fields(
+            json!({ "sessionId": resume_id, "cwd": cwd }),
+            session_fields,
+        );
         if let Some(setup) = tolerate_rpc(resume_session(conn, state, params, caps).await)? {
             let session_id = setup
                 .get("sessionId")
@@ -1045,7 +1166,11 @@ where
         }
     }
     let setup = conn
-        .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), state)
+        .request(
+            "session/new",
+            with_session_fields(json!({ "cwd": cwd }), session_fields),
+            state,
+        )
         .await?;
     let session_id = setup
         .get("sessionId")
@@ -1252,7 +1377,11 @@ where
     verify_protocol_version(&init)?;
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
-    let opened = open_session(conn, state, plan, cwd, caps).await?;
+    let session_fields = match &state.routing {
+        Some(routing) => routing.session_fields(&init)?,
+        None => json!({ "mcpServers": [] }),
+    };
+    let opened = open_session(conn, state, plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.resumed;
     state.sync_mode_from_setup(&opened.setup);
@@ -1263,24 +1392,34 @@ where
     ensure_read_only_mode_confirmed(state)?;
     state.usage.model = effective_model(plan, &opened.setup);
     state.capture_updates = true;
-    let result = conn
-        .request(
-            "session/prompt",
-            json!({
-                "sessionId": opened.session_id,
-                "prompt": [{ "type": "text", "text": opened.prompt }],
-            }),
-            state,
-        )
-        .await;
+    let prompt_params = json!({
+        "sessionId": opened.session_id,
+        "prompt": [{ "type": "text", "text": opened.prompt }],
+    });
+    let result = match conn.send_request("session/prompt", prompt_params).await {
+        Ok(prompt_id) => {
+            if let Some(routing) = &state.routing {
+                routing.gate.open();
+            }
+            conn.await_response(prompt_id, state, TurnState::seal_routing_decision)
+                .await
+        }
+        Err(failure) => Err(failure),
+    };
     state.capture_updates = false;
     let result = result?;
     state.absorb_prompt_usage(&result);
-    Ok(result
+    result
         .get("stopReason")
         .and_then(Value::as_str)
-        .unwrap_or("end_turn")
-        .to_string())
+        .filter(|reason| ACP_STOP_REASONS.contains(reason))
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            AcpFailure::Protocol(
+                "agy가 응답 종료 사유(stopReason)를 보내지 않았거나 알 수 없는 값을 보냈습니다."
+                    .to_string(),
+            )
+        })
 }
 
 async fn drain_bounded_stderr<R: AsyncRead + Unpin>(mut pipe: R) -> String {
@@ -1338,6 +1477,15 @@ pub(crate) async fn run_agy_acp_turn<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    let routing_server = match request.plan.routing.clone() {
+        Some(toolset) => Some(RoutingMcpServer::start(toolset).await.map_err(|err| {
+            CliTurnError::new(
+                "cli_failed",
+                format!("agy 위임·전달용 로컬 MCP 서버를 열 수 없습니다: {err}"),
+            )
+        })?),
+        None => None,
+    };
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1373,6 +1521,7 @@ where
         on_progress,
     );
     state.file_sink = request.file_sink;
+    state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = absolute_cwd(request.cwd).display().to_string();
     let timeout = turn_timeout_duration();
@@ -1386,6 +1535,9 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
+    if let Some(server) = &routing_server {
+        server.close_and_take();
+    }
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,
         Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut) => {
@@ -1404,7 +1556,13 @@ where
         Ok(stop_reason) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
-            state.finish(&stop_reason)
+            let routing_call = state
+                .routing
+                .as_mut()
+                .and_then(|routing| routing.decision.take());
+            let mut output = state.finish(&stop_reason)?;
+            output.routing_call = routing_call.map(Box::new);
+            Ok(output)
         }
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
@@ -1443,6 +1601,7 @@ mod tests {
             model: None,
             effort: None,
             tool_profile: profile,
+            routing: None,
         }
     }
 
@@ -1554,6 +1713,198 @@ mod tests {
                 { "optionId": "reject-1", "kind": "reject_once" }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn routing_permission_is_granted_only_for_calls_agy_marks_as_desk_mcp() {
+        let server = RoutingMcpServer::start(RoutingToolset::Subagents { slot_count: 1 })
+            .await
+            .expect("routing server");
+        let mut state = TurnState::new(
+            ToolProfile::NoTools,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("sess-routing".to_string());
+        state.capture_updates = true;
+        state.routing = Some(RoutingAttachment::new(&server));
+        let ours = json!({
+            "is_mcp_tool_call": true,
+            "mcp": { "server": "afdesk", "tool": "delegate_subagents" },
+        });
+        for update in [
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "mcp-1", "title": "Delegate", "kind": "other", "_meta": ours }),
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "mcp-1", "status": "completed" }),
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "read-1", "title": "Read notes.md", "rawInput": { "path": "notes.md" } }),
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "title-only", "title": "Run mcp_afdesk_delegate_subagents" }),
+        ] {
+            state.handle_notification(
+                "session/update",
+                &json!({ "sessionId": "sess-routing", "update": update }),
+            );
+        }
+        let both_options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let decide = |session_id: &str, tool_call: Value, options: &Value| {
+            let params =
+                json!({ "sessionId": session_id, "toolCall": tool_call, "options": options });
+            let reply: Value = serde_json::from_str(&state.answer_request(
+                &json!(1),
+                "session/request_permission",
+                &params,
+            ))
+            .expect("permission reply");
+            reply["result"]["outcome"].clone()
+        };
+        let chosen =
+            |tool_call: Value| decide("sess-routing", tool_call, &both_options)["optionId"].clone();
+        let with_meta =
+            |meta: Value| json!({ "toolCallId": "t1", "title": "anything", "_meta": meta });
+
+        assert_eq!(chosen(with_meta(ours.clone())), "allow");
+        for rejected in [
+            json!({ "toolCallId": "t2", "title": "Run mcp_afdesk_delegate_subagents" }),
+            json!({ "toolCallId": "t3", "title": "MCP Tool delegate_subagents", "rawInput": { "ServerName": "afdesk", "ToolName": "delegate_subagents" } }),
+            with_meta(
+                json!({ "is_mcp_tool_call": false, "mcp": { "server": "afdesk", "tool": "delegate_subagents" } }),
+            ),
+            with_meta(
+                json!({ "is_mcp_tool_call": "true", "mcp": { "server": "afdesk", "tool": "delegate_subagents" } }),
+            ),
+            with_meta(json!({ "mcp": { "server": "afdesk", "tool": "delegate_subagents" } })),
+            with_meta(
+                json!({ "is_mcp_tool_call": true, "mcp": { "server": "github", "tool": "delegate_subagents" } }),
+            ),
+            with_meta(
+                json!({ "is_mcp_tool_call": true, "mcp": { "server": "afdesk", "tool": "room_route" } }),
+            ),
+            json!({ "toolCallId": "interaction_ask", "_meta": ours }),
+            json!({ "title": "anything", "_meta": ours }),
+            json!({ "toolCallId": 7, "_meta": ours }),
+            json!({ "toolCallId": "", "_meta": ours }),
+        ] {
+            assert_eq!(chosen(rejected.clone()), "reject", "{rejected}");
+        }
+        assert_eq!(
+            decide("other-session", with_meta(ours.clone()), &both_options)["optionId"],
+            "reject"
+        );
+        let only_always = json!([
+            { "optionId": "always", "kind": "allow_always" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        assert_eq!(
+            decide("sess-routing", with_meta(ours.clone()), &only_always)["optionId"],
+            "reject"
+        );
+        let names: Vec<&str> = state
+            .tool_events
+            .iter()
+            .filter_map(|event| event["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Read notes.md", "Run mcp_afdesk_delegate_subagents"]
+        );
+
+        let ours_params =
+            json!({ "sessionId": "sess-routing", "toolCall": with_meta(ours.clone()) });
+        assert!(state.is_routing_permission(&ours_params));
+        state.capture_updates = false;
+        assert!(!state.is_routing_permission(&ours_params));
+        state.capture_updates = true;
+        state.session_id = None;
+        assert!(!state.is_routing_permission(&json!({ "toolCall": with_meta(ours) })));
+    }
+
+    #[tokio::test]
+    async fn routing_needs_http_mcp_support_from_agy() {
+        let server = RoutingMcpServer::start(RoutingToolset::Subagents { slot_count: 1 })
+            .await
+            .expect("routing server");
+        let routing = RoutingAttachment::new(&server);
+        let fields = routing
+            .session_fields(
+                &json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } }),
+            )
+            .expect("http MCP advertised");
+        assert_eq!(
+            fields,
+            json!({
+                "mcpServers": [server.acp_server_entry()],
+                "_meta": { "antigravity": { "eagerMcpServers": ["afdesk"] } },
+            })
+        );
+        for init in [
+            json!({ "agentCapabilities": {} }),
+            json!({ "agentCapabilities": { "mcpCapabilities": { "http": false, "sse": true } } }),
+        ] {
+            assert!(
+                matches!(routing.session_fields(&init), Err(AcpFailure::Protocol(message)) if message.contains("agy를 업데이트")),
+                "{init}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_result_needs_a_known_stop_reason() {
+        for (prompt_result, expected) in [
+            (json!({}), None),
+            (json!({ "stopReason": 5 }), None),
+            (json!({ "stopReason": "paused" }), None),
+            (json!({ "stopReason": "max_tokens" }), Some("max_tokens")),
+        ] {
+            let (client, agent) = tokio::io::duplex(1 << 16);
+            let (client_read, client_write) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let prompt_reply = prompt_result.clone();
+            let agent_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("json");
+                    let result = match msg["method"].as_str().unwrap_or_default() {
+                        "initialize" => json!({ "protocolVersion": 1 }),
+                        "session/new" => json!({ "sessionId": "stop-1" }),
+                        "session/prompt" => prompt_reply.clone(),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result });
+                    if agent_write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let mut state = TurnState::new(
+                ToolProfile::WriteWorker,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(10));
+            let outcome = drive_turn(
+                &mut conn,
+                &mut state,
+                &plan(ToolProfile::WriteWorker),
+                "/tmp",
+            )
+            .await;
+            conn.close_stdin();
+            agent_task.abort();
+            match expected {
+                Some(reason) => assert_eq!(outcome.ok().as_deref(), Some(reason)),
+                None => assert!(
+                    matches!(&outcome, Err(AcpFailure::Protocol(message)) if message.contains("stopReason")),
+                    "{prompt_result}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -1764,6 +2115,7 @@ mod tests {
             model: Some("gemini-4-neon-high".to_string()),
             effort: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
+            routing: None,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
@@ -1832,6 +2184,29 @@ mod tests {
         assert_eq!(refusal.finish("refusal").err().map(|err| err.code), Some("refusal"));
         let cancelled = TurnState::new(ToolProfile::NoTools, Arc::clone(&sink), Duration::from_secs(1), |_| {});
         assert_eq!(cancelled.finish("cancelled").err().map(|err| err.code), Some("cancelled"));
+        let mut blank = TurnState::new(
+            ToolProfile::NoTools,
+            Arc::clone(&sink),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        blank.session_id = Some("s-blank".to_string());
+        blank.capture_updates = true;
+        let wide_spaces = "\u{3000}".repeat(400_000);
+        blank.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-blank",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": wide_spaces }
+                }
+            }),
+        );
+        assert!(blank.text_truncated);
+        let blank_output = blank.finish("end_turn").expect("completed");
+        assert!(blank_output.machine_fallback);
+        assert_eq!(blank_output.parsed.text, "");
         let mut empty = TurnState::new(ToolProfile::NoTools, sink, Duration::from_secs(1), |_| {});
         empty.session_id = Some("s-9".to_string());
         let output = empty.finish("max_tokens").expect("completed");
