@@ -1670,32 +1670,29 @@ where
     ))
 }
 
-/// Run `command` admitted inside a Grade A cgroup v2 leaf (CONTRACTS.md §4.5,
-/// §5.1 steps 5–7, §5.4).
-///
-/// - Forks on the calling (main) thread so `PR_SET_PDEATHSIG(SIGKILL)` binds to
-///   the supervisor thread rather than an ephemeral scoped thread.
-/// - Child `pre_exec` order: `PR_SET_PDEATHSIG(SIGKILL)` -> `getppid()` check ->
-///   optional `setsid()` (`Pipe` only) -> stdio cgroup2 fd check (`Inherit` +
-///   `confine`, fail-closed defense-in-depth per IMPLEMENTER-GUIDE §3.11) ->
-///   4-byte `getpid()` disambiguation write -> `leaf.join_self()` -> optional
-///   §5.4 Landlock + `clone3 -> ENOSYS` seccomp confinement -> wait for
-///   admission byte -> close-on-exec fd sweep.
-/// - Parent verifies exact child PID membership via kernel `leaf.members()`
-///   (works even when the scope is frozen) before running `admit` and sending
-///   the admission byte.
-/// - Supervisor sets `PR_SET_PDEATHSIG(SIGTERM)` on itself (restoring prior
-///   setting and draining any blocked pending `SIGTERM` on exit) and polls
-///   `getppid()` for parent death.
-/// - Pre-admission failures kill the leaf directly. Verified callers remove it
-///   under their run lock. Post-admission teardown runs via `opts.post_cleanup` (`Direct` or §4.5
-///   `Verified` hook; never signaling process groups or calling
-///   `kill_remaining_children`).
 pub struct SpawnedPgrp {
     pub child: std::process::Child,
     pub pid: u32,
     pub pgid: u32,
     pub start_time: u64,
+    reaped: bool,
+}
+
+impl Drop for SpawnedPgrp {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let pgid = self.pgid as libc::pid_t;
+        if pgid > 1 {
+            // SAFETY: signaling the dedicated process group created by setpgid(0, 0).
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.try_wait();
+    }
 }
 
 pub(crate) unsafe fn spawn_pgrp_piped_with_confinement<F>(
@@ -1721,14 +1718,21 @@ where
             confine()
         });
     }
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     let pid = child.id();
-    let start_time = start_time_of(pid).unwrap_or(0);
+    let Some(start_time) = start_time_of(pid).filter(|t| *t != 0) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(
+            "cannot read spawned child start_time for process-identity verification",
+        ));
+    };
     Ok(SpawnedPgrp {
         child,
         pid,
         pgid: pid,
         start_time,
+        reaped: false,
     })
 }
 
@@ -1749,13 +1753,16 @@ pub fn terminate_pgrp_quiescent(
         pgid: spawned.pgid as libc::pid_t,
         child: pid,
         child_start: spawned.start_time,
-        group_start: (spawned.start_time != 0).then_some(spawned.start_time),
+        group_start: Some(spawned.start_time),
         child_unique_id: unique_id,
         worktree,
     };
     let mut term = crate::groups::Termination::worker(group);
     let cleared = term.wait(deadline)?;
     let reaped = wait_reap_until(&mut spawned.child, deadline)?;
+    if reaped {
+        spawned.reaped = true;
+    }
     Ok(cleared && reaped)
 }
 
@@ -1770,12 +1777,16 @@ pub fn terminate_pgrp_quiescent(
     unsafe {
         let _ = libc::kill(-pgid, libc::SIGTERM);
     }
-    let grace = Instant::now() + Duration::from_secs(2);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let grace = Instant::now() + remaining.min(Duration::from_secs(2)) / 2;
     let mut killed = false;
     let mut reaped = spawned.child.try_wait()?.is_some();
     loop {
         if !reaped {
             reaped = spawned.child.try_wait()?.is_some();
+        }
+        if reaped {
+            spawned.reaped = true;
         }
         let group_live = {
             // SAFETY: signal 0 probes whether any member of the process group exists.
@@ -1786,15 +1797,15 @@ pub fn terminate_pgrp_quiescent(
             return Ok(true);
         }
         let now = Instant::now();
-        if now >= deadline {
-            return Ok(false);
-        }
-        if !killed && now >= grace {
-            // SAFETY: escalating to SIGKILL on our dedicated process group after grace.
+        if !killed && (now >= grace || now >= deadline) {
+            // SAFETY: escalating to SIGKILL on our dedicated process group after grace/deadline.
             unsafe {
                 let _ = libc::kill(-pgid, libc::SIGKILL);
             }
             killed = true;
+        }
+        if now >= deadline {
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(20).min(deadline - now));
     }
@@ -1807,7 +1818,11 @@ pub fn terminate_pgrp_quiescent(
     deadline: Instant,
 ) -> io::Result<bool> {
     let _ = spawned.child.kill();
-    wait_reap_until(&mut spawned.child, deadline)
+    let reaped = wait_reap_until(&mut spawned.child, deadline)?;
+    if reaped {
+        spawned.reaped = true;
+    }
+    Ok(reaped)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1824,6 +1839,27 @@ fn wait_reap_until(child: &mut std::process::Child, deadline: Instant) -> io::Re
     }
 }
 
+/// Run `command` admitted inside a Grade A cgroup v2 leaf (CONTRACTS.md §4.5,
+/// §5.1 steps 5–7, §5.4).
+///
+/// - Forks on the calling (main) thread so `PR_SET_PDEATHSIG(SIGKILL)` binds to
+///   the supervisor thread rather than an ephemeral scoped thread.
+/// - Child `pre_exec` order: `PR_SET_PDEATHSIG(SIGKILL)` -> `getppid()` check ->
+///   optional `setsid()` (`Pipe` only) -> stdio cgroup2 fd check (`Inherit` +
+///   `confine`, fail-closed defense-in-depth per IMPLEMENTER-GUIDE §3.11) ->
+///   4-byte `getpid()` disambiguation write -> `leaf.join_self()` -> optional
+///   §5.4 Landlock + `clone3 -> ENOSYS` seccomp confinement -> wait for
+///   admission byte -> close-on-exec fd sweep.
+/// - Parent verifies exact child PID membership via kernel `leaf.members()`
+///   (works even when the scope is frozen) before running `admit` and sending
+///   the admission byte.
+/// - Supervisor sets `PR_SET_PDEATHSIG(SIGTERM)` on itself (restoring prior
+///   setting and draining any blocked pending `SIGTERM` on exit) and polls
+///   `getppid()` for parent death.
+/// - Pre-admission failures kill the leaf directly. Verified callers remove it
+///   under their run lock. Post-admission teardown runs via `opts.post_cleanup` (`Direct` or §4.5
+///   `Verified` hook; never signaling process groups or calling
+///   `kill_remaining_children`).
 pub fn run_admitted_in_leaf(
     command: Command,
     limits: Limits,

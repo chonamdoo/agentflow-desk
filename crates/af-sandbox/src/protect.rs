@@ -108,6 +108,7 @@ pub fn validate_agy_writable_state_dir(
         if real_candidate == real_settings || real_candidate.starts_with(&real_settings) {
             return Err("agy writable state dir resolves to settings.json");
         }
+        return Ok(real_candidate);
     }
     Ok(candidate.to_path_buf())
 }

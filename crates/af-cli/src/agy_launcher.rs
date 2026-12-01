@@ -1,28 +1,29 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{ChildStderr, ChildStdin, ChildStdout};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use af_boundary::judge::{Ctx, judge_command, judge_paths};
 use af_host::agy_acp::{
-    AcpUsage, PermissionDecision, StreamCommandEvidence, ToolCallMapping, build_acp_env_from_pairs,
-    ensure_spawn_enabled, evaluate_permission, extract_session_id, initialize_request,
-    is_auth_or_trust_method, is_unsupported_client_method, map_tool_call_update,
-    method_refused_response, parse_permission_request, parse_prompt_usage, permission_response,
-    session_cancel_notification, session_new_request, session_prompt_request, validate_acp_argv,
+    AcpUsage, PermissionDecision, StreamCommandEvidence, ToolCallMapping, build_acp_env,
+    ensure_spawn_enabled, evaluate_permission, extract_session_id, extract_update_session_id,
+    initialize_request, is_auth_or_trust_method, is_unsupported_client_method,
+    map_tool_call_update, method_refused_response, parse_permission_request, parse_prompt_usage,
+    permission_response, session_cancel_notification, session_new_request, session_prompt_request,
+    validate_acp_argv,
 };
 use af_sandbox::{
-    Backend, Profile, SpawnedPgrp, spawn_confined_pgrp_piped, spawn_pgrp_piped,
-    terminate_pgrp_quiescent,
+    Backend, Profile, SpawnedPgrp, spawn_confined_pgrp_piped, terminate_pgrp_quiescent,
 };
 use serde_json::{Map, Value};
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_STDERR_BYTES: usize = 256 * 1024;
+const MAX_STDERR_RETAINED_BYTES: usize = 256 * 1024;
+const CANCEL_SEND_CAP: Duration = Duration::from_millis(200);
 
 const INIT_REQUEST_ID: u64 = 1;
 const SESSION_NEW_REQUEST_ID: u64 = 2;
@@ -83,7 +84,7 @@ pub struct AcpSessionConfig {
     pub render_text: String,
     pub timeout: Duration,
     pub cancel_grace: Duration,
-    pub sandbox: Option<AcpSandboxConfig>,
+    pub sandbox: AcpSandboxConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ pub enum AcpExitKind {
     TimedOut,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AcpSessionOutcome {
     pub session_id: Option<String>,
     pub exit_kind: AcpExitKind,
@@ -110,6 +111,25 @@ pub struct AcpSessionOutcome {
     pub dropped_secret_count: usize,
     pub permissions: Vec<PermissionEvent>,
     pub quiescent: bool,
+}
+
+impl AcpSessionOutcome {
+    pub fn may_record_worker_exited(&self) -> bool {
+        self.quiescent
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        if self.quiescent
+            && matches!(
+                self.exit_kind,
+                AcpExitKind::Completed | AcpExitKind::TurnEnd
+            )
+        {
+            0
+        } else {
+            2
+        }
+    }
 }
 
 enum LineEvent {
@@ -124,6 +144,13 @@ enum LineRead {
     Eof,
     Oversized,
 }
+
+enum SendErr {
+    TimedOut,
+    Io(String),
+}
+
+type WriteRequest = (String, mpsc::Sender<Result<(), String>>);
 
 struct SessionState {
     session_id: Option<String>,
@@ -159,23 +186,36 @@ impl SessionState {
 
 struct PeerIo {
     spawned: SpawnedPgrp,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<SyncSender<WriteRequest>>,
+    stdin_thread: Option<JoinHandle<()>>,
     stdout_rx: Receiver<LineEvent>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl PeerIo {
-    fn send_json(&mut self, value: &Value) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("ACP peer stdin already closed".to_owned());
+    fn send_json(&mut self, value: &Value, deadline: Instant) -> Result<(), SendErr> {
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(SendErr::Io("ACP peer stdin already closed".to_owned()));
         };
-        let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        stdin
-            .write_all(encoded.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("ACP peer stdin write failed: {e}"))
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SendErr::TimedOut);
+        }
+        let encoded = serde_json::to_string(value).map_err(|e| SendErr::Io(e.to_string()))?;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.try_send((encoded, ack_tx)).is_err() {
+            return Err(SendErr::TimedOut);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(detail)) => Err(SendErr::Io(detail)),
+            Err(RecvTimeoutError::Timeout) => Err(SendErr::TimedOut),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(SendErr::Io("ACP stdin writer disconnected".to_owned()))
+            }
+        }
     }
 
     fn recv_line(&self, deadline: Instant) -> Result<LineEvent, RecvTimeoutError> {
@@ -190,18 +230,23 @@ impl PeerIo {
         mut self,
         session_id: Option<&str>,
         send_cancel: bool,
-        config: &AcpSessionConfig,
+        cwd: &std::path::Path,
+        cancel_grace: Duration,
     ) -> bool {
         if send_cancel && let Some(sid) = session_id {
-            let _ = self.send_json(&session_cancel_notification(sid));
+            let cancel_deadline = Instant::now() + CANCEL_SEND_CAP.min(cancel_grace);
+            let _ = self.send_json(&session_cancel_notification(sid), cancel_deadline);
         }
-        drop(self.stdin.take());
-        let deadline = Instant::now() + config.cancel_grace;
+        drop(self.stdin_tx.take());
+        let deadline = Instant::now() + cancel_grace;
         let quiescent = matches!(
-            terminate_pgrp_quiescent(&mut self.spawned, Some(&config.cwd), deadline),
+            terminate_pgrp_quiescent(&mut self.spawned, Some(cwd), deadline),
             Ok(true)
         );
         if quiescent {
+            if let Some(handle) = self.stdin_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = self.stdout_thread.take() {
                 let _ = handle.join();
             }
@@ -215,7 +260,10 @@ impl PeerIo {
 
 struct SessionDriver<'a> {
     peer: PeerIo,
-    config: &'a AcpSessionConfig,
+    cwd: &'a std::path::Path,
+    kit_version: &'a str,
+    render_text: &'a str,
+    cancel_grace: Duration,
     boundary: &'a Ctx<'a>,
     state: SessionState,
     deadline: Instant,
@@ -225,22 +273,34 @@ impl<'a> SessionDriver<'a> {
     fn run(mut self) -> AcpSessionOutcome {
         let exit_kind = self.drive();
         let send_cancel = !matches!(exit_kind, AcpExitKind::Completed);
-        let quiescent =
-            self.peer
-                .shutdown(self.state.session_id.as_deref(), send_cancel, self.config);
+        let quiescent = self.peer.shutdown(
+            self.state.session_id.as_deref(),
+            send_cancel,
+            self.cwd,
+            self.cancel_grace,
+        );
         self.state.into_outcome(exit_kind, quiescent)
     }
 
+    fn send_step(&mut self, msg: &Value) -> Result<(), AcpExitKind> {
+        self.peer
+            .send_json(msg, self.deadline)
+            .map_err(|err| match err {
+                SendErr::TimedOut => AcpExitKind::TimedOut,
+                SendErr::Io(detail) => AcpExitKind::ProtocolError { detail },
+            })
+    }
+
     fn drive(&mut self) -> AcpExitKind {
-        let init = initialize_request(INIT_REQUEST_ID, &self.config.kit_version);
-        if let Err(detail) = self.peer.send_json(&init) {
-            return AcpExitKind::ProtocolError { detail };
+        let init = initialize_request(INIT_REQUEST_ID, self.kit_version);
+        if let Err(exit) = self.send_step(&init) {
+            return exit;
         }
         if let Err(exit) = self.wait_for_response(INIT_REQUEST_ID) {
             return exit;
         }
 
-        let new_req = match session_new_request(SESSION_NEW_REQUEST_ID, &self.config.cwd) {
+        let new_req = match session_new_request(SESSION_NEW_REQUEST_ID, self.cwd) {
             Ok(req) => req,
             Err(err) => {
                 return AcpExitKind::ProtocolError {
@@ -248,8 +308,8 @@ impl<'a> SessionDriver<'a> {
                 };
             }
         };
-        if let Err(detail) = self.peer.send_json(&new_req) {
-            return AcpExitKind::ProtocolError { detail };
+        if let Err(exit) = self.send_step(&new_req) {
+            return exit;
         }
         let session_result = match self.wait_for_response(SESSION_NEW_REQUEST_ID) {
             Ok(res) => res,
@@ -262,9 +322,9 @@ impl<'a> SessionDriver<'a> {
         };
         self.state.session_id = Some(sid.clone());
 
-        let prompt = session_prompt_request(PROMPT_REQUEST_ID, &sid, &self.config.render_text);
-        if let Err(detail) = self.peer.send_json(&prompt) {
-            return AcpExitKind::ProtocolError { detail };
+        let prompt = session_prompt_request(PROMPT_REQUEST_ID, &sid, self.render_text);
+        if let Err(exit) = self.send_step(&prompt) {
+            return exit;
         }
         match self.wait_for_response(PROMPT_REQUEST_ID) {
             Ok(result) => {
@@ -287,7 +347,7 @@ impl<'a> SessionDriver<'a> {
             }
             if let Some(err) = msg.get("error") {
                 return Err(AcpExitKind::ProtocolError {
-                    detail: format!("ACP peer returned error: {err}"),
+                    detail: safe_peer_detail("ACP peer returned error", &err.to_string()),
                 });
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
@@ -298,7 +358,7 @@ impl<'a> SessionDriver<'a> {
         match self.peer.recv_line(self.deadline) {
             Ok(LineEvent::Line(raw)) => {
                 serde_json::from_str::<Value>(&raw).map_err(|err| AcpExitKind::ProtocolError {
-                    detail: format!("invalid JSON-RPC line: {err}"),
+                    detail: safe_peer_detail("invalid JSON-RPC line", &err.to_string()),
                 })
             }
             Ok(LineEvent::Oversized) => Err(AcpExitKind::ProtocolError {
@@ -307,7 +367,9 @@ impl<'a> SessionDriver<'a> {
             Ok(LineEvent::Eof) => Err(AcpExitKind::ProtocolError {
                 detail: "ACP peer closed stdout before response".to_owned(),
             }),
-            Ok(LineEvent::IoError(detail)) => Err(AcpExitKind::ProtocolError { detail }),
+            Ok(LineEvent::IoError(detail)) => Err(AcpExitKind::ProtocolError {
+                detail: safe_peer_detail("ACP peer IO error", &detail),
+            }),
             Err(RecvTimeoutError::Timeout) => Err(AcpExitKind::TimedOut),
             Err(RecvTimeoutError::Disconnected) => Err(AcpExitKind::ProtocolError {
                 detail: "ACP stdout reader disconnected".to_owned(),
@@ -315,9 +377,22 @@ impl<'a> SessionDriver<'a> {
         }
     }
 
+    fn validate_session_id(&self, incoming: Option<&str>, kind: &str) -> Result<(), AcpExitKind> {
+        let Some(sid) = incoming else {
+            return Ok(());
+        };
+        if self.state.session_id.as_deref() != Some(sid) {
+            return Err(AcpExitKind::ProtocolError {
+                detail: format!("{kind} sessionId does not match active session"),
+            });
+        }
+        Ok(())
+    }
+
     fn handle_peer_message(&mut self, method: &str, msg: &Value) -> Result<(), AcpExitKind> {
         let params = msg.get("params").unwrap_or(&Value::Null);
         if method == "session/update" {
+            self.validate_session_id(extract_update_session_id(params), "session/update")?;
             match map_tool_call_update(params) {
                 ToolCallMapping::Recorded(ev) => self.state.evidence.push(ev),
                 ToolCallMapping::DroppedSecret => self.state.dropped_secret_count += 1,
@@ -329,7 +404,7 @@ impl<'a> SessionDriver<'a> {
             return Ok(());
         };
         if is_auth_or_trust_method(method) {
-            let _ = self.peer.send_json(&method_refused_response(
+            let _ = self.send_step(&method_refused_response(
                 id,
                 "interactive authentication or workspace trust is refused in managed ACP mode",
             ));
@@ -338,7 +413,7 @@ impl<'a> SessionDriver<'a> {
             });
         }
         if is_unsupported_client_method(method) {
-            let _ = self.peer.send_json(&method_refused_response(
+            let _ = self.send_step(&method_refused_response(
                 id,
                 "client capability not enabled in managed ACP mode",
             ));
@@ -349,7 +424,7 @@ impl<'a> SessionDriver<'a> {
 
     fn handle_permission_request(&mut self, id: &Value, params: &Value) -> Result<(), AcpExitKind> {
         let Some(req) = parse_permission_request(params) else {
-            let _ = self.peer.send_json(&permission_response(
+            let _ = self.send_step(&permission_response(
                 id,
                 &PermissionDecision::Cancelled {
                     reason: "malformed_permission_request",
@@ -359,6 +434,17 @@ impl<'a> SessionDriver<'a> {
                 detail: "malformed session/request_permission payload".to_owned(),
             });
         };
+        if let Err(exit) =
+            self.validate_session_id(req.session_id.as_deref(), "session/request_permission")
+        {
+            let _ = self.send_step(&permission_response(
+                id,
+                &PermissionDecision::Cancelled {
+                    reason: "session_id_mismatch",
+                },
+            ));
+            return Err(exit);
+        }
         let decision = evaluate_permission(&req, |tool, args| {
             boundary_blocks(self.boundary, tool, args)
         });
@@ -368,9 +454,7 @@ impl<'a> SessionDriver<'a> {
             tool_name: req.tool_name,
             decision,
         });
-        if let Err(detail) = self.peer.send_json(&response) {
-            return Err(AcpExitKind::ProtocolError { detail });
-        }
+        self.send_step(&response)?;
         if is_turn_end {
             return Err(AcpExitKind::TurnEnd);
         }
@@ -378,15 +462,23 @@ impl<'a> SessionDriver<'a> {
     }
 }
 
+fn safe_peer_detail(label: &str, raw: &str) -> String {
+    if af_core::secret::secret_shaped(raw).is_some() {
+        return format!("{label}: <redacted secret-shaped peer detail>");
+    }
+    let clean: String = raw.chars().take(256).collect();
+    format!("{label}: {clean}")
+}
+
 pub fn launch_managed(
     config: &AcpSessionConfig,
     boundary: &Ctx<'_>,
 ) -> Result<AcpSessionOutcome, String> {
     ensure_spawn_enabled().map_err(str::to_owned)?;
-    run_acp_session(config, boundary)
+    run_confined_session(config, boundary)
 }
 
-pub fn run_acp_session(
+pub fn run_confined_session(
     config: &AcpSessionConfig,
     boundary: &Ctx<'_>,
 ) -> Result<AcpSessionOutcome, String> {
@@ -394,12 +486,27 @@ pub fn run_acp_session(
     if !config.cwd.is_absolute() {
         return Err("ACP session cwd must be absolute".to_owned());
     }
-    let env = build_acp_env_from_pairs(&config.path_env, &config.caller_home, &config.caller_env)
+    if config.sandbox.profile.cwd != config.cwd {
+        return Err("ACP sandbox profile cwd must match session cwd".to_owned());
+    }
+    let env = build_acp_env(&config.path_env, &config.caller_home, &config.caller_env)
         .map_err(str::to_owned)?;
-    let peer = spawn_peer(config, &env)?;
+    let os_argv: Vec<OsString> = config.argv.iter().map(OsString::from).collect();
+    let spawned = spawn_confined_pgrp_piped(
+        config.sandbox.backend,
+        &config.sandbox.profile,
+        &config.sandbox.protected_parents,
+        &os_argv,
+        &env,
+    )
+    .map_err(|e| format!("ACP confined spawn failed: {e}"))?;
+    let peer = wrap_peer(spawned)?;
     let driver = SessionDriver {
         peer,
-        config,
+        cwd: &config.cwd,
+        kit_version: &config.kit_version,
+        render_text: &config.render_text,
+        cancel_grace: config.cancel_grace,
         boundary,
         state: SessionState::new(),
         deadline: Instant::now() + config.timeout,
@@ -407,25 +514,7 @@ pub fn run_acp_session(
     Ok(driver.run())
 }
 
-fn spawn_peer(config: &AcpSessionConfig, env: &[(String, String)]) -> Result<PeerIo, String> {
-    let os_argv: Vec<OsString> = config.argv.iter().map(OsString::from).collect();
-    let mut spawned = match &config.sandbox {
-        Some(sb) => {
-            spawn_confined_pgrp_piped(sb.backend, &sb.profile, &sb.protected_parents, &os_argv)
-                .map_err(|e| format!("ACP confined spawn failed: {e}"))?
-        }
-        None => {
-            let Some((program, rest)) = os_argv.split_first() else {
-                return Err("empty ACP argv".to_owned());
-            };
-            let mut cmd = Command::new(program);
-            cmd.args(rest)
-                .current_dir(&config.cwd)
-                .env_clear()
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            spawn_pgrp_piped(cmd).map_err(|e| format!("ACP piped spawn failed: {e}"))?
-        }
-    };
+fn wrap_peer(mut spawned: SpawnedPgrp) -> Result<PeerIo, String> {
     let stdin = spawned
         .child
         .stdin
@@ -437,16 +526,34 @@ fn spawn_peer(config: &AcpSessionConfig, env: &[(String, String)]) -> Result<Pee
         .take()
         .ok_or_else(|| "ACP peer missing stdout pipe".to_owned())?;
     let stderr = spawned.child.stderr.take();
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<WriteRequest>(1);
+    let stdin_thread = Some(thread::spawn(move || write_stdin_loop(stdin, stdin_rx)));
     let (tx, stdout_rx) = mpsc::channel();
     let stdout_thread = Some(thread::spawn(move || read_bounded_lines(stdout, tx)));
-    let stderr_thread = stderr.map(|err| thread::spawn(move || drain_bounded_stderr(err)));
+    let stderr_thread = stderr.map(|err| thread::spawn(move || drain_stderr_to_eof(err)));
     Ok(PeerIo {
         spawned,
-        stdin: Some(stdin),
+        stdin_tx: Some(stdin_tx),
+        stdin_thread,
         stdout_rx,
         stdout_thread,
         stderr_thread,
     })
+}
+
+fn write_stdin_loop(mut stdin: ChildStdin, rx: Receiver<WriteRequest>) {
+    while let Ok((line, ack)) = rx.recv() {
+        let res = stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("ACP peer stdin write failed: {e}"));
+        let failed = res.is_err();
+        let _ = ack.send(res);
+        if failed {
+            break;
+        }
+    }
 }
 
 fn read_bounded_lines(stdout: ChildStdout, tx: mpsc::Sender<LineEvent>) {
@@ -527,14 +634,16 @@ fn read_capped_line<R: BufRead>(
     }
 }
 
-fn drain_bounded_stderr(stderr: ChildStderr) {
-    let mut limited = stderr.take(MAX_STDERR_BYTES as u64);
+fn drain_stderr_to_eof(mut stderr: ChildStderr) {
+    let mut retained: usize = 0;
     let mut sink = [0u8; 4096];
-    while let Ok(n) = limited.read(&mut sink) {
+    while let Ok(n) = stderr.read(&mut sink) {
         if n == 0 {
             break;
         }
+        retained = retained.saturating_add(n).min(MAX_STDERR_RETAINED_BYTES);
     }
+    let _ = retained;
 }
 
 pub fn boundary_blocks(ctx: &Ctx<'_>, tool_name: &str, args: &Map<String, Value>) -> bool {
@@ -550,7 +659,7 @@ pub fn boundary_blocks(ctx: &Ctx<'_>, tool_name: &str, args: &Map<String, Value>
         return judge_command(ctx, command).is_some();
     }
     if !PATH_TOOLS.contains(&tool_name) {
-        return false;
+        return true;
     }
     let paths = extract_paths(args);
     if paths.is_empty() {
@@ -586,9 +695,53 @@ fn extract_paths(args: &Map<String, Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use af_boundary::judge::{Mode, Protected};
+    use af_sandbox::spawn_pgrp_piped;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::process::Command;
+
+    struct TestSessionParams {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        caller_home: PathBuf,
+        path_env: String,
+        caller_env: Vec<(String, String)>,
+        kit_version: String,
+        render_text: String,
+        timeout: Duration,
+        cancel_grace: Duration,
+    }
+
+    fn run_unconfined_for_test(
+        params: &TestSessionParams,
+        boundary: &Ctx<'_>,
+    ) -> Result<AcpSessionOutcome, String> {
+        validate_acp_argv(&params.argv).map_err(str::to_owned)?;
+        let env = build_acp_env(&params.path_env, &params.caller_home, &params.caller_env)
+            .map_err(str::to_owned)?;
+        let Some((program, rest)) = params.argv.split_first() else {
+            return Err("empty ACP argv".to_owned());
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(rest)
+            .current_dir(&params.cwd)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let spawned = spawn_pgrp_piped(cmd).map_err(|e| format!("ACP piped spawn failed: {e}"))?;
+        let peer = wrap_peer(spawned)?;
+        let driver = SessionDriver {
+            peer,
+            cwd: &params.cwd,
+            kit_version: &params.kit_version,
+            render_text: &params.render_text,
+            cancel_grace: params.cancel_grace,
+            boundary,
+            state: SessionState::new(),
+            deadline: Instant::now() + params.timeout,
+        };
+        Ok(driver.run())
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -600,10 +753,9 @@ mod tests {
         dir
     }
 
-    fn write_peer_script(dir: &Path, name: &str, python_body: &str) -> PathBuf {
+    fn write_sh_peer(dir: &Path, name: &str, body: &str) -> PathBuf {
         let script = dir.join(name);
-        let content = format!("#!/usr/bin/env python3\n{python_body}");
-        fs::write(&script, content).expect("write mock peer");
+        fs::write(&script, format!("#!/bin/sh\nset -eu\n{body}")).expect("write sh peer");
         let mut perms = fs::metadata(&script).expect("stat script").permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).expect("chmod script");
@@ -638,9 +790,9 @@ mod tests {
         }
     }
 
-    fn base_config(script: &Path, ws: &Path, home: &Path) -> AcpSessionConfig {
+    fn base_params(script: &Path, ws: &Path, home: &Path) -> TestSessionParams {
         let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
-        AcpSessionConfig {
+        TestSessionParams {
             argv: vec![script.display().to_string(), "acp".to_owned()],
             cwd: ws.to_path_buf(),
             caller_home: home.to_path_buf(),
@@ -658,7 +810,59 @@ mod tests {
             render_text: "FULL RENDER PAYLOAD".to_owned(),
             timeout: Duration::from_secs(10),
             cancel_grace: Duration::from_secs(5),
-            sandbox: None,
+        }
+    }
+
+    fn make_sandbox_config(root: &Path, ws: &Path, caller_home: &Path) -> AcpSandboxConfig {
+        let scratch = root.join("scratch");
+        let provider_home = root.join("prov");
+        let leader = root.join("leader");
+        let common = root.join("common");
+        let runtime = root.join("runtime");
+        let kit = root.join("kit");
+        let integration = root.join("integration");
+        let journal = root.join("journal");
+        let peer_dir = root.join("peer");
+        for d in [
+            &scratch,
+            &provider_home,
+            &leader,
+            &common,
+            &runtime,
+            &kit,
+            &integration,
+            &journal,
+            &peer_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let paths = af_sandbox::ManagedWorkerPaths {
+            checkout: ws.to_path_buf(),
+            provider_home,
+            scratch,
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+            protection: af_sandbox::ManagedProtection {
+                controller_common: common,
+                controller_runtime: runtime,
+                controller_kit: kit,
+                leader: leader.clone(),
+                integration,
+                allocation_journal: journal,
+                peer_provider_homes: vec![peer_dir],
+            },
+        };
+        let exception = af_sandbox::AgyHomeException {
+            caller_home: caller_home.to_path_buf(),
+            writable_state_dirs: vec![],
+        };
+        let profile =
+            af_sandbox::agy_managed_worker_profile(&paths, &exception, &af_sandbox::system_view())
+                .expect("build agy profile");
+        AcpSandboxConfig {
+            backend: af_sandbox::probe(),
+            profile,
+            protected_parents: vec![ws.to_path_buf(), leader],
         }
     }
 
@@ -674,7 +878,19 @@ mod tests {
         }
         let no_launcher = |_: &str, _: Option<&Path>| false;
         let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
-        let cfg = base_config(&root.join("fake-agy"), &ws, &home);
+        let sandbox = make_sandbox_config(&root, &ws, &home);
+        let cfg = AcpSessionConfig {
+            argv: vec![root.join("fake-agy").display().to_string(), "acp".into()],
+            cwd: ws,
+            caller_home: home,
+            path_env: "/usr/bin:/bin".into(),
+            caller_env: vec![],
+            kit_version: "2.0.0-alpha.2".into(),
+            render_text: "RENDER".into(),
+            timeout: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(2),
+            sandbox,
+        };
         let err = launch_managed(&cfg, &ctx).expect_err("spawn gate must reject");
         assert!(err.contains("AGY_SPAWN_ENABLED=false"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -692,137 +908,96 @@ mod tests {
         }
         let leader_file = leader.join("README.md");
         let ws_file = ws.join("ok.txt");
-        let peer_script = write_peer_script(
+        let peer_script = write_sh_peer(
             &root,
-            "fake_agy_peer.py",
+            "fake_agy_peer.sh",
             &format!(
                 r#"
-import json, os, sys
+[ -z "${{CLAUDECODE:-}}" ] || exit 11
+[ -z "${{CODEX_THREAD_ID:-}}" ] || exit 12
+[ -z "${{AF_HOST_SESSION:-}}" ] || exit 13
+[ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] || exit 14
+[ "${{AGY_CLI_DISABLE_AUTO_UPDATE:-}}" = "true" ] || exit 15
 
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+read -r init
+case "$init" in *'"method":"initialize"'*) ;; *) exit 16 ;; esac
+case "$init" in *'"protocolVersion":1'*) ;; *) exit 16 ;; esac
+case "$init" in *'"readTextFile":false'*) ;; *) exit 16 ;; esac
+case "$init" in *'"writeTextFile":false'*) ;; *) exit 16 ;; esac
+case "$init" in *'"terminal":false'*) ;; *) exit 16 ;; esac
+case "$init" in *'"name":"agentflow"'*) ;; *) exit 16 ;; esac
+case "$init" in
+  *elicitation*) exit 17 ;;
+esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
 
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
+read -r sn
+case "$sn" in *'"method":"session/new"'*) ;; *) exit 18 ;; esac
+case "$sn" in *'"mcpServers":[]'*) ;; *) exit 18 ;; esac
+case "$sn" in
+  *'_meta'*) exit 19 ;;
+esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agy-sess-late-01"}}}}'
 
-assert "CLAUDECODE" not in os.environ
-assert "CODEX_THREAD_ID" not in os.environ
-assert "AF_HOST_SESSION" not in os.environ
-assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
-assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+read -r prompt
+case "$prompt" in *'"method":"session/prompt"'*) ;; *) exit 20 ;; esac
+case "$prompt" in *'"sessionId":"agy-sess-late-01"'*) ;; *) exit 20 ;; esac
+case "$prompt" in *'FULL RENDER PAYLOAD'*) ;; *) exit 20 ;; esac
 
-init = recv()
-assert init["method"] == "initialize"
-assert init["params"]["protocolVersion"] == 1
-assert init["params"]["clientCapabilities"] == {{"fs": {{"readTextFile": False, "writeTextFile": False}}, "terminal": False}}
-assert "elicitation" not in init["params"]["clientCapabilities"]
-assert init["params"]["clientInfo"]["name"] == "agentflow"
-send({{"jsonrpc": "2.0", "id": init["id"], "result": {{"protocolVersion": 1}}}})
+OPTS='[{{"optionId":"always","kind":"allow_always"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"reject","kind":"reject_once"}}]'
+NO_ONCE='[{{"optionId":"always","kind":"allow_always"}},{{"optionId":"reject","kind":"reject_once"}}]'
 
-sn = recv()
-assert sn["method"] == "session/new"
-assert sn["params"]["mcpServers"] == []
-assert "_meta" not in sn["params"]
-send({{"jsonrpc": "2.0", "id": sn["id"], "result": {{"sessionId": "agy-sess-late-01"}}}})
+ask_perm() {{
+  req_id="$1"
+  tool_call="$2"
+  opts="$3"
+  expected="$4"
+  printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"agy-sess-late-01\",\"toolCall\":$tool_call,\"options\":$opts}}}}"
+  read -r ans
+  case "$ans" in *'"id":'"$req_id"*) ;; *) exit "$req_id" ;; esac
+  case "$ans" in *'"optionId":"'"$expected"'"'*) ;; *) exit "$req_id" ;; esac
+}}
 
-prompt = recv()
-assert prompt["method"] == "session/prompt"
-assert prompt["params"]["sessionId"] == "agy-sess-late-01"
-assert prompt["params"]["prompt"] == [{{"type": "text", "text": "FULL RENDER PAYLOAD"}}]
+ask_perm 10 '{{"name":"write_file","rawInput":{{"Path":"{leader_file}"}}}}' "$OPTS" reject
+ask_perm 11 '{{"name":"write_file","rawInput":{{"Path":"{ws_file}"}}}}' "$OPTS" once
+ask_perm 12 '{{"name":"run_command","rawInput":{{"CommandLine":"rm -rf {leader}"}}}}' "$OPTS" reject
+ask_perm 13 '{{"name":"run_command","rawInput":{{"CommandLine":"echo ok"}}}}' "$OPTS" once
+ask_perm 14 '{{"name":"run_command","rawInput":{{"CommandLine":"echo ok","BypassSandbox":true}}}}' "$OPTS" reject
+ask_perm 15 '{{"name":"schedule","rawInput":{{}}}}' "$OPTS" reject
+ask_perm 16 '{{"name":"manage_task","rawInput":{{}}}}' "$OPTS" reject
+ask_perm 17 '{{"name":"invoke_subagent","rawInput":{{"Subagents":[{{"Workspace":"/tmp/other"}}]}}}}' "$OPTS" reject
+ask_perm 18 '{{"name":"run_command","rawInput":{{"CommandLine":"echo safe"}}}}' "$NO_ONCE" reject
+ask_perm 21 '{{"title":"Run command","rawInput":{{"CommandLine":"echo sneaky"}}}}' "$OPTS" reject
+ask_perm 22 '{{"name":"unknown_tool","rawInput":{{}}}}' "$OPTS" reject
+ask_perm 23 '{{"name":"run_command","rawInput":{{"CommandLine":"echo ok","BypassSandbox":"true"}}}}' "$OPTS" reject
 
-full_opts = [
-    {{"optionId": "always", "kind": "allow_always"}},
-    {{"optionId": "once", "kind": "allow_once"}},
-    {{"optionId": "reject", "kind": "reject_once"}},
-]
-no_once_opts = [
-    {{"optionId": "always", "kind": "allow_always"}},
-    {{"optionId": "reject", "kind": "reject_once"}},
-]
+printf '%s\n' '{{"jsonrpc":"2.0","id":19,"method":"terminal/create","params":{{}}}}'
+read -r term_ans
+case "$term_ans" in *'"id":19'*) ;; *) exit 29 ;; esac
+case "$term_ans" in *'"error"'*) ;; *) exit 29 ;; esac
 
-cases = [
-    (10, "write_file", {{"Path": {leader_file:?}}}, full_opts, "reject"),
-    (11, "write_file", {{"Path": {ws_file:?}}}, full_opts, "once"),
-    (12, "run_command", {{"CommandLine": "rm -rf " + {leader:?}}}, full_opts, "reject"),
-    (13, "run_command", {{"CommandLine": "echo ok"}}, full_opts, "once"),
-    (14, "run_command", {{"CommandLine": "echo ok", "BypassSandbox": True}}, full_opts, "reject"),
-    (15, "schedule", {{}}, full_opts, "reject"),
-    (16, "manage_task", {{}}, full_opts, "reject"),
-    (17, "invoke_subagent", {{"Subagents": [{{"Workspace": "/tmp/other"}}]}}, full_opts, "reject"),
-    (18, "run_command", {{"CommandLine": "echo safe"}}, no_once_opts, "reject"),
-]
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sess-late-01","sessionUpdate":"tool_call_update","name":"run_command","rawInput":{{"CommandLine":"cargo test --locked"}},"rawOutput":{{"exitCode":0,"stdout":"ok"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sess-late-01","sessionUpdate":"tool_call_update","name":"run_command","rawInput":{{"CommandLine":"printenv"}},"rawOutput":"AIzaSyD12345678901234567890123456789012"}}}}'
 
-for req_id, tool, args, opts, expected_opt in cases:
-    send({{
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "session/request_permission",
-        "params": {{"toolCall": {{"name": tool, "rawInput": args}}, "options": opts}},
-    }})
-    ans = recv()
-    assert ans["id"] == req_id
-    assert ans["result"]["outcome"] == {{"outcome": "selected", "optionId": expected_opt}}, (req_id, ans)
-
-send({{"jsonrpc": "2.0", "id": 19, "method": "terminal/create", "params": {{}}}})
-term_ans = recv()
-assert term_ans["id"] == 19 and "error" in term_ans
-
-send({{
-    "jsonrpc": "2.0",
-    "method": "session/update",
-    "params": {{
-        "sessionUpdate": "tool_call_update",
-        "name": "run_command",
-        "rawInput": {{"CommandLine": "cargo test --locked"}},
-        "rawOutput": {{"exitCode": 0, "stdout": "ok"}},
-    }},
-}})
-send({{
-    "jsonrpc": "2.0",
-    "method": "session/update",
-    "params": {{
-        "sessionUpdate": "tool_call_update",
-        "name": "run_command",
-        "rawInput": {{"CommandLine": "printenv"}},
-        "rawOutput": "AIzaSyD12345678901234567890123456789012",
-    }},
-}})
-
-send({{
-    "jsonrpc": "2.0",
-    "id": prompt["id"],
-    "result": {{
-        "stopReason": "end_turn",
-        "model": "gemini-3-pro",
-        "usage": {{
-            "inputTokens": 120,
-            "outputTokens": 45,
-            "thoughtTokens": 30,
-            "cachedReadTokens": 10,
-            "cachedWriteTokens": 5,
-        }},
-    }},
-}})
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","model":"gemini-3-pro","usage":{{"inputTokens":120,"outputTokens":45,"thoughtTokens":30,"cachedReadTokens":10,"cachedWriteTokens":5}}}}}}'
 "#,
-                leader_file = leader_file.display().to_string(),
-                ws_file = ws_file.display().to_string(),
-                leader = leader.display().to_string(),
+                leader_file = leader_file.display(),
+                ws_file = ws_file.display(),
+                leader = leader.display(),
             ),
         );
 
         let no_launcher = |_: &str, _: Option<&Path>| false;
         let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
-        let cfg = base_config(&peer_script, &ws, &home);
-        let outcome = run_acp_session(&cfg, &ctx).expect("session runs");
+        let outcome =
+            run_unconfined_for_test(&base_params(&peer_script, &ws, &home), &ctx).expect("runs");
 
         assert_eq!(outcome.session_id.as_deref(), Some("agy-sess-late-01"));
         assert_eq!(outcome.exit_kind, AcpExitKind::Completed);
         assert!(outcome.quiescent);
-        assert_eq!(outcome.permissions.len(), 9);
+        assert!(outcome.may_record_worker_exited());
+        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(outcome.permissions.len(), 12);
         assert_eq!(outcome.evidence.len(), 1);
         assert_eq!(outcome.evidence[0].command, "cargo test --locked");
         assert_eq!(outcome.evidence[0].exit_code, Some(0));
@@ -841,7 +1016,7 @@ send({{
     }
 
     #[test]
-    fn ask_question_ends_turn_cleanly_and_auth_or_trust_is_refused() {
+    fn ask_question_auth_trust_session_mismatch_and_secret_error_redaction() {
         let root = make_temp_dir("turn-end-auth");
         let leader = root.join("leader");
         let ws = root.join("ws");
@@ -853,48 +1028,38 @@ send({{
         let no_launcher = |_: &str, _: Option<&Path>| false;
         let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
 
-        let ask_peer = write_peer_script(
+        let ask_peer = write_sh_peer(
             &root,
-            "ask_peer.py",
+            "ask_peer.sh",
             r#"
-import json, sys
-def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-def recv(): return json.loads(sys.stdin.readline())
-init = recv(); send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
-sn = recv(); send({"jsonrpc": "2.0", "id": sn["id"], "result": {"sessionId": "s-ask"}})
-_p = recv()
-send({
-    "jsonrpc": "2.0",
-    "id": 99,
-    "method": "session/request_permission",
-    "params": {"toolCall": {"name": "ask_question", "rawInput": {}}, "options": [{"optionId": "o1", "kind": "allow_once"}]},
-})
-ans = recv()
-assert ans["result"]["outcome"] == {"outcome": "cancelled"}
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-ask"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"s-ask","toolCall":{"name":"ask_question","rawInput":{}},"options":[{"optionId":"o1","kind":"allow_once"}]}}'
+read -r ans
+case "$ans" in *'"outcome":"cancelled"'*) ;; *) exit 31 ;; esac
 "#,
         );
         let ask_outcome =
-            run_acp_session(&base_config(&ask_peer, &ws, &home), &ctx).expect("ask session");
+            run_unconfined_for_test(&base_params(&ask_peer, &ws, &home), &ctx).expect("ask");
         assert_eq!(ask_outcome.exit_kind, AcpExitKind::TurnEnd);
         assert!(ask_outcome.quiescent);
+        assert_eq!(ask_outcome.exit_code(), 0);
 
-        let auth_peer = write_peer_script(
+        let auth_peer = write_sh_peer(
             &root,
-            "auth_peer.py",
+            "auth_peer.sh",
             r#"
-import json, sys
-def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-def recv(): return json.loads(sys.stdin.readline())
-init = recv(); send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
-sn = recv(); send({"jsonrpc": "2.0", "id": sn["id"], "result": {"sessionId": "s-auth"}})
-_p = recv()
-send({"jsonrpc": "2.0", "id": 77, "method": "authenticate", "params": {}})
-ans = recv()
-assert "error" in ans and ans["id"] == 77
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-auth"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"authenticate","params":{}}'
+read -r ans
+case "$ans" in *'"id":77'*'"error"'*) ;; *) exit 32 ;; esac
 "#,
         );
         let auth_outcome =
-            run_acp_session(&base_config(&auth_peer, &ws, &home), &ctx).expect("auth session");
+            run_unconfined_for_test(&base_params(&auth_peer, &ws, &home), &ctx).expect("auth");
         assert_eq!(
             auth_outcome.exit_kind,
             AcpExitKind::AuthOrTrustRefused {
@@ -902,6 +1067,48 @@ assert "error" in ans and ans["id"] == 77
             }
         );
         assert!(auth_outcome.quiescent);
+        assert_eq!(auth_outcome.exit_code(), 2);
+
+        let mismatch_peer = write_sh_peer(
+            &root,
+            "mismatch_peer.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-real"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":88,"method":"session/request_permission","params":{"sessionId":"s-wrong","toolCall":{"name":"run_command","rawInput":{"CommandLine":"ls"}},"options":[{"optionId":"once","kind":"allow_once"}]}}'
+read -r ans
+case "$ans" in *'"outcome":"cancelled"'*) ;; *) exit 33 ;; esac
+"#,
+        );
+        let mismatch_outcome =
+            run_unconfined_for_test(&base_params(&mismatch_peer, &ws, &home), &ctx)
+                .expect("mismatch");
+        assert!(matches!(
+            mismatch_outcome.exit_kind,
+            AcpExitKind::ProtocolError { .. }
+        ));
+        assert_eq!(mismatch_outcome.exit_code(), 2);
+
+        let secret_err_peer = write_sh_peer(
+            &root,
+            "secret_err_peer.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-err"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"AIzaSyD12345678901234567890123456789012"}}'
+"#,
+        );
+        let err_outcome = run_unconfined_for_test(&base_params(&secret_err_peer, &ws, &home), &ctx)
+            .expect("secret err");
+        match err_outcome.exit_kind {
+            AcpExitKind::ProtocolError { ref detail } => {
+                assert!(!detail.contains("AIzaSyD"), "{detail}");
+                assert!(detail.contains("redacted"), "{detail}");
+            }
+            other => panic!("expected redacted ProtocolError, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -916,33 +1123,33 @@ assert "error" in ans and ans["id"] == 77
             fs::create_dir_all(d).unwrap();
         }
         let pid_file = root.join("grandchild.pid");
-        let peer = write_peer_script(
+        let peer = write_sh_peer(
             &root,
-            "sleep_peer.py",
+            "sleep_peer.sh",
             &format!(
                 r#"
-import json, subprocess, sys, time
-def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-def recv(): return json.loads(sys.stdin.readline())
-init = recv(); send({{"jsonrpc": "2.0", "id": init["id"], "result": {{"protocolVersion": 1}}}})
-sn = recv(); send({{"jsonrpc": "2.0", "id": sn["id"], "result": {{"sessionId": "s-cancel"}}}})
-_p = recv()
-child = subprocess.Popen(["/bin/sleep", "30"])
-with open({pid_file:?}, "w") as f:
-    f.write(str(child.pid))
-time.sleep(30)
+read -r _i; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r _n; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-cancel"}}}}'
+read -r _p
+/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > '{pid_file}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-cancel","sessionUpdate":"ready"}}}}'
+/bin/sleep 30
 "#,
-                pid_file = pid_file.display().to_string(),
+                pid_file = pid_file.display(),
             ),
         );
         let no_launcher = |_: &str, _: Option<&Path>| false;
         let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
-        let mut cfg = base_config(&peer, &ws, &home);
-        cfg.timeout = Duration::from_millis(400);
+        let mut cfg = base_params(&peer, &ws, &home);
+        cfg.timeout = Duration::from_millis(600);
         cfg.cancel_grace = Duration::from_secs(5);
-        let outcome = run_acp_session(&cfg, &ctx).expect("timeout session");
+        let outcome = run_unconfined_for_test(&cfg, &ctx).expect("timeout session");
+        assert_eq!(outcome.session_id.as_deref(), Some("s-cancel"));
         assert_eq!(outcome.exit_kind, AcpExitKind::TimedOut);
         assert!(outcome.quiescent);
+        assert!(outcome.may_record_worker_exited());
+        assert_eq!(outcome.exit_code(), 2);
         let gc_pid: i32 = fs::read_to_string(&pid_file)
             .expect("grandchild pid recorded")
             .trim()
@@ -955,37 +1162,76 @@ time.sleep(30)
             "grandchild {gc_pid} must not survive pgrp termination"
         );
 
-        let stubborn_peer = write_peer_script(
+        let stubborn_peer = write_sh_peer(
             &root,
-            "stubborn_peer.py",
+            "stubborn_peer.sh",
             r#"
-import json, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-def recv(): return json.loads(sys.stdin.readline())
-init = recv(); send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
-sn = recv(); send({"jsonrpc": "2.0", "id": sn["id"], "result": {"sessionId": "s-stubborn"}})
-_p = recv()
-time.sleep(0.8)
+trap '' TERM
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-stubborn"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-stubborn","sessionUpdate":"ready"}}'
+/bin/sleep 1
 "#,
         );
-        let mut short_cfg = base_config(&stubborn_peer, &ws, &home);
-        short_cfg.timeout = Duration::from_millis(400);
-        short_cfg.cancel_grace = Duration::from_millis(40);
-        let short_outcome = run_acp_session(&short_cfg, &ctx).expect("stubborn session");
+        let mut short_cfg = base_params(&stubborn_peer, &ws, &home);
+        short_cfg.timeout = Duration::from_millis(600);
+        short_cfg.cancel_grace = Duration::from_millis(80);
+        let short_outcome = run_unconfined_for_test(&short_cfg, &ctx).expect("stubborn session");
         assert_eq!(short_outcome.session_id.as_deref(), Some("s-stubborn"));
         assert_eq!(short_outcome.exit_kind, AcpExitKind::TimedOut);
         assert!(
-            !short_outcome.quiescent,
-            "must never report quiescent=true while child survives cancel_grace"
+            !short_outcome.quiescent && !short_outcome.may_record_worker_exited(),
+            "must never report quiescent=true or allow worker.exited while child survives cancel_grace"
         );
-        thread::sleep(Duration::from_millis(900));
+        assert_eq!(short_outcome.exit_code(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_stderr_drains_to_eof_and_stalled_stdin_honors_deadline() {
+        let root = make_temp_dir("stderr-stdin");
+        let leader = root.join("leader");
+        let ws = root.join("ws");
+        let controller = root.join("ctrl");
+        let home = root.join("home");
+        for d in [&leader, &ws, &controller, &home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let no_launcher = |_: &str, _: Option<&Path>| false;
+        let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
+
+        let noisy_peer = write_sh_peer(
+            &root,
+            "noisy_stderr.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-noisy"}}'
+read -r _p
+dd if=/dev/zero bs=4096 count=100 2>/dev/null | tr '\0' 'E' >&2
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#,
+        );
+        let noisy_outcome =
+            run_unconfined_for_test(&base_params(&noisy_peer, &ws, &home), &ctx).expect("noisy");
+        assert_eq!(noisy_outcome.exit_kind, AcpExitKind::Completed);
+        assert!(noisy_outcome.quiescent);
+
+        let stalled_peer = write_sh_peer(&root, "stalled_stdin.sh", "/bin/sleep 30\n");
+        let mut stall_cfg = base_params(&stalled_peer, &ws, &home);
+        stall_cfg.render_text = "X".repeat(256 * 1024);
+        stall_cfg.timeout = Duration::from_millis(250);
+        stall_cfg.cancel_grace = Duration::from_secs(3);
+        let started = Instant::now();
+        let stall_outcome = run_unconfined_for_test(&stall_cfg, &ctx).expect("stalled");
+        assert_eq!(stall_outcome.exit_kind, AcpExitKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(4));
         let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn confined_seatbelt_acp_session_runs_handshake_and_blocks_protected_writes() {
+    fn confined_seatbelt_acp_session_runs_handshake_checks_env_and_blocks_protected_writes() {
         let backend = af_sandbox::probe();
         assert_eq!(backend, af_sandbox::Backend::Seatbelt);
         let root = make_temp_dir("seatbelt-acp");
@@ -994,92 +1240,64 @@ time.sleep(0.8)
         let state_base = gemini.join(af_sandbox::protect::AGY_STATE_SUBDIR);
         let config_dir = gemini.join(af_sandbox::protect::AGY_CONFIG_SUBDIR);
         let ws = root.join("ws");
-        let scratch = root.join("scratch");
-        let provider_home = root.join("prov");
         let leader = root.join("leader");
         let common = root.join("common");
-        let runtime = root.join("runtime");
-        let kit = root.join("kit");
-        let integration = root.join("integration");
-        let journal = root.join("journal");
-        let peer_dir = root.join("peer");
-        for d in [
-            &state_base,
-            &config_dir,
-            &ws,
-            &scratch,
-            &provider_home,
-            &leader,
-            &common,
-            &runtime,
-            &kit,
-            &integration,
-            &journal,
-            &peer_dir,
-        ] {
+        for d in [&state_base, &config_dir, &ws, &leader, &common] {
             fs::create_dir_all(d).unwrap();
         }
         let settings = state_base.join(af_sandbox::protect::AGY_SETTINGS_FILE);
         fs::write(&settings, "{}\n").unwrap();
-        let script = ws.join("fake_agy_sbpl.sh");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-read -r _init\n\
-printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}'\n\
-read -r _new\n\
-printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"s-sbpl-1\"}}}}'\n\
-read -r _prompt\n\
-if (echo bad > '{cfg_file}') 2>/dev/null; then exit 41; fi\n\
-if (echo bad > '{settings_file}') 2>/dev/null; then exit 42; fi\n\
-echo ok > '{ws_file}' || exit 43\n\
-printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":7,\"outputTokens\":3}}}}}}'\n",
+        let script = write_sh_peer(
+            &ws,
+            "fake_agy_sbpl.sh",
+            &format!(
+                r#"
+[ "${{AGY_CLI_DISABLE_AUTO_UPDATE:-}}" = "true" ] || exit 51
+[ -z "${{CLAUDECODE:-}}" ] || exit 52
+[ -z "${{CODEX_THREAD_ID:-}}" ] || exit 53
+[ -z "${{AF_HOST_SESSION:-}}" ] || exit 54
+[ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] || exit 55
+read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r _new
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-sbpl-1"}}}}'
+read -r _prompt
+if (echo bad > '{cfg_file}') 2>/dev/null; then exit 41; fi
+if (echo bad > '{settings_file}') 2>/dev/null; then exit 42; fi
+echo ok > '{ws_file}' || exit 43
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":7,"outputTokens":3}}}}}}'
+"#,
                 cfg_file = config_dir.join("evil.json").display(),
                 settings_file = settings.display(),
                 ws_file = ws.join("allowed.txt").display(),
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
 
-        let paths = af_sandbox::ManagedWorkerPaths {
-            checkout: ws.clone(),
-            provider_home: provider_home.clone(),
-            scratch: scratch.clone(),
-            toolchain_dirs: Vec::new(),
-            input_files: Vec::new(),
-            protection: af_sandbox::ManagedProtection {
-                controller_common: common.clone(),
-                controller_runtime: runtime.clone(),
-                controller_kit: kit.clone(),
-                leader: leader.clone(),
-                integration: integration.clone(),
-                allocation_journal: journal.clone(),
-                peer_provider_homes: vec![peer_dir.clone()],
-            },
-        };
-        let exception = af_sandbox::AgyHomeException {
-            caller_home: caller_home.clone(),
-            writable_state_dirs: vec![],
-        };
-        let profile =
-            af_sandbox::agy_managed_worker_profile(&paths, &exception, &af_sandbox::system_view())
-                .expect("build agy seatbelt profile");
+        let sandbox = make_sandbox_config(&root, &ws, &caller_home);
         let no_launcher = |_: &str, _: Option<&Path>| false;
         let ctx = test_boundary(&leader, &ws, &common, &caller_home, &no_launcher);
-        let mut cfg = base_config(&script, &ws, &caller_home);
-        cfg.sandbox = Some(AcpSandboxConfig {
-            backend,
-            profile,
-            protected_parents: vec![ws.clone(), leader.clone()],
-        });
-        let outcome = run_acp_session(&cfg, &ctx).expect("confined seatbelt ACP session");
+        let cfg = AcpSessionConfig {
+            argv: vec![script.display().to_string(), "acp".into()],
+            cwd: ws.clone(),
+            caller_home: caller_home.clone(),
+            path_env: "/usr/bin:/bin".into(),
+            caller_env: vec![
+                ("CLAUDECODE".into(), "1".into()),
+                ("CODEX_THREAD_ID".into(), "t1".into()),
+                ("AF_HOST_SESSION".into(), "s1".into()),
+                ("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/tmp/d".into()),
+            ],
+            kit_version: "2.0.0-alpha.2".into(),
+            render_text: "FULL RENDER".into(),
+            timeout: Duration::from_secs(10),
+            cancel_grace: Duration::from_secs(5),
+            sandbox,
+        };
+        let outcome = run_confined_session(&cfg, &ctx).expect("confined seatbelt ACP session");
         assert_eq!(outcome.session_id.as_deref(), Some("s-sbpl-1"));
         assert_eq!(outcome.exit_kind, AcpExitKind::Completed);
         assert!(outcome.quiescent);
+        assert_eq!(outcome.exit_code(), 0);
         assert_eq!(outcome.usage.input_tokens, Some(7));
         assert_eq!(outcome.usage.output_tokens, Some(3));
         assert_eq!(outcome.usage.usd, None);

@@ -21,31 +21,20 @@ pub enum HomeIsolation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupportedBackends {
+    LinuxLandlockOnly,
+    MacOsSeatbeltAndLinuxLandlock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ManagedLauncherSpec {
     pub host: ManagedHost,
     pub transport: ManagedTransport,
     pub spawn_enabled: bool,
     pub reinject_enabled: bool,
     pub home_isolation: HomeIsolation,
-    pub supports_macos_seatbelt: bool,
-    pub supports_linux_landlock: bool,
-    pub forbidden_flags: &'static [&'static str],
-    pub stripped_env_keys: &'static [&'static str],
-    pub protected_config_names: &'static [&'static str],
+    pub supported_backends: SupportedBackends,
 }
-
-const CLAUDE_FORBIDDEN_FLAGS: [&str; 2] = [
-    "--dangerously-skip-permissions",
-    "--permission-mode=bypassPermissions",
-];
-const CODEX_FORBIDDEN_FLAGS: [&str; 2] = [
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--dangerously-bypass-hook-trust",
-];
-const PARENT_SESSION_ENV_KEYS: [&str; 3] = ["CLAUDECODE", "CODEX_THREAD_ID", "AF_HOST_SESSION"];
-const CLAUDE_PROTECTED_CONFIG: [&str; 1] = [".claude"];
-const CODEX_PROTECTED_CONFIG: [&str; 1] = [".codex"];
-const AGY_PROTECTED_CONFIG: [&str; 2] = [".gemini", ".agents"];
 
 impl ManagedHost {
     pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
@@ -92,11 +81,7 @@ impl ManagedHost {
                 spawn_enabled: true,
                 reinject_enabled: true,
                 home_isolation: HomeIsolation::CleanPerGeneration,
-                supports_macos_seatbelt: true,
-                supports_linux_landlock: true,
-                forbidden_flags: &CLAUDE_FORBIDDEN_FLAGS,
-                stripped_env_keys: &PARENT_SESSION_ENV_KEYS,
-                protected_config_names: &CLAUDE_PROTECTED_CONFIG,
+                supported_backends: SupportedBackends::LinuxLandlockOnly,
             },
             Self::Codex => ManagedLauncherSpec {
                 host: self,
@@ -104,11 +89,7 @@ impl ManagedHost {
                 spawn_enabled: true,
                 reinject_enabled: true,
                 home_isolation: HomeIsolation::CleanPerGeneration,
-                supports_macos_seatbelt: true,
-                supports_linux_landlock: true,
-                forbidden_flags: &CODEX_FORBIDDEN_FLAGS,
-                stripped_env_keys: &PARENT_SESSION_ENV_KEYS,
-                protected_config_names: &CODEX_PROTECTED_CONFIG,
+                supported_backends: SupportedBackends::LinuxLandlockOnly,
             },
             Self::Agy => ManagedLauncherSpec {
                 host: self,
@@ -116,11 +97,7 @@ impl ManagedHost {
                 spawn_enabled: crate::agy::AGY_SPAWN_ENABLED,
                 reinject_enabled: crate::agy::REINJECT_ENABLED,
                 home_isolation: HomeIsolation::CallerHomeException,
-                supports_macos_seatbelt: true,
-                supports_linux_landlock: true,
-                forbidden_flags: &crate::agy_acp::FORBIDDEN_FLAGS,
-                stripped_env_keys: &crate::agy_acp::STRIPPED_ENV_KEYS,
-                protected_config_names: &AGY_PROTECTED_CONFIG,
+                supported_backends: SupportedBackends::MacOsSeatbeltAndLinuxLandlock,
             },
         }
     }
@@ -162,15 +139,6 @@ mod tests {
             let spec = managed.descriptor();
             assert_eq!(spec.host, managed);
             assert_eq!(managed_launcher_spec(managed.as_host()), Some(spec));
-            assert!(spec.supports_macos_seatbelt && spec.supports_linux_landlock);
-            assert!(!spec.forbidden_flags.is_empty());
-            assert!(!spec.protected_config_names.is_empty());
-            for parent_key in PARENT_SESSION_ENV_KEYS {
-                assert!(
-                    spec.stripped_env_keys.contains(&parent_key),
-                    "{managed:?} {parent_key}"
-                );
-            }
             let caps = managed
                 .capabilities()
                 .expect("every managed host declares capabilities");
@@ -184,6 +152,18 @@ mod tests {
             );
         }
         assert!(ManagedHost::from_name("unknown").is_err());
+        assert_eq!(
+            ManagedHost::Agy.descriptor().supported_backends,
+            SupportedBackends::MacOsSeatbeltAndLinuxLandlock
+        );
+        assert_eq!(
+            ManagedHost::Claude.descriptor().supported_backends,
+            SupportedBackends::LinuxLandlockOnly
+        );
+        assert_eq!(
+            ManagedHost::Codex.descriptor().supported_backends,
+            SupportedBackends::LinuxLandlockOnly
+        );
         assert_eq!(enabled_managed_providers(), vec!["claude", "codex"]);
         assert!(is_enabled_managed_provider("claude"));
         assert!(is_enabled_managed_provider("codex"));

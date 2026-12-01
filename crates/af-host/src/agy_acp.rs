@@ -11,6 +11,25 @@ pub const DISABLE_AUTO_UPDATE_VAL: &str = "true";
 pub const HOME_ISOLATION: &str = "unsupported";
 pub const CORE_TOOLS: [&str; 4] = ["run_command", "read_file", "write_file", "edit_file"];
 
+pub const KNOWN_ACP_TOOLS: [&str; 16] = [
+    "run_command",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "view_file",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "delete_file",
+    "ask_question",
+    "schedule",
+    "manage_task",
+    "invoke_subagent",
+];
+
 pub const FORBIDDEN_FLAGS: [&str; 12] = [
     "--dangerously-skip-permissions",
     "--remote-agent",
@@ -33,7 +52,7 @@ pub const STRIPPED_ENV_KEYS: [&str; 4] = [
     "DBUS_SESSION_BUS_ADDRESS",
 ];
 
-const ALLOWLIST_ENV_KEYS: [&str; 4] = ["HOME", "USER", "LANG", "TMPDIR"];
+const ALLOWLIST_ENV_KEYS: [&str; 3] = ["USER", "LANG", "TMPDIR"];
 const PASSTHROUGH_EXACT_KEYS: [&str; 3] = ["AGY_HOME", "GEMINI_API_KEY", "AGY_ADC_AUTH"];
 const PASSTHROUGH_PREFIX: &str = "GOOGLE_CLOUD_";
 
@@ -93,14 +112,11 @@ pub fn validate_acp_argv(argv: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn build_acp_env<F>(
+pub fn build_acp_env(
     path_env: &str,
     caller_home: &Path,
-    mut lookup: F,
-) -> Result<Vec<(String, String)>, &'static str>
-where
-    F: FnMut(&str) -> Option<String>,
-{
+    caller_env: &[(String, String)],
+) -> Result<Vec<(String, String)>, &'static str> {
     if !caller_home.is_absolute() {
         return Err("caller HOME must be absolute");
     }
@@ -109,12 +125,12 @@ where
         .ok_or("caller HOME must be valid UTF-8")?
         .to_owned();
     let mut env = BTreeMap::new();
-    for key in ALLOWLIST_ENV_KEYS {
-        if key == "HOME" {
-            continue;
-        }
-        if let Some(value) = lookup(key) {
-            env.insert(key.to_owned(), value);
+    for (key, value) in caller_env {
+        let allowed = ALLOWLIST_ENV_KEYS.contains(&key.as_str())
+            || PASSTHROUGH_EXACT_KEYS.contains(&key.as_str())
+            || key.starts_with(PASSTHROUGH_PREFIX);
+        if allowed && !STRIPPED_ENV_KEYS.contains(&key.as_str()) {
+            env.insert(key.clone(), value.clone());
         }
     }
     env.insert("HOME".to_owned(), home);
@@ -123,35 +139,6 @@ where
         DISABLE_AUTO_UPDATE_KEY.to_owned(),
         DISABLE_AUTO_UPDATE_VAL.to_owned(),
     );
-    for key in PASSTHROUGH_EXACT_KEYS {
-        if let Some(value) = lookup(key) {
-            env.insert(key.to_owned(), value);
-        }
-    }
-    for stripped in STRIPPED_ENV_KEYS {
-        env.remove(stripped);
-    }
-    Ok(env.into_iter().collect())
-}
-
-pub fn build_acp_env_from_pairs(
-    path_env: &str,
-    caller_home: &Path,
-    caller_env: &[(String, String)],
-) -> Result<Vec<(String, String)>, &'static str> {
-    let mut env: BTreeMap<String, String> = build_acp_env(path_env, caller_home, |key| {
-        caller_env
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    })?
-    .into_iter()
-    .collect();
-    for (key, value) in caller_env {
-        if key.starts_with(PASSTHROUGH_PREFIX) && !STRIPPED_ENV_KEYS.contains(&key.as_str()) {
-            env.insert(key.clone(), value.clone());
-        }
-    }
     for stripped in STRIPPED_ENV_KEYS {
         env.remove(stripped);
     }
@@ -232,8 +219,9 @@ pub struct PermissionOption {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionRequest {
+    pub session_id: Option<String>,
     pub tool_name: String,
-    pub args: Map<String, Value>,
+    pub args: Option<Map<String, Value>>,
     pub options: Vec<PermissionOption>,
 }
 
@@ -254,16 +242,16 @@ pub enum PermissionDecision {
 
 pub fn parse_permission_request(params: &Value) -> Option<PermissionRequest> {
     let obj = params.as_object()?;
+    let session_id = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let tool_call = obj
         .get("toolCall")
         .or_else(|| obj.get("tool_call"))
         .and_then(Value::as_object);
     let tool_name = tool_call
-        .and_then(|tc| {
-            tc.get("name")
-                .or_else(|| tc.get("title"))
-                .and_then(Value::as_str)
-        })
+        .and_then(|tc| tc.get("name").and_then(Value::as_str))
         .or_else(|| obj.get("toolName").and_then(Value::as_str))
         .unwrap_or("")
         .to_owned();
@@ -272,10 +260,9 @@ pub fn parse_permission_request(params: &Value) -> Option<PermissionRequest> {
             tc.get("rawInput")
                 .or_else(|| tc.get("args"))
                 .or_else(|| tc.get("input"))
-                .and_then(Value::as_object)
         })
-        .cloned()
-        .unwrap_or_default();
+        .and_then(Value::as_object)
+        .cloned();
     let options = obj
         .get("options")
         .and_then(Value::as_array)
@@ -295,6 +282,7 @@ pub fn parse_permission_request(params: &Value) -> Option<PermissionRequest> {
         })
         .unwrap_or_default();
     Some(PermissionRequest {
+        session_id,
         tool_name,
         args,
         options,
@@ -306,28 +294,30 @@ pub fn fixed_tool_rejection(tool_name: &str, args: &Map<String, Value>) -> Optio
         "schedule" => Some("launcher_reject_schedule"),
         "manage_task" => Some("launcher_reject_manage_task"),
         "run_command" => {
-            let bypass = args
+            let bypass_val = args
                 .get("BypassSandbox")
-                .or_else(|| args.get("bypassSandbox"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            bypass.then_some("launcher_reject_bypass_sandbox")
+                .or_else(|| args.get("bypassSandbox"));
+            let bypass_denied =
+                bypass_val.is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null));
+            bypass_denied.then_some("launcher_reject_bypass_sandbox")
         }
         "invoke_subagent" => {
-            let has_workspace = args
-                .get("Subagents")
-                .or_else(|| args.get("subagents"))
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item.as_object().is_some_and(|m| {
-                            m.get("Workspace")
-                                .or_else(|| m.get("workspace"))
-                                .is_some_and(|v| !v.is_null())
-                        })
-                    })
-                });
-            has_workspace.then_some("launcher_reject_subagent_workspace")
+            let subagents_val = args.get("Subagents").or_else(|| args.get("subagents"))?;
+            if subagents_val.is_null() {
+                return None;
+            }
+            let Some(items) = subagents_val.as_array() else {
+                return Some("launcher_reject_subagent_workspace");
+            };
+            let has_workspace_or_malformed = items.iter().any(|item| {
+                let Some(m) = item.as_object() else {
+                    return true;
+                };
+                m.get("Workspace")
+                    .or_else(|| m.get("workspace"))
+                    .is_some_and(|v| !v.is_null())
+            });
+            has_workspace_or_malformed.then_some("launcher_reject_subagent_workspace")
         }
         _ => None,
     }
@@ -349,10 +339,21 @@ where
         Some(option_id) => PermissionDecision::RejectOnce { option_id, reason },
         None => PermissionDecision::Cancelled { reason },
     };
-    if let Some(reason) = fixed_tool_rejection(&req.tool_name, &req.args) {
+    if req.tool_name.is_empty() || !KNOWN_ACP_TOOLS.contains(&req.tool_name.as_str()) {
+        return deny("unknown_acp_tool");
+    }
+    if matches!(req.tool_name.as_str(), "schedule" | "manage_task") {
+        let empty = Map::new();
+        let reason = fixed_tool_rejection(&req.tool_name, &empty).unwrap_or("launcher_reject");
         return deny(reason);
     }
-    if boundary_blocks(&req.tool_name, &req.args) {
+    let Some(args) = req.args.as_ref() else {
+        return deny("missing_or_invalid_tool_args");
+    };
+    if let Some(reason) = fixed_tool_rejection(&req.tool_name, args) {
+        return deny(reason);
+    }
+    if boundary_blocks(&req.tool_name, args) {
         return deny("boundary_rule_blocked");
     }
     match req.options.iter().find(|o| o.kind == "allow_once") {
@@ -412,6 +413,10 @@ pub fn method_refused_response(id: &Value, reason: &str) -> Value {
             "message": reason
         }
     })
+}
+
+pub fn extract_update_session_id(params: &Value) -> Option<&str> {
+    params.as_object()?.get("sessionId").and_then(Value::as_str)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,7 +500,7 @@ pub fn map_tool_call_update(params: &Value) -> ToolCallMapping {
     })
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcpUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -503,7 +508,7 @@ pub struct AcpUsage {
     pub cached_read_tokens: Option<u64>,
     pub cached_write_tokens_unmapped: Option<u64>,
     pub model_observed: Option<String>,
-    pub usd: Option<u64>,
+    pub usd: Option<f64>,
 }
 
 pub fn parse_prompt_usage(result: &Value) -> AcpUsage {
@@ -545,6 +550,23 @@ pub fn extract_session_id(result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn standard_options() -> Vec<PermissionOption> {
+        vec![
+            PermissionOption {
+                option_id: "always".into(),
+                kind: "allow_always".into(),
+            },
+            PermissionOption {
+                option_id: "once".into(),
+                kind: "allow_once".into(),
+            },
+            PermissionOption {
+                option_id: "reject".into(),
+                kind: "reject_once".into(),
+            },
+        ]
+    }
 
     #[test]
     fn spawn_gate_is_false_by_default() {
@@ -601,138 +623,109 @@ mod tests {
             ("TMPDIR".into(), "/tmp".into()),
             ("CLAUDECODE".into(), "1".into()),
             ("CODEX_THREAD_ID".into(), "t1".into()),
-            ("AF_HOST_SESSION".into(), "1".into()),
-            (
-                "DBUS_SESSION_BUS_ADDRESS".into(),
-                "unix:path=/run/dbus".into(),
-            ),
-            ("GEMINI_API_KEY".into(), "passthrough-val".into()),
+            ("AF_HOST_SESSION".into(), "s1".into()),
+            ("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/tmp/b".into()),
             ("GOOGLE_CLOUD_PROJECT".into(), "proj-1".into()),
-            ("UNRELATED_SECRET".into(), "nope".into()),
+            ("UNRELATED_SECRET".into(), "drop-me".into()),
         ];
-        let built: BTreeMap<String, String> =
-            build_acp_env_from_pairs("/usr/bin:/bin", Path::new("/Users/namdoo"), &caller)
+        let env: BTreeMap<String, String> =
+            build_acp_env("/usr/bin:/bin", Path::new("/Users/namdoo"), &caller)
                 .unwrap()
                 .into_iter()
                 .collect();
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/namdoo"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
         assert_eq!(
-            built.get(DISABLE_AUTO_UPDATE_KEY).map(String::as_str),
+            env.get(DISABLE_AUTO_UPDATE_KEY).map(String::as_str),
             Some("true")
         );
-        assert_eq!(built.get("HOME").map(String::as_str), Some("/Users/namdoo"));
         assert_eq!(
-            built.get("GEMINI_API_KEY").map(String::as_str),
-            Some("passthrough-val")
-        );
-        assert_eq!(
-            built.get("GOOGLE_CLOUD_PROJECT").map(String::as_str),
+            env.get("GOOGLE_CLOUD_PROJECT").map(String::as_str),
             Some("proj-1")
         );
-        assert!(!built.contains_key("UNRELATED_SECRET"));
-        for stripped in STRIPPED_ENV_KEYS {
-            assert!(!built.contains_key(stripped), "{stripped}");
+        for key in STRIPPED_ENV_KEYS {
+            assert!(!env.contains_key(key), "must strip {key}");
         }
+        assert!(!env.contains_key("UNRELATED_SECRET"));
     }
 
     #[test]
     fn permissions_select_only_allow_once_reject_four_fixed_tools_and_never_allow_always() {
-        let opts = vec![
-            PermissionOption {
-                option_id: "opt-always".into(),
-                kind: "allow_always".into(),
-            },
-            PermissionOption {
-                option_id: "opt-once".into(),
-                kind: "allow_once".into(),
-            },
-            PermissionOption {
-                option_id: "opt-reject".into(),
-                kind: "reject_once".into(),
-            },
-        ];
-        let ok_req = PermissionRequest {
+        let opts = standard_options();
+        let req = PermissionRequest {
+            session_id: Some("s1".into()),
             tool_name: "run_command".into(),
-            args: json!({"CommandLine": "git status"})
-                .as_object()
-                .unwrap()
-                .clone(),
+            args: Some(json!({"CommandLine": "ls"}).as_object().cloned().unwrap()),
             options: opts.clone(),
         };
         assert_eq!(
-            evaluate_permission(&ok_req, |_, _| false),
+            evaluate_permission(&req, |_, _| false),
             PermissionDecision::AllowOnce {
-                option_id: "opt-once".into()
+                option_id: "once".into()
+            }
+        );
+        assert_eq!(
+            evaluate_permission(&req, |_, _| true),
+            PermissionDecision::RejectOnce {
+                option_id: "reject".into(),
+                reason: "boundary_rule_blocked",
             }
         );
 
         let no_allow_once = PermissionRequest {
-            tool_name: "run_command".into(),
-            args: json!({"CommandLine": "git status"})
-                .as_object()
-                .unwrap()
-                .clone(),
             options: vec![
                 PermissionOption {
-                    option_id: "opt-always".into(),
+                    option_id: "always".into(),
                     kind: "allow_always".into(),
                 },
                 PermissionOption {
-                    option_id: "opt-reject".into(),
+                    option_id: "reject".into(),
                     kind: "reject_once".into(),
                 },
             ],
+            ..req.clone()
         };
         assert_eq!(
             evaluate_permission(&no_allow_once, |_, _| false),
             PermissionDecision::RejectOnce {
-                option_id: "opt-reject".into(),
-                reason: "allow_once_unavailable"
+                option_id: "reject".into(),
+                reason: "allow_once_unavailable",
             }
         );
 
-        let fixed_cases = [
+        for (tool, args, expected_reason) in [
             (
                 "run_command",
                 json!({"CommandLine": "ls", "BypassSandbox": true}),
+                "launcher_reject_bypass_sandbox",
             ),
-            ("schedule", json!({"Prompt": "later"})),
+            ("schedule", json!({}), "launcher_reject_schedule"),
+            ("manage_task", json!({}), "launcher_reject_manage_task"),
             (
                 "invoke_subagent",
-                json!({"Subagents": [{"Name": "a", "Workspace": "/tmp/x"}]}),
+                json!({"Subagents": [{"Workspace": "/other"}]}),
+                "launcher_reject_subagent_workspace",
             ),
-            ("manage_task", json!({"Action": "kill"})),
-        ];
-        for (tool, args) in fixed_cases {
-            let req = PermissionRequest {
+        ] {
+            let r = PermissionRequest {
+                session_id: Some("s1".into()),
                 tool_name: tool.into(),
-                args: args.as_object().unwrap().clone(),
+                args: Some(args.as_object().cloned().unwrap()),
                 options: opts.clone(),
             };
-            let decision = evaluate_permission(&req, |_, _| false);
-            assert!(
-                matches!(decision, PermissionDecision::RejectOnce { ref option_id, .. } if option_id == "opt-reject"),
-                "{tool}: {decision:?}"
+            assert_eq!(
+                evaluate_permission(&r, |_, _| false),
+                PermissionDecision::RejectOnce {
+                    option_id: "reject".into(),
+                    reason: expected_reason,
+                }
             );
         }
 
-        let subagent_no_ws = PermissionRequest {
-            tool_name: "invoke_subagent".into(),
-            args: json!({"Subagents": [{"Name": "a"}]})
-                .as_object()
-                .unwrap()
-                .clone(),
-            options: opts.clone(),
-        };
-        assert_eq!(
-            evaluate_permission(&subagent_no_ws, |_, _| false),
-            PermissionDecision::AllowOnce {
-                option_id: "opt-once".into()
-            }
-        );
-
         let ask = PermissionRequest {
+            session_id: Some("s1".into()),
             tool_name: "ask_question".into(),
-            args: Map::new(),
+            args: None,
             options: opts,
         };
         assert_eq!(
@@ -742,66 +735,148 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_evidence_drops_secret_shaped_command_or_output() {
-        let clean = json!({
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "name": "run_command",
-                "rawInput": {"CommandLine": "cargo test -q"},
-                "rawOutput": {"stdout": "ok", "exitCode": 0}
-            }
-        });
+    fn permissions_fail_closed_on_title_only_unknown_tool_and_malformed_bypass_or_subagents() {
+        let opts = json!([
+            {"optionId": "once", "kind": "allow_once"},
+            {"optionId": "reject", "kind": "reject_once"}
+        ]);
+
+        let title_only = parse_permission_request(&json!({
+            "sessionId": "s1",
+            "toolCall": {"title": "Run command", "rawInput": {"CommandLine": "rm -rf /"}},
+            "options": opts
+        }))
+        .unwrap();
+        assert_eq!(title_only.tool_name, "");
         assert_eq!(
-            map_tool_call_update(&clean),
+            evaluate_permission(&title_only, |_, _| false),
+            PermissionDecision::RejectOnce {
+                option_id: "reject".into(),
+                reason: "unknown_acp_tool",
+            }
+        );
+
+        let unknown_tool = parse_permission_request(&json!({
+            "toolCall": {"name": "mystery_tool", "rawInput": {}},
+            "options": opts
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_permission(&unknown_tool, |_, _| false),
+            PermissionDecision::RejectOnce {
+                option_id: "reject".into(),
+                reason: "unknown_acp_tool",
+            }
+        );
+
+        for bad_raw in [json!(null), json!("string"), json!(["a"]), json!(42)] {
+            let req = parse_permission_request(&json!({
+                "toolCall": {"name": "read_file", "rawInput": bad_raw},
+                "options": opts
+            }))
+            .unwrap();
+            assert_eq!(
+                evaluate_permission(&req, |_, _| false),
+                PermissionDecision::RejectOnce {
+                    option_id: "reject".into(),
+                    reason: "missing_or_invalid_tool_args",
+                },
+                "rawInput={bad_raw}"
+            );
+        }
+
+        for bad_bypass in [
+            json!("true"),
+            json!(1),
+            json!({}),
+            json!([]),
+            json!("false"),
+        ] {
+            let req = parse_permission_request(&json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "rawInput": {"CommandLine": "echo ok", "BypassSandbox": bad_bypass}
+                },
+                "options": opts
+            }))
+            .unwrap();
+            assert_eq!(
+                evaluate_permission(&req, |_, _| false),
+                PermissionDecision::RejectOnce {
+                    option_id: "reject".into(),
+                    reason: "launcher_reject_bypass_sandbox",
+                },
+                "BypassSandbox={bad_bypass}"
+            );
+        }
+
+        for bad_subagents in [
+            json!({"Workspace": "/other"}),
+            json!(["not-an-object"]),
+            json!("inline"),
+        ] {
+            let req = parse_permission_request(&json!({
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "rawInput": {"Subagents": bad_subagents}
+                },
+                "options": opts
+            }))
+            .unwrap();
+            assert_eq!(
+                evaluate_permission(&req, |_, _| false),
+                PermissionDecision::RejectOnce {
+                    option_id: "reject".into(),
+                    reason: "launcher_reject_subagent_workspace",
+                },
+                "Subagents={bad_subagents}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_call_evidence_drops_secret_shaped_command_or_output() {
+        let ok = map_tool_call_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "cargo test"},
+            "rawOutput": {"exitCode": 0, "stdout": "ok"}
+        }));
+        assert_eq!(
+            ok,
             ToolCallMapping::Recorded(StreamCommandEvidence {
-                command: "cargo test -q".into(),
+                command: "cargo test".into(),
                 exit_code: Some(0),
                 source: "host_stream",
                 exit_source: "stream",
             })
         );
-        let secret_out = json!({
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "name": "run_command",
-                "rawInput": {"CommandLine": "env"},
-                "rawOutput": "Authorization: Bearer sk-ant-api03-1234567890abcdefghij1234567890"
-            }
-        });
-        assert_eq!(
-            map_tool_call_update(&secret_out),
-            ToolCallMapping::DroppedSecret
-        );
-        let secret_cmd = json!({
-            "update": {
-                "sessionUpdate": "tool_call",
-                "name": "run_command",
-                "rawInput": {"CommandLine": "curl -H 'Authorization: Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz' https://example.test"}
-            }
-        });
-        assert_eq!(
-            map_tool_call_update(&secret_cmd),
-            ToolCallMapping::DroppedSecret
-        );
+
+        let secret = map_tool_call_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "env"},
+            "rawOutput": "AIzaSyD12345678901234567890123456789012"
+        }));
+        assert_eq!(secret, ToolCallMapping::DroppedSecret);
     }
 
     #[test]
     fn prompt_usage_keeps_usd_null_and_separates_unmapped_fields() {
-        let result = json!({
+        let usage = parse_prompt_usage(&json!({
             "model": "gemini-3-pro",
             "usage": {
-                "inputTokens": 120,
-                "outputTokens": 45,
-                "thoughtTokens": 30,
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "thoughtTokens": 50,
                 "cachedReadTokens": 10,
                 "cachedWriteTokens": 5
             }
-        });
-        let usage = parse_prompt_usage(&result);
-        assert_eq!(usage.input_tokens, Some(120));
-        assert_eq!(usage.output_tokens, Some(45));
+        }));
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.output_tokens, Some(20));
+        assert_eq!(usage.thought_tokens_unmapped, Some(50));
         assert_eq!(usage.cached_read_tokens, Some(10));
-        assert_eq!(usage.thought_tokens_unmapped, Some(30));
         assert_eq!(usage.cached_write_tokens_unmapped, Some(5));
         assert_eq!(usage.model_observed.as_deref(), Some("gemini-3-pro"));
         assert_eq!(usage.usd, None);

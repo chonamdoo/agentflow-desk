@@ -370,6 +370,38 @@ pub fn execute_admitted_with_guard<G>(
 /// `leaf.members()`, runs `admit` -> transmits byte `1` -> optional
 /// `after_admit_byte`, and performs post-admission cleanup strictly through
 /// `leaf_opts.post_cleanup` (`Direct` or §4.5 `Verified` hook).
+fn prepare_checked_command(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    env_overrides: &[(String, String)],
+) -> Result<(backend::Prepared, Command), ExecError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    for (key, value) in env_overrides {
+        command.env(key, value);
+    }
+    Ok((prepared, command))
+}
+
 pub fn execute_admitted_in_leaf(
     backend: Backend,
     profile: &Profile,
@@ -390,25 +422,8 @@ pub fn execute_admitted_in_leaf(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
@@ -444,25 +459,8 @@ pub fn execute_admitted_in_group(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     supervise::run_admitted_in_group_confined(
         command,
         limits,
@@ -501,27 +499,8 @@ fn execute_started<G>(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    // Checked against the descriptors the rules are built from (§9 (e)).
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     before_spawn().map_err(ExecError::Io)?;
     match start {
         Start::Observed(on_start) => supervise::run_observed(
@@ -551,6 +530,7 @@ pub fn spawn_confined_pgrp_piped(
     profile: &Profile,
     protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
+    env_overrides: &[(String, String)],
 ) -> Result<SpawnedPgrp, ExecError> {
     if profile.kind == ProfileKind::ManagedWorker {
         if profile.protected_roots.is_empty() || profile.inherit_env {
@@ -570,25 +550,8 @@ pub fn spawn_confined_pgrp_piped(
     } else if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, env_overrides)?;
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
@@ -1102,7 +1065,8 @@ mod tests {
             &system_view(),
         )
         .unwrap();
-        assert!(with_brain.writable_roots().contains(&brain));
+        let canonical_brain = std::fs::canonicalize(&brain).unwrap();
+        assert!(with_brain.writable_roots().contains(&canonical_brain));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1188,6 +1152,7 @@ mod tests {
                 &profile,
                 &[leader.clone(), checkout.clone()],
                 &argv,
+                &[],
             )
             .unwrap();
             let status = spawned.child.wait().unwrap();
