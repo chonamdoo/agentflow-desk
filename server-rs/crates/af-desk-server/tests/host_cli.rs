@@ -801,10 +801,6 @@ async fn session_issue_matches_contract_and_never_leaks_install_token() {
         &[
             s("session"),
             s("issue"),
-            s("--label"),
-            s("MacBook Pro"),
-            s("--ttl"),
-            s("90"),
             s("--token-file"),
             p(&extra_tok_path),
             s("--home"),
@@ -818,7 +814,7 @@ async fn session_issue_matches_contract_and_never_leaks_install_token() {
     assert_eq!(human.exit_code, 0, "stderr={}", human.stderr);
     assert_eq!(
         *seen_body.lock().expect("lock"),
-        json!({ "scope": "desktop:attach", "label": "MacBook Pro", "ttlSeconds": 90 })
+        json!({ "scope": "desktop:attach" })
     );
     assert!(human.stdout.contains("afd_test_one_time_code_xyz"));
     assert!(human.stdout.contains("inst-cd6-attach"));
@@ -828,25 +824,27 @@ async fn session_issue_matches_contract_and_never_leaks_install_token() {
 }
 
 #[tokio::test]
-async fn session_issue_guards_secret_scrubbing_payload_leak_loopback_scope_ttl_and_no_token_flag() {
+async fn session_issue_guards_secret_scrubbing_payload_leak_loopback_scope_and_strict_flags() {
     let dir = TempDir::new("session-guards");
     let home = dir.path.join("home");
     fs::create_dir_all(&home).expect("home");
     let install_token = "install-secret-token-echoed-in-error-00112233445566778899aabbccdd";
     fs::write(home.join("install-token"), format!("{install_token}\n")).expect("write token");
 
-    let rejected_token_flag = execute(
-        &[
+    for disallowed in [
+        vec![
             s("session"),
             s("issue"),
             s("--token"),
             s("should-not-accept-argv-secret"),
         ],
-        &CliDeps::default(),
-    )
-    .await;
-    assert_eq!(rejected_token_flag.exit_code, 2);
-    assert!(rejected_token_flag.stderr.contains("Unknown flag"));
+        vec![s("session"), s("issue"), s("--label"), s("MacBook")],
+        vec![s("session"), s("issue"), s("--ttl"), s("90")],
+    ] {
+        let rejected = execute(&disallowed, &CliDeps::default()).await;
+        assert_eq!(rejected.exit_code, 2, "args={disallowed:?}");
+        assert!(rejected.stderr.contains("Unknown flag"));
+    }
 
     let bad_url = execute(
         &[
@@ -878,20 +876,6 @@ async fn session_issue_guards_secret_scrubbing_payload_leak_loopback_scope_ttl_a
     .await;
     assert_eq!(bad_scope.exit_code, 2);
     assert!(bad_scope.stderr.contains("desktop:attach"));
-
-    let bad_ttl = execute(
-        &[
-            s("session"),
-            s("issue"),
-            s("--ttl"),
-            s("0"),
-            s("--home"),
-            p(&home),
-        ],
-        &CliDeps::default(),
-    )
-    .await;
-    assert_eq!(bad_ttl.exit_code, 2);
 
     let tok_for_err = install_token.to_string();
     let err_mock = MockServer::start(move |_, _, _, _| {

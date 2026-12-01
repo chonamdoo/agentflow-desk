@@ -70,12 +70,10 @@ Options:
 
 const SESSION_HELP: &str = "\
 Usage:
-  af-desk-host session issue [--scope desktop:attach] [--label <label>] [--ttl <seconds>] [--json] [--home <dir>] [--port <n>]
+  af-desk-host session issue [--scope desktop:attach] [--json] [--home <dir>] [--port <n>]
 
 Options:
   --scope <scope>      Session scope to issue (default/supported: desktop:attach)
-  --label <label>      Optional device label for the issued attach code
-  --ttl <seconds>      Optional code TTL in seconds
   --json               Print JSON output ({ code, instanceId, version, expiresAt })
   --home <dir>         Data directory
   --port <n>           Local server port (default 4317)
@@ -156,10 +154,6 @@ pub struct HostStatusOutput {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceIssueRequest {
     pub scope: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ttl_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +206,6 @@ struct ParsedArgs {
     lock_home: Option<PathBuf>,
     home: Option<PathBuf>,
     scope: Option<String>,
-    label: Option<String>,
-    ttl: Option<String>,
     help: bool,
 }
 
@@ -311,12 +303,6 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             "--scope" => {
                 parsed.scope = Some(next_flag_value(args, &mut idx, arg)?);
-            }
-            "--label" => {
-                parsed.label = Some(next_flag_value(args, &mut idx, arg)?);
-            }
-            "--ttl" => {
-                parsed.ttl = Some(next_flag_value(args, &mut idx, arg)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown flag \"{other}\"."));
@@ -1490,28 +1476,6 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
         None => DESKTOP_ATTACH_SCOPE.to_string(),
     };
 
-    let ttl_seconds = match parsed.ttl.as_deref() {
-        Some(raw_ttl) => match raw_ttl.trim().parse::<u64>() {
-            Ok(v) if v >= 1 => Some(v),
-            _ => {
-                return CliOutput::err(
-                    2,
-                    format!(
-                        "Invalid --ttl \"{raw_ttl}\"; expected a positive integer number of seconds."
-                    ),
-                );
-            }
-        },
-        None => None,
-    };
-
-    let label = parsed
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
     let target = match resolve_session_target(home, parsed, deps).await {
         Ok(t) => t,
         Err((code, msg)) => return CliOutput::err(code, msg),
@@ -1536,11 +1500,7 @@ async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps)
         }
     };
 
-    let req_body = DeviceIssueRequest {
-        scope,
-        label,
-        ttl_seconds,
-    };
+    let req_body = DeviceIssueRequest { scope };
     let encoded_req = match serde_json::to_vec(&req_body) {
         Ok(v) => v,
         Err(err) => return CliOutput::err(1, format!("Failed to encode issue request: {err}")),
