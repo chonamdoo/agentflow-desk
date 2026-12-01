@@ -27,7 +27,7 @@
 - 원장 #291 — 유지. agy는 결속 줄을 낼 도구 출력이 없다 → worker(1단계) unavailable. 세션 binding은 줄 머리 `next_command:`만 읽는다는 규칙을 agy용으로 완화하지 않고, `approval_command`·`binding_takeover:` 줄 규칙도 그대로다.
   v1 guard: `tests/test_approval_status.py::test_next_command_can_approve_only_the_displayed_artifact`. v2 guard: `tests/test_cli_lifecycle.py::test_a_wrapped_lifecycle_command_never_leaves_the_session_silently_unbound`.
 
-- 원장 #327 — 유지. agy에 `continue_receipt:`류 우회 채널(부수 파일·transcript 판독)을 만들지 않는다(소유자 결정 Q1 — 도구 출력 부수 파일을 읽지 않는다). receipt가 없으면 guidance를 열지 않고 `continue`는 정상 실행된다.
+- 원장 #327 — 유지. agy에 `continue_receipt:`류 결속·guidance 우회 채널을 만들지 않는다 — 도구 출력 부수 파일은 읽지 않고(소유자 결정 Q1) transcript 판독도 결속·guidance 입력으로 쓰지 않는다. 3단계 `PreInvocation`이 transcript를 읽는 것은 상태 주입 채널이 아니라 "이미 낸 render를 한 번 더 넘길지"의 크기 상한 있는 읽기 전용 판정이다: 기본 출력 `{}`, 압축 단계를 긍정적으로 식별하고 그 뒤 af 표지 단계가 없을 때만 1회, attempt당 상한, 실패·모호하면 `{}`, M-7 전 기본 OFF; `transcriptPath`는 hook payload 공통 입력으로 문서에 있는 필드(`[문서]`, 이번 개정에서 재확인 못 함)이고 부수 파일은 payload가 가리키지 않는 미문서 경로라는 점이 Q1과의 구분이다. receipt가 없으면 guidance를 열지 않고 `continue`는 정상 실행된다.
   v1 guard: `tests/test_host_continue_receipt.py::test_continue_without_a_provable_hook_request_runs_without_receipt`, `tests/test_host_continue_receipt.py::test_codex_continue_without_runner_receipt_stays_ineligible`. v2 guard: `tests/test_codex_omp_adapters.py::test_lifecycle_success_receipt_gates_codex_binding`(의미만 — agy 입구는 없음).
 
 - 원장 #181 — 유지(v2 대응표 처분은 `변경`: skill 읽기 관측 게이트 폐지, 1단계 모델 도달은 등급 표시). 닿는 부분: hook 없는·결속 없는 세션을 관측 부재로 교착시키지 않는다 — 1단계 agy는 degraded 정식 상태이고 render 전달은 `offered`, `retention: unknown`이며 차단 0이다(§8.3 agy 항).
@@ -42,13 +42,13 @@
 - 원장 #223 — 유지(매핑이 약하다는 점을 명시). 원장 항목의 중심은 architecture 계약 바이트의 author·reviewer 전달이다. 닿는 것은 "제어기가 산출한 render(attach 스킬 본문 포함)를 모델에 반드시 넣는다"는 의미뿐이며 agy에서는 render 산출이 host 무관이고 전달 등급만 정직하게 `offered`(1단계)·`guaranteed`(3단계 첫 턴)로 표시된다. 새 처분 없음.
   v1 guard: `tests/test_architecture_skill_contract.py::test_author_and_each_reviewer_receive_complete_bound_contract`. v2 guard: `tests/test_review.py::test_render_is_empty_without_attempt_token`(3단계 `PreInvocation` 재주입이 attempt token 없으면 출력 0이라는 점에서만 닿는다).
 
-- 원장 #87·#88·#89 — 유지. agy PreToolUse guard는 사전 차단 두 규칙(보호 경로 리터럴·파괴 명령 도달)만 구현하고 명령별 write-target 표를 만들지 않으며, 복구 명령(`status`·`continue`·`abort`)은 어떤 blocked 상태에서도 통과한다. agy sandbox가 `.git` 쓰기를 막아 af 명령이 실패하는 경우(M-13)도 새 사전 차단 규칙이 아니라 정직한 오류·복구 안내(C23)로 처리한다.
+- 원장 #87·#88·#89 — 유지. agy PreToolUse guard는 사전 차단 두 규칙(보호 경로 리터럴·파괴 명령 도달)만 구현하고 명령별 write-target 표를 만들지 않는다. 3단계 ACP 권한 응답도 같은 순수 두 규칙 판정(통과 `allow_once`, 걸림 `reject_once`)이고 write_scope 안인지로 승인하지 않으며 쓰기 격납은 Landlock의 몫이다; 사용자 자신의 agy 권한 규칙이 이미 허용·거부한 동작은 클라이언트에 묻지 않으므로 자동 응답은 경계가 아니다. `BypassSandbox`·`schedule`·`invoke_subagent`(`Workspace`)·`manage_task` 거절은 launcher 능력 제한이지 셋째 사전 차단 규칙이 아니다. 복구 명령(`status`·`continue`·`abort`)은 어떤 blocked 상태에서도 통과한다. agy sandbox가 `.git` 쓰기를 막아 af 명령이 실패하는 경우(M-13)도 새 사전 차단 규칙이 아니라 정직한 오류·복구 안내(C23)로 처리한다.
   v1 guard: `tests/test_host_write_boundary.py::test_recovery_command_passes_in_every_blocked_state`, `tests/test_host_write_boundary.py::test_pre_block_surface_stays_two_rules`. v2 guard: `tests/test_cli_lifecycle.py::test_recovery_command_passes_in_every_blocked_state`.
 
 - 원장 #42·#164 — 유지. 등록은 `<checkout>/.agents/hooks.json` 한 파일의 이름 그룹 `agent-flow` 하나(host당 1회·cwd 독립 절대 경로 명령·사용자 그룹 보존)이고 사용자 전역 `~/.gemini/config/hooks.json`으로 중앙화하지 않는다(프로젝트 비한정 — moru가 택한 길을 기각).
   v1 guard: `tests/test_cli.py::CliTest::test_node_installer_writes_cwd_independent_hook_commands`. v2 guard: `tests/test_hooks.py::test_managed_hooks_register_once_cwd_independent_and_keep_custom_hooks`, `tests/test_install.py::test_hook_runtime_stays_repo_local_not_user_global`.
 
-- 원장 #44·#62 — 유지. af는 agy의 workspace trust(`trustedWorkspaces`)를 어떤 형태로도 쓰지 않는다(HOME·`~/.gemini` 쓰기 0, trust는 사용자가 agy에서 부여하고 `doctor`가 안내 1줄을 낸다).
+- 원장 #44·#62 — 유지. af는 agy의 workspace trust(`trustedWorkspaces`)를 어떤 형태로도 쓰지 않는다(HOME·`~/.gemini` 쓰기 0, trust는 사용자가 agy에서 부여하고 `doctor`가 안내 1줄을 낸다). ACP로 오는 `authenticate`·터미널 로그인·trust 요청에도 응답하지 않는다(거절·취소).
   v1 guard: `tests/test_installer_single_source.py::test_installer_never_launders_managed_hook_approval`. v2 guard: `tests/test_codex_omp_adapters.py::test_install_never_writes_codex_trust_or_home`(agy 행은 구현 PR이 같은 형태로 추가).
 
 - 원장 #197·#321 — 유지(확장: provider 쓰기 deny 목록 상수에 agy 상태 경로 추가, `JSON_REGISTRATION_FILES`는 불변). `.agents`가 symlink이거나 `.agents/hooks.json`이 tracked이면 repository-supplied라 등록하지 않는다.
@@ -104,5 +104,5 @@
 - `lastUserInput`을 담은 payload의 정규화 결과·spool·진단에 그 문자열이 없다(#162).
 - agy 등록: tracked·symlink면 미등록, exclude 한 줄, 다른 그룹 의미 보존, `~/.gemini` 쓰기 0·trust 파일 읽기 0.
 - `conformance.json` agy 행: `measured: false`·`last_verified_version: null`·모든 `lh: unmeasured`이고 C11 `none`·C05·C20 `degraded`.
-- ACP launcher(P-b2, 가짜 ACP 서버): `allow_always` 선택 시 실패, 핵심 도구 비활성 시 실패, `--dangerously-skip-permissions`·`--remote-agent`·`--remote-control`·`--json-schema` 포함 argv 거부, `session/cancel` 뒤 후손이 남으면 `worker.exited`를 쓰지 않는다, `clientInfo` 정직 표기.
+- ACP launcher(P-b2, 가짜 ACP 서버): 빌드 상수 `AGY_SPAWN_ENABLED`가 true이면 실패(설계 개정 전 병합 금지)·`run-tasks --provider agy` 거부, `initialize.clientCapabilities`가 `{fs:{false,false}, terminal:false}`가 아니거나 `mcpServers`가 비어 있지 않으면 실패, `allow_once` option이 없을 때 `reject_once`가 아니면 실패, `BypassSandbox: true`·`schedule`·`Workspace` 있는 `invoke_subagent`·`manage_task` 허가 시 실패, 정지 증거가 `waitpid ECHILD` 없이 기록되면 실패, 비밀 모양 `tool_call` 출력이 append되면 실패, `allow_always` 선택 시 실패, 핵심 도구 비활성 시 실패, `--dangerously-skip-permissions`·`--remote-agent`·`--remote-control`·`--json-schema` 포함 argv 거부, `session/cancel` 뒤 후손이 남으면 `worker.exited`를 쓰지 않는다, `clientInfo` 정직 표기.
 - 이름 충돌 확인: `tests/test_host_adapter.py::KNOWN_HOSTS`·`tests/conformance_ld.py::HOSTS`·`tests/test_conformance_graphs.py::HOSTS`의 5-host 열거를 6-host로 늘린다.

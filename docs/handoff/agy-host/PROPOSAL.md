@@ -24,6 +24,8 @@
 6. §3.2 "레코드 타입 불변" — 필드·스키마는 불변이지만 코드의 닫힌 `Placement` enum(`af-host::caps`·`af-core::record`)은 P-b1에서 값을 더해야 한다.
 7. §5.2 `skill_export_visible_to: agy` 경고의 코드 번호는 아직 없다(P-b1이 W- 코드를 배정).
 
+8. (설계 검토 1라운드) §4 launcher 규칙 중 "`worker.started`를 prompt 전에 append"는 exec 전 admission 계약과 맞지 않아 `session_id: null` + late-id로, "write_scope 안 도구만 `allow_once`"는 PreToolUse와 같은 두 규칙 판정으로, "run별 새 HOME 미사용"은 managed profile 규칙의 열거된 예외(Linux 전용·소유자 결정)로, 취소 확인은 "그룹이 빔"이 아니라 §7.1a supervisor ECHILD 절차로, "시스템 키체인"은 keychain/keyring 또는 HOME 아래 파일로 고쳤다 — 정본이 우선한다.
+
 정본은 `docs/design/agent-flow-v2-design.md` v2.10.32이고, 이 문서와 다르면 정본이 우선한다.
 
 ---
