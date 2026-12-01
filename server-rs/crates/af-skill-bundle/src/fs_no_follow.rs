@@ -1,8 +1,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::SkillBundleError;
+use crate::store::paths::validate_rel_path;
 use crate::store::{MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TOTAL_BYTES};
 
 pub const MAX_DESK_SKILL_MD_BYTES: u64 = 64 * 1024;
@@ -76,105 +77,6 @@ pub fn read_regular_file_no_follow(
     read_opened_regular_no_follow(&cur, max_bytes)
 }
 
-/// Walks `rel_dir` under `repo_root` checking every component for symlinks and reads the single `SKILL.md`.
-pub fn read_single_desk_skill_subpath_no_follow(
-    repo_root: &Path,
-    rel_dir: &str,
-) -> Result<Vec<u8>, SkillBundleError> {
-    if rel_dir.is_empty()
-        || rel_dir.starts_with('/')
-        || rel_dir.contains('\\')
-        || rel_dir.contains('\0')
-    {
-        return Err(SkillBundleError::rejected(
-            "path_escape",
-            format!("Unsafe relative skill directory: {rel_dir}"),
-        ));
-    }
-    let root_meta = fs::symlink_metadata(repo_root)?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err(SkillBundleError::rejected(
-            "symlink_rejected",
-            format!(
-                "Repository root is invalid or a symlink: {}",
-                repo_root.display()
-            ),
-        ));
-    }
-    let mut cur = repo_root.to_path_buf();
-    for seg in rel_dir.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || FORBIDDEN_PATH_SEGMENTS
-                .iter()
-                .any(|f| seg.eq_ignore_ascii_case(f))
-        {
-            return Err(SkillBundleError::rejected(
-                "path_escape",
-                format!("Forbidden path segment '{seg}' in {rel_dir}"),
-            ));
-        }
-        cur.push(seg);
-        let meta = fs::symlink_metadata(&cur)?;
-        if meta.file_type().is_symlink() {
-            return Err(SkillBundleError::rejected(
-                "symlink_rejected",
-                format!("Symlink rejected at path segment: {}", cur.display()),
-            ));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(SkillBundleError::rejected(
-                "not_a_directory",
-                format!("Skill path segment is not a directory: {}", cur.display()),
-            ));
-        }
-    }
-    read_single_desk_skill_dir_no_follow(&cur)
-}
-
-/// Verifies a `desk` skill directory contains no symlinks and strictly a single `SKILL.md` regular file.
-pub fn read_single_desk_skill_dir_no_follow(dir: &Path) -> Result<Vec<u8>, SkillBundleError> {
-    let dir_meta = fs::symlink_metadata(dir)?;
-    if dir_meta.file_type().is_symlink() {
-        return Err(SkillBundleError::rejected(
-            "symlink_rejected",
-            format!("Skill directory cannot be a symlink: {}", dir.display()),
-        ));
-    }
-    if !dir_meta.file_type().is_dir() {
-        return Err(SkillBundleError::rejected(
-            "not_a_directory",
-            format!("Skill path is not a directory: {}", dir.display()),
-        ));
-    }
-
-    let mut entries = Vec::new();
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        entries.push(entry);
-    }
-    if entries.len() != 1 {
-        return Err(SkillBundleError::rejected(
-            "unexpected_skill_files",
-            format!(
-                "Desk skill release directory must contain only SKILL.md (found {} entries)",
-                entries.len()
-            ),
-        ));
-    }
-
-    let name_os = entries[0].file_name();
-    if name_os.to_str() != Some("SKILL.md") {
-        return Err(SkillBundleError::rejected(
-            "unexpected_skill_files",
-            format!("Unexpected file in desk skill release: {:?}", name_os),
-        ));
-    }
-
-    read_regular_file_no_follow(dir, "SKILL.md", MAX_DESK_SKILL_MD_BYTES)
-}
-
 fn collect_desk_skill_tree_no_follow(
     dir: &Path,
     prefix: &str,
@@ -184,7 +86,7 @@ fn collect_desk_skill_tree_no_follow(
 ) -> Result<(), SkillBundleError> {
     if depth > MAX_SKILL_TREE_DEPTH {
         return Err(SkillBundleError::rejected(
-            "path_escape",
+            "nesting_too_deep",
             "Skill directory nesting exceeds maximum depth",
         ));
     }
@@ -221,7 +123,10 @@ fn collect_desk_skill_tree_no_follow(
         if meta.file_type().is_symlink() {
             return Err(SkillBundleError::rejected(
                 "symlink_rejected",
-                format!("Symlink rejected in desk skill release: {}", child.display()),
+                format!(
+                    "Symlink rejected in desk skill release: {}",
+                    child.display()
+                ),
             ));
         }
         let rel = if prefix.is_empty() {
@@ -255,11 +160,38 @@ fn collect_desk_skill_tree_no_follow(
         } else {
             return Err(SkillBundleError::rejected(
                 "non_regular_file",
-                format!("Non-regular file in desk skill release: {}", child.display()),
+                format!(
+                    "Non-regular file in desk skill release: {}",
+                    child.display()
+                ),
             ));
         }
     }
     Ok(())
+}
+
+/// Reads all regular files in a skill release directory without following symlinks at any level.
+pub fn read_desk_skill_dir_tree_no_follow(
+    dir: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, SkillBundleError> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!("Skill directory cannot be a symlink: {}", dir.display()),
+        ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "not_a_directory",
+            format!("Skill path is not a directory: {}", dir.display()),
+        ));
+    }
+    let mut total_bytes = 0u64;
+    let mut out = Vec::new();
+    collect_desk_skill_tree_no_follow(dir, "", 0, &mut total_bytes, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// Walks `rel_dir` under `repo_root` checking every component for symlinks and reads all regular files in the release tree.
@@ -267,6 +199,16 @@ pub fn read_desk_skill_tree_no_follow(
     repo_root: &Path,
     rel_dir: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, SkillBundleError> {
+    let target = walk_existing_dir_no_follow(repo_root, rel_dir, true)?;
+    read_desk_skill_dir_tree_no_follow(&target)
+}
+
+/// Walks an existing relative directory path under `base`, refusing symlinks at every segment.
+pub fn walk_existing_dir_no_follow(
+    base: &Path,
+    rel_dir: &str,
+    reject_forbidden_segments: bool,
+) -> Result<PathBuf, SkillBundleError> {
     if rel_dir.is_empty()
         || rel_dir.starts_with('/')
         || rel_dir.contains('\\')
@@ -274,28 +216,23 @@ pub fn read_desk_skill_tree_no_follow(
     {
         return Err(SkillBundleError::rejected(
             "path_escape",
-            format!("Unsafe relative skill directory: {rel_dir}"),
+            format!("Unsafe relative directory: {rel_dir}"),
         ));
     }
-    let root_meta = fs::symlink_metadata(repo_root)?;
+    let root_meta = fs::symlink_metadata(base)?;
     if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
         return Err(SkillBundleError::rejected(
             "symlink_rejected",
-            format!(
-                "Repository root is invalid or a symlink: {}",
-                repo_root.display()
-            ),
+            format!("Base directory is invalid or a symlink: {}", base.display()),
         ));
     }
-    let mut cur = repo_root.to_path_buf();
+    let mut cur = base.to_path_buf();
     for seg in rel_dir.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || FORBIDDEN_PATH_SEGMENTS
+        let forbidden = reject_forbidden_segments
+            && FORBIDDEN_PATH_SEGMENTS
                 .iter()
-                .any(|f| seg.eq_ignore_ascii_case(f))
-        {
+                .any(|f| seg.eq_ignore_ascii_case(f));
+        if seg.is_empty() || seg == "." || seg == ".." || forbidden {
             return Err(SkillBundleError::rejected(
                 "path_escape",
                 format!("Forbidden path segment '{seg}' in {rel_dir}"),
@@ -312,15 +249,127 @@ pub fn read_desk_skill_tree_no_follow(
         if !meta.file_type().is_dir() {
             return Err(SkillBundleError::rejected(
                 "not_a_directory",
-                format!("Skill path segment is not a directory: {}", cur.display()),
+                format!("Path segment is not a directory: {}", cur.display()),
             ));
         }
     }
-    let mut total_bytes = 0u64;
-    let mut out = Vec::new();
-    collect_desk_skill_tree_no_follow(&cur, "", 0, &mut total_bytes, &mut out)?;
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    Ok(cur)
+}
+
+/// Ensures every directory segment of `rel_dir` under `base` exists without following symlinks.
+pub fn ensure_dir_chain_no_follow(base: &Path, rel_dir: &str) -> Result<PathBuf, SkillBundleError> {
+    if rel_dir.is_empty()
+        || rel_dir.starts_with('/')
+        || rel_dir.contains('\\')
+        || rel_dir.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative directory: {rel_dir}"),
+        ));
+    }
+    let root_meta = fs::symlink_metadata(base)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!("Base directory is invalid or a symlink: {}", base.display()),
+        ));
+    }
+    let mut cur = base.to_path_buf();
+    for seg in rel_dir.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                format!("Unsafe directory segment '{seg}' in {rel_dir}"),
+            ));
+        }
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected at directory: {}", cur.display()),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(SkillBundleError::rejected(
+                        "not_a_directory",
+                        format!("Path segment is not a directory: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(cur)
+}
+
+/// Writes `bytes` to `rel_path` under `skill_dir`, refusing symlinks at any parent or leaf segment.
+pub fn write_skill_file_no_follow(
+    skill_dir: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, SkillBundleError> {
+    validate_rel_path(rel_path)?;
+    let root_meta = fs::symlink_metadata(skill_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!(
+                "Skill directory is invalid or a symlink: {}",
+                skill_dir.display()
+            ),
+        ));
+    }
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let parent_dir = if segments.len() > 1 {
+        ensure_dir_chain_no_follow(skill_dir, &segments[..segments.len() - 1].join("/"))?
+    } else {
+        skill_dir.to_path_buf()
+    };
+    let target = parent_dir.join(segments[segments.len() - 1]);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected at target file: {}", target.display()),
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(SkillBundleError::rejected(
+                "non_regular_file",
+                format!("Target path is not a regular file: {}", target.display()),
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(&target) {
+        Ok(f) => f,
+        Err(err) => {
+            if fs::symlink_metadata(&target)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Symlink rejected at target file: {}", target.display()),
+                ));
+            }
+            return Err(err.into());
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)?;
+    Ok(target)
 }
 
 #[cfg(windows)]

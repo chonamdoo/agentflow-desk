@@ -88,9 +88,7 @@ pub fn try_resources_list(catalog: &SkillCatalog, params: &Value) -> Option<Resu
     if !declares_native_protocol(params) {
         return None;
     }
-    Some(
-        resources_list_with(catalog, params, |entry| entry.native_uri.as_str()).map(mark_cacheable),
-    )
+    Some(resources_list_with(catalog, params, |file| file.native_uri.as_str()).map(mark_cacheable))
 }
 
 /// Serves `resources/read` for native SEP-2640 URIs, returning `None` for any other URI.

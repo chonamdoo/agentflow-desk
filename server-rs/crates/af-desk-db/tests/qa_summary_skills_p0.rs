@@ -630,3 +630,87 @@ fn b3_through_b13_and_x1_through_x8_release_binding_gate_and_non_skill_isolation
 
     let _ = fs::remove_dir_all(&bots_root);
 }
+
+#[test]
+fn multi_file_desk_skill_release_pins_resolves_and_rejects_companion_tamper() {
+    let db = open_db();
+    seed_project_and_bot(&db);
+    let bots_root = temp_bots_root("multi-file-tdd");
+
+    let tdd = reviewed_releases()
+        .expect("reviewed releases")
+        .iter()
+        .find(|r| r.id == "tdd" && r.release.version == "1.0.0")
+        .expect("tdd@1.0.0 release");
+    assert!(tdd.release.files.len() >= 3);
+    let expected_skill_md_sha = tdd
+        .release
+        .files
+        .iter()
+        .find(|f| f.rel_path == "SKILL.md")
+        .expect("SKILL.md entry")
+        .sha256
+        .clone();
+
+    let installed = db
+        .install_bot_skill_release(
+            "bot-qa",
+            &bots_root,
+            "tdd",
+            "1.0.0",
+            &tdd.release.tree.sha256,
+        )
+        .expect("install multi-file tdd@1.0.0");
+    assert_eq!(installed["ok"], true);
+    assert_eq!(installed["treeSha256"], tdd.release.tree.sha256);
+
+    let manifest_raw: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT manifest_json FROM bot_skill_catalog WHERE bot_id = 'bot-qa' AND skill_id = 'tdd'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("read manifest_json");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse manifest");
+    let entries = manifest.as_array().expect("manifest array");
+    assert_eq!(entries.len(), tdd.release.files.len());
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["relPath"] == "references/mocking.md" && e["role"] == "reference")
+    );
+
+    let resolved = db
+        .resolve_pinned_bot_skill_for_turn("bot-qa", &bots_root, "tdd")
+        .expect("resolve multi-file tdd");
+    assert_eq!(resolved.skill_id, "tdd");
+    assert_eq!(resolved.tree_sha256, tdd.release.tree.sha256);
+    let binding = resolved
+        .release_binding
+        .expect("verified multi-file release binding");
+    assert_eq!(binding.release_id, "desk/tdd");
+    assert_eq!(binding.skill_md_sha256, expected_skill_md_sha);
+    assert_eq!(binding.tree_sha256, tdd.release.tree.sha256);
+
+    let companion = bots_root.join("bot-qa/skills/tdd/references/mocking.md");
+    assert!(companion.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    let orig = fs::read_to_string(&companion).expect("read companion");
+    fs::write(&companion, format!("{orig}\ntampered\n")).expect("tamper companion");
+    let err = db
+        .resolve_pinned_bot_skill_for_turn("bot-qa", &bots_root, "tdd")
+        .unwrap_err();
+    match err {
+        DbError::Conflict { code, .. } => assert_eq!(code, "skill_pin_mismatch"),
+        other => panic!("unexpected error after companion tamper: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&bots_root);
+}

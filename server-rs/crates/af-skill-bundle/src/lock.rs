@@ -263,7 +263,10 @@ pub(crate) fn validate_release_metadata(
     if !has_skill_md {
         return Err(SkillBundleError::rejected(
             "invalid_release_files",
-            format!("Release {skill_id}@{} must declare SKILL.md", release.version),
+            format!(
+                "Release {skill_id}@{} must declare SKILL.md",
+                release.version
+            ),
         ));
     }
     Ok(())

@@ -60,7 +60,9 @@ fn discover_declares_resources_and_skills_extension_without_directory_read() {
 #[test]
 fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
     let source = qa_summary_source();
-    let expected_total = load_embedded_publish_config().expect("publish config").len();
+    let expected_total = load_embedded_publish_config()
+        .expect("publish config")
+        .len();
     for wire in wires() {
         let mut all_skills = Vec::new();
         let mut cursor: Option<String> = None;
@@ -111,17 +113,59 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
             .iter()
             .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
             .expect("tdd mocking companion");
-        let mocking_read = call(
-            &wire,
-            "resources/read",
-            json!({"uri": mocking_res["uri"]}),
-        );
+        let mocking_read = call(&wire, "resources/read", json!({"uri": mocking_res["uri"]}));
         validate_cacheable(&mocking_read["result"], CACHE_TTL_MS, "public")
             .expect("companion read cacheable");
         let mocking_text = mocking_read["result"]["contents"][0]["text"]
             .as_str()
             .expect("mocking text");
         verify_read_bytes(mocking_res, mocking_text).expect("companion bytes match digest");
+
+        let unknown_companion = call(
+            &wire,
+            "resources/read",
+            json!({"uri": "skill://desk/releases/1.0.0/tdd/references/nonexistent.md"}),
+        );
+        assert_eq!(unknown_companion["error"]["code"], -32602);
+
+        let mut all_resources = Vec::new();
+        let mut res_cursor: Option<String> = None;
+        loop {
+            let params = match &res_cursor {
+                Some(c) => native_params(json!({ "cursor": c })),
+                None => native_params(json!({})),
+            };
+            let res_list = call(&wire, "resources/list", params);
+            validate_cacheable(&res_list["result"], CACHE_TTL_MS, "public")
+                .expect("resources/list cacheable");
+            let page = res_list["result"]["resources"]
+                .as_array()
+                .expect("resources array");
+            all_resources.extend(page.iter().cloned());
+            res_cursor = res_list["result"]
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if res_cursor.is_none() {
+                break;
+            }
+        }
+        assert!(all_resources.len() > expected_total);
+        let listed_mocking = all_resources
+            .iter()
+            .find(|r| r["uri"] == "skill://desk/releases/1.0.0/tdd/references/mocking.md")
+            .expect("companion listed in native resources/list");
+        assert_eq!(listed_mocking["name"], "tdd/references/mocking.md");
+        assert_eq!(listed_mocking["mimeType"], "text/markdown");
+        assert_eq!(listed_mocking["digest"], mocking_res["digest"]);
+        let listed_schema = all_resources
+            .iter()
+            .find(|r| {
+                r["uri"]
+                    == "skill://desk/releases/1.0.0/security-audit/references/report-schema.json"
+            })
+            .expect("json companion listed in resources/list");
+        assert_eq!(listed_schema["mimeType"], "application/json");
     }
 }
 

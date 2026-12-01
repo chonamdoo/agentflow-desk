@@ -283,7 +283,9 @@ fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
     assert_eq!(init["result"]["protocolVersion"], BETA_PROTOCOL_VERSION);
     assert!(init["result"]["capabilities"].get("tools").is_none());
 
-    let expected_total = load_embedded_publish_config().expect("publish config").len();
+    let expected_total = load_embedded_publish_config()
+        .expect("publish config")
+        .len();
     let mut all_skills = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -292,7 +294,9 @@ fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
             None => json!({}),
         };
         let list = wire
-            .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":params}))
+            .dispatch_request(
+                &json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":params}),
+            )
             .expect("skills/list");
         assert_eq!(list["result"]["resultType"], "complete");
         let page = list["result"]["skills"].as_array().expect("skills array");
@@ -561,6 +565,7 @@ fn standard_tools_and_prompts_reject_invalid_inputs_and_ambiguous_ids() {
         json!({"jsonrpc":"2.0","id":14,"method":"ping","params":"bad"}),
         json!({"jsonrpc":"2.0","id":15,"method":"initialize","params":123}),
         json!({"jsonrpc":"2.0","id":16,"method":"resources/list","params":[]}),
+        json!({"jsonrpc":"2.0","id":19,"method":"resources/read","params":{"uri":"skill://desk/tdd/1.0.0/references/nonexistent.md"}}),
         json!({"jsonrpc":"2.0","id":17,"method":"tools/list","params":null}),
         json!({"jsonrpc":"2.0","id":18,"method":"prompts/list","params":false}),
     ] {

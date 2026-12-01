@@ -46,6 +46,12 @@ pub struct SkillCatalog {
 /// Paginated slice of reviewed skill entries and an optional next cursor.
 pub type SkillPage<'a> = (Vec<&'a PublishedSkillEntry>, Option<String>);
 
+/// Paginated slice of `(skill, file)` pairs and an optional next cursor.
+pub type ResourcePage<'a> = (
+    Vec<(&'a PublishedSkillEntry, &'a PublishedSkillFile)>,
+    Option<String>,
+);
+
 /// RPC error pair `(code, message)`.
 pub type RpcErr = (i64, String);
 
@@ -100,6 +106,60 @@ pub fn page_bounds(
     Ok((start, end, (end < len).then(|| end.to_string())))
 }
 
+fn build_published_files(
+    found: &ReviewedRelease,
+    parsed_name: &str,
+) -> Result<Vec<PublishedSkillFile>, String> {
+    let bytes_by_path: BTreeMap<&str, &'static [u8]> = found.files.iter().copied().collect();
+    let ordered_locked = found
+        .release
+        .files
+        .iter()
+        .filter(|f| f.rel_path == SKILL_MD)
+        .chain(
+            found
+                .release
+                .files
+                .iter()
+                .filter(|f| f.rel_path != SKILL_MD),
+        );
+    let mut files = Vec::with_capacity(found.release.files.len());
+    for locked in ordered_locked {
+        let raw = bytes_by_path.get(locked.rel_path.as_str()).ok_or_else(|| {
+            format!(
+                "Embedded file '{}' missing for {}@{}",
+                locked.rel_path, found.id, found.release.version
+            )
+        })?;
+        let file_text = std::str::from_utf8(raw)
+            .map_err(|e| format!("File '{}' UTF-8 error: {e}", locked.rel_path))?
+            .to_string();
+        files.push(PublishedSkillFile {
+            rel_path: locked.rel_path.clone(),
+            uri: canonical_resource_uri(&found.id, &found.release.version, &locked.rel_path),
+            native_uri: native_resource_uri(&found.release.version, parsed_name, &locked.rel_path),
+            mime_type: text_mime_type_for(&locked.rel_path).to_string(),
+            raw_text: file_text,
+            byte_len: locked.bytes,
+            digest: format!("sha256:{}", locked.sha256),
+        });
+    }
+    Ok(files)
+}
+
+fn published_file_json(file: &PublishedSkillFile, include_text: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert("uri".to_string(), json!(file.uri));
+    obj.insert("relPath".to_string(), json!(file.rel_path));
+    obj.insert("mimeType".to_string(), json!(file.mime_type));
+    obj.insert("bytes".to_string(), json!(file.byte_len));
+    obj.insert("digest".to_string(), json!(file.digest));
+    if include_text {
+        obj.insert("text".to_string(), json!(file.raw_text));
+    }
+    Value::Object(obj)
+}
+
 impl SkillCatalog {
     /// Builds a verified catalog from the embedded reviewed registry and publish config.
     pub fn from_embedded(only_id: Option<&str>) -> Result<Self, String> {
@@ -139,70 +199,21 @@ impl SkillCatalog {
             }
             let parsed = verify_release_files(&found.id, &found.release, &found.files)
                 .map_err(|e| format!("Embedded release failed verification: {e}"))?;
-            let raw_text = std::str::from_utf8(found.raw_skill_md)
-                .map_err(|e| format!("SKILL.md UTF-8 error: {e}"))?
-                .to_string();
-            let uri = canonical_skill_uri(&found.id, &found.release.version);
-            let skill_md_lock = found
-                .release
-                .files
-                .iter()
-                .find(|f| f.rel_path == SKILL_MD)
+            let files = build_published_files(found, &parsed.name)?;
+            let skill_md = files
+                .first()
                 .ok_or_else(|| format!("Locked SKILL.md missing for {pub_id}@{pub_ver}"))?;
-            let digest = format!("sha256:{}", skill_md_lock.sha256);
-            let native_uri = native_skill_uri(&found.release.version, &parsed.name);
-
-            let bytes_by_path: BTreeMap<&str, &'static [u8]> =
-                found.files.iter().copied().collect();
-            let mut ordered_locked: Vec<&_> = found
-                .release
-                .files
-                .iter()
-                .filter(|f| f.rel_path == SKILL_MD)
-                .collect();
-            ordered_locked.extend(
-                found
-                    .release
-                    .files
-                    .iter()
-                    .filter(|f| f.rel_path != SKILL_MD),
-            );
-            let mut files = Vec::with_capacity(ordered_locked.len());
-            for locked in ordered_locked {
-                let raw = bytes_by_path.get(locked.rel_path.as_str()).ok_or_else(|| {
-                    format!(
-                        "Embedded file '{}' missing for {pub_id}@{pub_ver}",
-                        locked.rel_path
-                    )
-                })?;
-                let file_text = std::str::from_utf8(raw)
-                    .map_err(|e| format!("File '{}' UTF-8 error: {e}", locked.rel_path))?
-                    .to_string();
-                files.push(PublishedSkillFile {
-                    rel_path: locked.rel_path.clone(),
-                    uri: canonical_resource_uri(&found.id, &found.release.version, &locked.rel_path),
-                    native_uri: native_resource_uri(
-                        &found.release.version,
-                        &parsed.name,
-                        &locked.rel_path,
-                    ),
-                    mime_type: text_mime_type_for(&locked.rel_path).to_string(),
-                    raw_text: file_text,
-                    byte_len: locked.bytes,
-                    digest: format!("sha256:{}", locked.sha256),
-                });
-            }
-
+            let uri = skill_md.uri.clone();
             let entry = PublishedSkillEntry {
                 uri: uri.clone(),
-                native_uri,
+                native_uri: skill_md.native_uri.clone(),
                 id: found.id.clone(),
                 version: found.release.version.clone(),
                 name: parsed.name.clone(),
                 description: parsed.description.clone(),
-                raw_text,
-                byte_len: skill_md_lock.bytes,
-                digest,
+                raw_text: skill_md.raw_text.clone(),
+                byte_len: skill_md.byte_len,
+                digest: skill_md.digest.clone(),
                 manifest: parsed.raw_frontmatter,
                 files,
             };
@@ -259,6 +270,18 @@ impl SkillCatalog {
             .filter_map(|uri| self.allowlist_by_uri.get(uri))
             .collect();
         Ok((entries, next_cursor))
+    }
+
+    /// Returns one page of all locked files across published skills (`SKILL.md` first per skill).
+    pub fn paginate_resources(&self, cursor: Option<&str>) -> Result<ResourcePage<'_>, RpcErr> {
+        let all: Vec<(&PublishedSkillEntry, &PublishedSkillFile)> = self
+            .ordered_uris
+            .iter()
+            .filter_map(|uri| self.allowlist_by_uri.get(uri))
+            .flat_map(|entry| entry.files.iter().map(move |file| (entry, file)))
+            .collect();
+        let (start, end, next_cursor) = page_bounds(all.len(), self.page_size, cursor)?;
+        Ok((all[start..end].to_vec(), next_cursor))
     }
 
     /// Looks up a skill strictly by its exact canonical URI.
@@ -334,15 +357,7 @@ pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
     let files: Vec<Value> = entry
         .files
         .iter()
-        .map(|file| {
-            json!({
-                "uri": file.uri,
-                "relPath": file.rel_path,
-                "mimeType": file.mime_type,
-                "bytes": file.byte_len,
-                "digest": file.digest
-            })
-        })
+        .map(|file| published_file_json(file, false))
         .collect();
     json!({
         "uri": entry.uri,
@@ -360,16 +375,7 @@ pub fn skill_inline_payload_json(entry: &PublishedSkillEntry) -> Value {
     let files: Vec<Value> = entry
         .files
         .iter()
-        .map(|file| {
-            json!({
-                "uri": file.uri,
-                "relPath": file.rel_path,
-                "mimeType": file.mime_type,
-                "bytes": file.byte_len,
-                "digest": file.digest,
-                "text": file.raw_text
-            })
-        })
+        .map(|file| published_file_json(file, true))
         .collect();
     json!({
         "resultType": "inline",

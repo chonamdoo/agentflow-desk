@@ -80,7 +80,10 @@ pub fn build_reviewed_registry_with_files(
                 .ok_or_else(|| {
                     SkillBundleError::rejected(
                         "missing_skill_file",
-                        format!("Embedded SKILL.md missing for {}@{}", entry.id, release.version),
+                        format!(
+                            "Embedded SKILL.md missing for {}@{}",
+                            entry.id, release.version
+                        ),
                     )
                 })?;
             out.push(ReviewedRelease {
