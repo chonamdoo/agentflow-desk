@@ -24,6 +24,7 @@ dependencies = [
  "af-desk-db",
  "af-redact",
  "af-skill-bundle",
+ "af-skills-sync",
  "bytes",
  "chrono",
  "futures-util",
@@ -97,6 +98,18 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "af-skills-sync"
+version = "0.1.0"
+dependencies = [
+ "af-skill-bundle",
+ "af-skills-sync",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

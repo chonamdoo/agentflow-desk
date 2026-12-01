@@ -84,6 +84,7 @@ pub struct ServerState {
     pub batch4_state: Arc<Batch4State>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
     pub tailscale_serve: Arc<TailscaleServeManager>,
+    pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -94,6 +95,21 @@ impl ServerState {
         config: Config,
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_config_with_trust_anchors(
+            config,
+            bound_port,
+            resume_handler,
+            af_skills_sync::TrustAnchors::compiled(),
+        )
+        .await
+    }
+
+    pub async fn from_config_with_trust_anchors(
+        config: Config,
+        bound_port: u16,
+        resume_handler: Option<ResumeHandler>,
+        trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -217,6 +233,18 @@ impl ServerState {
                 );
             }
         }
+        let skills_sync = match (&data_dir, config.legacy_upstream.is_none()) {
+            (Some(dir), true) => {
+                let sync = crate::skills_sync::build(
+                    dir,
+                    trust_anchors,
+                    tokio::runtime::Handle::current(),
+                );
+                crate::skills_sync::spawn_loop(Arc::clone(&sync), shutdown_tx.subscribe());
+                Some(sync)
+            }
+            _ => None,
+        };
         Ok(Self {
             config,
             auth,
@@ -234,6 +262,7 @@ impl ServerState {
             batch4_state,
             model_discovery,
             tailscale_serve,
+            skills_sync,
             qa_browser,
             shutdown_tx,
             resume_deadline_tx,
@@ -415,10 +444,30 @@ pub async fn spawn_server(
     config: Config,
     resume_handler: Option<ResumeHandler>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_with_trust_anchors(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+    )
+    .await
+}
+
+pub async fn spawn_server_with_trust_anchors(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    trust_anchors: af_skills_sync::TrustAnchors,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
-    let state =
-        Arc::new(ServerState::from_config(config, local_addr.port(), resume_handler).await?);
+    let state = Arc::new(
+        ServerState::from_config_with_trust_anchors(
+            config,
+            local_addr.port(),
+            resume_handler,
+            trust_anchors,
+        )
+        .await?,
+    );
     let server_state = Arc::clone(&state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
