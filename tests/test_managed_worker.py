@@ -205,7 +205,7 @@ def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_p
     assert sh.af(rp, "run-tasks", "--collect", "--run", body["run"]).returncode == 2
 
 
-@pytest.mark.parametrize("host", ["claude", "codex", "omp", "pi", "generic"])
+@pytest.mark.parametrize("host", ["claude", "codex", "omp", "pi", "agy", "generic"])
 def test_default_managed_single_task_applies_its_candidate_on_every_installed_host(af_bin: Path, tmp_path: Path, host: str):
     """C1 — 원장 해당 없음 — 설치된 host(claude·codex·omp·pi·generic)와 무관하게 기본 managed 단일 task(`af run-tasks`)는 후보를
     int ws에 적용한다(rc 0, int ws HEAD가 후보). 수집은 quarantine(`managed-quarantine/q-<nonce>`, `init --bare --template=`이라

@@ -1,7 +1,7 @@
 """L-D host conformance (design §32.x `feat/1b-host-conformance`; §8.2, §19
 host conformance row; multi r1 §4.1–§4.5, K6·K7·K8).
 
-The catalog C01–C21 × host lives in ``tests/fixtures/host/conformance/``;
+The catalog C01–C24 × host lives in ``tests/fixtures/host/conformance/``;
 ``assets/conformance.json`` is the shipped record of what was checked and
 measured and of the grades derived from it. Grades are display only: no
 value here is an input of ``next()``, a gate or run admission (#295).
@@ -29,7 +29,7 @@ import verify_helpers as vh
 LD = {"pass", "not_applicable", "deferred", "no_adapter"}
 LH = {"pass", "fail", "inconclusive", "unmeasured", "not_applicable"}
 EXPECT = {"full", "degraded", "none"}
-CHECK_IDS = [f"C{i:02d}" for i in range(1, 22)]
+CHECK_IDS = [f"C{i:02d}" for i in range(1, 25)]
 NODE = re.compile(r"^tests/[a-z0-9_/]+\.py::test_[a-z0-9_]+$")
 
 
@@ -42,7 +42,7 @@ def _defined(node: str) -> bool:
 # --- the catalog -----------------------------------------------------------------------
 
 def test_catalog_covers_c01_to_c21_for_every_host_with_existing_guards():
-    """원장 #195 — 유지(host별 실제 payload 모양이 같은 보호에 닿는가를 fixture로 고정; multi r1 C01–C21) — 설계 §32.x: 카탈로그는 C01–C21 × 다섯 host 칸을 전부 갖고, `ld: pass` 칸은 실재하는 guard를, 그 밖의 칸은 사유를 적는다(`not_applicable`은 통과가 아니다)."""
+    """원장 #195 — 유지(host별 실제 payload 모양이 같은 보호에 닿는가를 fixture로 고정; multi r1 C01–C21, agy C22–C24) — 설계 §32.x: 카탈로그는 C01–C24 × 여섯 host 칸을 전부 갖고, `ld: pass` 칸은 실재하는 guard를, 그 밖의 칸은 사유를 적는다(`not_applicable`은 통과가 아니다)."""
     cat = cl.catalog()
     assert cat["schema"] == 1 and tuple(cat["hosts"]) == cl.HOSTS
     assert list(cat["checks"]) == CHECK_IDS
@@ -294,7 +294,7 @@ def _done_run(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, dict]:
     spec = sh.write(tmp / "spec.md", rh.SPEC)
     body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
     work = sh.to_work(rp, body["run"], ws=sh.ws_of(body))
-    if host != "generic":
+    if host not in ("generic", "agy"):
         # The session binds from the real `continue` output and its test run is spooled.
         ws = sh.ws_of(body)
         ctx = {"SESSION": cl.SESSION, "HOME": str(rp.home), "CWD": str(ws)}
@@ -311,9 +311,9 @@ def _done_run(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, dict]:
 
 
 def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §32.x C18·C08·multi r1 §4.1 (c)·K1 (a) 판정 동등성: 같은 시나리오를 Claude·Codex·OMP(hook 발화·spool)와 generic(`--hosts none`, hook 0)으로 돌리면 모두 `done`에 닿고 투영 schema 1이 같다."""
+    """원장 해당 없음 — 설계 §32.x C18·C08·multi r1 §4.1 (c)·K1 (a) 판정 동등성: 같은 시나리오를 Claude·Codex·OMP(hook 발화·spool)와 agy(`--hosts agy` 등록만 — 결속·spool 없음)·generic(`--hosts none`, hook 0)으로 돌리면 모두 `done`에 닿고 투영 schema 1이 같다."""
     projections = {}
-    for i, host in enumerate(("claude", "codex", "omp", "generic")):
+    for i, host in enumerate(("claude", "codex", "omp", "agy", "generic")):
         # Equal-length roots: render pointers name absolute run-dir paths (§34 r1 8, #111 P3),
         # so `render.emitted` byte counts follow the root's length, not the host.
         root = tmp_path / f"host{i}"
@@ -322,12 +322,13 @@ def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: P
         rows = cl.replay_rows(rp.binary, rp.leader, rp.home, body["run"])
         projections[host] = cl.projection(records, rows, root=root, run=body["run"],
                                           run_dir=lf.run_dir(rp.common, body["run"]), ws=sh.ws_of(body))
-        if host != "generic":
+        if host not in ("generic", "agy"):
             # The hooks really ran (bind, then spool); 1a never collects the spool into the
             # ledger, so the masked `evidence.command{source: hook}` rule has nothing to drop here.
             assert len(bh.spool_records(sh.ws_of(body))) == 1
     assert projections["claude"]["decisions"][-1] == {"decision": "done"}
     assert projections["claude"] == projections["generic"] == projections["codex"] == projections["omp"]
+    assert projections["agy"] == projections["generic"]
 
 
 def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_path: Path):

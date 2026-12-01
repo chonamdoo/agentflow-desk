@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 CONFORMANCE = HERE / "fixtures" / "host" / "conformance"
 REPO = HERE.parent
 ASSET = REPO / "assets" / "conformance.json"
-HOSTS = ("claude", "codex", "omp", "pi", "generic")
+HOSTS = ("claude", "codex", "omp", "pi", "agy", "generic")
 ROLES = ("session", "worker", "reviewer")
 SESSION = "sess-conf"
 PROJECTION_SCHEMA = 1
@@ -123,7 +123,7 @@ def fill(node, values: dict[str, str]):
 
 
 INSTALL_ARGS = {"claude": (), "generic": ("--hosts", "none"), "codex": ("--hosts", "codex"),
-                "omp": ("--hosts", "omp"), "pi": ("--hosts", "pi")}
+                "omp": ("--hosts", "omp"), "pi": ("--hosts", "pi"), "agy": ("--hosts", "agy")}
 # The post-tool fixture a host binds from (`bound` rows).
 BIND_FIXTURE = {"claude": "claude/post_tool_use.json", "codex": "codex/post_tool_use.json",
                 "omp": "omp/tool_result.json", "pi": "pi/tool_result.json"}

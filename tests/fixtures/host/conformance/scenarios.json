@@ -30,6 +30,30 @@
       }
      ]
     },
+    "agy": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}${RECEIPT_STATUS}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "bindings": 0
+       }
+      }
+     ]
+    },
     "generic": {
      "steps": [
       {
@@ -146,6 +170,33 @@
           "session_id": "sess-conf"
          }
         }
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "spool": {
+         "count": 0
+        },
+        "bindings": 0
        }
       }
      ]
@@ -312,6 +363,33 @@
           "host": "claude"
          }
         }
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use_failure.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "spool": {
+         "count": 0
+        },
+        "bindings": 0
        }
       }
      ]
@@ -534,6 +612,33 @@
        }
       }
      ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/pre_tool_use_write_file.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "deny"
+         }
+        },
+        "stdout_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
     }
    }
   },
@@ -617,6 +722,30 @@
         "exit": 2,
         "stdout": "",
         "stderr_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/pre_tool_use_run_command.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "deny"
+         }
+        },
+        "stdout_has": [
          "[destructive_command_reach]"
         ]
        }
@@ -823,6 +952,31 @@
         "exit": 0,
         "stdout": "",
         "bindings": 1
+       }
+      }
+     ]
+    },
+    "agy": {
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "agy",
+       "fixture": "agy/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "allow"
+         }
+        },
+        "stdout_has": [
+         "{\"decision\":\"allow\"}"
+        ],
+        "bindings": 0
        }
       }
      ]

@@ -39,8 +39,9 @@ import review_helpers as rh
 import start_helpers as sh
 import verify_helpers as vh
 
-HOSTS = ("claude", "codex", "omp", "pi", "generic")
+HOSTS = ("claude", "codex", "omp", "pi", "agy", "generic")
 HOOK_HOSTS = HOSTS[:-1]
+NO_BINDING_HOSTS = ("agy", "generic")
 
 
 # --- install with a host choice ---------------------------------------------------------------------------
@@ -60,8 +61,8 @@ def _install_for(monkeypatch, host: str) -> None:
 # --- the hooks of a host session --------------------------------------------------------------------------
 
 def _fire(rp, ws: Path, host: str, lifecycle_stdout: str, command: str, fired: dict, label: str) -> None:
-    """The hook calls a `host` session makes at this point; generic fires nothing. Every call must succeed (rc 0)."""
-    if host == "generic":
+    """The hook calls a `host` session makes at this point; generic and agy (no binding, nothing to fire) fire nothing. Every call must succeed (rc 0)."""
+    if host in NO_BINDING_HOSTS:
         return
     ctx = {"SESSION": cl.SESSION, "HOME": str(rp.home), "CWD": str(ws)}
     out = {}
@@ -345,7 +346,7 @@ def _hooks_left_a_trace(host: str, points: dict, fired: dict, expect: set[str]) 
     run made a live binding and a spool record (`_fire`); `expect` are hook-origin records the controller collected
     into the ledger afterwards (they are the masked types, so the projection hides them and they shift later seqs)."""
     last = list(points.values())[-1]
-    if host == "generic":
+    if host in NO_BINDING_HOSTS:
         assert not fired and not _hook_origin(last), (fired, _hook_origin(last))
         return
     assert fired, host

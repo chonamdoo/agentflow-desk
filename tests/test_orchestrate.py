@@ -1000,7 +1000,7 @@ def uuid7() -> uuid.UUID:
 
 # --- C1: the integrator's view sees the same ignore meaning as the tree observer ---------------------------------
 
-HOSTS = ("claude", "codex", "omp", "pi", "generic")
+HOSTS = ("claude", "codex", "omp", "pi", "agy", "generic")
 
 
 @pytest.mark.parametrize("host", HOSTS)

@@ -24,7 +24,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 ASSET = REPO / "assets" / "conformance.json"
 FIXTURES = REPO / "tests" / "fixtures" / "host" / "conformance"
-HOSTS = ("claude", "codex", "omp", "pi", "generic")
+HOSTS = ("claude", "codex", "omp", "pi", "agy", "generic")
 ROLES = ("session", "worker", "reviewer")
 
 
