@@ -443,6 +443,7 @@ af --remote <별칭> <동사> [인자…]
 - **`apply` 층의 주체 조임(`DC-1a`).** `skill_apply::ready()`(`af:af-cli/src/skill_apply.rs:89`)와 `stack_apply::ready()`(`af:af-cli/src/stack_apply.rs:81`)의 주체 검사를 `principal == Principal::Ci`에서 `principal != Principal::Human`으로 조인다(run 종료 뒤에도 잎에 남은 워커와 역할 범위 차단).
 - **범위 판정 fail-closed 보강(`classify_scope()`).** `--run`이 없는 동사(`skill`·`stack` 등)에서 `/proc/self/cgroup`이 af 범위 모양(`run-*/…`, `role-*`, `start-*`)인데 이를 확인해 줄 `scope.json` 뿌리를 읽거나 맞출 수 없으면(예: `scope.json` 삭제 또는 `AGENT_FLOW_STATE_ROOT` 변경) `Outside`로 내리지 않고 `Error`로 돌려준다(쓰기 0, `forbidden_in_leaf`).
 - **M0/M7 경계(`DC-1b`).** `DC-1a`는 `af` 동사 경로를 닫으며(모델 11 `pin_verb_guard`, `apply_human_only`, `error_fail_closed`), 같은 OS 사용자의 파일 직접 쓰기 차단(`pin_write_guard`, `run_hole`)은 **M7 러너 격리(`G7`, `DC-1b`)** 범위다(§0, §5.4).
+- **managed 사용자 계층 스킬 동사(#178, ADR-0010 §2.5.5).** 범위 안(`WorkerLeaf`, `ControlOrTaskLeaf`, `RoleScope`, `StartScope`, `Error`)에서 `skill user put`, `skill user remove`, `skill user trust-key add`, `skill user trust-key remove`는 pin 쓰기 동사와 같이 거부한다(`forbidden_in_leaf`·`forbidden_role`, 종료 코드 2, 쓰기 0, `--dry-run` 없음). 범위 밖에서는 `put`·`remove`가 `Human`과 `Ci`를 통과시키고 `Worker`를 거부하며, 서명은 모든 주체에 필수다(`put`). `trust-key add|remove`는 사람 주체(`AF_HUMAN_SURFACE=1` 또는 터미널)만 통과한다. Desk 동기화기는 표지와 표준 입력이 없는 호출이라 코어가 `Ci`로 유도한다(§7.1).
 
 **(2) 표면을 적지 않는다.** 기준 코드는 genesis에 호출의 출처를 남긴다: `leader.observed`의 `actor.host`(`principal_actor`)와 `host_compat.observed`(`af:af-cli/src/start.rs`의 genesis 조립부. 둘 다 `Principal::host()`에서 온다). 호스트 세션 표지가 있는 환경에서 부른 것과 터미널에서 부른 것의 바이트가 달라진다(기준 코드의 `AF_HOST_SESSION`은 `generic` 호스트의 표지이고 그 이름을 남긴다, `af:af-host/src/lib.rs`). 그래서:
 
@@ -609,6 +610,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - 기한: 쓰기 60초(`start`는 600초, `hold --global`은 600초), 읽기 10초. 넘으면 SIGTERM, 2초 뒤 SIGKILL.
 - 호출마다 `<home>/af-calls.jsonl`에 `{"seq","kind","argv","exe","code","human"}` 한 줄.
 - **`publish` 전용 Git 자격 주입 (#135, K3).** 헤드리스 호스트에서 호출기는 `af publish` 호출에 한해 GitHub 쓰기 자격을 자식 환경(`GH_TOKEN` 및 인라인 git credential helper, `credential.helper=` 비움)에 싣는다. 토큰은 루트 볼륨(`/etc/afdesk/git-credential`, 소유자 `afdesk`, `0400`)에서 서버 기동 시 읽어 **서버 메모리에만** 보관하며 `process.env`, 러너(별도 유닛)·워커 환경, 로그, `af-calls.jsonl`, 원격 URL, `.git/config`, 데이터 볼륨에는 두지 않는다. 자격 파일 경로가 데이터 볼륨이나 저장소 아래면 서버는 뜨지 않는다.
+- **스킬 동기화 호출(#178, ADR-0010 §2.6).** `server-rs`의 동기화기(`af-skills-sync`)는 `af`를 직접 실행하지 않고 호출기를 거쳐 호출 하나씩만 낸다: `skill user put <name> --from <dir> --signature <file>`, `skill user remove <name>`(둘 다 `human` 없음, cwd `<home>`, 쓰기 기한 60초), 소유자 화면 조작 `POST /api/skills/sync/trust-key`가 부르는 `skill user trust-key add <file>`(`human: true`, 빌드에 들어 있는 신뢰 키 id만, 모바일 세션 거절). 상태를 바꾸는 것은 이 `af` 동사뿐이고 동기화기는 코어 사용자 계층을 직접 쓰지 않는다. 기능은 삭제 가능한 B 장치이며 새 비활성화 스위치는 없다: `AFDESK_B_OFF=1`, `<home>/skills-sync.json`의 `enabled: false`, 파일 없음이 끈다.
 
 ### 7.2 변환표
 
@@ -668,6 +670,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Electron 또는 Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories` |
 | `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) | 기존 거절 목록 + `/api/qa-node/*` |
 | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
+| `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
 
 - **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
 - **Tailscale Serve의 수명.** 헤드리스 호스트는 "Serve를 원함"을 `<home>`에 기록해 두고, 서버 기동 시 모드(§26.4)에 따라 `normal`·`boot-hold`에서는 이전 잔여 매핑 정리 뒤 Serve를 복원하고, `quarantine`·`adopting`에서는 부팅 가드가 `tailscale serve reset`을 실행한다.
@@ -1433,3 +1436,11 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 1 | §5.3에 범위 안(`WorkerLeaf`, `ControlOrTaskLeaf`, `RoleScope`, `StartScope`, `Error`) 14종 pin 쓰기 동사(`--dry-run`, 인자 없는 `af skill` `Verb::Pick` 포함) 사전 `relay` 거부 규칙, 9종 읽기 동사 허용, `skill_apply`/`stack_apply` `ready()` `!= Principal::Human` 조임, `classify_scope()` cgroup 모양 fail-closed `Error` 보강을 추가했다(`DC-1a`) | 범위 안 호출자가 staging·apply·source 동사로 다음 run의 `T`를 바꾸거나 `scope.json` 누락 시 `Human`으로 떨어지는 틈을 막기 위함(모델 11 `pin_verb_guard`, `apply_human_only`, `error_fail_closed`) | K3(#5), K9(#11) |
 | 2 | §11에 `forbidden_in_leaf`·`forbidden_role`을 등재하고 §16.8·§25.5를 §11에 연결했다. §13에 `AF_TEST_DISABLE` 플래그 `pin_verb_guard`, `apply_human_only`를 추가했다 | `afdesk/1` M0 계약 범위(§1–§6, §8, §11–§14) 안에서 두 거부 코드와 단일 장치 격리 시험을 정의하기 위함 | K3(#5), K9(#11) |
 | 3 | §0 "그 밖"과 §5.4·§18.1에 같은 OS UID 프로세스의 직접 파일 쓰기 차단(`DC-1b`)과 `*-staging.*` 하위 디렉터리 분리를 **M7 러너 격리(`G7`)** 범위로 적고, 그때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로를 켜지 않는다고 명시했다 | `colima` `kernel.apparmor_restrict_unprivileged_userns=1` 환경의 userns 불가, Landlock 조상 동결(`$HOME`·`.git`·`<leader>`·`<state>`), `role-pm`의 `control.jsonl`과 `*-staging.*` 동일 디렉터리 충돌(이슈 #65, Option C) | K2(#4 문서), M2 K21(#37 참고), M7(`G7`) |
+
+### 2026-12-01, 설계 결정 (managed 사용자 계층 스킬 동기화 P1, #178)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §5.3에 `skill user put\|remove\|trust-key add\|remove`의 범위 안 거부와 범위 밖 주체 규칙(`put`·`remove`는 `Human`·`Ci`, `trust-key`는 사람만, `put`은 모든 주체에 서명 필수)을 더했다 | ADR-0010 §2.5.5가 정한 Desk→core 동사의 거부 목록을 코어 설계 정본 §32.x `feat/178-managed-user-skills` 7과 맞추기 위함 | `server-rs/crates/af-skills-sync`, `server-rs/crates/af-desk-server` |
+| 2 | §7.6 접근표에 `desk-skills` 옵트인 루프백 수신 주소·토큰 행을 더했다 | 동기화기가 읽는 서버의 인증과 노출 범위를 접근표에 고정하기 위함(ADR-0010 §2.7) | `server-rs/crates/af-skills-mcp`, `server-rs/crates/af-skills-sync` |
+| 3 | §7.1에 Desk→`af` 스킬 동기화 호출(`skill user put\|remove`는 `human` 없음, `trust-key add`는 `human: true`)과 B 장치의 끄는 방법(새 스위치 없음)을 더했다 | 호출기 한 파일 규칙(IMPLEMENTER-GUIDE §3의 8)과 §13 비활성화 스위치 목록 불변을 지키면서 새 호출의 표면 표지를 적기 위함 | `server-rs/crates/af-desk-server` |

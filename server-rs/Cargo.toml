@@ -5,6 +5,7 @@ members = [
     "crates/af-shadow-verifier",
     "crates/af-skill-bundle",
     "crates/af-skills-mcp",
+    "crates/af-skills-sync",
     "crates/af-desk-db",
     "crates/af-desk-server",
 ]

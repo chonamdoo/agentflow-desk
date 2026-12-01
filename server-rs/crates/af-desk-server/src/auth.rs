@@ -567,6 +567,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
+        || matches_path_prefix(path, "/api/skills/sync/trust-key")
     {
         return true;
     }
@@ -1153,5 +1154,31 @@ fn html_response(
         resp
     } else {
         with_csp_header(resp, csp_host)
+    }
+}
+
+#[cfg(test)]
+mod cds_denied_path_tests {
+    use super::is_cds_denied_path;
+    use http::Method;
+
+    #[test]
+    fn trust_key_registration_is_never_open_to_a_mobile_session() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/skills/sync/trust-key",
+                scope
+            ));
+        }
+    }
+
+    #[test]
+    fn sync_status_stays_readable_by_a_standard_mobile_session() {
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/skills/sync/status",
+            "mobile:standard"
+        ));
     }
 }
