@@ -175,11 +175,99 @@ impl LimitSwitchModalState {
     }
 }
 
+#[derive(Default)]
+struct LimitSwitchInbox {
+    active: Option<LimitSwitchModalState>,
+    pending: VecDeque<ProviderLimitReachedNotice>,
+    revision: u64,
+}
+
+enum LimitSwitchReply {
+    Ignored,
+    Failed,
+    Superseded,
+    Confirmed(ProviderLimitReachedNotice),
+}
+
+impl LimitSwitchInbox {
+    fn receive(&mut self, notice: ProviderLimitReachedNotice) -> Option<ProviderLimitReachedNotice> {
+        if let Some(queued) = self.pending.iter_mut().find(|queued| queued.session_id == notice.session_id) {
+            *queued = notice;
+            return None;
+        }
+        let Some(active) = &self.active else { return Some(notice) };
+        if active.notice == notice {
+            return None;
+        }
+        if active.notice.session_id == notice.session_id && active.patch_gen.is_none() {
+            self.active = None;
+            return Some(notice);
+        }
+        self.pending.push_back(notice);
+        None
+    }
+
+    fn present(&mut self, state: LimitSwitchModalState) {
+        self.revision += 1;
+        self.active = Some(state);
+    }
+
+    fn next(&mut self) -> Option<ProviderLimitReachedNotice> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.pending.pop_front()
+    }
+
+    fn editable(&mut self, revision: u64) -> Option<&mut LimitSwitchModalState> {
+        self.active.as_mut().filter(|state| self.revision == revision && state.patch_gen.is_none())
+    }
+
+    fn dismiss(&mut self, revision: u64) -> bool {
+        if self.editable(revision).is_none() {
+            return false;
+        }
+        self.active = None;
+        true
+    }
+
+    fn fail_patch(&mut self, session_id: &str, patch_gen: u64, message: &str) -> bool {
+        let Some(active) = self.active.as_mut().filter(|state| state.matches_patch(session_id, patch_gen)) else {
+            return false;
+        };
+        if self.pending.iter().any(|notice| notice.session_id == session_id) {
+            self.active = None;
+        } else {
+            active.patch_gen = None;
+            active.error = Some(message.into());
+        }
+        true
+    }
+
+    fn resolve_patch(&mut self, patch: &crate::ConfirmedSessionModelPatch<'_>, matched: bool) -> LimitSwitchReply {
+        let Some(state) = self.active.as_ref().filter(|state| state.matches_patch(patch.session_id, patch.patch_gen)) else {
+            return LimitSwitchReply::Ignored;
+        };
+        if !matched
+            || !same_provider(patch.provider, &state.selection.provider)
+            || patch.model != state.selection.model
+            || patch.effort != state.selection.effort
+        {
+            self.fail_patch(patch.session_id, patch.patch_gen, "선택한 모델로 전환을 확인할 수 없습니다.");
+            return LimitSwitchReply::Failed;
+        }
+        let state = self.active.take().expect("matching switch");
+        if self.pending.iter().any(|notice| notice.session_id == patch.session_id) {
+            LimitSwitchReply::Superseded
+        } else {
+            LimitSwitchReply::Confirmed(state.notice)
+        }
+    }
+}
+
 pub struct LimitSwitchModal {
     connection: u64,
-    notice_revision: u64,
-    state: Option<LimitSwitchModalState>,
-    pending_notices: VecDeque<ProviderLimitReachedNotice>,
+    inbox: LimitSwitchInbox,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     pending_focus: bool,
@@ -190,9 +278,7 @@ impl LimitSwitchModal {
     pub fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
             connection: 0,
-            notice_revision: 0,
-            state: None,
-            pending_notices: VecDeque::new(),
+            inbox: LimitSwitchInbox::default(),
             focus: cx.focus_handle(),
             previous_focus: None,
             pending_focus: false,
@@ -201,7 +287,7 @@ impl LimitSwitchModal {
     }
 
     fn update_focus(&mut self, window: &mut Window, cx: &mut Context<DeskApp>) {
-        if self.state.is_none() {
+        if self.inbox.active.is_none() {
             if let Some(previous_focus) = self.previous_focus.take() {
                 previous_focus.focus(window);
             }
@@ -209,14 +295,6 @@ impl LimitSwitchModal {
             self.previous_focus = window.focused(cx);
             self.focus.focus(window);
         }
-    }
-}
-
-fn queue_latest_notice(queue: &mut VecDeque<ProviderLimitReachedNotice>, notice: ProviderLimitReachedNotice) {
-    if let Some(queued) = queue.iter_mut().find(|queued| queued.session_id == notice.session_id) {
-        *queued = notice;
-    } else {
-        queue.push_back(notice);
     }
 }
 
@@ -228,19 +306,11 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.limit_switch_modal.connection = connection;
-        if let Some(state) = self.limit_switch_modal.state.as_ref() {
-            if state.notice == notice { return; }
-            if state.notice.session_id == notice.session_id && state.patch_gen.is_none() {
-                self.limit_switch_modal.state = None;
-                self.show_limit_switch(notice, cx);
-                self.show_next_limit_switch(cx);
-                cx.notify();
-            } else {
-                queue_latest_notice(&mut self.limit_switch_modal.pending_notices, notice);
-            }
-            return;
+        if let Some(notice) = self.limit_switch_modal.inbox.receive(notice) {
+            self.show_limit_switch(notice, cx);
+            self.show_next_limit_switch(cx);
+            cx.notify();
         }
-        self.show_limit_switch(notice, cx);
     }
 
     fn show_limit_switch(&mut self, notice: ProviderLimitReachedNotice, cx: &mut Context<Self>) {
@@ -262,51 +332,34 @@ impl DeskApp {
             .find(|task| task.session_id.as_deref() == Some(&state.notice.session_id))
             .map(|task| task.title.clone())
             .or_else(|| (state.notice.role == "orchestrator").then(|| "홈 대화".into()));
-        self.limit_switch_modal.notice_revision += 1;
-        self.limit_switch_modal.state = Some(state);
+        self.limit_switch_modal.inbox.present(state);
         self.limit_switch_modal.pending_focus = true;
         self.limit_switch_modal.scroll = ScrollHandle::new();
         cx.notify();
     }
 
-    fn close_limit_switch(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.limit_switch_modal.state.as_mut() else {
-            return;
-        };
-        if state.patch_gen.is_some() {
+    fn close_limit_switch(&mut self, connection: u64, revision: u64, cx: &mut Context<Self>) {
+        if self.limit_switch_modal.connection != connection || !self.limit_switch_modal.inbox.dismiss(revision) {
             return;
         }
-        self.limit_switch_modal.state = None;
         self.show_next_limit_switch(cx);
         cx.notify();
     }
 
     fn show_next_limit_switch(&mut self, cx: &mut Context<Self>) {
-        while self.limit_switch_modal.state.is_none() {
-            let Some(notice) = self.limit_switch_modal.pending_notices.pop_front() else {
-                return;
-            };
+        while let Some(notice) = self.limit_switch_modal.inbox.next() {
             self.show_limit_switch(notice, cx);
         }
     }
 
     fn confirm_limit_switch(&mut self, connection: u64, revision: u64, cx: &mut Context<Self>) {
-        if self.limit_switch_modal.connection != connection || self.limit_switch_modal.notice_revision != revision {
+        if self.limit_switch_modal.connection != connection {
             return;
         }
         let enabled_providers = self.enabled_picker_providers();
-        let Some(state) = self.limit_switch_modal.state.as_mut() else {
+        let Some(state) = self.limit_switch_modal.inbox.editable(revision) else {
             return;
         };
-        if self.limit_switch_modal.pending_notices.iter().any(|notice| notice.session_id == state.notice.session_id) && state.patch_gen.is_none() {
-            self.limit_switch_modal.state = None;
-            self.show_next_limit_switch(cx);
-            cx.notify();
-            return;
-        }
-        if state.patch_gen.is_some() {
-            return;
-        }
 
         let session_id = &state.notice.session_id;
         let current_provider = self
@@ -371,42 +424,31 @@ impl DeskApp {
         idle: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(state) = self.limit_switch_modal.state.as_mut() else {
-            return false;
-        };
-        if !state.matches_patch(patch.session_id, patch.patch_gen) {
-            return false;
-        }
-        if !matched
-            || !same_provider(patch.provider, &state.selection.provider)
-            || patch.model != state.selection.model
-            || patch.effort != state.selection.effort
-        {
-            state.patch_gen = None;
-            state.error = Some("선택한 모델로 전환을 확인할 수 없습니다.".into());
-            cx.notify();
-            return true;
-        }
-        let state = self
-            .limit_switch_modal
-            .state
-            .take()
-            .expect("matching switch");
-        if self.limit_switch_modal.pending_notices.iter().any(|notice| notice.session_id == state.notice.session_id) {
-            self.action_notice = Some(("새 한도 알림이 도착해 이전 요청은 다시 보내지 않았습니다.".into(), true));
-        } else if idle
-            && !self
-                .sessions_meta
-                .get(patch.session_id)
-                .is_some_and(|session| is_active_turn_status(&session.status))
-        {
-            self.backend
-                .send_message(self.limit_switch_modal.connection, state.notice.session_id, state.notice.last_prompt);
-        } else {
-            self.action_notice = Some((
-                "모델을 전환했습니다. 이 대화에서 다른 응답을 처리 중입니다.".into(),
-                true,
-            ));
+        match self.limit_switch_modal.inbox.resolve_patch(patch, matched) {
+            LimitSwitchReply::Ignored => return false,
+            LimitSwitchReply::Failed => {}
+            LimitSwitchReply::Superseded => {
+                self.action_notice = Some(("새 한도 알림이 도착해 이전 요청은 다시 보내지 않았습니다.".into(), true));
+            }
+            LimitSwitchReply::Confirmed(notice) => {
+                if idle && !self.sessions_meta.get(patch.session_id).is_some_and(|session| is_active_turn_status(&session.status)) {
+                    let connection = self.limit_switch_modal.connection;
+                    let retried = self.thread_pane.update(cx, |pane, cx| {
+                        pane.retry_session_prompt(connection, &notice.session_id, notice.last_prompt, cx)
+                    });
+                    if !retried {
+                        self.action_notice = Some((
+                            "모델을 전환했지만 이전 요청은 다시 보내지 않았습니다.".into(),
+                            true,
+                        ));
+                    }
+                } else {
+                    self.action_notice = Some((
+                        "모델을 전환했습니다. 이 대화에서 다른 응답을 처리 중입니다.".into(),
+                        true,
+                    ));
+                }
+            }
         }
         self.show_next_limit_switch(cx);
         cx.notify();
@@ -420,14 +462,10 @@ impl DeskApp {
         message: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(state) = self.limit_switch_modal.state.as_mut() else {
-            return false;
-        };
-        if !state.matches_patch(session_id, patch_gen) {
+        if !self.limit_switch_modal.inbox.fail_patch(session_id, patch_gen, message) {
             return false;
         }
-        state.patch_gen = None;
-        state.error = Some(message.to_string());
+        self.show_next_limit_switch(cx);
         cx.notify();
         true
     }
@@ -439,17 +477,17 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.limit_switch_modal.update_focus(window, cx);
-        let state = self.limit_switch_modal.state.as_ref()?;
+        let state = self.limit_switch_modal.inbox.active.as_ref()?;
         let connection = self.limit_switch_modal.connection;
-        let revision = self.limit_switch_modal.notice_revision;
+        let revision = self.limit_switch_modal.inbox.revision;
         let enabled = state.patch_gen.is_none();
         let (action_bg, action_fg) = primary_action_style(palette, enabled);
         let dialog = div()
             .id("limit-switch-dialog")
             .track_focus(&self.limit_switch_modal.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    this.close_limit_switch(cx);
+                    this.close_limit_switch(connection, revision, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -489,7 +527,7 @@ impl DeskApp {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(palette.s3)))
                                     .on_click(
-                                        cx.listener(|this, _, _, cx| this.close_limit_switch(cx)),
+                                        cx.listener(move |this, _, _, cx| this.close_limit_switch(connection, revision, cx)),
                                     )
                             })
                             .child("닫기"),
@@ -750,7 +788,7 @@ impl DeskApp {
                 button
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(state) = this.limit_switch_modal.state.as_mut()
+                        if let Some(state) = this.limit_switch_modal.inbox.active.as_mut()
                             && state.select(&choice)
                         {
                             cx.notify();
@@ -802,15 +840,110 @@ mod tests {
         }
     }
 
+    fn prompt(session_id: &str, text: &str) -> ProviderLimitReachedNotice {
+        ProviderLimitReachedNotice {
+            session_id: session_id.into(),
+            last_prompt: text.into(),
+            ..notice()
+        }
+    }
+
+    fn present(inbox: &mut LimitSwitchInbox, notice: ProviderLimitReachedNotice) {
+        inbox.present(LimitSwitchModalState::new(notice, &[provider("alternative", "live")]).unwrap());
+    }
+
+    fn patch(patch_gen: u64) -> crate::ConfirmedSessionModelPatch<'static> {
+        crate::ConfirmedSessionModelPatch {
+            session_id: "session-1",
+            patch_gen,
+            provider: "alternative",
+            model: Some("default".into()),
+            effort: Some("high".into()),
+        }
+    }
+
     #[test]
     fn a_newer_notice_replaces_only_its_sessions_queued_retry() {
-        let mut queue = VecDeque::new();
-        let other = ProviderLimitReachedNotice { session_id: "other".into(), ..notice() };
-        queue_latest_notice(&mut queue, notice());
-        queue_latest_notice(&mut queue, other.clone());
-        let latest = ProviderLimitReachedNotice { last_prompt: "new prompt".into(), ..notice() };
-        queue_latest_notice(&mut queue, latest.clone());
-        assert_eq!(queue.into_iter().collect::<Vec<_>>(), [latest, other]);
+        let mut inbox = LimitSwitchInbox::default();
+        present(&mut inbox, prompt("visible", "visible"));
+        let other = prompt("other", "other prompt");
+        let latest = prompt("session-1", "latest prompt");
+        assert!(inbox.receive(notice()).is_none());
+        assert!(inbox.receive(other.clone()).is_none());
+        assert!(inbox.receive(latest.clone()).is_none());
+        assert!(inbox.dismiss(inbox.revision));
+        assert_eq!(inbox.next(), Some(latest));
+        assert_eq!(inbox.next(), Some(other));
+        assert_eq!(inbox.next(), None);
+    }
+
+    #[test]
+    fn failed_switch_never_revives_an_older_prompt_after_confirm_or_close() {
+        for confirm in [false, true] {
+            let mut inbox = LimitSwitchInbox::default();
+            let first = inbox.receive(notice()).unwrap();
+            present(&mut inbox, first);
+            let first_revision = inbox.revision;
+            inbox.editable(first_revision).unwrap().patch_gen = Some(1);
+            let second = prompt("session-1", "second");
+            let third = prompt("session-1", "third");
+            let b = prompt("b", "b");
+            let c = prompt("c", "c");
+            for queued in [second.clone(), b.clone(), c.clone()] {
+                assert!(inbox.receive(queued).is_none());
+            }
+            assert!(!inbox.dismiss(first_revision));
+            assert!(!inbox.fail_patch("b", 1, "wrong session"));
+            assert!(inbox.fail_patch("session-1", 1, "failed"));
+            let next = inbox.next().unwrap();
+            assert_eq!(next, second);
+            present(&mut inbox, next);
+            let second_revision = inbox.revision;
+            let next = inbox.receive(third.clone()).unwrap();
+            present(&mut inbox, next);
+            assert!(inbox.editable(first_revision).is_none());
+            assert!(!inbox.dismiss(second_revision));
+            let revision = inbox.revision;
+            let current = inbox.editable(revision).unwrap();
+            assert_eq!(current.notice, third);
+            if confirm {
+                current.patch_gen = Some(2);
+            }
+            assert!(!inbox.fail_patch("session-1", 1, "late failure"));
+            assert!(matches!(inbox.resolve_patch(&patch(1), true), LimitSwitchReply::Ignored));
+            if confirm {
+                let LimitSwitchReply::Confirmed(retry) = inbox.resolve_patch(&patch(2), true) else {
+                    panic!("latest switch did not confirm");
+                };
+                assert_eq!(retry, third);
+            } else {
+                assert!(inbox.dismiss(revision));
+            }
+            assert_eq!(inbox.next(), Some(b));
+            assert_eq!(inbox.next(), Some(c));
+            assert_eq!(inbox.next(), None);
+        }
+    }
+
+    #[test]
+    fn a_superseded_patch_cannot_retry_and_pending_sessions_keep_their_order() {
+        for matched in [false, true] {
+            let mut inbox = LimitSwitchInbox::default();
+            present(&mut inbox, notice());
+            inbox.editable(inbox.revision).unwrap().patch_gen = Some(1);
+            let b = prompt("b", "b");
+            let c = prompt("c", "c");
+            let latest = prompt("session-1", "latest");
+            for queued in [b.clone(), prompt("session-1", "older"), c.clone(), latest.clone()] {
+                assert!(inbox.receive(queued).is_none());
+            }
+            let reply = inbox.resolve_patch(&patch(1), matched);
+            assert!(matches!((matched, reply), (true, LimitSwitchReply::Superseded) | (false, LimitSwitchReply::Failed)));
+            assert_eq!(inbox.next(), Some(b));
+            assert_eq!(inbox.next(), Some(latest));
+            assert_eq!(inbox.next(), Some(c));
+            assert_eq!(inbox.next(), None);
+        }
     }
 
     #[test]
