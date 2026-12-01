@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.OrchestratorSessionResponseDto
 import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
@@ -246,6 +247,14 @@ interface AgentFlowApiService {
     @POST("/api/sessions/{id}/messages")
     suspend fun sendSessionMessage(
         @Path("id") sessionId: String,
+        @Body request: SendMessageRequestDto,
+    ): Response<SendMessageResponseDto>
+
+    @GET("/api/orchestration/orchestrator")
+    suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto>
+
+    @POST("/api/orchestration/orchestrator/messages")
+    suspend fun sendOrchestratorMessage(
         @Body request: SendMessageRequestDto,
     ): Response<SendMessageResponseDto>
 

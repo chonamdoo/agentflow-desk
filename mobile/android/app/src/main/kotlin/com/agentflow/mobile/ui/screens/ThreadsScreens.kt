@@ -1,11 +1,8 @@
 package com.agentflow.mobile.ui.screens
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,11 +23,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,11 +46,9 @@ import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -148,9 +138,9 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
-import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -600,6 +590,7 @@ fun BotThreadScreen(
                 composerStateFlow = composerStateFlow,
                 placeholder = "${bot.displayName}에게 말하기",
                 botId = bot.botId,
+                botModel = bot.model,
                 canSelectModel = MobileScope.isMobileOwner(scope),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
@@ -1645,6 +1636,7 @@ private fun BotChatMessageItem(
 @Composable
 private fun BotChatComposerSlot(
     botId: String,
+    botModel: String?,
     canSelectModel: Boolean,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
@@ -1654,106 +1646,27 @@ private fun BotChatComposerSlot(
     onSend: () -> Unit,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
-    val tokens = AgentFlowTokens.colors
     val canSend = composer.input.isNotBlank() && !composer.isSending
-    val inputShape = RoundedCornerShape(AgentFlowRadius.xl)
-    val buttonShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val sendScaleState = animateFloatAsState(
-        targetValue = if (canSend && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
-        animationSpec = AgentFlowMotion.springSpec(),
-        label = "chat-send-scale",
-    )
-    Column(modifier = Modifier.fillMaxWidth().background(tokens.s1).navigationBarsPadding()) {
-        HorizontalDivider(thickness = 1.dp, color = tokens.line)
-        if (canSelectModel) {
-            ChatModelPicker(botId, composer.selectedModel, !composer.isSending, onLoadModels, onSelectModel)
-        }
-        composer.errorMessage?.let { error ->
-            Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp)) {
+    UnifiedChatComposer(
+        value = composer.input,
+        placeholder = placeholder,
+        canSend = canSend,
+        isSending = composer.isSending,
+        onEdit = onEdit,
+        onSend = onSend,
+        modelTargetId = botId,
+        currentModel = botModel,
+        selectedModel = composer.selectedModel,
+        showModelPicker = canSelectModel,
+        modelEnabled = canSelectModel && !composer.isSending && botId.isNotBlank(),
+        onLoadModels = onLoadModels,
+        onSelectModel = onSelectModel,
+        errorBanner = composer.errorMessage?.let { error ->
+            {
                 NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)
             }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clip(inputShape)
-                    .background(tokens.sunk, inputShape)
-                    .border(1.dp, tokens.line2, inputShape)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (composer.input.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg4,
-                    )
-                }
-                BasicTextField(
-                    value = composer.input,
-                    onValueChange = onEdit,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                )
-            }
-            val sendBg = if (canSend) tokens.action else tokens.s2
-            val sendFg = if (canSend) tokens.actionInk else tokens.fg4
-            Box(
-                modifier = Modifier
-                    .graphicsLayer {
-                        val scale = sendScaleState.value
-                        scaleX = scale
-                        scaleY = scale
-                    }
-                    .size(48.dp)
-                    .clip(buttonShape)
-                    .background(sendBg, buttonShape)
-                    .then(
-                        if (canSend) {
-                            Modifier.clickable(
-                                interactionSource = interactionSource,
-                                indication = null,
-                                role = Role.Button,
-                                onClickLabel = "보내기",
-                                onClick = onSend,
-                            )
-                        } else {
-                            Modifier.border(1.dp, tokens.line, buttonShape)
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (composer.isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = sendFg,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowUpward,
-                        contentDescription = "보내기",
-                        tint = sendFg,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-    }
+        },
+    )
 }
 
 @Composable

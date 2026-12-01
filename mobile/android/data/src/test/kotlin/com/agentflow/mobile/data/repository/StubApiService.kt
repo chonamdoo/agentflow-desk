@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.OrchestratorSessionResponseDto
 import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
@@ -117,6 +118,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
+    override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
     override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()
     override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()

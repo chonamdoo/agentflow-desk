@@ -4,8 +4,12 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 
 @Stable
 sealed interface Loadable<out T> {
@@ -91,12 +95,18 @@ data class HomeChatMessage(
     val id: String,
     val role: HomeChatRole,
     val text: String,
+    val isError: Boolean = false,
 )
 
 @Immutable
 data class BriefingUiState(
+    val sessionId: String? = null,
+    val currentModel: String? = null,
+    val selectedModel: ChatModelOption? = null,
     val input: String = "",
+    val isLoading: Boolean = false,
     val isSending: Boolean = false,
+    val isAwaitingReply: Boolean = false,
     val pendingPrompt: String? = null,
     val resultMessage: String? = null,
     val resultIsError: Boolean = false,
@@ -107,8 +117,21 @@ object BriefingReducer {
     fun edit(state: BriefingUiState, text: String) =
         state.copy(input = text, resultMessage = null, resultIsError = false)
 
-    fun canSend(state: BriefingUiState, sessionId: String?): Boolean =
-        sessionId != null && state.input.isNotBlank() && !state.isSending
+    fun selectModel(state: BriefingUiState, selection: ChatModelOption?) =
+        state.copy(selectedModel = selection)
+
+    fun sessionResolved(state: BriefingUiState, session: ProjectSessionSummary): BriefingUiState {
+        val sessionChanged = state.sessionId != null && state.sessionId != session.sessionId
+        return state.copy(
+            sessionId = session.sessionId,
+            currentModel = session.model?.takeIf { it.isNotBlank() } ?: state.currentModel,
+            selectedModel = if (sessionChanged) null else state.selectedModel,
+            isAwaitingReply = state.isAwaitingReply || session.isActiveTurn,
+        )
+    }
+
+    fun canSend(state: BriefingUiState, sessionId: String? = state.sessionId): Boolean =
+        (sessionId ?: state.sessionId) != null && state.input.isNotBlank() && !state.isSending
 
     fun sending(state: BriefingUiState) =
         state.copy(
@@ -118,29 +141,62 @@ object BriefingReducer {
             resultIsError = false,
         )
 
-    fun sent(state: BriefingUiState, status: String): BriefingUiState {
-        val reply = when (status) {
-            "queued" -> "진행 중인 턴이 끝나면 지시를 처리합니다."
-            "steered" -> "진행 중인 턴에 지시를 전달했습니다."
-            else -> "지시를 보냈습니다."
+    fun sent(
+        state: BriefingUiState,
+        status: String,
+        resolvedSessionId: String? = state.sessionId,
+    ): BriefingUiState {
+        val prompt = (state.pendingPrompt ?: state.input).trim().takeIf { it.isNotEmpty() }
+        return state.copy(
+            sessionId = resolvedSessionId ?: state.sessionId,
+            input = "",
+            isSending = false,
+            isAwaitingReply = true,
+            pendingPrompt = prompt,
+            resultMessage = null,
+            resultIsError = false,
+        )
+    }
+
+    fun messagesLoaded(
+        state: BriefingUiState,
+        detail: ProjectSessionDetail,
+        preSendMessageCount: Int = 0,
+    ): BriefingUiState {
+        val mapped = detail.messages.map { msg ->
+            HomeChatMessage(
+                id = msg.messageId,
+                role = if (msg.role == BotChatRole.USER) HomeChatRole.USER else HomeChatRole.ASSISTANT,
+                text = msg.content,
+                isError = msg.isError,
+            )
         }
-        val prompt = (state.pendingPrompt ?: state.input).trim()
-        val nextMessages = buildList {
-            addAll(state.messages)
-            if (prompt.isNotEmpty()) {
-                add(HomeChatMessage(id = "u-${state.messages.size}", role = HomeChatRole.USER, text = prompt))
-            }
-            add(HomeChatMessage(id = "a-${state.messages.size + 1}", role = HomeChatRole.ASSISTANT, text = reply))
-        }
-        return BriefingUiState(
-            resultMessage = reply,
-            messages = nextMessages,
+        val pending = state.pendingPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val promptPersisted = pending == null ||
+            mapped.drop(preSendMessageCount.coerceAtMost(mapped.size)).any {
+                it.role == HomeChatRole.USER && it.text.trim() == pending
+            } ||
+            mapped.lastOrNull { it.role == HomeChatRole.USER }?.text?.trim() == pending
+        val nextPending = if (promptPersisted) null else pending
+        val sessionChanged = state.sessionId != null && state.sessionId != detail.session.sessionId
+        return state.copy(
+            sessionId = detail.session.sessionId,
+            currentModel = detail.session.model?.takeIf { it.isNotBlank() },
+            selectedModel = if (sessionChanged) null else state.selectedModel,
+            isLoading = false,
+            isAwaitingReply = detail.session.isActiveTurn || nextPending != null,
+            pendingPrompt = nextPending,
+            messages = mapped,
+            resultMessage = if (state.resultIsError) null else state.resultMessage,
+            resultIsError = false,
         )
     }
 
     fun failed(state: BriefingUiState, message: String) =
         state.copy(
             isSending = false,
+            isLoading = false,
+            isAwaitingReply = false,
             pendingPrompt = null,
             resultMessage = message,
             resultIsError = true,

@@ -3,18 +3,24 @@ package com.agentflow.mobile.domain
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingSas
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeChatRole
+import kotlinx.collections.immutable.persistentListOf
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
@@ -139,34 +145,74 @@ class ScreenReducersTest {
     }
 
     @Test
-    fun briefingSendsOnlyNonBlankInputToAnExistingSession() {
+    fun briefingSendsOnlyNonBlankInputAndNeverFabricatesFakeReplies() {
         val typed = BriefingReducer.edit(BriefingUiState(), "주간 리포트 만들어 줘")
         assertTrue(BriefingReducer.canSend(typed, "sess-1"))
         assertFalse(BriefingReducer.canSend(typed, null))
         assertFalse(BriefingReducer.canSend(BriefingReducer.edit(typed, "  "), "sess-1"))
         assertFalse(BriefingReducer.canSend(BriefingReducer.sending(typed), "sess-1"))
-        val done = BriefingReducer.sent(typed, "queued")
-        assertEquals("", done.input)
-        assertTrue(done.resultMessage!!.contains("턴이 끝나면"))
+
         val failed = BriefingReducer.failed(typed, "403")
         assertTrue(failed.resultIsError)
+        assertFalse(failed.isAwaitingReply)
         assertEquals("주간 리포트 만들어 줘", failed.input)
         assertNull(failed.pendingPrompt)
 
-        val sending = BriefingReducer.sending(typed)
-        assertEquals("주간 리포트 만들어 줘", sending.pendingPrompt)
-        val afterFirst = BriefingReducer.sent(sending, "steered")
-        assertEquals(2, afterFirst.messages.size)
-        assertEquals(HomeChatRole.USER, afterFirst.messages[0].role)
-        assertEquals("주간 리포트 만들어 줘", afterFirst.messages[0].text)
-        assertEquals(HomeChatRole.ASSISTANT, afterFirst.messages[1].role)
-        assertTrue(afterFirst.messages[1].text.contains("진행 중인 턴에"))
+        val model = ChatModelOption("acc-1", "codex", "gpt-5", "Codex · gpt-5")
+        val withModel = BriefingReducer.selectModel(typed, model)
+        assertEquals(model, withModel.selectedModel)
 
-        val secondSending = BriefingReducer.sending(BriefingReducer.edit(afterFirst, "상태 알려 줘"))
-        val afterSecond = BriefingReducer.sent(secondSending, "sent")
-        assertEquals(4, afterSecond.messages.size)
-        assertEquals("상태 알려 줘", afterSecond.messages[2].text)
-        assertEquals("지시를 보냈습니다.", afterSecond.messages[3].text)
+        val sending = BriefingReducer.sending(withModel)
+        assertEquals("주간 리포트 만들어 줘", sending.pendingPrompt)
+        val afterSent = BriefingReducer.sent(sending, "running", resolvedSessionId = "sess-1")
+        assertEquals("", afterSent.input)
+        assertFalse(afterSent.isSending)
+        assertTrue(afterSent.isAwaitingReply)
+        assertEquals("주간 리포트 만들어 줘", afterSent.pendingPrompt)
+        assertEquals(0, afterSent.messages.size)
+        assertNull(afterSent.resultMessage)
+        assertEquals(model, afterSent.selectedModel)
+
+        val activeDetail = ProjectSessionDetail(
+            session = ProjectSessionSummary(
+                sessionId = "sess-1",
+                projectId = "",
+                title = "홈",
+                status = "running",
+                model = "claude-sonnet",
+            ),
+            messages = persistentListOf(
+                ProjectSessionMessage("m1", BotChatRole.USER, "주간 리포트 만들어 줘"),
+            ),
+        )
+        val loadedWhileRunning = BriefingReducer.messagesLoaded(afterSent, activeDetail)
+        assertNull(loadedWhileRunning.pendingPrompt)
+        assertTrue(loadedWhileRunning.isAwaitingReply)
+        assertEquals("claude-sonnet", loadedWhileRunning.currentModel)
+        assertEquals(1, loadedWhileRunning.messages.size)
+        assertEquals(HomeChatRole.USER, loadedWhileRunning.messages.single().role)
+
+        val completedDetail = ProjectSessionDetail(
+            session = ProjectSessionSummary(
+                sessionId = "sess-1",
+                projectId = "",
+                title = "홈",
+                status = "idle",
+                model = "gpt-5",
+            ),
+            messages = persistentListOf(
+                ProjectSessionMessage("m1", BotChatRole.USER, "주간 리포트 만들어 줘"),
+                ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "이번 주 PR 4건을 정리했습니다."),
+            ),
+        )
+        val loadedAfterReply = BriefingReducer.messagesLoaded(loadedWhileRunning, completedDetail)
+        assertNull(loadedAfterReply.pendingPrompt)
+        assertFalse(loadedAfterReply.isAwaitingReply)
+        assertEquals("gpt-5", loadedAfterReply.currentModel)
+        assertEquals(2, loadedAfterReply.messages.size)
+        assertEquals(HomeChatRole.ASSISTANT, loadedAfterReply.messages[1].role)
+        assertEquals("이번 주 PR 4건을 정리했습니다.", loadedAfterReply.messages[1].text)
+        assertFalse(loadedAfterReply.messages.any { it.text == "지시를 보냈습니다." })
     }
 
     @Test

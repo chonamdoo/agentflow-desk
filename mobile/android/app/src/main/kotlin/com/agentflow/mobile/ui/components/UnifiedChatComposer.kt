@@ -1,0 +1,242 @@
+package com.agentflow.mobile.ui.components
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatModelOption
+
+@Composable
+internal fun UnifiedChatComposer(
+    value: String,
+    placeholder: String,
+    canSend: Boolean,
+    isSending: Boolean,
+    onEdit: (String) -> Unit,
+    onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenPlus: (() -> Unit)? = null,
+    modelTargetId: String = "",
+    currentModel: String? = null,
+    selectedModel: ChatModelOption? = null,
+    showModelPicker: Boolean = true,
+    modelEnabled: Boolean = !isSending && modelTargetId.isNotBlank(),
+    onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
+    onSelectModel: ((ChatModelOption?) -> Unit)? = null,
+    errorBanner: (@Composable () -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    val cardShape = RoundedCornerShape(24.dp)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val sendScale by animateFloatAsState(
+        targetValue = if (canSend && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "unified-send-scale",
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        errorBanner?.invoke()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = 8.dp,
+                    shape = cardShape,
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor,
+                )
+                .clip(cardShape)
+                .background(tokens.s2, cardShape)
+                .innerTopHighlight(
+                    highlightColor = tokens.hl2,
+                    shape = cardShape,
+                    borderColor = tokens.line2,
+                )
+                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 24.dp)
+                    .padding(end = 4.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg4,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onEdit,
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
+                    cursorBrush = SolidColor(tokens.fg),
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f, fill = true).padding(end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onOpenPlus != null) {
+                        PlusActionButton(onClick = onOpenPlus)
+                    }
+                    if (showModelPicker && onLoadModels != null && onSelectModel != null) {
+                        ChatModelPicker(
+                            threadId = modelTargetId,
+                            selected = selectedModel,
+                            currentModel = currentModel,
+                            enabled = modelEnabled,
+                            onLoad = onLoadModels,
+                            onSelect = onSelectModel,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+
+                val sendBg = if (canSend) tokens.action else tokens.s3
+                val sendFg = if (canSend) tokens.actionInk else tokens.fg4
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .graphicsLayer {
+                            scaleX = sendScale
+                            scaleY = sendScale
+                        }
+                        .clip(CircleShape)
+                        .then(
+                            if (canSend) {
+                                Modifier.clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClickLabel = "보내기",
+                                    onClick = onSend,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(sendBg, CircleShape)
+                            .then(
+                                if (canSend) Modifier else Modifier.border(1.dp, tokens.line, CircleShape),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = sendFg,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowUpward,
+                                contentDescription = "보내기",
+                                tint = sendFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlusActionButton(onClick: () -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClickLabel = "빠른 동작", onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(tokens.s3, CircleShape)
+                .border(1.dp, tokens.line, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DsIcons.Plus,
+                contentDescription = "빠른 동작",
+                tint = tokens.fg2,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
