@@ -157,31 +157,39 @@ impl SigningKey {
     }
 }
 
+/// Judges the metadata of an opened signing key file: it must be a regular file owned by the effective user that neither group nor others can access.
+pub fn check_key_meta(
+    is_file: bool,
+    owner: u32,
+    effective_user: u32,
+    mode: u32,
+) -> Result<(), String> {
+    if !is_file {
+        return Err("is not a regular file".to_string());
+    }
+    if owner != effective_user {
+        return Err("is not owned by the current user".to_string());
+    }
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "is accessible by group or others (mode {:o}); chmod 600 it",
+            mode & 0o777
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn refuse_shared_access(file: &fs::File, path: &Path) -> Result<(), SkillBundleError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(invalid_key(format!(
-            "signing key {} is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.uid() != rustix::process::geteuid().as_raw() {
-        return Err(invalid_key(format!(
-            "signing key file {} is not owned by the current user",
-            path.display()
-        )));
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(invalid_key(format!(
-            "signing key file {} is accessible by group or others (mode {:o}); chmod 600 it",
-            path.display(),
-            mode & 0o777
-        )));
-    }
-    Ok(())
+    check_key_meta(
+        meta.is_file(),
+        meta.uid(),
+        rustix::process::geteuid().as_raw(),
+        meta.permissions().mode(),
+    )
+    .map_err(|reason| invalid_key(format!("signing key file {} {reason}", path.display())))
 }
 
 #[cfg(not(unix))]

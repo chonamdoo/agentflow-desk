@@ -388,6 +388,8 @@ impl SkillStore {
 
     /// Drops the oldest retained releases of every skill beyond the newest `keep_latest`, if the channel is still at `expect_revision`.
     ///
+    /// "Newest" is activation order (the order entries were added to `retained`), not version order.
+    /// A dropped release stops resolving by URI, which breaks clients or bots that cached or pinned it.
     /// The active release of a skill is always kept, and so is every revoked release, which does not count
     /// toward `keep_latest`. A dropped release stops being served by URI until `channel set` activates it again.
     pub fn prune_channel(

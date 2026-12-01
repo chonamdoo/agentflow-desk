@@ -1478,14 +1478,83 @@ fn prune_keeps_the_newest_per_skill_the_active_release_and_every_revoked_one() {
     assert_eq!(store.read_channel("stable").expect("read").revision, 8);
 }
 
+#[test]
+fn key_metadata_is_judged_by_kind_owner_and_mode_in_that_order() {
+    use af_skill_bundle::store::keys::check_key_meta;
+    assert_eq!(check_key_meta(true, 1000, 1000, 0o100600), Ok(()));
+    assert_eq!(check_key_meta(true, 1000, 1000, 0o400), Ok(()));
+    assert_eq!(
+        check_key_meta(false, 1000, 1000, 0o600),
+        Err("is not a regular file".to_string())
+    );
+    assert_eq!(
+        check_key_meta(true, 0, 1000, 0o600),
+        Err("is not owned by the current user".to_string())
+    );
+    assert_eq!(
+        check_key_meta(true, 1000, 0, 0o600),
+        Err("is not owned by the current user".to_string())
+    );
+    for mode in [0o640, 0o604, 0o660, 0o606, 0o644, 0o777] {
+        let reason = check_key_meta(true, 7, 7, mode).expect_err("shared access");
+        assert!(
+            reason.starts_with("is accessible by group or others"),
+            "{mode:o}: {reason}"
+        );
+    }
+    assert_eq!(
+        check_key_meta(false, 0, 1000, 0o777),
+        Err("is not a regular file".to_string()),
+        "the kind is judged before the owner"
+    );
+    assert_eq!(
+        check_key_meta(true, 0, 1000, 0o777),
+        Err("is not owned by the current user".to_string()),
+        "the owner is judged before the mode"
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn a_signing_key_must_be_a_regular_file_owned_by_the_current_user_and_checked_on_the_opened_file() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+fn a_signing_key_owned_by_someone_else_is_refused_whoever_runs_the_test() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = TestDir::new("keyowner");
     let (private, public) = (dir.path().join("k.key"), dir.path().join("k.pub"));
     write_key_pair(&key(7), &private, &public).expect("write");
+    SigningKey::read(&private).expect("own private key is accepted");
 
+    let current_user = rustix::process::geteuid().as_raw();
+    let foreign = if current_user == 0 {
+        std::os::unix::fs::chown(&private, Some(4242), None).expect("chown as root");
+        private.clone()
+    } else {
+        let passwd = Path::new("/etc/passwd");
+        assert_ne!(fs::metadata(passwd).expect("meta").uid(), current_user);
+        passwd.to_path_buf()
+    };
+    let err = SigningKey::read(&foreign).expect_err("owned by someone else");
+    assert!(
+        err.to_string().contains("not owned by the current user"),
+        "{err}"
+    );
+
+    let _ = fs::set_permissions(&private, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signing_key_path_that_is_a_directory_is_refused_as_not_a_regular_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("keydir");
+    let folder = dir.path().join("keys");
+    fs::create_dir(&folder).expect("dir");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let err = SigningKey::read(&folder).expect_err("a directory is not a key");
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+
+    use std::os::unix::fs::symlink;
+    let (private, public) = (dir.path().join("k.key"), dir.path().join("k.pub"));
+    write_key_pair(&key(7), &private, &public).expect("write");
     let loose = dir.path().join("loose.key");
     fs::copy(&private, &loose).expect("copy");
     fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).expect("chmod");
@@ -1499,22 +1568,4 @@ fn a_signing_key_must_be_a_regular_file_owned_by_the_current_user_and_checked_on
     let good_link = dir.path().join("good-link.key");
     symlink(&private, &good_link).expect("symlink");
     SigningKey::read(&good_link).expect("a link to a private file is fine");
-
-    assert_eq!(
-        code_of(SigningKey::read(dir.path())),
-        "invalid_key",
-        "a directory is not a key"
-    );
-
-    let current_user = rustix::process::geteuid().as_raw();
-    assert_eq!(
-        current_user, 0,
-        "the ownership check needs a root test run to chown"
-    );
-    std::os::unix::fs::chown(&private, Some(current_user + 4242), None).expect("chown");
-    let err = SigningKey::read(&private).expect_err("owned by someone else");
-    assert!(
-        err.to_string().contains("not owned by the current user"),
-        "{err}"
-    );
 }

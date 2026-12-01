@@ -552,7 +552,14 @@ fn a_pruned_release_is_no_longer_served_by_uri() {
         server.error_code("resources/read", json!({"uri": old})),
         -32602
     );
-    assert_eq!(server.error_code("skills/get", json!({"uri": old})), -32602);
+    let refused = server.call("skills/get", json!({"uri": old}));
+    assert_eq!(refused["error"]["code"], -32602);
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("never published or pruned")
+    );
     assert_eq!(
         server.read(&native_uri("1.1.0", "alpha", "SKILL.md"))["mimeType"],
         "text/markdown"

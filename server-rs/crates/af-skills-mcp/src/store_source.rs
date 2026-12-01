@@ -301,7 +301,7 @@ impl StoreSnapshot<'_> {
         Err((
             -32602,
             format!(
-                "Unknown skill release {name}@{version}: it was never published on this channel"
+                "Unknown skill release {name}@{version}: it is not retained on this channel (never published or pruned)"
             ),
         ))
     }

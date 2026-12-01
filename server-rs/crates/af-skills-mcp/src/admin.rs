@@ -20,7 +20,9 @@ const USAGE: &str = "Usage:
   desk-skills channel verify --store <dir> --channel <name> --public <file>
 
 channel prune keeps the newest <k> retained releases of every skill plus the active and revoked ones and drops the rest;
-a dropped release is no longer served by URI. A signed update fails with envelope_too_large when the retained list outgrows
+'newest' is activation order (the order releases were first activated on the channel), not version order.
+A dropped release is no longer served by URI, so URIs that clients or bots cached or pinned stop resolving (-32602);
+check what is pinned before pruning. A signed update fails with envelope_too_large when the retained list outgrows
 64 KiB; prune first. channel show reports the signature as signed, unsigned or mismatch (pairing only; use channel verify).";
 
 /// Failure of an administration command, separating usage mistakes from runtime refusals.
