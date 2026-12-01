@@ -70,3 +70,7 @@ harness = false
 [[test]]
 name = "setup_onboarding_layout"
 harness = false
+
+[[test]]
+name = "agent_config_scroll_layout"
+harness = false

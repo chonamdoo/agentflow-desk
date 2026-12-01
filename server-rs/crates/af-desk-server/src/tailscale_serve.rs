@@ -154,6 +154,29 @@ impl TailscaleServeError {
             ),
         )
     }
+
+    fn from_unavailable_probe(code: &str, message: Option<&str>) -> Self {
+        let msg = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tailscale status is unavailable.")
+            .to_string();
+        match code {
+            "tailscale_timeout" => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "tailscale_timeout", msg)
+            }
+            "tailscale_status_failed" => {
+                Self::new(StatusCode::BAD_GATEWAY, "tailscale_status_failed", msg)
+            }
+            "tailscale_status_invalid" => {
+                Self::new(StatusCode::BAD_GATEWAY, "tailscale_status_invalid", msg)
+            }
+            "tailscale_needs_login" => Self::new(StatusCode::CONFLICT, "tailscale_needs_login", msg),
+            "tailscale_not_installed" => Self::not_installed(),
+            "tailscale_not_running" => Self::new(StatusCode::CONFLICT, "tailscale_not_running", msg),
+            _ => Self::new(StatusCode::SERVICE_UNAVAILABLE, "tailscale_unavailable", msg),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -736,27 +759,45 @@ impl TailscaleServeManager {
                 "Tailscale status check timed out.",
             ),
             Ok(cmd) if cmd.exit_code != Some(0) => {
-                let diag = classify_stderr(&cmd.stderr);
+                let diag_source = if cmd.stderr.trim().is_empty() {
+                    &cmd.stdout
+                } else {
+                    &cmd.stderr
+                };
+                let diag = classify_stderr(diag_source);
                 let (code, backend_state, msg) = match diag {
                     StderrDiag::NotLoggedIn => (
                         "tailscale_needs_login",
                         "NeedsLogin",
-                        "Tailscale requires sign-in on this machine.",
+                        "Tailscale requires sign-in on this machine.".to_string(),
                     ),
                     StderrDiag::NotRunning => (
                         "tailscale_not_running",
                         "Stopped",
-                        "Tailscale daemon is not running.",
+                        "Tailscale daemon is not running.".to_string(),
                     ),
-                    _ => (
-                        "tailscale_status_failed",
-                        "Unavailable",
-                        "Failed to query Tailscale status.",
-                    ),
+                    _ => {
+                        let msg = match format_cli_diagnostic(&cmd.stderr, &cmd.stdout) {
+                            Some(detail) => format!("Failed to query Tailscale status: {detail}"),
+                            None => "Failed to query Tailscale status.".to_string(),
+                        };
+                        ("tailscale_status_failed", "Unavailable", msg)
+                    }
                 };
                 unconfigured_probe(true, backend_state, code, msg)
             }
-            Ok(cmd) => parse_status_json(&cmd.stdout),
+            Ok(cmd) => {
+                let mut probe = parse_status_json(&cmd.stdout);
+                if probe.error_code.as_deref() == Some("tailscale_status_invalid")
+                    && summarize_cli_diagnostic(&cmd.stderr).is_some()
+                    && let Some(detail) = format_cli_diagnostic(&cmd.stdout, &cmd.stderr)
+                {
+                    let msg = format!("Tailscale status returned unreadable JSON: {detail}");
+                    probe.error_message = Some(msg.clone());
+                    probe.error = Some(msg);
+                }
+                probe
+            }
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::NotFound {
                     unconfigured_probe(
@@ -1176,6 +1217,14 @@ impl TailscaleServeManager {
             return Err(TailscaleServeError::not_installed());
         }
         if !probe.running {
+            if probe.backend_state == "Unavailable"
+                && let Some(code) = probe.error_code.as_deref()
+            {
+                return Err(TailscaleServeError::from_unavailable_probe(
+                    code,
+                    probe.error_message.as_deref(),
+                ));
+            }
             return Err(TailscaleServeError::not_running(&probe.backend_state));
         }
         let Some(magic_dns_host) = probe.dns_name.clone().filter(|s| !s.is_empty()) else {
@@ -1638,7 +1687,8 @@ fn is_error_resolved_by_probe(code: &str, probe: &TailscaleProbeResult) -> bool 
         | "tailscale_needs_login"
         | "tailscale_timeout"
         | "tailscale_status_failed"
-        | "tailscale_status_invalid" => probe.running,
+        | "tailscale_status_invalid"
+        | "tailscale_unavailable" => probe.running,
         "tailscale_magicdns_missing" => probe.running && probe.dns_name.is_some(),
         "tailscale_https_disabled" => probe.running && probe.https_serve_enabled,
         _ => false,
@@ -1693,13 +1743,17 @@ async fn run_tailscale_command(
     args: &[&str],
     timeout: Duration,
 ) -> Result<CliOutput, std::io::Error> {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if std::env::var_os("TERM").filter(|v| !v.is_empty()).is_none() {
+        command.env("TERM", "dumb");
+    }
+    let mut child = command.spawn()?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1871,22 +1925,47 @@ fn infer_tailnet_name(root: &Value, dns_name: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn summarize_cli_diagnostic(raw: &str) -> Option<String> {
+    const MAX_DIAG_CHARS: usize = 240;
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut chars = normalized.chars();
+    let excerpt: String = chars.by_ref().take(MAX_DIAG_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{excerpt}..."))
+    } else {
+        Some(excerpt)
+    }
+}
+
+fn format_cli_diagnostic(primary: &str, secondary: &str) -> Option<String> {
+    match (
+        summarize_cli_diagnostic(primary),
+        summarize_cli_diagnostic(secondary),
+    ) {
+        (Some(p), Some(s)) if p != s && !p.contains(&s) => Some(format!("{p} ({s})")),
+        (Some(p), _) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
 pub fn parse_status_json(json_text: &str) -> TailscaleProbeResult {
     let Ok(root) = serde_json::from_str::<Value>(json_text) else {
-        return unconfigured_probe(
-            true,
-            "Unavailable",
-            "tailscale_status_invalid",
-            "Tailscale status returned unreadable JSON.",
-        );
+        let msg = match summarize_cli_diagnostic(json_text) {
+            Some(detail) => format!("Tailscale status returned unreadable JSON: {detail}"),
+            None => "Tailscale status returned unreadable JSON.".to_string(),
+        };
+        return unconfigured_probe(true, "Unavailable", "tailscale_status_invalid", msg);
     };
     let Some(root_obj) = root.as_object() else {
-        return unconfigured_probe(
-            true,
-            "Unavailable",
-            "tailscale_status_invalid",
-            "Tailscale status payload is malformed.",
-        );
+        let msg = match summarize_cli_diagnostic(json_text) {
+            Some(detail) => format!("Tailscale status payload is malformed: {detail}"),
+            None => "Tailscale status payload is malformed.".to_string(),
+        };
+        return unconfigured_probe(true, "Unavailable", "tailscale_status_invalid", msg);
     };
 
     let backend_state = root_obj
@@ -3079,6 +3158,159 @@ mod tests {
             fs::read_to_string(&owner_path).expect("owner preserved after shutdown"),
             owner_before
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_tailscale_command_sets_term_dumb_when_missing_or_empty() {
+        const CHILD_MARKER: &str = "AFDESK_TS_TERM_CHILD";
+        const CHILD_OUT_PATH: &str = "AFDESK_TS_TERM_OUT";
+        const CHILD_BIN_PATH: &str = "AFDESK_TS_TERM_BIN";
+
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let bin = PathBuf::from(std::env::var_os(CHILD_BIN_PATH).expect("child bin env"));
+            let out_path = PathBuf::from(std::env::var_os(CHILD_OUT_PATH).expect("child out env"));
+            let output = run_tailscale_command(&bin, &["status", "--json"], Duration::from_secs(2))
+                .await
+                .expect("run_tailscale_command in isolated env");
+            assert_eq!(output.exit_code, Some(0));
+            fs::write(&out_path, output.stdout.trim()).expect("write captured TERM");
+            return;
+        }
+
+        let root = test_temp_dir("term-env");
+        let stub = root.join("print-term.sh");
+        write_test_script(&stub, "#!/bin/sh\nprintf '%s' \"${TERM:-__UNSET__}\"\n");
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let test_name =
+            "tailscale_serve::tests::run_tailscale_command_sets_term_dumb_when_missing_or_empty";
+        let cases = [
+            ("unset", None, "dumb"),
+            ("empty", Some(""), "dumb"),
+            ("preset", Some("xterm-256color"), "xterm-256color"),
+        ];
+
+        for (label, term_val, expected) in cases {
+            let out_file = root.join(format!("term-{label}.txt"));
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg(test_name)
+                .arg("--nocapture")
+                .env(CHILD_MARKER, "1")
+                .env(CHILD_BIN_PATH, &stub)
+                .env(CHILD_OUT_PATH, &out_file);
+            match term_val {
+                Some(v) => {
+                    cmd.env("TERM", v);
+                }
+                None => {
+                    cmd.env_remove("TERM");
+                }
+            }
+            let status = cmd.status().expect("spawn isolated child test");
+            assert!(status.success(), "isolated child test failed for {label}");
+            let observed = fs::read_to_string(&out_file).expect("read captured TERM");
+            assert_eq!(observed, expected, "TERM mismatch for case {label}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn enable_returns_actual_unavailable_error_instead_of_not_running() {
+        let root = test_temp_dir("unavailable-error");
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let config = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            version: "0.7.10-ts-unit".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            instance_id: "inst-ts-unit".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
+            ),
+        };
+        let state = Arc::new(
+            ServerState::from_config(config, 0, None)
+                .await
+                .expect("server state"),
+        );
+
+        let gui_err_stub = bin_dir.join("tailscale-gui-err");
+        write_test_script(
+            &gui_err_stub,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf 'The Tailscale GUI failed to start: The operation couldn\\342\\200\\231t be completed. (Tailscale.CLIError error 3.)\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        );
+
+        let manager = TailscaleServeManager::with_data_dir(Some(data_dir));
+        manager.set_test_binary(Some(gui_err_stub));
+
+        let probe = manager.probe().await;
+        assert_eq!(probe.backend_state, "Unavailable");
+        assert_eq!(probe.error_code.as_deref(), Some("tailscale_status_invalid"));
+        let probe_msg = probe.error_message.as_deref().unwrap_or("");
+        assert!(probe_msg.contains("Tailscale GUI failed to start"));
+        assert!(probe_msg.contains("Tailscale.CLIError error 3."));
+
+        let err = manager
+            .enable(Arc::clone(&state), 443, 0)
+            .await
+            .expect_err("enable must surface tailscale_status_invalid");
+        assert_ne!(err.code, "tailscale_not_running");
+        assert_eq!(err.code, "tailscale_status_invalid");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert!(err.message.contains("Tailscale GUI failed to start"));
+        assert!(err.message.contains("Tailscale.CLIError error 3."));
+
+        let stderr_err_stub = bin_dir.join("tailscale-stderr-err");
+        write_test_script(
+            &stderr_err_stub,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf 'The Tailscale GUI failed to start: The operation couldn\\342\\200\\231t be completed. (Tailscale.CLIError error 3.)\\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             exit 1\n",
+        );
+        manager.set_test_binary(Some(stderr_err_stub));
+
+        let failed_err = manager
+            .enable(Arc::clone(&state), 443, 0)
+            .await
+            .expect_err("enable must surface tailscale_status_failed");
+        assert_eq!(failed_err.code, "tailscale_status_failed");
+        assert_eq!(failed_err.status, StatusCode::BAD_GATEWAY);
+        assert!(failed_err.message.contains("Tailscale GUI failed to start"));
+        assert!(failed_err.message.contains("Tailscale.CLIError error 3."));
+
+        let timeout_err = TailscaleServeError::from_unavailable_probe(
+            "tailscale_timeout",
+            Some("Tailscale status check timed out."),
+        );
+        assert_eq!(timeout_err.code, "tailscale_timeout");
+        assert_eq!(timeout_err.status, StatusCode::SERVICE_UNAVAILABLE);
 
         let _ = fs::remove_dir_all(&root);
     }
