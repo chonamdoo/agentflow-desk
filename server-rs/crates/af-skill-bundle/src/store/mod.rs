@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -127,12 +128,32 @@ pub(crate) struct VerificationCache {
 
 pub(crate) type SharedCache = Arc<Mutex<VerificationCache>>;
 
+#[derive(Clone)]
+pub(crate) struct Clock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
+
+impl Clock {
+    fn system() -> Self {
+        Self(Arc::new(SystemTime::now))
+    }
+
+    pub(crate) fn now(&self) -> SystemTime {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
+}
+
 /// File-based immutable release store with channel pointers.
 #[derive(Debug, Clone)]
 pub struct SkillStore {
     root: PathBuf,
     cache: SharedCache,
     hashed_bytes: Arc<AtomicU64>,
+    clock: Clock,
 }
 
 impl SkillStore {
@@ -164,7 +185,14 @@ impl SkillStore {
             root,
             cache: SharedCache::default(),
             hashed_bytes: Arc::default(),
+            clock: Clock::system(),
         }
+    }
+
+    /// Replaces the clock that decides when a file has been unchanged long enough to trust a cached verification.
+    pub fn with_clock(mut self, now: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        self.clock = Clock(Arc::new(now));
+        self
     }
 
     /// Returns the store root directory.

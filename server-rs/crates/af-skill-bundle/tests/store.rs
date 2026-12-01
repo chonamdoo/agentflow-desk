@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
 use af_skill_bundle::store::intake::AddOutcome;
@@ -15,7 +15,6 @@ use af_skill_bundle::store::{ChannelState, SkillStore};
 use af_skill_bundle::tree::sha256_lower_hex;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-const SETTLE: Duration = Duration::from_millis(2300);
 
 struct TestDir(PathBuf);
 
@@ -75,6 +74,51 @@ fn write_skill(parent: &Path, name: &str, body: &str, extra: &[(&str, &[u8])]) -
         overwrite(path, bytes).expect("write extra");
     }
     dir
+}
+
+#[derive(Clone)]
+struct TestClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl TestClock {
+    fn at(time: SystemTime) -> Self {
+        let clock = Self(Arc::default());
+        clock.set(time);
+        clock
+    }
+
+    fn set(&self, time: SystemTime) {
+        let nanos = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos();
+        self.0.store(nanos as u64, Ordering::SeqCst);
+    }
+
+    fn now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[cfg(unix)]
+fn newest_change(root: &Path) -> SystemTime {
+    use std::os::unix::fs::MetadataExt;
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).expect("meta");
+        let ctime = SystemTime::UNIX_EPOCH
+            + Duration::new(
+                meta.ctime().unsigned_abs(),
+                meta.ctime_nsec().unsigned_abs() as u32,
+            );
+        newest = newest.max(meta.modified().expect("mtime")).max(ctime);
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).expect("read_dir") {
+                stack.push(entry.expect("entry").path());
+            }
+        }
+    }
+    newest
 }
 
 fn open_store(dir: &TestDir) -> SkillStore {
@@ -244,16 +288,15 @@ fn frontmatter_requires_string_name_and_description() {
 }
 
 #[test]
-fn skill_md_with_hidden_or_control_characters_is_rejected_everywhere() {
+fn skill_md_with_hidden_characters_or_frontmatter_control_characters_is_rejected() {
     for (label, bad) in [
-        ("right-to-left override in the body", "\u{202E}"),
+        ("right-to-left override", "\u{202E}"),
         ("zero-width space", "\u{200B}"),
         ("zero-width joiner", "\u{200D}"),
         ("byte order mark", "\u{FEFF}"),
         ("word joiner", "\u{2060}"),
         ("delete", "\u{7f}"),
-        ("carriage return", "\r"),
-        ("tab", "\t"),
+        ("escape", "\u{1b}"),
     ] {
         let in_body = format!("---\nname: demo\ndescription: d\n---\nbody {bad} text\n");
         let in_value = format!("---\nname: demo\ndescription: d {bad}\n---\nbody\n");
@@ -262,6 +305,72 @@ fn skill_md_with_hidden_or_control_characters_is_rejected_everywhere() {
             assert_eq!(err.code(), "invalid_skill_markdown", "{label}");
         }
     }
+    for (label, bad) in [("carriage return", "\r"), ("tab", "\t")] {
+        let in_value = format!("---\nname: demo\ndescription: d {bad}x\n---\nbody\n");
+        let err = parse_skill_frontmatter(&in_value).expect_err(label);
+        assert_eq!(
+            err.code(),
+            "invalid_skill_markdown",
+            "{label} in frontmatter"
+        );
+    }
+    let bare_cr = "---\nname: demo\ndescription: d\n---\nbody\rmore\n";
+    assert_eq!(
+        parse_skill_frontmatter(bare_cr)
+            .expect_err("bare CR in body")
+            .code(),
+        "invalid_skill_markdown"
+    );
+}
+
+#[test]
+fn separators_u2028_and_u2029_are_rejected_in_frontmatter_scalars_and_keys() {
+    for bad in ["\u{2028}", "\u{2029}"] {
+        for frontmatter in [
+            format!("k: a{bad}b\n"),
+            format!("k: \"a{bad}b\"\n"),
+            format!("a{bad}b: 1\n"),
+        ] {
+            let text = format!("---\nname: demo\ndescription: d\n{frontmatter}---\nbody\n");
+            assert!(parse_skill_frontmatter(&text).is_err(), "{frontmatter:?}");
+        }
+    }
+    for escape in ["\\L", "\\P", "\\u2028", "\\U00002029"] {
+        let text = format!("---\nname: demo\ndescription: d\nk: \"a{escape}b\"\n---\nbody\n");
+        assert!(parse_skill_frontmatter(&text).is_err(), "{escape}");
+    }
+}
+
+#[test]
+fn the_body_may_keep_tabs_and_crlf_and_frontmatter_may_use_crlf() {
+    let body = "# Title\r\n\r\n```make\r\nall:\r\n\tgo build\r\n```\r\n";
+    let crlf = format!(
+        "---\r\nname: demo\r\ndescription: \"quoted\" # c\r\nmetadata:\r\n  k: v\r\n---\r\n{body}"
+    );
+    let parsed = parse_skill_frontmatter(&crlf).expect("CRLF file");
+    assert_eq!(parsed.description, "quoted");
+    assert_eq!(parsed.fields["metadata"]["k"], "v");
+    let lf_with_tabs = "---\nname: demo\ndescription: d\n---\nall:\n\tgo build\n";
+    parse_skill_frontmatter(lf_with_tabs).expect("tab in body");
+}
+
+#[test]
+fn raw_skill_md_bytes_with_crlf_and_tabs_are_published_unchanged() {
+    let dir = TestDir::new("raw-bytes");
+    let store = open_store(&dir);
+    let raw = "---\r\nname: demo\r\ndescription: d\r\n---\r\nall:\r\n\tgo build\r\n";
+    let src = dir.path().join("demo");
+    fs::create_dir_all(&src).expect("dir");
+    fs::write(src.join("SKILL.md"), raw).expect("write");
+    let outcome = store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let entry = outcome.manifest().file("SKILL.md").expect("entry");
+    assert_eq!(entry.sha256, sha256_lower_hex(raw.as_bytes()));
+    assert_eq!(entry.size, raw.len() as u64);
+    let stored =
+        fs::read(store.release_path("demo", "1.0.0").join("files/SKILL.md")).expect("stored");
+    assert_eq!(stored, raw.as_bytes());
 }
 
 #[test]
@@ -424,15 +533,33 @@ fn verification_refuses_a_symlink_even_to_identical_bytes() {
     assert_eq!(err.code(), "integrity_mismatch");
 }
 
+fn store_with_clock(dir: &TestDir) -> (SkillStore, TestClock) {
+    let clock = TestClock::at(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+    let handle = clock.clone();
+    (open_store(dir).with_clock(move || handle.now()), clock)
+}
+
+#[cfg(unix)]
 #[test]
 fn manifest_cache_is_dropped_when_release_json_changes() {
     let dir = TestDir::new("cache-manifest");
-    let store = open_store(&dir);
+    let (store, clock) = store_with_clock(&dir);
     let src = write_skill(dir.path(), "demo", "body", &[]);
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect("add");
-    thread::sleep(SETTLE);
+    let release_dir = store.release_path("demo", "1.0.0");
+    let settled = newest_change(&release_dir) + Duration::from_secs(10);
+
+    clock.set(newest_change(&release_dir) + Duration::from_millis(100));
+    let fresh = store.manifest("demo", "1.0.0").expect("manifest");
+    let fresh_again = store.manifest("demo", "1.0.0").expect("manifest");
+    assert!(
+        !Arc::ptr_eq(&fresh, &fresh_again),
+        "a manifest changed inside the settle window is never served from the cache"
+    );
+
+    clock.set(settled);
     let first = store.manifest("demo", "1.0.0").expect("manifest");
     let again = store.manifest("demo", "1.0.0").expect("manifest");
     assert!(
@@ -440,27 +567,28 @@ fn manifest_cache_is_dropped_when_release_json_changes() {
         "settled manifest comes from the cache"
     );
 
-    overwrite(
-        store.release_path("demo", "1.0.0").join("release.json"),
-        b"{\"schema\":1}",
-    )
-    .expect("rewrite release.json");
+    overwrite(release_dir.join("release.json"), b"{\"schema\":1}").expect("rewrite release.json");
     assert!(store.manifest("demo", "1.0.0").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
     let dir = TestDir::new("cache-files");
-    let store = open_store(&dir);
+    let (store, clock) = store_with_clock(&dir);
     let blob: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let src = write_skill(dir.path(), "demo", "body", &[("assets/blob.bin", &blob)]);
     store
         .add_release(&src, "1.0.0", BTreeMap::new())
         .expect("add");
+    let release_dir = store.release_path("demo", "1.0.0");
+    let newest = newest_change(&release_dir);
+    clock.set(newest + Duration::from_millis(100));
+
     let loaded = store.load_manifest("demo", "1.0.0").expect("manifest");
     let anchor = loaded.sha256.as_str();
     let skill_md_len = loaded.manifest.file("SKILL.md").expect("entry").size;
-    let manifest_len = fs::metadata(store.release_path("demo", "1.0.0").join("release.json"))
+    let manifest_len = fs::metadata(release_dir.join("release.json"))
         .expect("meta")
         .len();
     let total = skill_md_len + blob.len() as u64;
@@ -487,7 +615,7 @@ fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
         "files changed within the settle window are never trusted from the cache"
     );
 
-    thread::sleep(SETTLE);
+    clock.set(newest + Duration::from_secs(10));
     assert_eq!(
         measure(&verify),
         total + manifest_len,
@@ -508,9 +636,7 @@ fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
         "bytes returned by a read are always hashed in full"
     );
 
-    let target = store
-        .release_path("demo", "1.0.0")
-        .join("files/assets/blob.bin");
+    let target = release_dir.join("files/assets/blob.bin");
     let original_mtime = fs::metadata(&target)
         .expect("meta")
         .modified()
@@ -528,6 +654,32 @@ fn only_settled_files_are_trusted_from_the_cache_and_reads_always_hash() {
         .verify_release_anchored("demo", "1.0.0", anchor)
         .expect_err("same-size edit with the mtime put back");
     assert_eq!(err.code(), "integrity_mismatch");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn nothing_is_trusted_from_the_cache_off_unix() {
+    let dir = TestDir::new("cache-off-unix");
+    let (store, clock) = store_with_clock(&dir);
+    let blob = vec![7u8; 50_000];
+    let src = write_skill(dir.path(), "demo", "body", &[("assets/blob.bin", &blob)]);
+    store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    clock.set(SystemTime::now() + Duration::from_secs(3600));
+    let anchor = store
+        .load_manifest("demo", "1.0.0")
+        .expect("manifest")
+        .sha256;
+    let first = store.hashed_bytes();
+    store
+        .verify_release_anchored("demo", "1.0.0", &anchor)
+        .expect("verify");
+    let second = store.hashed_bytes();
+    store
+        .verify_release_anchored("demo", "1.0.0", &anchor)
+        .expect("verify");
+    assert_eq!(store.hashed_bytes() - second, second - first);
 }
 
 #[test]
@@ -972,4 +1124,110 @@ fn a_release_add_never_publishes_bytes_reached_through_a_swapped_directory() {
     stop.store(true, Ordering::Relaxed);
     swapper.join().expect("swapper");
     assert_eq!(attempts, 400);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn release_add_fails_closed_where_descriptor_relative_reads_are_unavailable() {
+    let dir = TestDir::new("unsupported");
+    let store = open_store(&dir);
+    let src = write_skill(dir.path(), "demo", "body", &[]);
+    let err = store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect_err("unsupported platform");
+    assert_eq!(err.code(), "intake_unsupported_platform");
+    assert!(!store.root().exists());
+}
+
+#[test]
+fn intake_never_builds_proc_or_path_based_directory_reads() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/store");
+    for file in ["safe_fs.rs", "intake.rs"] {
+        let source = fs::read_to_string(base.join(file)).expect("source");
+        let production = source
+            .split("#[cfg(all(test")
+            .next()
+            .expect("production code");
+        for forbidden in [
+            "/proc",
+            "/dev/fd",
+            "read_dir(",
+            "File::open(",
+            "OpenOptions",
+            "fs::read(",
+            "open_regular_no_follow",
+            "open_dir_no_follow",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "{file} must walk the source tree only through descriptors, found {forbidden}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_add_works_with_a_directory_tree_and_needs_nothing_from_proc() {
+    let dir = TestDir::new("no-proc");
+    let store = open_store(&dir);
+    let src = write_skill(
+        dir.path(),
+        "demo",
+        "body",
+        &[
+            ("references/deep/er/a.md", b"a"),
+            ("scripts/run.sh", b"#!/bin/sh\n"),
+            ("assets/b.bin", &[0, 1, 2]),
+        ],
+    );
+    let outcome = store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let paths: Vec<&str> = outcome
+        .manifest()
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "SKILL.md",
+            "assets/b.bin",
+            "references/deep/er/a.md",
+            "scripts/run.sh"
+        ]
+    );
+}
+
+#[test]
+fn channel_set_records_the_digest_of_the_same_manifest_load_it_verified() {
+    let dir = TestDir::new("single-load");
+    let (store, _clock) = store_with_clock(&dir);
+    let blob = vec![9u8; 4096];
+    let src = write_skill(dir.path(), "demo", "body", &[("assets/b.bin", &blob)]);
+    let outcome = store
+        .add_release(&src, "1.0.0", BTreeMap::new())
+        .expect("add");
+    let manifest_len = fs::metadata(store.release_path("demo", "1.0.0").join("release.json"))
+        .expect("meta")
+        .len();
+    let files_len: u64 = outcome.manifest().files.iter().map(|f| f.size).sum();
+
+    let before = store.hashed_bytes();
+    let state = store
+        .set_channel("stable", "demo", "1.0.0", 0)
+        .expect("set");
+    assert_eq!(
+        store.hashed_bytes() - before,
+        manifest_len + files_len,
+        "release.json is read and hashed exactly once and its digest is the one recorded"
+    );
+    let on_disk =
+        fs::read(store.release_path("demo", "1.0.0").join("release.json")).expect("bytes");
+    assert_eq!(
+        state.retained[0].manifest_sha256,
+        sha256_lower_hex(&on_disk)
+    );
 }

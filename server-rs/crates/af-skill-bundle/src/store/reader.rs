@@ -112,7 +112,7 @@ impl SkillStore {
         };
         let stamp = FileStamp::of(&meta);
         let key = (name.to_string(), version.to_string());
-        if stamp.is_settled()
+        if stamp.is_settled(self.clock.now())
             && let Ok(cache) = self.cache.lock()
             && let Some(hit) = cache.manifests.get(&key)
             && hit.stamp == stamp
@@ -131,7 +131,7 @@ impl SkillStore {
             serde_json::from_slice(&raw).map_err(|err| invalid_release(name, version, err))?;
         validate_manifest(&manifest, name, version)?;
         let manifest = Arc::new(manifest);
-        if stamp.is_settled()
+        if stamp.is_settled(self.clock.now())
             && let Ok(mut cache) = self.cache.lock()
         {
             cache.manifests.insert(
@@ -214,7 +214,7 @@ impl SkillStore {
         if sha256_lower_hex(&bytes) != entry.sha256 {
             return Err(mismatch("sha256 differs"));
         }
-        if stamp.is_settled()
+        if stamp.is_settled(self.clock.now())
             && let Ok(mut cache) = self.cache.lock()
         {
             cache.files.insert(
@@ -261,7 +261,7 @@ impl SkillStore {
         self.read_and_hash(manifest, entry)
     }
 
-    fn verify_files(
+    pub(crate) fn verify_files(
         &self,
         manifest: Arc<ReleaseManifest>,
         trust_cache: bool,

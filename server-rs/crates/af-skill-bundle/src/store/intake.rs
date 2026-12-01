@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::SkillBundleError;
-use crate::fs_no_follow::{open_regular_no_follow, read_bounded};
+use crate::fs_no_follow::read_bounded;
 use crate::store::frontmatter::parse_skill_frontmatter;
 use crate::store::fsio::{
     DirGuard, atomic_write, make_read_only, sync_dir, sync_tree, unique_suffix, write_new_synced,
@@ -11,7 +11,7 @@ use crate::store::fsio::{
 use crate::store::paths::{
     is_allowed_top_entry, is_safe_segment, validate_rel_path, validate_version,
 };
-use crate::store::safe_fs::HeldDir;
+use crate::store::safe_fs::{HeldDir, ItemKind};
 use crate::store::{
     MAX_FILES, MAX_TEXT_FILE_BYTES, MAX_TEXT_TOTAL_BYTES, MAX_TOTAL_BYTES, ReleaseFileEntry,
     ReleaseManifest, SKILL_MD, STORE_SCHEMA, SkillStore,
@@ -73,44 +73,43 @@ fn collect_files(
     if depth > MAX_DEPTH {
         return Err(reject("path_not_allowed", "Directory nesting is too deep"));
     }
-    for entry in dir.entries()? {
-        let file_name = entry.file_name();
-        let segment = file_name
-            .to_str()
-            .filter(|seg| is_safe_segment(seg))
-            .ok_or_else(|| {
-                reject(
-                    "path_not_allowed",
-                    format!("Unsafe or hidden file name {file_name:?}"),
-                )
-            })?;
+    for item in dir.entries()? {
+        let segment = item.name.as_str();
+        if !is_safe_segment(segment) {
+            return Err(reject(
+                "path_not_allowed",
+                format!("Unsafe or hidden file name {segment:?}"),
+            ));
+        }
         let rel = if prefix.is_empty() {
             segment.to_string()
         } else {
             format!("{prefix}/{segment}")
         };
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(reject(
-                "symlink_rejected",
-                format!("Symlink rejected: {rel}"),
-            ));
-        }
-        if file_type.is_dir() {
-            if prefix.is_empty() && !is_allowed_top_entry(segment, true) {
+        match item.kind {
+            ItemKind::Symlink => {
                 return Err(reject(
-                    "path_not_allowed",
-                    format!("Top-level directory not allowed: {rel}"),
+                    "symlink_rejected",
+                    format!("Symlink rejected: {rel}"),
                 ));
             }
-            collect_files(&dir.open_child(segment)?, &rel, depth + 1, out, total)?;
-            continue;
-        }
-        if !file_type.is_file() {
-            return Err(reject(
-                "non_regular_file",
-                format!("Not a regular file: {rel}"),
-            ));
+            ItemKind::Dir => {
+                if prefix.is_empty() && !is_allowed_top_entry(segment, true) {
+                    return Err(reject(
+                        "path_not_allowed",
+                        format!("Top-level directory not allowed: {rel}"),
+                    ));
+                }
+                collect_files(&dir.open_child(segment)?, &rel, depth + 1, out, total)?;
+                continue;
+            }
+            ItemKind::Other => {
+                return Err(reject(
+                    "non_regular_file",
+                    format!("Not a regular file: {rel}"),
+                ));
+            }
+            ItemKind::File => {}
         }
         validate_rel_path(&rel)?;
         if out.len() >= MAX_FILES {
@@ -119,20 +118,20 @@ fn collect_files(
                 format!("A release may hold at most {MAX_FILES} files"),
             ));
         }
-        let access = dir.child_access(segment);
-        let (file, meta) = open_regular_no_follow(&access)?;
+        let (file, meta) = dir.open_file(segment)?;
         let budget = MAX_TOTAL_BYTES - *total;
         if meta.len() > budget {
             return Err(too_large());
         }
-        let bytes = read_bounded(file, budget, &access).map_err(|err| match err.code() {
-            "file_too_large" => too_large(),
-            _ => err,
-        })?;
+        let bytes =
+            read_bounded(file, budget, Path::new(&rel)).map_err(|err| match err.code() {
+                "file_too_large" => too_large(),
+                _ => err,
+            })?;
         *total += bytes.len() as u64;
         out.push(SourceFile { path: rel, bytes });
     }
-    dir.ensure_unmoved()
+    Ok(())
 }
 
 fn too_large() -> SkillBundleError {

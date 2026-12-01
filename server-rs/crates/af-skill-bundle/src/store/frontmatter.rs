@@ -3,7 +3,9 @@ use serde_json::{Map, Number, Value};
 use crate::SkillBundleError;
 use crate::store::paths::validate_skill_name;
 use crate::store::{MAX_DESCRIPTION_CHARS, MAX_FRONTMATTER_BYTES, SKILL_MD};
-use crate::yaml_scalar::{contains_forbidden_unicode, scan_quoted};
+use crate::yaml_scalar::{
+    contains_forbidden_body_unicode, contains_forbidden_unicode, scan_quoted,
+};
 
 const DELIMITER: &str = "---";
 const MAX_DEPTH: usize = 8;
@@ -32,28 +34,46 @@ fn unsupported(what: &str, text: &str) -> SkillBundleError {
     invalid(format!("Unsupported YAML ({what}): {text}"))
 }
 
-fn frontmatter_block(text: &str) -> Result<Vec<&str>, SkillBundleError> {
-    let mut lines = text.lines();
-    if lines.next() != Some(DELIMITER) {
+fn strip_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn split_frontmatter(text: &str) -> Result<(Vec<&str>, &str), SkillBundleError> {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(strip_line_ending) != Some(DELIMITER) {
         return Err(invalid(format!(
             "{SKILL_MD} must start with a '---' frontmatter delimiter"
         )));
     }
+    let mut consumed = text.find('\n').map_or(text.len(), |index| index + 1);
     let mut block = Vec::new();
     for line in lines {
-        if line == DELIMITER {
-            return Ok(block);
+        consumed += line.len();
+        let content = strip_line_ending(line);
+        if content == DELIMITER {
+            return Ok((block, &text[consumed..]));
         }
-        block.push(line);
+        block.push(content);
     }
     Err(invalid(format!(
         "{SKILL_MD} frontmatter is missing the closing '---'"
     )))
 }
 
+fn reject_line_separators(text: &str) -> Result<(), SkillBundleError> {
+    if text.contains(['\u{2028}', '\u{2029}']) {
+        return Err(invalid(
+            "Line and paragraph separators are not allowed in frontmatter",
+        ));
+    }
+    Ok(())
+}
+
 fn lex(block: &[&str]) -> Result<Vec<Line>, SkillBundleError> {
     let mut out = Vec::new();
     for raw in block {
+        reject_line_separators(raw)?;
         let content = raw.trim_start_matches(' ');
         let trimmed = content.trim_end();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -158,6 +178,7 @@ fn resolve_plain(text: &str) -> Result<Value, SkillBundleError> {
 }
 
 fn checked_string(text: String) -> Result<Value, SkillBundleError> {
+    reject_line_separators(&text)?;
     if contains_forbidden_unicode(&text) {
         return Err(invalid("Scalar contains control or invisible characters"));
     }
@@ -236,6 +257,7 @@ fn split_key(text: &str) -> Result<Option<(String, &str)>, SkillBundleError> {
 }
 
 fn checked_key(key: String) -> Result<String, SkillBundleError> {
+    reject_line_separators(&key)?;
     if key.is_empty() || contains_forbidden_unicode(&key) {
         return Err(invalid("Empty key or key with control characters"));
     }
@@ -383,16 +405,25 @@ fn required_string(fields: &Map<String, Value>, key: &str) -> Result<String, Ski
 /// Accepted: block mappings and block sequences by space indentation, single- and double-quoted
 /// strings, plain scalars typed as null, bool, integer, float or string, and trailing `# comments`.
 /// Rejected: flow collections, block scalars, anchors, aliases, tags, tabs, duplicate keys,
-/// `: ` inside plain scalars, complex keys, document markers, infinity and NaN, and any control
-/// or invisible character anywhere in the file.
+/// `: ` inside plain scalars, complex keys, document markers, infinity and NaN, U+2028 and U+2029,
+/// any control or invisible character in the frontmatter, and any invisible character, bare `\r`
+/// or control other than tab and `\r\n` in the body. Line endings may be `\n` or `\r\n`.
 pub fn parse_skill_frontmatter(text: &str) -> Result<SkillFrontmatter, SkillBundleError> {
-    if contains_forbidden_unicode(text) {
-        return Err(SkillBundleError::rejected(
+    let (block, body) = split_frontmatter(text)?;
+    let hidden = |what: &str| {
+        SkillBundleError::rejected(
             "invalid_skill_markdown",
-            format!("{SKILL_MD} contains disallowed control or invisible unicode characters"),
-        ));
+            format!(
+                "{SKILL_MD} {what} contains disallowed control or invisible unicode characters"
+            ),
+        )
+    };
+    if block.iter().any(|line| contains_forbidden_unicode(line)) {
+        return Err(hidden("frontmatter"));
     }
-    let block = frontmatter_block(text)?;
+    if contains_forbidden_body_unicode(body) {
+        return Err(hidden("body"));
+    }
     if block.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_FRONTMATTER_BYTES {
         return Err(invalid(format!(
             "Frontmatter exceeds {MAX_FRONTMATTER_BYTES} bytes"

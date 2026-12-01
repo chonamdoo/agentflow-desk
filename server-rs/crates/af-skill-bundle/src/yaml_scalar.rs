@@ -4,18 +4,37 @@ fn invalid(message: impl Into<String>) -> SkillBundleError {
     SkillBundleError::rejected("invalid_frontmatter", message)
 }
 
+fn is_hidden_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{007F}'
+    )
+}
+
 /// Returns true when text holds bidi controls, zero-width characters, a BOM, DEL, or any control character other than `\n`.
 pub fn contains_forbidden_unicode(text: &str) -> bool {
-    text.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{007F}'
-        ) || (ch.is_control() && ch != '\n')
-    })
+    text.chars()
+        .any(|ch| is_hidden_char(ch) || (ch.is_control() && ch != '\n'))
+}
+
+/// Like [`contains_forbidden_unicode`] but lets markdown prose keep tabs and `\r\n` line endings; a bare `\r` is still refused.
+pub fn contains_forbidden_body_unicode(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let allowed_control = match ch {
+            '\n' | '\t' => true,
+            '\r' => chars.peek() == Some(&'\n'),
+            _ => false,
+        };
+        if is_hidden_char(ch) || (ch.is_control() && !allowed_control) {
+            return true;
+        }
+    }
+    false
 }
 
 fn hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<char, SkillBundleError> {

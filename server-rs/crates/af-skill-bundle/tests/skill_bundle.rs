@@ -12,6 +12,7 @@ use af_skill_bundle::qa_summary::{
     render_qa_summary, select_latest_attempts_by_platform,
 };
 use af_skill_bundle::registry::{build_reviewed_registry_with, reviewed_releases};
+#[cfg(unix)]
 use af_skill_bundle::skill_md::parse_desk_skill_md;
 use serde_json::Value;
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::sync::Arc;
 
 use crate::SkillBundleError;
 use crate::lock::is_lower_hex;
@@ -88,7 +89,7 @@ impl SkillStore {
         validate_skill_name(name)?;
         validate_version(version)?;
         let loaded = self.load_manifest(name, version)?;
-        self.verify_release(name, version)?;
+        self.verify_files(Arc::clone(&loaded.manifest), false)?;
 
         let dir = self.channels_dir();
         fs::create_dir_all(&dir)?;
