@@ -780,6 +780,7 @@ fn stage(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
+        hook("put.stage_opened")?;
         rustix::fs::flock(&fd, FlockOperation::LockExclusive)?;
         let held = rustix::fs::fstat(&fd)?;
         let same = rustix::fs::statat(
@@ -1409,18 +1410,27 @@ mod tests {
         let _serial = faults::serial();
         let dir = state("nonce");
         trusted(&dir, 1);
-        let swept = Cell::new(0usize);
+        let before_open = Cell::new(0usize);
+        let after_open = Cell::new(0usize);
+        let sweep = || {
+            for name in entry_names(&dir.join(TMP_DIR)).unwrap() {
+                fs::remove_dir_all(dir.join(TMP_DIR).join(name)).unwrap();
+            }
+        };
         let hook = |step: &'static str| {
-            if step == "put.stage_created" && swept.get() < 2 {
-                swept.set(swept.get() + 1);
-                for name in entry_names(&dir.join(TMP_DIR)).unwrap() {
-                    fs::remove_dir_all(dir.join(TMP_DIR).join(name)).unwrap();
-                }
+            let (counter, limit) = match step {
+                "put.stage_created" => (&before_open, 1),
+                "put.stage_opened" => (&after_open, 2),
+                _ => return Ok(()),
+            };
+            if counter.get() < limit {
+                counter.set(counter.get() + 1);
+                sweep();
             }
             Ok(())
         };
         put_version(&dir, NAME, "1.0.0", &hook).unwrap();
-        assert_eq!(swept.get(), 2);
+        assert_eq!((before_open.get(), after_open.get()), (1, 2));
         assert_settled(&dir, NAME, "1.0.0");
         fs::remove_dir_all(&dir).unwrap();
     }

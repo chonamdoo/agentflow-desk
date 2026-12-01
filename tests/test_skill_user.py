@@ -1139,3 +1139,18 @@ def test_start_and_put_make_no_network_call_for_user_skills(af_bin: Path, tmp_pa
         thread.join()
         listener.close()
     assert seen == []
+
+
+def test_uninstall_keeps_the_managed_user_tier(af_bin: Path, tmp_path: Path):
+    """원장 #157 — 유지(사용자 소유 상태 루트의 사본·기록은 af가 지우지 않는다 — `af uninstall --purge-state`도 user tier·`skills-managed.json`·`skills-trust.json`을 남긴다) — 설계 §32.x `feat/178-managed-user-skills` 13."""
+    rp = sh.setup(af_bin, tmp_path)
+    _trust(af_bin, rp.home, tmp_path)
+    _put(af_bin, rp.home, _release(tmp_path))
+    root = uh.state_root(rp.home)
+    kept = {name: _snapshot(root / name) if (root / name).is_dir() else (root / name).read_bytes()
+            for name in ("skills", "skills-managed.json", "skills-trust.json")}
+    result = ih.run(af_bin, "uninstall", "--purge-state", "--apply", cwd=rp.leader, home=rp.home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    after = {name: _snapshot(root / name) if (root / name).is_dir() else (root / name).read_bytes()
+             for name in kept}
+    assert after == kept
