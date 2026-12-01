@@ -1193,3 +1193,40 @@ mod tests {
         assert_eq!(root.mounted_below, vec![(8, PathBuf::from("/sub"))]);
     }
 }
+
+#[cfg(test)]
+mod host_config_tests {
+    use super::*;
+
+    #[test]
+    fn host_config_names_include_agy_paths_and_stay_sorted() {
+        assert!(HOST_CONFIG_NAMES.contains(&".gemini"));
+        assert!(HOST_CONFIG_NAMES.contains(&".agents"));
+        assert!(HOST_CONFIG_NAMES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_check_refuses_writable_roots_beneath_agy_host_config_names() {
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-protect-macos-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in [".gemini", ".agents"] {
+            let nested = home.join(name).join("writable");
+            std::fs::create_dir_all(&nested).unwrap();
+            let fd = OwnedFd::from(std::fs::File::open(&nested).unwrap());
+            let found = check(std::slice::from_ref(&home), &[fd]).unwrap_err();
+            assert_eq!(found.reason, Reason::ContainsWritable, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
