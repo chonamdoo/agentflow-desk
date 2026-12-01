@@ -76,8 +76,8 @@ mod tests {
 
     #[test]
     fn the_spawn_gate_and_reinjection_are_off() {
-        assert!(!AGY_SPAWN_ENABLED);
-        assert!(!REINJECT_ENABLED);
+        assert!(!std::hint::black_box(AGY_SPAWN_ENABLED));
+        assert!(!std::hint::black_box(REINJECT_ENABLED));
     }
 
     #[test]

@@ -6016,7 +6016,7 @@ mod tests {
         for other in ["agy", "omp", "pi", "generic", "", "Claude", "claude "] {
             assert!(!valid_provider(other), "{other:?}");
         }
-        assert!(!af_host::agy::AGY_SPAWN_ENABLED);
+        assert!(!std::hint::black_box(af_host::agy::AGY_SPAWN_ENABLED));
     }
 
     #[test]
