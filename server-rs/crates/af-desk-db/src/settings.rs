@@ -32,6 +32,14 @@ pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
 }
 
 pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
+    if !patch.is_object() || patch.get("factory").is_some_and(|factory| {
+        !factory.is_object() || factory.get("killSwitch").is_some() || factory.get("killSwitchRevision").is_some()
+    }) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "Change the global stop setting through /api/factory/kill-switch".into(),
+        });
+    }
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -285,7 +293,9 @@ pub fn default_settings_json() -> Value {
             "roles": {}
         },
         "factory": {
-            "enabled": false
+            "enabled": false,
+            "killSwitch": false,
+            "killSwitchRevision": 0
         },
         "usage": {
             "budgets": [],
@@ -296,15 +306,26 @@ pub fn default_settings_json() -> Value {
 }
 
 pub fn read_settings_json(data_dir: &Path) -> Value {
+    try_read_settings_json(data_dir).unwrap_or_else(|_| default_settings_json())
+}
+
+pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     let mut base = default_settings_json();
-    let file = data_dir.join("settings.json");
-    if let Ok(text) = fs::read_to_string(&file)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        && parsed.is_object()
-    {
-        deep_merge_in_place(&mut base, parsed);
+    let bytes = match fs::read(data_dir.join("settings.json")) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(base),
+        Err(err) => return Err(err.into()),
+    };
+    let parsed: Value = serde_json::from_slice(&bytes)?;
+    if !parsed.is_object() || parsed.get("factory").is_some_and(|factory| {
+        !factory.is_object()
+            || factory.get("killSwitch").is_some_and(|v| !v.is_boolean())
+            || factory.get("killSwitchRevision").is_some_and(|v| !v.is_u64())
+    }) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid persisted factory settings").into());
     }
-    base
+    deep_merge_in_place(&mut base, parsed);
+    Ok(base)
 }
 
 fn deep_merge_in_place(base: &mut Value, patch: Value) {

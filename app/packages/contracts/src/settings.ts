@@ -351,8 +351,8 @@ export const Settings = z.object({
     .object({
       enabled: z.boolean().default(false),
       lessonsAutoInject: z.boolean().default(false),
-      /** Stops every project's factory loop and all factory sessions. */
       killSwitch: z.boolean().default(false),
+      killSwitchRevision: z.int().nonnegative().optional(),
     })
     .prefault({}),
   /**

@@ -128,7 +128,7 @@ export function GeneralSettings() {
               : t("settings.general.killSwitchOffHelp")
           }
         >
-          <KillSwitchButton scope="global" on={settings.factory.killSwitch} size="xs" />
+          <KillSwitchButton scope="global" on={settings.factory.killSwitch} revision={settings.factory.killSwitchRevision} size="xs" />
         </SettingRow>
         <UpdateModeSetting />
       </SettingsSection>

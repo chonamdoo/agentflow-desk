@@ -161,6 +161,7 @@ use crate::reports_pane::{
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
+use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
@@ -1557,6 +1558,7 @@ struct DeskApp {
     refreshing_usage: bool,
     quota_connection_generation: Arc<AtomicU64>,
     settings_document_connection: Arc<AtomicU64>,
+    factory_stop: Entity<FactoryStopControl>,
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
@@ -2953,7 +2955,9 @@ impl DeskApp {
         });
 
         let fi_runtime = backend.runtime.clone();
-        let factory_incidents_pane = cx.new(|cx| FactoryIncidentsPane::new(cx, fi_runtime));
+        let control_backend = backend.clone();
+        let factory_stop = cx.new(|_| FactoryStopControl::new(move |request| control_backend.request_factory_control(request)));
+        let factory_incidents_pane = cx.new(|cx| FactoryIncidentsPane::new(cx, fi_runtime, factory_stop.clone()));
 
         let st_sess_tx = backend.ui_tx.clone();
         let st_runtime = backend.runtime.clone();
@@ -2969,7 +2973,7 @@ impl DeskApp {
             )
         });
 
-        let settings_pane = Self::new_settings_pane(&backend, 0, &settings_document_connection, cx);
+        let settings_pane = Self::new_settings_pane(&backend, 0, &settings_document_connection, factory_stop.clone(), cx);
 
         let backend_search = backend.clone();
         let search_jump_tx = backend.ui_tx.clone();
@@ -3126,6 +3130,7 @@ impl DeskApp {
             refreshing_usage: false,
             quota_connection_generation,
             settings_document_connection,
+            factory_stop,
             status_bar_session_usage_cache: BoundedSessionUsageCache::new(
                 MAX_SESSION_USAGE_CACHE_ENTRIES,
             ),
@@ -3227,6 +3232,7 @@ impl DeskApp {
             app.load_session_surfaces(&sid, cx);
         }
 
+        app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
             app.backend.refresh_bots_summary();
             app.backend.fetch_host_status();
@@ -4218,10 +4224,16 @@ impl DeskApp {
         }
     }
 
+    fn sync_factory_stop(&self, cx: &mut Context<Self>) {
+        let connection = self.backend.factory_connection();
+        self.factory_stop.update(cx, |control, cx| control.bind(connection, cx));
+    }
+
     fn new_settings_pane(
         backend: &Arc<BackendController>,
         connection: u64,
         settings_document_connection: &Arc<AtomicU64>,
+        factory_stop: Entity<FactoryStopControl>,
         cx: &mut Context<Self>,
     ) -> Entity<SettingsPane> {
         let b_theme = backend.ui_tx.clone();
@@ -4231,8 +4243,6 @@ impl DeskApp {
         let b_refresh_secrets = backend.clone();
         let b_put_secret = backend.clone();
         let b_del_secret = backend.clone();
-        let b_kill = backend.clone();
-        let kill_connection = settings_document_connection.clone();
         let patch_connection = settings_document_connection.clone();
         let b_af_state = backend.clone();
         let b_updates = backend.clone();
@@ -4250,6 +4260,7 @@ impl DeskApp {
         cx.new(|cx| {
             SettingsPane::new(
                 cx,
+                factory_stop,
                 SettingsPaneCallbacks {
                     on_toggle_theme: Arc::new(move || {
                         let _ = b_theme.try_send(BackendMsg::ToggleTheme);
@@ -4273,11 +4284,6 @@ impl DeskApp {
                     }),
                     on_delete_secret: Arc::new(move |k| {
                         b_del_secret.delete_secret(k);
-                    }),
-                    on_set_kill_switch: Arc::new(move |active| {
-                        if kill_connection.load(Ordering::Acquire) == connection {
-                            b_kill.set_global_kill_switch(connection, active);
-                        }
                     }),
                     on_refresh_af_state: Arc::new(move || {
                         b_af_state.refresh_af_state();
@@ -4354,7 +4360,8 @@ impl DeskApp {
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
             let active_tab = self.settings_pane.read(cx).active_tab;
-            self.settings_pane = Self::new_settings_pane(&self.backend, generation, &self.settings_document_connection, cx);
+            self.sync_factory_stop(cx);
+            self.settings_pane = Self::new_settings_pane(&self.backend, generation, &self.settings_document_connection, self.factory_stop.clone(), cx);
             self.settings_pane.update(cx, |p, _| {
                 p.active_tab = active_tab;
                 p.theme_mode = self.theme_mode;
@@ -4392,6 +4399,7 @@ impl DeskApp {
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
                 self.surface_state.on_heartbeat_ok(current_hms());
+                self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
                 }
@@ -4460,6 +4468,7 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.server_error = Some(err.clone());
                 self.surface_state.on_transport_closed(err);
+                self.factory_stop.update(cx, |control, cx| control.bind(None, cx));
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = false;
                     cx.notify();
@@ -4468,6 +4477,7 @@ impl DeskApp {
             }
             BackendMsg::RemoteTunnelExited { reason } => {
                 self.surface_state.on_transport_closed(reason.clone());
+                self.factory_stop.update(cx, |control, cx| control.bind(None, cx));
                 let (dest, port) = match &self.connection_mode {
                     ConnectionMode::Remote {
                         destination,
@@ -4491,6 +4501,7 @@ impl DeskApp {
                 reason,
             } => {
                 self.surface_state.on_transport_closed(reason.clone());
+                self.factory_stop.update(cx, |control, cx| control.bind(None, cx));
                 self.remote_attach_progress = Some(RemoteAttachProgress::forward_failed(
                     destination,
                     None,
@@ -4503,6 +4514,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HeartbeatAck => {
+                if !self.surface_state.connection.connected {
+                    self.sync_factory_stop(cx);
+                    self.factory_stop.update(cx, |control, cx| control.refresh(cx));
+                }
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
@@ -4517,6 +4532,9 @@ impl DeskApp {
             BackendMsg::HeartbeatMissed => {
                 self.surface_state.on_heartbeat_missed();
                 let is_connected = self.surface_state.connection.connected;
+                if !is_connected {
+                    self.factory_stop.update(cx, |control, cx| control.lost_transport(cx));
+                }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
                     cx.notify();
@@ -4527,6 +4545,8 @@ impl DeskApp {
                 match conn_state {
                     ConnectionState::Open => {
                         self.surface_state.on_heartbeat_ok(current_hms());
+                        self.sync_factory_stop(cx);
+                        self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                         if let Some(bot_id) = self.active_bot_id.clone() {
                             self.backend.refresh_bot_scope(bot_id);
                         }
@@ -4534,6 +4554,7 @@ impl DeskApp {
                     ConnectionState::Disconnected => {
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
+                        self.factory_stop.update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane.update(cx, |pane, _| pane.reset_chat_streams());
                         self.mobile_pairing_view.update(cx, |view, cx| {
                             view.on_connection_generation_changed(cx);
@@ -5094,6 +5115,7 @@ impl DeskApp {
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
+                self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_settings_document();
                 self.settings_pane.read(cx).refresh_active_tab_data();
                 self.sync_sidebar_selection(cx);
@@ -7722,34 +7744,11 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::KillSwitchUpdated { connection, result: res } => {
-                if connection != self.backend.connection_generation() {
-                    return;
-                }
-                if let Ok(ks) = &res {
-                    if let Some(settings) = self.factory_settings.as_mut() {
-                        settings.kill_switch = ks.kill_switch;
-                    }
-                    self.backend.refresh_factory_settings();
-                }
-                self.settings_pane.update(cx, |p, cx| {
-                    match res {
-                        Ok(ks) => {
-                            p.settings.factory.kill_switch = ks.kill_switch;
-                            p.notice = Some((
-                                if ks.kill_switch {
-                                    "전체 긴급 정지가 켜졌습니다.".to_string()
-                                } else {
-                                    "전체 긴급 정지가 해제되었습니다.".to_string()
-                                },
-                                false,
-                            ));
-                        }
-                        Err(err) => p.notice = Some((err, true)),
-                    }
+            BackendMsg::KillSwitchUpdated { request, response } => {
+                if request.connection == generation {
+                    self.factory_stop.update(cx, |control, cx| control.apply(request, response, cx));
                     cx.notify();
-                });
-                cx.notify();
+                }
             }
             BackendMsg::AfStateLoaded(res) => {
                 self.settings_pane.update(cx, |p, cx| {
@@ -8942,6 +8941,7 @@ impl DeskApp {
                 self.automations_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::FactoryIncidents => {
+                self.factory_stop.update(cx, |control, cx| control.refresh(cx));
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
                 let pname = self.active_project().map(|p| p.name.clone());
@@ -9150,6 +9150,10 @@ impl DeskApp {
         });
         self.schedule_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
+        });
+        self.factory_stop.update(cx, |control, cx| {
+            control.theme_mode = mode;
+            cx.notify();
         });
         self.settings_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -12038,7 +12042,7 @@ impl DeskApp {
             }));
             center = div().flex_1().min_w_0().min_h_0().flex().flex_col().child(summary).child(center);
             if let Some(factory) = detail {
-                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), factory, palette, cx.listener(|this, _, _, cx| {
+                let panel = workflow_progress::detail(&progress, self.factory_settings.as_ref(), self.factory_stop.read(cx).state(), factory, palette, cx.listener(|this, _, _, cx| {
                     this.workflow_drawer = WorkflowDrawer::Closed;
                     cx.notify();
                 }));

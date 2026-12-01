@@ -1,3 +1,6 @@
+#[path = "ui_components/factory_stop.rs"]
+pub(crate) mod factory_stop;
+
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;

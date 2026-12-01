@@ -56,9 +56,8 @@ export const enSettings = {
   "settings.general.automationsHelp":
     "Master switch. Each automation is still off until you enable it.",
   "settings.general.killSwitch": "Global factory kill switch",
-  "settings.general.killSwitchOnHelp": "On: no project's factory loop runs.",
-  "settings.general.killSwitchOffHelp":
-    "Stops every project's factory loop and all factory sessions at once.",
+  "settings.general.killSwitchOnHelp": "The stop setting is on for all projects. Check running jobs for their status.",
+  "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
   "settings.general.worktreesTitle": "Worktrees",
   "settings.general.worktreesDesc":
     "Archiving a session removes its worktree unless it has uncommitted changes. Branches and checkpoints are kept, and a cleaned-up worktree is recreated when you message the session again.",

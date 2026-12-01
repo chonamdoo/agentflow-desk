@@ -15,6 +15,8 @@ import {
   type FactorySpotCheckRequestInit,
   FactorySpotCheckResponse,
   FactoryStatus,
+  type GlobalKillSwitchRequest,
+  GlobalKillSwitchResponse,
   type KillSwitchMode,
   type KillSwitchRequestInit,
   KillSwitchResponse,
@@ -48,16 +50,12 @@ export interface FactoryApi {
   /** The vision; the template with `exists: false` when the file is missing. */
   vision(projectId: string): Promise<VisionResponse>;
   saveVision(projectId: string, contents: string): Promise<VisionResponse>;
-  /**
-   * The project's kill switch, or every project's with `"global"`. On stops now by default;
-   * `mode: "drain"` (a project's only) finishes the work in flight, then stops, optionally within
-   * `drainLimitMin`. Off releases the switch and cancels a drain.
-   */
   killSwitch(
-    scope: { projectId: string } | "global",
+    scope: { projectId: string },
     on: boolean,
     opts?: { mode?: KillSwitchMode; drainLimitMin?: number | null },
   ): Promise<KillSwitchResponse>;
+  setGlobalKillSwitch(command: GlobalKillSwitchRequest | { on: false }): Promise<boolean>;
   /** Clear a pause and the failure count, and cancel a drain. */
   resume(projectId: string): Promise<FactoryLoop>;
   /** Run one loop step now ("Check now"); returns the fresh status. */
@@ -146,9 +144,18 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       call("PUT", `${p(id)}/vision`, { contents }, (v) => VisionResponse.parse(v)),
     killSwitch: (scope, on, opts = {}) =>
       post(
-        scope === "global" ? "/factory/kill-switch" : `${p(scope.projectId)}/kill-switch`,
+        `${p(scope.projectId)}/kill-switch`,
         { on, ...opts } satisfies KillSwitchRequestInit,
         (v) => KillSwitchResponse.parse(v),
+      ),
+    setGlobalKillSwitch: (command) =>
+      post(
+        "/factory/kill-switch",
+        "active" in command && command.active ? { active: true, on: true } : command,
+        (v) => {
+          const result = GlobalKillSwitchResponse.safeParse(v);
+          return result.success ? result.data.killSwitch : KillSwitchResponse.parse(v).on;
+        },
       ),
     resume: (id) => post(`${p(id)}/factory/resume`, {}, (v) => FactoryLoop.parse(v)),
     tick: (id) => post(`${p(id)}/factory/tick`, {}, (v) => FactoryStatus.parse(v)),

@@ -58,10 +58,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.automations": "자동화",
   "settings.general.automationsHelp":
     "전체 마스터 스위치입니다. 각 자동화는 개별적으로 활성화하기 전까지 꺼져 있습니다.",
-  "settings.general.killSwitch": "전역 팩토리 킬 스위치",
-  "settings.general.killSwitchOnHelp": "켜짐: 모든 프로젝트의 팩토리 루프가 실행되지 않습니다.",
-  "settings.general.killSwitchOffHelp":
-    "모든 프로젝트의 팩토리 루프와 팩토리 세션을 한 번에 중지합니다.",
+  "settings.general.killSwitch": "자동 작업 정지",
+  "settings.general.killSwitchOnHelp": "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
+  "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
   "settings.general.worktreesTitle": "워크트리",
   "settings.general.worktreesDesc":
     "세션을 보관하면 커밋되지 않은 변경 사항이 없는 한 워크트리가 삭제됩니다. 브랜치와 체크포인트는 유지되며, 세션에 다시 메시지를 보내면 워크트리가 재생성됩니다.",

@@ -824,10 +824,9 @@ pub struct DeleteSecretResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KillSwitchResponse {
-    #[serde(default)]
     pub ok: bool,
-    #[serde(default)]
     pub kill_switch: bool,
+    pub revision: u64,
 }
 
 /// Side-by-side installed Desk version entry.
@@ -1328,11 +1327,22 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
-    /// Calls `POST /api/factory/kill-switch` with `{ "active": active }`.
-    pub async fn set_global_kill_switch(&self, active: bool) -> Result<KillSwitchResponse, DeskError> {
+    pub async fn get_global_kill_switch(&self) -> Result<KillSwitchResponse, DeskError> {
+        self.get_json("api/factory/kill-switch").await
+    }
+
+    pub async fn stop_global_factory(&self) -> Result<KillSwitchResponse, DeskError> {
         self.post_url_json(
             self.config().http_url("api/factory/kill-switch")?,
-            &json!({ "active": active }),
+            &json!({ "active": true }),
+        )
+        .await
+    }
+
+    pub async fn resume_global_factory(&self, expected_revision: u64) -> Result<KillSwitchResponse, DeskError> {
+        self.post_url_json(
+            self.config().http_url("api/factory/kill-switch")?,
+            &json!({ "active": false, "expectedRevision": expected_revision }),
         )
         .await
     }
@@ -1642,7 +1652,15 @@ mod tests {
                 ),
                 (
                     "POST /api/factory/kill-switch ",
-                    json!({ "ok": true, "killSwitch": true }).to_string(),
+                    json!({ "ok": true, "killSwitch": true, "revision": 7 }).to_string(),
+                ),
+                (
+                    "GET /api/factory/kill-switch ",
+                    json!({ "ok": true, "killSwitch": true, "revision": 8 }).to_string(),
+                ),
+                (
+                    "POST /api/factory/kill-switch ",
+                    json!({ "ok": true, "killSwitch": false, "revision": 9 }).to_string(),
                 ),
                 (
                     "GET /api/af/state ",
@@ -1756,8 +1774,15 @@ mod tests {
         let del = client.delete_secret("openai.apiKey").await.unwrap();
         assert!(del.ok);
 
-        let ks = client.set_global_kill_switch(true).await.unwrap();
+        let ks = client.stop_global_factory().await.unwrap();
         assert!(ks.kill_switch);
+        assert_eq!(ks.revision, 7);
+        let current = client.get_global_kill_switch().await.unwrap();
+        assert!(current.kill_switch);
+        assert_eq!(current.revision, 8);
+        let released = client.resume_global_factory(current.revision).await.unwrap();
+        assert!(!released.kill_switch);
+        assert_eq!(released.revision, 9);
 
         let af = client.get_af_state().await.unwrap();
         assert_eq!(af.state_root.as_deref(), Some("/tmp/af-state"));

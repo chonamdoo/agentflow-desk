@@ -121,6 +121,8 @@ pub struct FactorySettings {
     pub lessons_auto_inject: bool,
     #[serde(default)]
     pub kill_switch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -136,8 +138,6 @@ struct FactorySettingsPatchFields {
     enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lessons_auto_inject: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kill_switch: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -148,13 +148,11 @@ struct FactorySettingsPatchBody {
 fn build_factory_settings_patch(
     enabled: Option<bool>,
     lessons_auto_inject: Option<bool>,
-    kill_switch: Option<bool>,
 ) -> FactorySettingsPatchBody {
     FactorySettingsPatchBody {
         factory: FactorySettingsPatchFields {
             enabled,
             lessons_auto_inject,
-            kill_switch,
         },
     }
 }
@@ -266,10 +264,9 @@ impl DeskClient {
         &self,
         enabled: Option<bool>,
         lessons_auto_inject: Option<bool>,
-        kill_switch: Option<bool>,
     ) -> Result<FactorySettings, DeskError> {
         let url = self.config.http_url("api/settings")?;
-        let body = build_factory_settings_patch(enabled, lessons_auto_inject, kill_switch);
+        let body = build_factory_settings_patch(enabled, lessons_auto_inject);
         let response = self
             .authorized_request(Method::PATCH, url)?
             .json(&body)
@@ -1112,7 +1109,8 @@ mod tests {
         let full: FactorySettings = serde_json::from_value(json!({
             "enabled": true,
             "lessonsAutoInject": true,
-            "killSwitch": false
+            "killSwitch": false,
+            "killSwitchRevision": 2
         }))
         .expect("full factory settings");
         assert_eq!(
@@ -1121,6 +1119,7 @@ mod tests {
                 enabled: true,
                 lessons_auto_inject: true,
                 kill_switch: false,
+                kill_switch_revision: Some(2),
             }
         );
 
@@ -1132,6 +1131,7 @@ mod tests {
                 enabled: true,
                 lessons_auto_inject: false,
                 kill_switch: false,
+                kill_switch_revision: None,
             }
         );
 
@@ -1156,6 +1156,7 @@ mod tests {
             enabled: true,
             lessons_auto_inject: true,
             kill_switch: true,
+            kill_switch_revision: Some(4),
         };
         let encoded = serde_json::to_value(&settings).expect("serialize");
         assert_eq!(
@@ -1164,6 +1165,7 @@ mod tests {
                 "enabled": true,
                 "lessonsAutoInject": true,
                 "killSwitch": true,
+                "killSwitchRevision": 4,
             })
         );
         let decoded: FactorySettings = serde_json::from_value(encoded).expect("roundtrip");
@@ -1173,12 +1175,12 @@ mod tests {
     #[test]
     fn factory_settings_patch_omits_none_fields() {
         let toggle_enabled =
-            serde_json::to_value(build_factory_settings_patch(Some(true), None, None))
+            serde_json::to_value(build_factory_settings_patch(Some(true), None))
                 .expect("serialize enabled patch");
         assert_eq!(toggle_enabled, json!({ "factory": { "enabled": true } }));
 
         let toggle_lessons =
-            serde_json::to_value(build_factory_settings_patch(None, Some(false), None))
+            serde_json::to_value(build_factory_settings_patch(None, Some(false)))
                 .expect("serialize lessons patch");
         assert_eq!(
             toggle_lessons,
@@ -1188,7 +1190,6 @@ mod tests {
         let toggle_all = serde_json::to_value(build_factory_settings_patch(
             Some(false),
             Some(true),
-            Some(true),
         ))
         .expect("serialize full patch");
         assert_eq!(
@@ -1197,7 +1198,6 @@ mod tests {
                 "factory": {
                     "enabled": false,
                     "lessonsAutoInject": true,
-                    "killSwitch": true,
                 }
             })
         );

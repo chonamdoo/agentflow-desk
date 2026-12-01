@@ -1,0 +1,221 @@
+use desk_protocol::KillSwitchResponse;
+use gpui::{Context, Div, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rgb, rgba};
+
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, radius, space, type_scale};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FactoryCommand {
+    Read,
+    Stop,
+    Resume(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FactoryRequest {
+    pub connection: u64,
+    pub sequence: u64,
+    pub command: FactoryCommand,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StopState {
+    #[default]
+    Unknown,
+    Reading,
+    Stopping,
+    Resuming,
+    On(u64),
+    Off,
+}
+
+impl StopState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "정지 여부 확인 필요",
+            Self::Reading => "정지 설정 확인 중",
+            Self::Stopping => "정지 요청 중",
+            Self::Resuming => "해제 요청 중",
+            Self::On(_) => "자동 작업 정지 설정 켜짐",
+            Self::Off => "자동 작업 정지 설정 꺼짐",
+        }
+    }
+
+    fn allows(self, command: FactoryCommand) -> bool {
+        match command {
+            FactoryCommand::Read => matches!(self, Self::Unknown | Self::On(_) | Self::Off),
+            FactoryCommand::Stop => self != Self::Stopping,
+            FactoryCommand::Resume(revision) => self == Self::On(revision),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StopSession {
+    connection: Option<u64>,
+    sequence: u64,
+    state: StopState,
+}
+
+impl StopSession {
+    fn reset(&mut self, connection: Option<u64>) {
+        self.connection = connection;
+        self.sequence += 1;
+        self.state = StopState::Unknown;
+    }
+
+    fn begin(&mut self, connection: u64, command: FactoryCommand) -> Option<FactoryRequest> {
+        if self.connection != Some(connection) || !self.state.allows(command) {
+            return None;
+        }
+        self.sequence += 1;
+        self.state = match command {
+            FactoryCommand::Read => StopState::Reading,
+            FactoryCommand::Stop => StopState::Stopping,
+            FactoryCommand::Resume(_) => StopState::Resuming,
+        };
+        Some(FactoryRequest { connection, sequence: self.sequence, command })
+    }
+
+    fn finish(&mut self, request: FactoryRequest, response: Option<KillSwitchResponse>) -> bool {
+        if self.connection != Some(request.connection) || self.sequence != request.sequence {
+            return false;
+        }
+        self.state = match response.filter(|response| response.ok) {
+            Some(response) if response.kill_switch => StopState::On(response.revision),
+            Some(_) => StopState::Off,
+            None => StopState::Unknown,
+        };
+        true
+    }
+}
+
+pub(crate) struct FactoryStopControl {
+    session: StopSession,
+    dispatch: Box<dyn Fn(FactoryRequest) -> bool>,
+    pub(crate) theme_mode: ThemeMode,
+}
+
+impl FactoryStopControl {
+    pub(crate) fn new(dispatch: impl Fn(FactoryRequest) -> bool + 'static) -> Self {
+        Self { session: StopSession::default(), dispatch: Box::new(dispatch), theme_mode: ThemeMode::Dark }
+    }
+
+    pub(crate) fn bind(&mut self, connection: Option<u64>, cx: &mut Context<Self>) {
+        if self.session.connection != connection {
+            self.session.reset(connection);
+            self.refresh(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn lost_transport(&mut self, cx: &mut Context<Self>) {
+        self.session.reset(self.session.connection);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(connection) = self.session.connection {
+            self.issue(connection, FactoryCommand::Read, cx);
+        }
+    }
+
+    pub(crate) fn issue(&mut self, connection: u64, command: FactoryCommand, cx: &mut Context<Self>) {
+        let Some(request) = self.session.begin(connection, command) else { return };
+        if !(self.dispatch)(request) {
+            self.session.reset(None);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply(&mut self, request: FactoryRequest, response: Option<KillSwitchResponse>, cx: &mut Context<Self>) {
+        if self.session.finish(request, response) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn state(&self) -> StopState {
+        self.session.state
+    }
+
+    pub(crate) fn controls(&self, cx: &mut Context<Self>) -> Div {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let state = self.session.state;
+        let connection = self.session.connection;
+        let button = |id: &'static str, label: &'static str, command: FactoryCommand| {
+            let (fg, bg, border) = if command == FactoryCommand::Stop {
+                danger_pill_colors(palette)
+            } else {
+                (rgb(palette.fg), rgb(palette.surface_elevated), rgba(palette.line))
+            };
+            let target = connection.filter(|_| state.allows(command));
+            div().id(id).flex_shrink_0().whitespace_nowrap().px(px(space::S2U)).py(px(space::S1U))
+                .rounded(px(radius::MD)).border_1().border_color(border).bg(bg).text_color(fg)
+                .font_weight(FontWeight::SEMIBOLD).text_size(px(type_scale::UI))
+                .when(target.is_none(), |d| d.opacity(0.6))
+                .when_some(target, |d, generation| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    this.issue(generation, command, cx);
+                })))
+                .child(label)
+        };
+        div().max_w_full().min_w_0().flex().flex_wrap().items_center().gap(px(space::S2U))
+            .child(div().flex_shrink_0().whitespace_nowrap().text_size(px(type_scale::UI))
+                .text_color(rgb(palette.text_primary)).child(state.label()))
+            .child(button("factory-global-stop", "긴급 정지", FactoryCommand::Stop))
+            .when(state == StopState::Unknown, |d| d.child(button("factory-global-read", "상태 확인", FactoryCommand::Read)))
+            .when_some(match state { StopState::On(revision) => Some(revision), _ => None }, |d, revision| {
+                d.child(button("factory-global-resume", "정지 해제", FactoryCommand::Resume(revision)))
+            })
+    }
+}
+
+impl Render for FactoryStopControl {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.controls(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on(revision: u64) -> Option<KillSwitchResponse> {
+        Some(KillSwitchResponse { ok: true, kill_switch: true, revision })
+    }
+
+    #[test]
+    fn factory_stop_requires_current_confirmation_to_resume() {
+        let mut session = StopSession::default();
+        session.reset(Some(4));
+        let initial_read = session.begin(4, FactoryCommand::Read).unwrap();
+        let stop = session.begin(4, FactoryCommand::Stop).unwrap();
+        assert_eq!(session.state, StopState::Stopping);
+        assert!(session.begin(4, FactoryCommand::Read).is_none());
+        assert!(!session.finish(initial_read, on(3)));
+        assert!(session.finish(stop, on(4)));
+        assert!(session.begin(4, FactoryCommand::Resume(3)).is_none());
+        let resume = session.begin(4, FactoryCommand::Resume(4)).unwrap();
+        let new_stop = session.begin(4, FactoryCommand::Stop).unwrap();
+        assert!(!session.finish(resume, None));
+        assert!(session.finish(new_stop, None));
+        assert_eq!(session.state, StopState::Unknown);
+        assert!(session.begin(4, FactoryCommand::Resume(4)).is_none());
+    }
+
+    #[test]
+    fn factory_stop_invalidates_old_controls_and_replies_on_reconnect() {
+        let mut session = StopSession::default();
+        session.reset(Some(9));
+        let stop = session.begin(9, FactoryCommand::Stop).unwrap();
+        session.reset(Some(9));
+        assert!(!session.finish(stop, on(3)));
+        assert_eq!(session.state, StopState::Unknown);
+        let read = session.begin(9, FactoryCommand::Read).unwrap();
+        session.reset(Some(10));
+        assert!(!session.finish(read, on(8)));
+        assert!(session.begin(9, FactoryCommand::Stop).is_none());
+        assert!(session.begin(10, FactoryCommand::Resume(8)).is_none());
+        let new_read = session.begin(10, FactoryCommand::Read).unwrap();
+        assert!(session.finish(new_read, Some(KillSwitchResponse { ok: true, kill_switch: false, revision: 2 })));
+        assert_eq!(session.state, StopState::Off);
+    }
+}

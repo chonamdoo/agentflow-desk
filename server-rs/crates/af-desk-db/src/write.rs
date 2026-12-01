@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use chrono::Utc;
@@ -14,7 +15,30 @@ use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
 use crate::read::get_project_on_conn;
-use crate::settings::read_settings_json;
+use crate::settings::try_read_settings_json;
+
+pub enum GlobalFactoryCommand {
+    Stop,
+    Resume { expected_revision: u64 },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalFactoryState {
+    pub ok: bool,
+    pub kill_switch: bool,
+    pub revision: u64,
+}
+
+impl GlobalFactoryState {
+    fn from_settings(settings: &Value) -> Result<Self, DbError> {
+        let factory = &settings["factory"];
+        match (factory["killSwitch"].as_bool(), factory["killSwitchRevision"].as_u64()) {
+            (Some(kill_switch), Some(revision)) => Ok(Self { ok: true, kill_switch, revision }),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing factory stop state").into()),
+        }
+    }
+}
 
 /// Result of `create_or_group_qa_request`, distinguishing creation, grouping, and spec mismatch.
 #[derive(Debug, Clone)]
@@ -72,6 +96,15 @@ pub fn append_event_on_conn(
     event_type: &str,
     payload: &Value,
 ) -> Result<i64, DbError> {
+    append_serialized_event_on_conn(conn, session_id, event_type, payload)
+}
+
+fn append_serialized_event_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    event_type: &str,
+    payload: &impl serde::Serialize,
+) -> Result<i64, DbError> {
     let payload_str = serde_json::to_string(payload)?;
     let ts = now_iso();
     conn.execute(
@@ -82,16 +115,38 @@ pub fn append_event_on_conn(
 }
 
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
+    write_atomic_json_file(path, val, false)
+}
+
+fn write_atomic_json_file(path: &Path, val: &Value, durable: bool) -> Result<(), DbError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("{}.tmp", new_uuid()));
-    let encoded = serde_json::to_vec_pretty(val)?;
-    fs::write(&tmp, encoded)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, val)?;
+            writer.flush()?;
+        }
+        if durable {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if durable && let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 pub fn sha256_lower_hex(bytes: &[u8]) -> String {
@@ -456,6 +511,35 @@ impl DeskDb {
         crate::settings::validate_settings_patch(patch)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| apply_settings_patch_on_conn(tx, data_dir, patch))
+        })
+    }
+
+    pub fn global_factory_state(&self, data_dir: &Path) -> Result<GlobalFactoryState, DbError> {
+        GlobalFactoryState::from_settings(&try_read_settings_json(data_dir)?)
+    }
+
+    pub fn apply_global_factory_command(
+        &self,
+        data_dir: &Path,
+        command: GlobalFactoryCommand,
+    ) -> Result<GlobalFactoryState, DbError> {
+        self.with_write_tx(|tx| {
+            let mut settings = try_read_settings_json(data_dir)?;
+            let mut state = GlobalFactoryState::from_settings(&settings)?;
+            state.kill_switch = match command {
+                GlobalFactoryCommand::Stop => true,
+                GlobalFactoryCommand::Resume { expected_revision } if expected_revision == state.revision => false,
+                GlobalFactoryCommand::Resume { .. } => return Err(DbError::Conflict {
+                    code: "factory_revision_conflict",
+                    message: "The global stop setting changed. Read it again before releasing it.".into(),
+                }),
+            };
+            state.revision = state.revision.checked_add(1)
+                .ok_or_else(|| std::io::Error::other("Factory stop revision exhausted"))?;
+            settings["factory"]["killSwitch"] = state.kill_switch.into();
+            settings["factory"]["killSwitchRevision"] = state.revision.into();
+            persist_settings_on_conn(tx, data_dir, &settings)?;
+            Ok(state)
         })
     }
 
@@ -2642,17 +2726,20 @@ fn apply_settings_patch_on_conn(
     data_dir: &Path,
     patch: &Value,
 ) -> Result<Value, DbError> {
-    let mut base = read_settings_json(data_dir);
+    let mut base = try_read_settings_json(data_dir)?;
     merge_settings_value(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
-    write_json_atomic(&data_dir.join("settings.json"), &base)?;
-    append_event_on_conn(
-        tx,
-        None,
-        "settings.updated",
-        &json!({ "settings": base }),
-    )?;
+    persist_settings_on_conn(tx, data_dir, &base)?;
     Ok(base)
+}
+
+fn persist_settings_on_conn(tx: &Connection, data_dir: &Path, settings: &Value) -> Result<(), DbError> {
+    #[derive(serde::Serialize)]
+    struct SettingsUpdated<'a> {
+        settings: &'a Value,
+    }
+    append_serialized_event_on_conn(tx, None, "settings.updated", &SettingsUpdated { settings })?;
+    write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
 fn merge_settings_value(base: &mut Value, patch: &Value) {

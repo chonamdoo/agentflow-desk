@@ -698,11 +698,6 @@ export const DRAIN_UNAVAILABLE = "drain_unavailable";
 /** Error code of the scout's tools while the factory drains (409): it files no new work. */
 export const FACTORY_DRAINING = "draining";
 
-/**
- * `POST /api/projects/:id/kill-switch` and `POST /api/factory/kill-switch`. `on: false` releases
- * the switch and cancels a drain (Resume). `mode` defaults to `now`, as before it existed; the
- * global switch only stops now.
- */
 export const KillSwitchRequest = z.object({
   on: z.boolean(),
   mode: KillSwitchMode.default("now"),
@@ -715,6 +710,19 @@ export const KillSwitchRequest = z.object({
 export type KillSwitchRequest = z.infer<typeof KillSwitchRequest>;
 /** What a client sends (`mode` may be left out). */
 export type KillSwitchRequestInit = z.input<typeof KillSwitchRequest>;
+
+export const GlobalKillSwitchRequest = z.discriminatedUnion("active", [
+  z.object({ active: z.literal(true) }),
+  z.object({ active: z.literal(false), expectedRevision: z.int().nonnegative() }),
+]);
+export type GlobalKillSwitchRequest = z.infer<typeof GlobalKillSwitchRequest>;
+
+export const GlobalKillSwitchResponse = z.object({
+  ok: z.literal(true),
+  killSwitch: z.boolean(),
+  revision: z.int().nonnegative(),
+});
+export type GlobalKillSwitchResponse = z.infer<typeof GlobalKillSwitchResponse>;
 
 export const KillSwitchResponse = z.object({
   /** Whether the switch is on now (a drain turns it on only once it has finished). */

@@ -69,6 +69,16 @@ async fn http_req(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    http_req_with_token(port, method, path, body, TEST_TOKEN).await
+}
+
+async fn http_req_with_token(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    token: &str,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect tcp");
@@ -87,7 +97,7 @@ async fn http_req(
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .body(Full::new(bytes::Bytes::from(bytes)))
         .expect("build request");
     let resp = sender.send_request(req).await.expect("send request");
@@ -138,14 +148,20 @@ async fn workflow_progress_kill_switch_matches_factory_settings() {
     let (status, _) = http_req(port, Method::PATCH, "/api/settings",
         Some(json!({ "factory": { "enabled": true } }))).await;
     assert_eq!(status, StatusCode::OK);
+    let mut revision = 0;
     for enabled in [true, false] {
         let (status, changed) = http_req(port, Method::POST, "/api/factory/kill-switch",
-            Some(json!({ "active": enabled }))).await;
+            Some(if enabled { json!({ "active": true }) } else {
+                json!({ "active": false, "expectedRevision": revision })
+            })).await;
         assert_eq!(status, StatusCode::OK);
+        revision += 1;
+        assert_eq!(changed["revision"], revision);
         let (status, settings) = http_req(port, Method::GET, "/api/settings", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(changed["killSwitch"], enabled);
         assert_eq!(settings["factory"]["killSwitch"], enabled);
+        assert_eq!(settings["factory"]["killSwitchRevision"], revision);
         assert_eq!(settings["factory"]["enabled"], true);
         let settings_file = root.join("data/settings.json");
         let before = fs::read(&settings_file).expect("persisted factory settings");
@@ -165,6 +181,133 @@ async fn workflow_progress_kill_switch_matches_factory_settings() {
     }
     server.shutdown().await;
     let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn global_factory_reordered_resume_and_stale_settings_cannot_undo_stop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SWITCH: &str = "/api/factory/kill-switch";
+    let root = unique_temp_dir("factory-delayed-resume");
+    let server = spawn_in_process_server(&root, None).await;
+    let port = server.port();
+    let (status, stale_settings) = http_req(port, Method::PATCH, "/api/settings", Some(json!({
+        "theme": "light", "factory": { "enabled": true, "lessonsAutoInject": true }
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stale_settings["factory"]["killSwitch"], false);
+    let (status, first) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, json!({ "ok": true, "killSwitch": true, "revision": 1 }));
+
+    let mut old_connection = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let resume = json!({ "active": false, "expectedRevision": first["revision"] }).to_string();
+    let headers = format!("POST {SWITCH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", resume.len());
+    old_connection.write_all(headers.as_bytes()).await.unwrap();
+    let (prefix, last_byte) = resume.as_bytes().split_at(resume.len() - 1);
+    old_connection.write_all(prefix).await.unwrap();
+
+    let (status, stopped) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped, json!({ "ok": true, "killSwitch": true, "revision": 2 }));
+    old_connection.write_all(last_byte).await.unwrap();
+    let mut response = String::new();
+    old_connection.read_to_string(&mut response).await.unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(head.split_ascii_whitespace().nth(1), Some("409"));
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap()["error"]["code"], "factory_revision_conflict");
+
+    for patch in [
+        stale_settings, json!({ "factory": null }), json!({ "factory": false }),
+        json!({ "factory": [] }), json!({ "factory": { "killSwitch": false } }),
+        json!({ "factory": { "killSwitch": true } }),
+        json!({ "factory": { "killSwitchRevision": 1 }, "theme": "dark" }),
+    ] {
+        let (status, error) = http_req(port, Method::PATCH, "/api/settings", Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "invalid_settings_patch");
+    }
+    for (payload, expected_status, code) in [
+        (json!({ "on": false }), StatusCode::BAD_REQUEST, "invalid_request"),
+        (json!({ "active": false }), StatusCode::CONFLICT, "factory_revision_required"),
+        (json!({ "active": false, "expectedRevision": "2" }), StatusCode::BAD_REQUEST, "invalid_request"),
+        (json!({ "active": false, "expectedRevision": -1 }), StatusCode::BAD_REQUEST, "invalid_request"),
+    ] {
+        let (status, error) = http_req(port, Method::POST, SWITCH, Some(payload)).await;
+        assert_eq!(status, expected_status);
+        assert_eq!(error["error"]["code"], code);
+    }
+    let (status, error) = http_req_with_token(port, Method::POST, SWITCH,
+        Some(json!({ "active": false, "expectedRevision": 2 })), "invalid-test-token").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error["error"]["code"], "unauthorized");
+    let (status, provider) = http_req(port, Method::PATCH, "/api/providers/gemini", Some(json!({
+        "enabled": false, "factory": { "killSwitch": false, "killSwitchRevision": 0 }
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(provider["disabled"], json!(["gemini"]));
+    let (status, updated) = http_req(port, Method::PATCH, "/api/settings", Some(json!({
+        "factory": { "lessonsAutoInject": false }, "locale": "en"
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["theme"], "light");
+    assert_eq!(updated["locale"], "en");
+    assert_eq!(updated["providers"]["disabled"], json!(["gemini"]));
+    assert_eq!(updated["factory"], json!({
+        "enabled": true, "killSwitch": true, "killSwitchRevision": 2, "lessonsAutoInject": false
+    }));
+    server.shutdown().await;
+
+    let server = spawn_in_process_server(&root, None).await;
+    let port = server.port();
+    assert_eq!(http_req(port, Method::GET, SWITCH, None).await, (StatusCode::OK, stopped));
+    let (status, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot["settings"], updated);
+    let resume = || http_req(port, Method::POST, SWITCH, Some(json!({ "active": false, "expectedRevision": 2 })));
+    let (a, b) = tokio::join!(resume(), resume());
+    let (released, conflict) = if a.0 == StatusCode::OK { (a, b) } else { (b, a) };
+    assert_eq!(released, (StatusCode::OK, json!({ "ok": true, "killSwitch": false, "revision": 3 })));
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+    assert_eq!(conflict.1["error"]["code"], "factory_revision_conflict");
+    assert_eq!(http_req(port, Method::GET, SWITCH, None).await, released);
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn global_factory_migrates_legacy_state_and_fails_closed_on_unreadable_settings() {
+    const SWITCH: &str = "/api/factory/kill-switch";
+    let root = unique_temp_dir("factory-legacy-settings");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let file = data.join("settings.json");
+    fs::write(&file, br#"{"factory":{"killSwitch":true},"custom":{"keep":7}}"#).unwrap();
+    let server = spawn_in_process_server(&root, None).await;
+    let port = server.port();
+    let state = json!({ "ok": true, "killSwitch": true, "revision": 0 });
+    assert_eq!(http_req(port, Method::GET, SWITCH, None).await, (StatusCode::OK, state));
+    let (status, changed) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed, json!({ "ok": true, "killSwitch": true, "revision": 1 }));
+    let persisted: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(persisted["custom"], json!({ "keep": 7 }));
+    assert_eq!(persisted["factory"]["killSwitchRevision"], 1);
+    for invalid in ["{", r#"{"factory":{"killSwitch":true,"killSwitchRevision":"1"}}"#] {
+        fs::write(&file, invalid).unwrap();
+        for (method, path, body) in [
+            (Method::GET, SWITCH, None), (Method::GET, "/api/settings", None),
+            (Method::POST, SWITCH, Some(json!({ "active": false, "expectedRevision": 0 }))),
+            (Method::PATCH, "/api/settings", Some(json!({ "theme": "dark" }))),
+        ] {
+            let (status, error) = http_req(port, method, path, body).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(error["error"]["code"], "database_error");
+            assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+        }
+    }
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

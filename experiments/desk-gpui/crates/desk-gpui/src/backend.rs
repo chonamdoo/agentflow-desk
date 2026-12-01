@@ -518,7 +518,7 @@ pub enum BackendMsg {
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
-    KillSwitchUpdated { connection: u64, result: Result<KillSwitchResponse, String> },
+    KillSwitchUpdated { request: crate::ui_components::factory_stop::FactoryRequest, response: Option<KillSwitchResponse> },
     AfStateLoaded(Result<AfState, String>),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
@@ -2044,7 +2044,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             turn.wait().await;
             let res = client
-                .patch_factory_settings(enabled, lessons_auto_inject, None)
+                .patch_factory_settings(enabled, lessons_auto_inject)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::FactorySettingsLoaded { connection, request, result: res }).await;
@@ -2170,22 +2170,29 @@ impl BackendController {
         });
     }
 
-    pub fn set_global_kill_switch(&self, connection: u64, active: bool) {
-        let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
-            let _ = self.ui_tx.try_send(BackendMsg::KillSwitchUpdated {
-                connection, result: Err("Desk 서버에 연결되지 않았습니다.".to_owned()),
-            });
-            return;
-        };
+    pub(crate) fn factory_connection(&self) -> Option<u64> {
+        self.client_slot.lock().expect("client slot").as_ref().map(|_| self.connection_generation())
+    }
+
+    pub(crate) fn request_factory_control(&self, request: crate::ui_components::factory_stop::FactoryRequest) -> bool {
+        use crate::ui_components::factory_stop::FactoryCommand;
+        let Some(client) = self.client_for_view(request.connection) else { return false };
         let tx = self.ui_tx.clone();
+        let generation = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            turn.wait().await;
-            let res = client
-                .set_global_kill_switch(active)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::KillSwitchUpdated { connection, result: res }).await;
+            let current = || generation.load(Ordering::Acquire) == request.connection;
+            if !current() { return; }
+            let result = match request.command {
+                FactoryCommand::Read => client.get_global_kill_switch().await,
+                FactoryCommand::Stop => client.stop_global_factory().await,
+                FactoryCommand::Resume(revision) => match client.resume_global_factory(revision).await {
+                    Err(DeskError::HttpStatus { status: 409, .. }) if current() => client.get_global_kill_switch().await,
+                    other => other,
+                },
+            };
+            let _ = tx.send(BackendMsg::KillSwitchUpdated { request, response: result.ok() }).await;
         });
+        true
     }
 
     pub fn refresh_af_state(&self) {
@@ -7128,50 +7135,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_progress_settings_patch_read_and_kill_switch_follow_issue_order() {
+    async fn workflow_progress_ordinary_settings_order_is_per_connection() {
         let mut queue = SettingsOrder::default();
-        let mut patch = queue.reserve(1);
-        let mut read = queue.reserve(1);
-        let mut kill = queue.reserve(1);
-        assert!(queue.reserve(2).previous.is_none());
-        let persisted = AtomicU64::new(0);
-        tokio::join!(
-            async { kill.wait().await; assert_eq!(persisted.load(Ordering::Acquire), 2); drop(kill); },
-            async { read.wait().await; assert_eq!(persisted.swap(2, Ordering::AcqRel), 1); drop(read); },
-            async { patch.wait().await; persisted.store(1, Ordering::Release); drop(patch); },
-        );
+        let first = queue.reserve(1);
+        let mut second = queue.reserve(1);
+        let mut replacement = queue.reserve(2);
+        assert!(second.previous.is_some());
+        assert!(replacement.previous.is_none());
+        replacement.wait().await;
+        drop(first);
+        second.wait().await;
+    }
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn settings_http(listener: &TcpListener, route: &str) -> (TcpStream, serde_json::Value) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim_end(), format!("{route} HTTP/1.1"));
+        let mut len = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" { break; }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).await.unwrap();
+        let body = if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        (socket, body)
+    }
+
+    async fn settings_reply(mut socket: TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
     }
 
     #[test]
     fn workflow_progress_settings_get_waits_for_the_patch_http_ack() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::{TcpListener, TcpStream};
-
-        async fn receive(listener: &TcpListener, method: &str) -> TcpStream {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut socket);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with(&format!("{method} /api/settings ")), "{line}");
-            let mut len = 0;
-            loop {
-                line.clear();
-                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" { break; }
-                if let Some((key, value)) = line.split_once(':') {
-                    if key.eq_ignore_ascii_case("content-length") { len = value.trim().parse().unwrap(); }
-                }
-            }
-            reader.read_exact(&mut vec![0; len]).await.unwrap();
-            socket
-        }
-
-        async fn reply(socket: &mut TcpStream) {
-            let body = r#"{"factory":{"enabled":true}}"#;
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-
         let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
         let (tx, rx) = async_channel::unbounded();
         let backend = BackendController::new(runtime.clone(), tx);
@@ -7182,16 +7190,99 @@ mod tests {
                 let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
                 let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
                 assert!(backend.update_factory_settings(connection, Some(true), None));
-                let mut patch = receive(&listener, "PATCH").await;
+                let (patch, body) = settings_http(&listener, "PATCH /api/settings").await;
+                assert_eq!(body, serde_json::json!({"factory":{"enabled":true}}));
                 backend.refresh_factory_settings();
                 assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(), "GET reached the server during an uncommitted PATCH");
-                reply(&mut patch).await;
-                reply(&mut receive(&listener, "GET").await).await;
+                let saved = r#"{"factory":{"enabled":true}}"#;
+                settings_reply(patch, "200 OK", saved).await;
+                settings_reply(settings_http(&listener, "GET /api/settings").await.0, "200 OK", saved).await;
                 for expected in [false, true] {
                     let BackendMsg::FactorySettingsLoaded { connection, request, result } = rx.recv().await.unwrap() else { panic!("expected factory settings") };
                     assert!(result.unwrap().enabled);
                     assert_eq!(backend.accepts_factory_settings(connection, request), expected);
                 }
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn factory_stop_bypasses_pending_settings_get_patch_and_snapshot() {
+        use crate::ui_components::factory_stop::{FactoryCommand, FactoryRequest};
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let stop = async |sequence| {
+                    let request = FactoryRequest { connection, sequence, command: FactoryCommand::Stop };
+                    assert!(backend.request_factory_control(request));
+                    let (post, body) = settings_http(&listener, "POST /api/factory/kill-switch").await;
+                    assert_eq!(body, serde_json::json!({"active":true}));
+                    let saved = serde_json::json!({"ok":true,"killSwitch":true,"revision":sequence});
+                    settings_reply(post, "200 OK", &saved.to_string()).await;
+                    let BackendMsg::KillSwitchUpdated { request: ack, response } = rx.recv().await.unwrap() else { panic!("missing stop acknowledgement") };
+                    assert_eq!(ack, request);
+                    assert_eq!(response.unwrap(), KillSwitchResponse { ok: true, kill_switch: true, revision: sequence });
+                };
+                let read = FactoryRequest { connection, sequence: 1, command: FactoryCommand::Read };
+                assert!(backend.request_factory_control(read));
+                let discovery = settings_http(&listener, "GET /api/factory/kill-switch").await.0;
+                backend.refresh_settings_document();
+                let get = settings_http(&listener, "GET /api/settings").await.0;
+                stop(2).await;
+                settings_reply(get, "503 Unavailable", "{}").await;
+                assert!(matches!(rx.recv().await.unwrap(), BackendMsg::SettingsDocumentLoaded(c, Err(_)) if c == connection));
+                stop(3).await;
+                let patch_body = serde_json::json!({"automations":{"enabled":true}});
+                backend.patch_settings_document(connection, patch_body.clone());
+                let (patch, body) = settings_http(&listener, "PATCH /api/settings").await;
+                assert_eq!(body, patch_body);
+                stop(4).await;
+                settings_reply(patch, "200 OK", &body.to_string()).await;
+                let snapshot = settings_http(&listener, "GET /api/snapshot").await.0;
+                stop(5).await;
+                settings_reply(snapshot, "200 OK", r#"{"seq":7,"runner":{"state":"disconnected"},"settings":{"factory":{"killSwitch":false}}}"#).await;
+                let BackendMsg::ConnectionSnapshotUpdated(c, state) = rx.recv().await.unwrap() else { panic!("missing snapshot") };
+                assert_eq!(c, connection);
+                assert_eq!(state.last_seq, 7);
+                assert!(matches!(rx.recv().await.unwrap(), BackendMsg::SettingsDocumentLoaded(c, Ok(doc)) if c == connection && doc.automations.enabled));
+                settings_reply(discovery, "200 OK", r#"{"ok":true,"killSwitch":false,"revision":0}"#).await;
+                let BackendMsg::KillSwitchUpdated { request, response } = rx.recv().await.unwrap() else { panic!("missing discovery") };
+                assert_eq!(request, read);
+                assert!(!response.unwrap().kill_switch);
+            }).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn factory_stop_conflicting_resume_reads_current_revision_without_retrying() {
+        use crate::ui_components::factory_stop::{FactoryCommand, FactoryRequest};
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let old_connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let connection = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let request = FactoryRequest { connection, sequence: 6, command: FactoryCommand::Resume(4) };
+                assert!(!backend.request_factory_control(FactoryRequest { connection: old_connection, ..request }));
+                assert!(backend.request_factory_control(request));
+                let (resume, body) = settings_http(&listener, "POST /api/factory/kill-switch").await;
+                assert_eq!(body, serde_json::json!({"active":false,"expectedRevision":4}));
+                settings_reply(resume, "409 Conflict", "{}").await;
+                let read = settings_http(&listener, "GET /api/factory/kill-switch").await.0;
+                settings_reply(read, "200 OK", r#"{"ok":true,"killSwitch":true,"revision":5}"#).await;
+                let BackendMsg::KillSwitchUpdated { request: completed, response } = rx.recv().await.unwrap() else { panic!("missing conflict readback") };
+                assert_eq!(completed, request);
+                assert_eq!(response.unwrap(), KillSwitchResponse { ok: true, kill_switch: true, revision: 5 });
             }).await.unwrap();
         });
     }

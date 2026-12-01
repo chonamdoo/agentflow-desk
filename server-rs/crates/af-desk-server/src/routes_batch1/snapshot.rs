@@ -1,4 +1,4 @@
-use af_desk_db::{ProjectionReader, read_settings_json};
+use af_desk_db::{ProjectionReader, settings::try_read_settings_json};
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
@@ -18,7 +18,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let discovery = ctx.model_discovery.cloned();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
-                let settings = read_settings_json(&data_dir);
+                let settings = try_read_settings_json(&data_dir)?;
                 let projects = db.list_projects(false)?;
                 let sessions = db.snapshot_sessions()?;
                 let archived_counts = db.archived_session_counts()?;
@@ -144,13 +144,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         "/settings" => {
-            let settings = read_settings_json(ctx.data_dir);
-            Some(json_response_opts(
-                StatusCode::OK,
-                &settings,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
+            Some(match try_read_settings_json(ctx.data_dir) {
+                Ok(settings) => json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, ctx),
+            })
         }
         _ => None,
     }

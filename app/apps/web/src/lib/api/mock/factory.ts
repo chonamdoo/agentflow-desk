@@ -430,17 +430,22 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
       return { path, exists: true, contents, parsed: parseVision(contents) };
     },
-    async killSwitch(scope, on, opts = {}) {
-      if (scope === "global") {
-        if (on && opts.mode === "drain") throw new Error("Draining is per project");
-        const settings = {
-          ...world.snapshot.settings,
-          factory: { ...world.snapshot.settings.factory, killSwitch: on },
-        };
-        world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
-        world.factory.clear();
-        return { on, stoppedSessions: [], draining: false, inFlight: 0 };
+    async setGlobalKillSwitch(command) {
+      const factory = world.snapshot.settings.factory;
+      const revision = factory.killSwitchRevision;
+      if (revision !== undefined && !("active" in command && (command.active || command.expectedRevision === revision))) {
+        throw new Error("The global stop setting changed");
       }
+      const on = "active" in command && command.active;
+      const settings = {
+        ...world.snapshot.settings,
+        factory: { ...factory, killSwitch: on, killSwitchRevision: revision === undefined ? undefined : revision + 1 },
+      };
+      world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
+      world.factory.clear();
+      return on;
+    },
+    async killSwitch(scope, on, opts = {}) {
       const s = status(scope.projectId);
       // A drain: the work in flight finishes first (the mock keeps it draining until resumed).
       const inFlight = s.inProgress.length;

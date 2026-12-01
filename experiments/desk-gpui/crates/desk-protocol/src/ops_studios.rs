@@ -933,13 +933,6 @@ impl DeskClient {
             .await
     }
 
-    /// Toggles the global Factory kill switch via `POST /api/factory/kill-switch`.
-    pub async fn set_global_factory_kill_switch(&self, active: bool) -> Result<Value, DeskError> {
-        let url = self.config().http_url("api/factory/kill-switch")?;
-        let body = json!({ "active": active });
-        self.bots_send_json(Method::POST, url, Some(&body)).await
-    }
-
     /// Admits a new Factory work item via `POST /api/projects/:id/factory/admit`.
     pub async fn admit_factory_item(
         &self,

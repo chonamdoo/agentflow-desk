@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { snapshotKey } from "@/lib/queries";
 
 type Scope = { projectId: string } | "global";
 /** What the confirmation asks about. */
@@ -55,7 +56,9 @@ const COPY: Record<
   now: {
     title: (global) => (global ? "Stop every project's factory now?" : "Stop this factory now?"),
     body: (global) =>
-      `This stops the loop and every factory session${global ? " in every project" : " in this project"} immediately. Items being built go back to the backlog; open PRs stay open.`,
+      global
+        ? "Turn on the stop setting for all projects. Check each running job for its status."
+        : "This stops the loop and every factory session in this project immediately. Items being built go back to the backlog; open PRs stay open.",
   },
   release: {
     title: (global) => (global ? "Let factories run again?" : "Release the kill switch?"),
@@ -64,7 +67,7 @@ const COPY: Record<
   },
 };
 
-function toastResult(res: KillSwitchResponse, global: boolean, mode: KillSwitchMode | "off") {
+function toastResult(res: KillSwitchResponse, mode: KillSwitchMode | "off") {
   if (res.draining) {
     const n = res.inFlight;
     toast.success("Finishing current work", {
@@ -74,10 +77,10 @@ function toastResult(res: KillSwitchResponse, global: boolean, mode: KillSwitchM
     toast.warning("Factory stopped", { description: "Nothing was in flight." });
   } else if (res.on) {
     const n = res.stoppedSessions.length;
-    toast.warning(global ? "Every factory stopped" : "Factory stopped", {
+    toast.warning("Factory stopped", {
       description: `${n} factory session${n === 1 ? "" : "s"} halted.`,
     });
-  } else toast.success(global ? "Factories may run again" : "Factory resumed");
+  } else toast.success("Factory resumed");
 }
 
 /**
@@ -89,6 +92,7 @@ function toastResult(res: KillSwitchResponse, global: boolean, mode: KillSwitchM
 export function KillSwitchButton({
   scope,
   on,
+  revision,
   drain = null,
   paused = false,
   size = "sm",
@@ -96,6 +100,7 @@ export function KillSwitchButton({
   scope: Scope;
   /** The switch's current state. */
   on: boolean;
+  revision?: number;
   /** The drain in progress (`FactoryStatus.drain`). */
   drain?: FactoryDrainStatus | null;
   /**
@@ -108,19 +113,32 @@ export function KillSwitchButton({
   const client = useClient();
   const queryClient = useQueryClient();
   const global = scope === "global";
-  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [prompt, setPrompt] = useState<{ action: Confirm; revision?: number; client: typeof client } | null>(null);
+  const confirm = prompt?.client === client ? prompt.action : null;
   const [limit, setLimit] = useState<string>("none");
   const kill = useMutation({
-    mutationFn: (req: { on: boolean; mode?: KillSwitchMode; drainLimitMin?: number | null }) =>
-      client.factory.killSwitch(scope, req.on, {
+    mutationFn: (req: { on: boolean; revision?: number; mode?: KillSwitchMode; drainLimitMin?: number | null }): Promise<boolean | KillSwitchResponse> => {
+      if (scope === "global") {
+        if (req.on) return client.factory.setGlobalKillSwitch({ active: true });
+        return client.factory.setGlobalKillSwitch(req.revision === undefined
+          ? { on: false }
+          : { active: false, expectedRevision: req.revision });
+      }
+      return client.factory.killSwitch(scope, req.on, {
         mode: req.mode,
         drainLimitMin: req.drainLimitMin,
-      }),
-    onSuccess: (res, req) => {
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
-      toastResult(res, global, req.on ? (req.mode ?? "now") : "off");
+      });
     },
-    onError: (e) => toast.error("Couldn't change the kill switch", { description: e.message }),
+    onSuccess: (res, req) => {
+      if (typeof res === "boolean") {
+        toast.success(res ? "Global stop setting is on" : "Global stop setting is off");
+      } else toastResult(res, req.on ? (req.mode ?? "now") : "off");
+    },
+    onError: (e) => toast.error(global ? "Check the global stop setting" : "Couldn't change the kill switch", { description: e.message }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
+      if (global) void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
   });
   const resumeLoop = useMutation({
     mutationFn: () => client.factory.resume(typeof scope === "string" ? "" : scope.projectId),
@@ -132,13 +150,13 @@ export function KillSwitchButton({
   });
   const busy = kill.isPending || resumeLoop.isPending;
   const act = (which: Confirm) => {
-    if (which === "release") kill.mutate({ on: false });
+    if (which === "release") kill.mutate({ on: false, revision: prompt?.revision });
     else if (which === "now") kill.mutate({ on: true, mode: "now" });
     else kill.mutate({ on: true, mode: "drain", drainLimitMin: limit === "none" ? null : +limit });
   };
   const ask = (which: Confirm) => {
     if (which === "drain") setLimit("none");
-    setConfirm(which);
+    setPrompt({ action: which, revision, client });
   };
 
   let controls: ReactNode;
@@ -222,7 +240,7 @@ export function KillSwitchButton({
   return (
     <>
       {controls}
-      <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && setConfirm(null)}>
+      <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && setPrompt(null)}>
         {confirm && (
           <AlertDialogContent>
             <AlertDialogHeader>

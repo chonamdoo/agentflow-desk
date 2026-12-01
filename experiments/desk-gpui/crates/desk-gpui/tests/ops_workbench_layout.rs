@@ -195,8 +195,9 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         p
     });
 
+    let factory_stop = cx.new(|_| ui_components::factory_stop::FactoryStopControl::new(|_| false));
     let fi_pane = cx.new(|cx| {
-        let mut p = FactoryIncidentsPane::new(cx, Arc::clone(&rt));
+        let mut p = FactoryIncidentsPane::new(cx, Arc::clone(&rt), factory_stop);
         let mut drafts = BTreeMap::new();
         drafts.insert(
             "inc-1".to_string(),

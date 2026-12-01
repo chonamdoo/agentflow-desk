@@ -26,6 +26,7 @@ use crate::theme::{
     ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, neutral_chip,
     primary_action_style, radius, status_pill,
 };
+use crate::ui_components::factory_stop::FactoryStopControl;
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -94,7 +95,6 @@ pub struct SettingsPaneCallbacks {
     pub on_refresh_secrets: Arc<dyn Fn() + Send + Sync>,
     pub on_put_secret: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_delete_secret: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_set_kill_switch: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_refresh_af_state: Arc<dyn Fn() + Send + Sync>,
     pub on_refresh_updates: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_fetch_update_notes: Arc<dyn Fn(Option<String>) + Send + Sync>,
@@ -120,7 +120,6 @@ impl Default for SettingsPaneCallbacks {
             on_refresh_secrets: Arc::new(|| {}),
             on_put_secret: Arc::new(|_, _| {}),
             on_delete_secret: Arc::new(|_| {}),
-            on_set_kill_switch: Arc::new(|_| {}),
             on_refresh_af_state: Arc::new(|| {}),
             on_refresh_updates: Arc::new(|_| {}),
             on_fetch_update_notes: Arc::new(|_| {}),
@@ -347,6 +346,7 @@ const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small",
 /// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
 pub struct SettingsPane {
     pub focus_handle: FocusHandle,
+    factory_stop: Entity<FactoryStopControl>,
     pub theme_mode: ThemeMode,
     pub active_tab: SettingsTab,
     pub settings: SettingsDocument,
@@ -391,9 +391,10 @@ impl Focusable for SettingsPane {
 
 impl SettingsPane {
     /// Creates a new `SettingsPane` bound to backend callbacks.
-    pub fn new(cx: &mut Context<Self>, callbacks: SettingsPaneCallbacks) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>, factory_stop: Entity<FactoryStopControl>, callbacks: SettingsPaneCallbacks) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            factory_stop,
             theme_mode: ThemeMode::Dark,
             active_tab: SettingsTab::General,
             settings: SettingsDocument::default(),
@@ -1311,6 +1312,15 @@ impl SettingsPane {
             })
     }
 
+    pub(crate) fn factory_stop_row(palette: &'static ThemePalette, control: impl IntoElement) -> gpui::Div {
+        Self::render_setting_row(
+            palette,
+            "자동 작업 전체 긴급 정지",
+            Some("실행 중인 작업은 각 작업의 진행 화면에서 확인하세요.".to_owned()),
+            control,
+        )
+    }
+
     fn render_general_tab(
         &mut self,
         palette: &'static ThemePalette,
@@ -1580,7 +1590,6 @@ impl SettingsPane {
         let cleanup = self.settings.worktrees.cleanup;
         let after_days = self.settings.worktrees.after_days;
         let automations_on = self.settings.automations.enabled;
-        let kill_switch_on = self.settings.factory.kill_switch;
         let update_mode = self.settings.updates.effective_mode();
         let mut ops_card = Self::render_section_card(
             palette,
@@ -1609,25 +1618,7 @@ impl SettingsPane {
                     cx,
                 ),
             ))
-            .child(Self::render_setting_row(
-                palette,
-                "자동 작업 전체 긴급 정지",
-                Some("모든 프로젝트의 자동 작업과 실행 중인 세션을 즉시 중단합니다.".to_string()),
-                Self::render_toggle_button(
-                    "settings-factory-kill-switch",
-                    kill_switch_on,
-                    "긴급 정지 켜짐",
-                    "정상 동작",
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.factory.kill_switch;
-                        this.settings.factory.kill_switch = next;
-                        (this.callbacks.on_set_kill_switch)(next);
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
+            .child(Self::factory_stop_row(palette, self.factory_stop.clone()))
             .child(Self::render_setting_row(
                 palette,
                 "비활성 작업트리 자동 정리",
@@ -4078,8 +4069,9 @@ pub fn measure_settings_pane_layout_in_window(
         archived_at: None,
     }];
 
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| {
-        let mut p = SettingsPane::new(cx, SettingsPaneCallbacks::default());
+        let mut p = SettingsPane::new(cx, factory_stop.clone(), SettingsPaneCallbacks::default());
         p.sync_from_snapshot(
             &json!({
                 "appearance": { "language": "ko" },

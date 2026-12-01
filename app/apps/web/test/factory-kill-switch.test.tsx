@@ -1,7 +1,9 @@
 import { FactoryLimits, FactoryStatus, type Project } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ViewHeader } from "@/components/factory-view/view-header";
+import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
@@ -129,4 +131,24 @@ describe("the kill switch's two ways to stop (#286)", () => {
     await waitFor(() => expect(killSwitch.resume).toHaveBeenCalledWith("p-app"));
     expect(killSwitch).not.toHaveBeenCalled();
   });
+});
+
+it("releases only the revision shown when the global confirmation opened", async () => {
+  const client = createMockClient();
+  const change = vi.spyOn(client.factory, "setGlobalKillSwitch").mockRejectedValue(new Error("The stop setting changed"));
+  let publishRevision: (revision: number) => void;
+  function StopSetting() {
+    const [revision, setRevision] = useState(11);
+    publishRevision = setRevision;
+    return <KillSwitchButton scope="global" on revision={revision} />;
+  }
+  renderWithClient(<StopSetting />, client);
+  fireEvent.click(screen.getByRole("button", { name: "Release global kill switch" }));
+  const release = await screen.findByRole("button", { name: "Release" });
+  act(() => publishRevision(12));
+  fireEvent.click(release);
+  await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Check the global stop setting", {
+    description: "The stop setting changed",
+  }));
+  expect(change.mock.calls).toEqual([[{ active: false, expectedRevision: 11 }]]);
 });

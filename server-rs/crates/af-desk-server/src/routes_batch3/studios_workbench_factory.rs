@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
-use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, Method, StatusCode};
@@ -1640,6 +1640,13 @@ async fn handle_factory(
     let b1 = ctx.as_batch1();
     let q = parse_query_map(ctx.raw_query);
 
+    if path == "/factory/kill-switch" && *method == Method::GET {
+        let dir = ctx.data_dir.to_path_buf();
+        return Some(match run_db(ctx.db, move |db| db.global_factory_state(&dir)).await {
+            Ok(state) => json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
     if path == "/factory/kill-switch" && *method == Method::POST {
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
@@ -1657,15 +1664,21 @@ async fn handle_factory(
                 _ => return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid kill-switch mode")),
             }
         }
+        let command = if active {
+            GlobalFactoryCommand::Stop
+        } else {
+            let Some(expected) = body.get("expectedRevision") else {
+                return Some(ctx.err(StatusCode::CONFLICT, "factory_revision_required", "Read the global stop setting before releasing it"));
+            };
+            let Some(expected_revision) = expected.as_u64() else {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Expected an unsigned integer expectedRevision"));
+            };
+            GlobalFactoryCommand::Resume { expected_revision }
+        };
         let dir = ctx.data_dir.to_path_buf();
-        let result = run_db(ctx.db, move |db| {
-            db.patch_settings_json(&dir, &json!({ "factory": { "killSwitch": active } }))
-        }).await;
+        let result = run_db(ctx.db, move |db| db.apply_global_factory_command(&dir, command)).await;
         return Some(match result {
-            Ok(_) => json_response_opts(
-                StatusCode::OK, &json!({ "ok": true, "killSwitch": active }),
-                ctx.csp_host, ctx.skip_csp,
-            ),
+            Ok(state) => json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }

@@ -21,6 +21,7 @@ use crate::theme::{
     primary_action_style, radius, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::factory_stop::FactoryStopControl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FactoryIncidentsTab {
@@ -155,7 +156,7 @@ pub struct FactoryIncidentsPane {
     vision_raw: String,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
-    global_kill_switch: bool,
+    factory_stop: Entity<FactoryStopControl>,
     autonomy_mode: Option<String>,
     read_generation: u64,
     loading: bool,
@@ -176,7 +177,7 @@ pub struct FactoryIncidentsPane {
 
 impl FactoryIncidentsPane {
     /// Creates a new [`FactoryIncidentsPane`] bound to the shared Tokio runtime.
-    pub fn new(cx: &mut Context<Self>, runtime: Arc<Runtime>) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>, runtime: Arc<Runtime>, factory_stop: Entity<FactoryStopControl>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -190,7 +191,7 @@ impl FactoryIncidentsPane {
             vision_raw: String::new(),
             incidents_store: None,
             selected_incident_id: None,
-            global_kill_switch: false,
+            factory_stop,
             autonomy_mode: None,
             read_generation: 0,
             loading: false,
@@ -399,42 +400,6 @@ impl FactoryIncidentsPane {
                                 loop_rec.state
                             ));
                             pane.reload(cx);
-                        }
-                        Err(err) => pane.error_message = Some(err),
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn toggle_global_kill_switch(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let next = !self.global_kill_switch;
-        self.busy = true;
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let res = client
-                .set_global_factory_kill_switch(next)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    match res {
-                        Ok(_) => {
-                            pane.global_kill_switch = next;
-                            pane.status_message = Some(if next {
-                                "모든 자동 작업을 긴급 정지했습니다.".to_string()
-                            } else {
-                                "전체 긴급 정지를 해제했습니다.".to_string()
-                            });
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
@@ -984,7 +949,6 @@ impl FactoryIncidentsPane {
             );
         }
 
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let project_label = self
             .active_project_name
             .as_deref()
@@ -1030,42 +994,7 @@ impl FactoryIncidentsPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("fi-global-kill-btn")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(if self.global_kill_switch {
-                                danger_bg
-                            } else {
-                                rgb(palette.s2)
-                            })
-                            .border_1()
-                            .border_color(if self.global_kill_switch {
-                                danger_border
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if self.global_kill_switch {
-                                danger_fg
-                            } else {
-                                rgb(palette.fg2)
-                            })
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_global_kill_switch(cx);
-                            }))
-                            .child(if self.global_kill_switch {
-                                "전체 긴급 정지: 켜짐"
-                            } else {
-                                "전체 긴급 정지"
-                            }),
-                    )
+                    .child(self.factory_stop.clone())
                     .child(
                         div()
                             .id("fi-refresh-btn")
