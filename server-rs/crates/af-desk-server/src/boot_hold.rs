@@ -42,16 +42,10 @@ impl StartupPlan {
         Self { mode }
     }
 
-    pub const fn allows(self, step: StartupStep) -> bool {
+    pub fn allows(self, step: StartupStep) -> bool {
         match self.mode {
             HostMode::Normal => true,
-            HostMode::BootHold => matches!(
-                step,
-                StartupStep::WriteServerJson
-                    | StartupStep::LoadMobileSessions
-                    | StartupStep::ReconcileTailscaleServe
-                    | StartupStep::BuildSkillsSync
-            ),
+            HostMode::BootHold => BOOT_HOLD_ALLOWED_STARTUP_STEPS.contains(&step),
             HostMode::Quarantine | HostMode::Adopting => false,
         }
     }
@@ -143,7 +137,10 @@ mod tests {
         let plan = StartupPlan::for_mode(HostMode::BootHold);
         assert_eq!(plan.enabled_steps(), BOOT_HOLD_ALLOWED_STARTUP_STEPS);
         for step in NORMAL_ONLY_STARTUP_STEPS {
-            assert!(!plan.allows(*step), "expected {step:?} blocked in boot-hold");
+            assert!(
+                !plan.allows(*step),
+                "expected {step:?} blocked in boot-hold"
+            );
         }
     }
 
@@ -168,7 +165,10 @@ mod tests {
 
     #[test]
     fn skills_sync_mutating_routes_blocked_in_boot_hold_reads_allowed() {
-        assert!(is_boot_hold_blocked_start_path("POST", "/api/skills/sync/run"));
+        assert!(is_boot_hold_blocked_start_path(
+            "POST",
+            "/api/skills/sync/run"
+        ));
         assert!(is_boot_hold_blocked_start_path(
             "POST",
             "/api/skills/sync/trust-key"

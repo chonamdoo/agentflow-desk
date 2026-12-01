@@ -238,8 +238,8 @@ impl TestEnv {
     }
 
     fn seed_mobile_session(&self) {
-        let exp = (Utc::now() + ChronoDuration::hours(24))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let exp =
+            (Utc::now() + ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
         let token_hash = sha256_hex("cds_mobile_boot_hold_test_token_0123456789abcdef");
         let payload = json!({
             "enabled": true,
@@ -400,8 +400,8 @@ fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
     )
     .expect("write runner lock");
 
-    let future_exp = (Utc::now() + ChronoDuration::days(30))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let future_exp =
+        (Utc::now() + ChronoDuration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     fs::write(
         home_dir.join("remote-access.json"),
         serde_json::to_string_pretty(&json!({
@@ -563,7 +563,11 @@ fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
     .expect("seed adopt db");
     db.close().expect("close adopt db");
 
-    (bot_id, old_install_token.to_string(), old_runner_token.to_string())
+    (
+        bot_id,
+        old_install_token.to_string(),
+        old_runner_token.to_string(),
+    )
 }
 
 #[tokio::test]
@@ -586,7 +590,10 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
             "boot-hold must not run {forbidden:?}"
         );
     }
-    assert!(!server.has_qa_browser(), "QaBrowserManager must not start in boot-hold");
+    assert!(
+        !server.has_qa_browser(),
+        "QaBrowserManager must not start in boot-hold"
+    );
     assert_eq!(
         server.mobile_session_count(),
         1,
@@ -615,8 +622,13 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
     assert_eq!(status_code, StatusCode::OK);
     assert_eq!(status_body["channel"], CHANNEL);
 
-    let (prop_code, _prop_body) =
-        send_json_request(server.port(), Method::GET, "/api/skills/sync/proposals", None).await;
+    let (prop_code, _prop_body) = send_json_request(
+        server.port(),
+        Method::GET,
+        "/api/skills/sync/proposals",
+        None,
+    )
+    .await;
     assert_eq!(prop_code, StatusCode::OK);
 
     let (run_code, run_body) =
@@ -659,7 +671,10 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
     let run_count: i64 = db_check
         .query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get(0))
         .expect("count bot_runs");
-    assert_eq!(run_count, 0, "routine scheduler must not create runs in boot-hold");
+    assert_eq!(
+        run_count, 0,
+        "routine scheduler must not create runs in boot-hold"
+    );
     drop(db_check);
 
     let normal_server = env.spawn(true, HostMode::Normal).await;
@@ -784,14 +799,18 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
         }),
     );
     failing_opts.mode_file = Some(mode_file.clone());
-    failing_opts.on_before_stage_commit =
-        Some(Box::new(|_| Err("ENOSPC: no space left on device".to_string())));
+    failing_opts.on_before_stage_commit = Some(Box::new(|_| {
+        Err("ENOSPC: no space left on device".to_string())
+    }));
 
     let err = adopt_restored_host(failing_opts).expect_err("must fail on simulated ENOSPC");
     assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
     assert!(err.message.contains("ENOSPC"));
 
-    assert_eq!(fs::read_to_string(&mode_file).expect("read mode").trim(), "adopting");
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "adopting"
+    );
     assert_eq!(sha256_file(&db_path), original_db_hash);
     assert_eq!(
         fs::read_to_string(env.home.join("install-token"))
@@ -819,7 +838,10 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
     assert!(res.install_token_reissued);
     assert!(res.runner_token_reissued);
     assert_eq!(res.sessions_wiped, 3);
-    assert_eq!(fs::read_to_string(&mode_file).expect("read mode").trim(), "boot-hold");
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "boot-hold"
+    );
 
     let new_install_token = fs::read_to_string(env.home.join("install-token"))
         .expect("read new token")
@@ -842,24 +864,37 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
     )
     .expect("parse remote-access");
     assert_eq!(remote_json["devices"].as_array().expect("devices").len(), 0);
-    assert_eq!(remote_json["sessions"].as_array().expect("sessions").len(), 0);
+    assert_eq!(
+        remote_json["sessions"].as_array().expect("sessions").len(),
+        0
+    );
 
     let verify = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("open sanitized db");
     let policy_epoch: i64 = verify
-        .query_row("SELECT policy_epoch FROM bots WHERE bot_id = ?1", [&bot_id], |r| r.get(0))
+        .query_row(
+            "SELECT policy_epoch FROM bots WHERE bot_id = ?1",
+            [&bot_id],
+            |r| r.get(0),
+        )
         .expect("read bot epoch");
     assert!(policy_epoch > 12, "expected > 12, got {policy_epoch}");
 
     let estop_val: String = verify
-        .query_row("SELECT value FROM desk_flags WHERE key = 'estop'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop'",
+            [],
+            |r| r.get(0),
+        )
         .expect("read estop");
     assert_eq!(estop_val, "1");
 
     let estop_epoch: i64 = verify
-        .query_row("SELECT value FROM desk_flags WHERE key = 'estop_epoch'", [], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
         .expect("read estop_epoch")
         .parse()
         .expect("parse estop_epoch");
@@ -906,7 +941,11 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
     assert_eq!(draft_state, "closed");
 
     let node_state: String = verify
-        .query_row("SELECT state FROM qa_nodes WHERE node_id = 'node-1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT state FROM qa_nodes WHERE node_id = 'node-1'",
+            [],
+            |r| r.get(0),
+        )
         .expect("read qa node");
     assert_eq!(node_state, "revoked");
 
@@ -940,7 +979,10 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
     second_opts.mode_file = Some(mode_file.clone());
     let second_res = adopt_restored_host(second_opts).expect("idempotent second adopt");
     assert_eq!(second_res.mode, HostMode::BootHold);
-    assert_eq!(fs::read_to_string(&mode_file).expect("read mode").trim(), "boot-hold");
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("read mode").trim(),
+        "boot-hold"
+    );
 }
 
 #[test]
@@ -977,10 +1019,9 @@ fn adopt_preserves_estop_and_monotonic_policy_epoch_and_sanitizes_runtime_state(
     let res = adopt_restored_host(opts).expect("adopt must succeed");
     assert!(res.ok);
 
-    let sanitized: Value = serde_json::from_str(
-        &fs::read_to_string(&runtime_state_path).expect("read runtime state"),
-    )
-    .expect("parse runtime state");
+    let sanitized: Value =
+        serde_json::from_str(&fs::read_to_string(&runtime_state_path).expect("read runtime state"))
+            .expect("parse runtime state");
     assert_eq!(sanitized["bots"][0]["policyEpoch"], 16);
     assert_eq!(sanitized["approvals"][0]["status"], "void");
     assert_eq!(sanitized["tickets"][0]["status"], "void");
@@ -993,13 +1034,19 @@ fn adopt_preserves_estop_and_monotonic_policy_epoch_and_sanitizes_runtime_state(
     )
     .expect("open db");
     let estop_val: String = verify
-        .query_row("SELECT value FROM desk_flags WHERE key = 'estop'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop'",
+            [],
+            |r| r.get(0),
+        )
         .expect("read estop");
     assert_eq!(estop_val, "1", "estop must never be lowered");
     let estop_epoch: i64 = verify
-        .query_row("SELECT value FROM desk_flags WHERE key = 'estop_epoch'", [], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
         .expect("read estop_epoch")
         .parse()
         .expect("parse estop_epoch");
@@ -1031,4 +1078,166 @@ fn adopt_removes_stale_server_json_when_no_exclusive_lock() {
     let res = adopt_restored_host(opts).expect("adopt must succeed");
     assert_eq!(res.mode, HostMode::BootHold);
     assert!(!server_json.exists(), "stale server.json must be removed");
+}
+
+#[test]
+fn adopt_refuses_when_separate_lock_home_is_held() {
+    let env = TestEnv::new("adopt-separate-lock-home");
+    seed_adopt_home(&env.home);
+    let _server_lock = DeskServerLock::acquire(&env.lock_home).expect("acquire lock_home lock");
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.lock_home = Some(env.lock_home.clone());
+
+    let err = adopt_restored_host(opts)
+        .expect_err("must refuse adopt when separate lock_home is held by live server");
+    assert_eq!(err.code, HostAdoptErrorCode::ServerLockHeld);
+}
+
+#[test]
+fn adopt_wal_uncheckpointed_frames_are_captured_sanitized_and_cleared_before_commit() {
+    let env = TestEnv::new("adopt-wal-sidecars");
+    let mode_file = env.root.join("mode");
+    fs::write(&mode_file, "adopting\n").expect("write mode");
+    let (bot_id, _, _) = seed_adopt_home(&env.home);
+    let db_path = env.home.join("agentflow.db");
+
+    {
+        let conn = Connection::open(&db_path).expect("open wal db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;",
+        )
+        .expect("enable wal without autocheckpoint");
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE bots SET policy_epoch = 20 WHERE bot_id = ?1",
+            params![bot_id],
+        )
+        .expect("bump epoch in wal");
+        conn.execute(
+            "INSERT INTO bot_approvals (
+                approval_id, bot_id, run_id, action_id, action_class, reversible, tainted,
+                payload_sha256, policy_epoch, status, created_at, expires_at
+             ) VALUES (
+                'app-wal-only', ?1, 'run-wal', 'act-wal', 'write_scoped', 0, 1,
+                ?2, 20, 'pending', ?3, ?4
+             )",
+            params![bot_id, "c".repeat(64), now_ms, now_ms + 60_000],
+        )
+        .expect("insert wal-only pending approval");
+
+        let wal_path = env.home.join("agentflow.db-wal");
+        assert!(wal_path.is_file(), "WAL file must exist before adopt");
+        let wal_bytes = fs::read(&wal_path).expect("read wal bytes");
+        assert!(
+            !wal_bytes.is_empty(),
+            "WAL must contain uncheckpointed frames"
+        );
+
+        drop(conn);
+        fs::write(&wal_path, &wal_bytes).expect("preserve uncheckpointed WAL frames");
+    }
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.mode_file = Some(mode_file.clone());
+
+    let res = adopt_restored_host(opts).expect("adopt WAL db must succeed");
+    assert_eq!(res.mode, HostMode::BootHold);
+    assert!(!env.home.join("agentflow.db-wal").exists());
+    assert!(!env.home.join("agentflow.db-shm").exists());
+    assert!(!env.home.join("agentflow.db-journal").exists());
+
+    let verify =
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open db");
+    let epoch: i64 = verify
+        .query_row(
+            "SELECT policy_epoch FROM bots WHERE bot_id = ?1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .expect("read policy_epoch");
+    assert!(
+        epoch >= 21,
+        "WAL epoch 20 must be preserved and bumped, got {epoch}"
+    );
+    let open_approvals: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM bot_approvals WHERE status IN ('pending', 'approved')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count open approvals");
+    assert_eq!(open_approvals, 0, "WAL approval must be sanitized to void");
+}
+
+#[test]
+fn adopt_preserves_corrupt_remote_access_backup_and_fails_on_corrupt_runner_lock() {
+    let env = TestEnv::new("adopt-corrupt-files");
+    seed_adopt_home(&env.home);
+    let corrupt_remote = b"{not valid json!!!";
+    fs::write(env.home.join("remote-access.json"), corrupt_remote).expect("write corrupt remote");
+
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.now_ms = Some(1_796_000_000_000);
+
+    let res = adopt_restored_host(opts).expect("adopt must preserve corrupt remote-access backup");
+    let backup_path = res
+        .remote_access_reset_backup
+        .expect("must report backup path for corrupt remote-access.json");
+    assert!(backup_path.is_file());
+    assert_eq!(fs::read(&backup_path).expect("read backup"), corrupt_remote);
+    let mode = fs::metadata(&backup_path)
+        .expect("backup metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let reset_remote: Value = serde_json::from_str(
+        &fs::read_to_string(env.home.join("remote-access.json")).expect("read reset remote"),
+    )
+    .expect("parse reset remote");
+    assert_eq!(reset_remote["enabled"], false);
+    assert_eq!(
+        reset_remote["devices"].as_array().expect("devices").len(),
+        0
+    );
+    assert_eq!(
+        reset_remote["sessions"].as_array().expect("sessions").len(),
+        0
+    );
+
+    fs::write(
+        env.home.join("runner").join("runner.json"),
+        "{corrupt runner",
+    )
+    .expect("write corrupt runner");
+    let err = adopt_restored_host(AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    ))
+    .expect_err("corrupt runner.json must fail fast instead of being silently swallowed");
+    assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
 }

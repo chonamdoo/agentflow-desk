@@ -19,12 +19,12 @@ use tokio::net::TcpStream;
 
 use crate::config::{
     AFDESK_HOME_ENV_VAR, CODEDEN_HOME_ENV_VAR, DEFAULT_HOST_MODE_FILE, HEADLESS_HOST_ENV_VAR,
-    HOST_MODE_FILE_ENV_VAR, HostMode, TOKEN_ENV_VAR, parse_env_bool_flag,
+    HOST_MODE_FILE_ENV_VAR, HostMode, TOKEN_ENV_VAR, parse_env_bool_flag, paths_refer_to_same_dir,
     resolve_user_home_resolution, trim_ecma_whitespace,
 };
 use crate::host_adopt::{
     AdoptGlobalHold, AdoptRestoredHostOptions, AdoptRestoredHostResult, HostAdoptError,
-    QaAdoptSanitizationReport, adopt_restored_host,
+    QaAdoptSanitizationReport, adopt_restored_host, resolve_adopt_lock_home,
 };
 use crate::lock::is_pid_alive;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
@@ -53,8 +53,8 @@ const HOST_HELP: &str = "\
 Usage:
   af-desk-host host status [--json] [--home <dir>] [--mode-file <path>]
   af-desk-host host resume [--json] [--home <dir>] [--mode-file <path>]
-  af-desk-host host adopt --original-retired <instanceId> [--json] [--home <dir>]
-  af-desk-host host adopt --commit [--json] [--home <dir>]
+  af-desk-host host adopt --original-retired <instanceId> [--json] [--home <dir>] [--lock-home <dir>]
+  af-desk-host host adopt --commit [--json] [--home <dir>] [--lock-home <dir>]
 
 Options:
   --json                         Print JSON output
@@ -63,7 +63,8 @@ Options:
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
   --url <baseUrl>                Override local loopback AgentFlow server URL
-  --token <token>                Override local install token
+  --token-file <path>            Read local install token from file instead of <home>/install-token
+  --lock-home <dir>              Override server lock directory (default AFDESK_LOCK_HOME or --home)
   --home <dir>                   Data directory
 ";
 
@@ -72,14 +73,14 @@ Usage:
   af-desk-host session issue [--scope desktop:attach] [--label <label>] [--ttl <seconds>] [--json] [--home <dir>] [--port <n>]
 
 Options:
-  --scope <scope>  Session scope to issue (default/supported: desktop:attach)
-  --label <label>  Optional device label for the issued attach code
-  --ttl <seconds>  Optional code TTL in seconds
-  --json           Print JSON output ({ code, expiresAt, scope, instanceId, hostMode })
-  --home <dir>     Data directory
-  --port <n>       Local server port (default 4317)
-  --url <baseUrl>  Override local loopback server URL
-  --token <token>  Override local install token
+  --scope <scope>      Session scope to issue (default/supported: desktop:attach)
+  --label <label>      Optional device label for the issued attach code
+  --ttl <seconds>      Optional code TTL in seconds
+  --json               Print JSON output ({ code, instanceId, version, expiresAt })
+  --home <dir>         Data directory
+  --port <n>           Local server port (default 4317)
+  --url <baseUrl>      Override local loopback server URL
+  --token-file <path>  Read local install token from file instead of <home>/install-token
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,8 +125,11 @@ pub type GlobalHoldReader = Box<
         + Send
         + Sync,
 >;
-pub type AdoptHostFn =
-    Box<dyn Fn(AdoptRestoredHostOptions) -> Result<AdoptRestoredHostResult, HostAdoptError> + Send + Sync>;
+pub type AdoptHostFn = Box<
+    dyn Fn(AdoptRestoredHostOptions) -> Result<AdoptRestoredHostResult, HostAdoptError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Default)]
 pub struct CliDeps {
@@ -151,6 +155,7 @@ pub struct HostStatusOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceIssueRequest {
+    pub scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,12 +166,13 @@ pub struct DeviceIssueRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceIssueResponse {
     pub code: String,
-    pub expires_at: String,
-    pub scope: String,
     pub instance_id: String,
-    pub host_mode: String,
+    pub version: String,
+    pub expires_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,12 +208,28 @@ struct ParsedArgs {
     hostctl_bin: Option<String>,
     url: Option<String>,
     port: Option<String>,
-    token: Option<String>,
+    token_file: Option<PathBuf>,
+    lock_home: Option<PathBuf>,
     home: Option<PathBuf>,
     scope: Option<String>,
     label: Option<String>,
     ttl: Option<String>,
     help: bool,
+}
+
+enum ResolvedToken {
+    Found(String),
+    Missing(PathBuf),
+    ReadError { path: PathBuf, detail: String },
+}
+
+enum LiveStatusProbe {
+    Ok(LiveHostStatusResponse),
+    Unreachable(String),
+    ProtocolOrAuthError {
+        status: Option<StatusCode>,
+        detail: String,
+    },
 }
 
 pub async fn run_from_args(args: Vec<String>) -> CliOutput {
@@ -266,8 +288,19 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--port" => {
                 parsed.port = Some(next_flag_value(args, &mut idx, arg)?);
             }
-            "--token" => {
-                parsed.token = Some(next_flag_value(args, &mut idx, arg)?);
+            "--token-file" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --token-file.".to_string());
+                }
+                parsed.token_file = Some(PathBuf::from(raw));
+            }
+            "--lock-home" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --lock-home.".to_string());
+                }
+                parsed.lock_home = Some(PathBuf::from(raw));
             }
             "--home" => {
                 let raw = next_flag_value(args, &mut idx, arg)?;
@@ -353,21 +386,50 @@ fn resolve_hostctl_bin(explicit: Option<&str>) -> String {
     DEFAULT_HOSTCTL_BIN.to_string()
 }
 
-fn read_install_token(home: &Path, explicit: Option<&str>) -> Option<String> {
-    if let Some(tok) = explicit.map(trim_ecma_whitespace).filter(|s| !s.is_empty()) {
-        return Some(tok.to_string());
+fn resolve_install_token(home: &Path, token_file: Option<&Path>) -> ResolvedToken {
+    if let Some(path) = token_file {
+        return match fs::read_to_string(path) {
+            Ok(raw) => {
+                let trimmed = trim_ecma_whitespace(&raw);
+                if trimmed.is_empty() {
+                    ResolvedToken::ReadError {
+                        path: path.to_path_buf(),
+                        detail: "token file is empty".to_string(),
+                    }
+                } else {
+                    ResolvedToken::Found(trimmed.to_string())
+                }
+            }
+            Err(err) => ResolvedToken::ReadError {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            },
+        };
     }
     if let Ok(env_tok) = std::env::var(TOKEN_ENV_VAR) {
         let trimmed = trim_ecma_whitespace(&env_tok);
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return ResolvedToken::Found(trimmed.to_string());
         }
     }
-    let token_path = home.join(INSTALL_TOKEN_FILENAME);
-    fs::read_to_string(token_path)
-        .ok()
-        .map(|raw| trim_ecma_whitespace(&raw).to_string())
-        .filter(|s| !s.is_empty())
+    let default_path = home.join(INSTALL_TOKEN_FILENAME);
+    match fs::read_to_string(&default_path) {
+        Ok(raw) => {
+            let trimmed = trim_ecma_whitespace(&raw);
+            if trimmed.is_empty() {
+                ResolvedToken::Missing(default_path)
+            } else {
+                ResolvedToken::Found(trimmed.to_string())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ResolvedToken::Missing(default_path)
+        }
+        Err(err) => ResolvedToken::ReadError {
+            path: default_path,
+            detail: err.to_string(),
+        },
+    }
 }
 
 pub fn scrub_secret(text: &str, secret: Option<&str>) -> String {
@@ -408,8 +470,12 @@ fn parse_loopback_base_url(raw: &str) -> Option<LoopbackTarget> {
 }
 
 fn read_mode_from_file(path: &Path) -> Result<HostMode, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("Failed to read host mode file \"{}\": {err}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|err| {
+        format!(
+            "Failed to read host mode file \"{}\": {err}",
+            path.display()
+        )
+    })?;
     let trimmed = trim_ecma_whitespace(&raw);
     HostMode::from_str(trimmed).map_err(|_| {
         format!(
@@ -500,8 +566,8 @@ async fn send_loopback_http(
     .map_err(|_| "request timed out".to_string())?
 }
 
-async fn probe_running_server_from_lock(home: &Path) -> Option<(LoopbackTarget, u32)> {
-    let lock_path = home.join(SERVER_JSON_FILENAME);
+async fn probe_running_server_from_lock(dir: &Path) -> Option<(LoopbackTarget, u32)> {
+    let lock_path = dir.join(SERVER_JSON_FILENAME);
     let raw = fs::read_to_string(lock_path).ok()?;
     let parsed: ServerLockFile = serde_json::from_str(&raw).ok()?;
     let pid = parsed.pid?;
@@ -531,39 +597,57 @@ async fn resolve_server_target(
     home: &Path,
     explicit_url: Option<&str>,
     deps: &CliDeps,
-) -> Result<Option<LoopbackTarget>, String> {
+) -> Result<Option<(LoopbackTarget, bool)>, String> {
     if let Some(raw_url) = explicit_url {
         let target = parse_loopback_base_url(raw_url).ok_or_else(|| {
             "Host API URL must target loopback http:// (127.0.0.1, localhost, or ::1).".to_string()
         })?;
-        return Ok(Some(target));
+        return Ok(Some((target, true)));
     }
     if deps.skip_server_discovery {
         return Ok(None);
     }
-    Ok(probe_running_server_from_lock(home).await.map(|(t, _)| t))
+    Ok(probe_running_server_from_lock(home)
+        .await
+        .map(|(t, _)| (t, false)))
 }
 
 async fn query_running_host_status(
-    home: &Path,
     target: &LoopbackTarget,
-    token_override: Option<&str>,
-) -> Option<LiveHostStatusResponse> {
-    let token = read_install_token(home, token_override);
-    let reply = send_loopback_http(
+    token: Option<&str>,
+) -> LiveStatusProbe {
+    let reply = match send_loopback_http(
         target,
         Method::GET,
         "/api/host/status",
-        token.as_deref(),
+        token,
         None,
         STATUS_TIMEOUT,
     )
     .await
-    .ok()?;
+    {
+        Ok(r) => r,
+        Err(detail) => {
+            return LiveStatusProbe::Unreachable(scrub_secret(&detail, token));
+        }
+    };
+
     if !reply.status.is_success() {
-        return None;
+        let fallback = format!("HTTP {}", reply.status.as_u16());
+        let detail = extract_api_error_message(&reply.body, &fallback);
+        return LiveStatusProbe::ProtocolOrAuthError {
+            status: Some(reply.status),
+            detail: scrub_secret(&detail, token),
+        };
     }
-    serde_json::from_slice(&reply.body).ok()
+
+    match serde_json::from_slice::<LiveHostStatusResponse>(&reply.body) {
+        Ok(live) => LiveStatusProbe::Ok(live),
+        Err(err) => LiveStatusProbe::ProtocolOrAuthError {
+            status: Some(reply.status),
+            detail: format!("invalid /api/host/status JSON payload: {err}"),
+        },
+    }
 }
 
 fn extract_api_error_message(body: &[u8], fallback: &str) -> String {
@@ -648,7 +732,9 @@ async fn handle_host_command(
     if args.len() > 1 {
         return CliOutput::err(
             2,
-            format!("Unexpected extra arguments for \"af-desk-host host {subcommand}\".\n\n{HOST_HELP}"),
+            format!(
+                "Unexpected extra arguments for \"af-desk-host host {subcommand}\".\n\n{HOST_HELP}"
+            ),
         );
     }
     match subcommand {
@@ -708,32 +794,66 @@ fn env_headless_host(deps: &CliDeps) -> Option<bool> {
         .and_then(|v| parse_env_bool_flag(&v))
 }
 
-async fn host_status_command(
-    home: &Path,
-    parsed: &ParsedArgs,
-    deps: &CliDeps,
-) -> CliOutput {
+async fn host_status_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
     let mode_file = resolve_mode_file(parsed.mode_file.as_deref());
     let mode_file_str = mode_file.display().to_string();
+
+    let token_opt = match resolve_install_token(home, parsed.token_file.as_deref()) {
+        ResolvedToken::Found(tok) => Some(tok),
+        ResolvedToken::Missing(_) => None,
+        ResolvedToken::ReadError { path, detail } => {
+            if parsed.token_file.is_some() {
+                return CliOutput::err(
+                    1,
+                    format!("Failed to read token file \"{}\": {detail}", path.display()),
+                );
+            }
+            None
+        }
+    };
 
     let target = match resolve_server_target(home, parsed.url.as_deref(), deps).await {
         Ok(t) => t,
         Err(msg) => return CliOutput::err(2, msg),
     };
 
-    if let Some(t) = target
-        && let Some(live) = query_running_host_status(home, &t, parsed.token.as_deref()).await
-    {
-        let output = HostStatusOutput {
-            mode: live.mode,
-            headless_host: live.headless_host,
-            can_resume: live.can_resume,
-            instance_id: Some(live.instance_id),
-            server_running: true,
-            mode_file: mode_file_str,
-            reason: reason_for_host_mode(live.mode, true),
-        };
-        return CliOutput::ok(format_host_status(&output, parsed.json));
+    if let Some((t, explicit_url)) = target {
+        match query_running_host_status(&t, token_opt.as_deref()).await {
+            LiveStatusProbe::Ok(live) => {
+                let output = HostStatusOutput {
+                    mode: live.mode,
+                    headless_host: live.headless_host,
+                    can_resume: live.can_resume,
+                    instance_id: Some(live.instance_id),
+                    server_running: true,
+                    mode_file: mode_file_str,
+                    reason: reason_for_host_mode(live.mode, true),
+                };
+                return CliOutput::ok(format_host_status(&output, parsed.json));
+            }
+            LiveStatusProbe::ProtocolOrAuthError { status, detail } => {
+                let status_label = status
+                    .map(|s| format!("HTTP {}", s.as_u16()))
+                    .unwrap_or_else(|| "protocol error".to_string());
+                return CliOutput::err(
+                    1,
+                    format!(
+                        "Local AgentFlow server at {} is running but /api/host/status failed ({status_label}): {detail}",
+                        t.origin
+                    ),
+                );
+            }
+            LiveStatusProbe::Unreachable(detail) if explicit_url => {
+                return CliOutput::err(
+                    1,
+                    format!(
+                        "Failed to reach local AgentFlow server at {}: {detail}",
+                        t.origin
+                    ),
+                );
+            }
+            LiveStatusProbe::Unreachable(_) => {}
+        }
     }
 
     match read_mode_from_file(&mode_file) {
@@ -777,11 +897,7 @@ async fn host_status_command(
     }
 }
 
-async fn host_resume_command(
-    home: &Path,
-    parsed: &ParsedArgs,
-    deps: &CliDeps,
-) -> CliOutput {
+async fn host_resume_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
     let mode_file = resolve_mode_file(parsed.mode_file.as_deref());
 
     let target = match resolve_server_target(home, parsed.url.as_deref(), deps).await {
@@ -789,27 +905,62 @@ async fn host_resume_command(
         Err(msg) => return CliOutput::err(2, msg),
     };
 
-    if let Some(t) = target {
-        if let Some(live) = query_running_host_status(home, &t, parsed.token.as_deref()).await
-            && live.mode != HostMode::BootHold
-        {
-            return CliOutput::err(
-                1,
-                format!(
-                    "Cannot resume host from mode \"{}\"; resume is only allowed in \"boot-hold\" mode.",
-                    live.mode.as_str()
-                ),
-            );
-        }
-        let Some(token) = read_install_token(home, parsed.token.as_deref()) else {
-            return CliOutput::err(
-                1,
-                format!(
-                    "Local install token not found at \"{}\".",
-                    home.join(INSTALL_TOKEN_FILENAME).display()
-                ),
-            );
+    if let Some((t, explicit_url)) = target {
+        let token = match resolve_install_token(home, parsed.token_file.as_deref()) {
+            ResolvedToken::Found(tok) => tok,
+            ResolvedToken::Missing(path) => {
+                return CliOutput::err(
+                    1,
+                    format!("Local install token not found at \"{}\".", path.display()),
+                );
+            }
+            ResolvedToken::ReadError { path, detail } => {
+                return CliOutput::err(
+                    1,
+                    format!("Failed to read token file \"{}\": {detail}", path.display()),
+                );
+            }
         };
+
+        match query_running_host_status(&t, Some(&token)).await {
+            LiveStatusProbe::Ok(live) => {
+                if live.mode != HostMode::BootHold {
+                    return CliOutput::err(
+                        1,
+                        format!(
+                            "Cannot resume host from mode \"{}\"; resume is only allowed in \"boot-hold\" mode.",
+                            live.mode.as_str()
+                        ),
+                    );
+                }
+            }
+            LiveStatusProbe::ProtocolOrAuthError { status, detail } => {
+                let status_label = status
+                    .map(|s| format!("HTTP {}", s.as_u16()))
+                    .unwrap_or_else(|| "protocol error".to_string());
+                return CliOutput::err(
+                    1,
+                    format!("Cannot verify host mode before resume ({status_label}): {detail}"),
+                );
+            }
+            LiveStatusProbe::Unreachable(detail) => {
+                return CliOutput::err(
+                    1,
+                    if explicit_url {
+                        format!(
+                            "Cannot verify host mode before resume: server at {} is unreachable ({detail}).",
+                            t.origin
+                        )
+                    } else {
+                        format!(
+                            "Cannot verify host mode before resume: local server at {} became unreachable ({detail}).",
+                            t.origin
+                        )
+                    },
+                );
+            }
+        }
+
         let reply = match send_loopback_http(
             &t,
             Method::POST,
@@ -832,7 +983,10 @@ async fn host_resume_command(
             }
         };
         if !reply.status.is_success() {
-            let fallback = format!("Server refused host resume (HTTP {})", reply.status.as_u16());
+            let fallback = format!(
+                "Server refused host resume (HTTP {})",
+                reply.status.as_u16()
+            );
             let msg = extract_api_error_message(&reply.body, &fallback);
             return CliOutput::err(1, scrub_secret(&msg, Some(&token)));
         }
@@ -855,7 +1009,9 @@ async fn host_resume_command(
         Err(reason) => {
             return CliOutput::err(
                 1,
-                format!("Cannot resume host: host mode is unreadable ({reason}); treated as quarantine."),
+                format!(
+                    "Cannot resume host: host mode is unreadable ({reason}); treated as quarantine."
+                ),
             );
         }
     };
@@ -870,11 +1026,9 @@ async fn host_resume_command(
         );
     }
 
-    if let Err(detail) = run_hostctl_action(
-        HostctlAction::Resume,
-        parsed.hostctl_bin.as_deref(),
-        deps,
-    ) {
+    if let Err(detail) =
+        run_hostctl_action(HostctlAction::Resume, parsed.hostctl_bin.as_deref(), deps)
+    {
         return CliOutput::err(
             1,
             format!("Failed to resume host via afdesk-hostctl: {detail}"),
@@ -912,53 +1066,73 @@ fn parse_exclusive_lock_pid(raw: &str) -> Option<u32> {
     Some(pid)
 }
 
-async fn find_active_server_for_adopt(home: &Path, deps: &CliDeps) -> Option<String> {
-    if !deps.skip_server_discovery
-        && let Some((target, pid)) = probe_running_server_from_lock(home).await
-    {
+fn check_exclusive_lock_in_dir(dir: &Path) -> Option<String> {
+    let exclusive_lock_path = dir.join(DESK_SERVER_LOCK_FILENAME);
+    let meta = fs::symlink_metadata(&exclusive_lock_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Some(format!(
-            "Desk server is currently running (pid {pid}, port {}).",
-            target.port
+            "Exclusive server lock \"{}\" is present.",
+            exclusive_lock_path.display()
         ));
     }
-
-    let exclusive_lock_path = home.join(DESK_SERVER_LOCK_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&exclusive_lock_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    let raw = fs::read_to_string(&exclusive_lock_path).ok()?;
+    if let Some(owner_pid) = parse_exclusive_lock_pid(&raw) {
+        if is_pid_alive(owner_pid) {
             return Some(format!(
-                "Exclusive server lock \"{}\" is present.",
+                "Desk server lock \"{}\" is held by live pid {owner_pid}.",
                 exclusive_lock_path.display()
             ));
         }
-        if let Ok(raw) = fs::read_to_string(&exclusive_lock_path) {
-            if let Some(owner_pid) = parse_exclusive_lock_pid(&raw) {
-                if is_pid_alive(owner_pid) {
-                    return Some(format!(
-                        "Desk server lock \"{}\" is held by live pid {owner_pid}.",
-                        exclusive_lock_path.display()
-                    ));
-                }
-            } else if !raw.trim().is_empty() {
+    } else if !raw.trim().is_empty() {
+        return Some(format!(
+            "Desk server lock \"{}\" is held.",
+            exclusive_lock_path.display()
+        ));
+    }
+    None
+}
+
+async fn find_active_server_for_adopt(
+    home: &Path,
+    lock_home: &Path,
+    deps: &CliDeps,
+) -> Option<String> {
+    let mut dirs = vec![lock_home.to_path_buf()];
+    if !paths_refer_to_same_dir(lock_home, home) {
+        dirs.push(home.to_path_buf());
+    }
+
+    if !deps.skip_server_discovery {
+        for dir in &dirs {
+            if let Some((target, pid)) = probe_running_server_from_lock(dir).await {
                 return Some(format!(
-                    "Desk server lock \"{}\" is held.",
-                    exclusive_lock_path.display()
+                    "Desk server is currently running (pid {pid}, port {}).",
+                    target.port
                 ));
             }
         }
     }
 
+    for dir in &dirs {
+        if let Some(reason) = check_exclusive_lock_in_dir(dir) {
+            return Some(reason);
+        }
+    }
+
     if !deps.skip_server_discovery {
-        let server_json_path = home.join(SERVER_JSON_FILENAME);
-        if let Ok(raw) = fs::read_to_string(&server_json_path)
-            && let Ok(parsed) = serde_json::from_str::<ServerLockFile>(&raw)
-            && let Some(pid) = parsed.pid
-            && pid > 0
-            && is_pid_alive(pid)
-        {
-            return Some(format!(
-                "Desk server lock \"{}\" references live pid {pid}.",
-                server_json_path.display()
-            ));
+        for dir in &dirs {
+            let server_json_path = dir.join(SERVER_JSON_FILENAME);
+            if let Ok(raw) = fs::read_to_string(&server_json_path)
+                && let Ok(parsed) = serde_json::from_str::<ServerLockFile>(&raw)
+                && let Some(pid) = parsed.pid
+                && pid > 0
+                && is_pid_alive(pid)
+            {
+                return Some(format!(
+                    "Desk server lock \"{}\" references live pid {pid}.",
+                    server_json_path.display()
+                ));
+            }
         }
     }
 
@@ -1023,16 +1197,15 @@ struct AdoptCommitOutput<'a> {
     runner_token_reissued: bool,
     sessions_wiped: usize,
     qa_sanitization: &'a QaAdoptSanitizationReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_access_reset_backup: Option<&'a Path>,
 }
 
-async fn host_adopt_command(
-    home: &Path,
-    parsed: &ParsedArgs,
-    deps: &CliDeps,
-) -> CliOutput {
+async fn host_adopt_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
     let mode_file = resolve_mode_file(parsed.mode_file.as_deref());
+    let lock_home = resolve_adopt_lock_home(parsed.lock_home.as_deref(), home);
 
-    if let Some(running_reason) = find_active_server_for_adopt(home, deps).await {
+    if let Some(running_reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
         return CliOutput::err(
             1,
             format!("Refusing host adopt: {running_reason} Stop the Desk server first."),
@@ -1139,6 +1312,7 @@ async fn host_adopt_command(
     let custom_hostctl = deps.run_hostctl.clone();
 
     let mut adopt_opts = AdoptRestoredHostOptions::new(home.to_path_buf(), global_hold);
+    adopt_opts.lock_home = Some(lock_home);
     adopt_opts.mode_file = Some(mode_file.clone());
     adopt_opts.write_mode = Some(Box::new(move |next_mode| {
         if next_mode != HostMode::BootHold {
@@ -1192,6 +1366,7 @@ async fn host_adopt_command(
             runner_token_reissued: result.runner_token_reissued,
             sessions_wiped: result.sessions_wiped,
             qa_sanitization: &result.qa_sanitization,
+            remote_access_reset_backup: result.remote_access_reset_backup.as_deref(),
         };
         format!(
             "{}\n",
@@ -1209,6 +1384,13 @@ async fn host_adopt_command(
             "Install and runner tokens reissued; wiped {} session(s); sanitized {} unfinished QA attempt(s).",
             result.sessions_wiped, result.qa_sanitization.unknown_attempts
         );
+        if let Some(backup) = &result.remote_access_reset_backup {
+            let _ = writeln!(
+                s,
+                "Damaged remote-access.json was preserved at \"{}\".",
+                backup.display()
+            );
+        }
         let _ = writeln!(
             s,
             "Run \"af-desk-host host resume\" when ready to start normal operation."
@@ -1277,30 +1459,36 @@ async fn resolve_session_target(
 fn parse_valid_device_issue_response(raw: &[u8]) -> Option<DeviceIssueResponse> {
     let parsed: DeviceIssueResponse = serde_json::from_slice(raw).ok()?;
     if parsed.code.is_empty()
-        || parsed.expires_at.is_empty()
-        || parsed.scope != DESKTOP_ATTACH_SCOPE
         || parsed.instance_id.is_empty()
-        || parsed.host_mode.is_empty()
+        || parsed.version.is_empty()
+        || parsed.expires_at.is_empty()
+    {
+        return None;
+    }
+    if let Some(scope) = parsed.scope.as_deref()
+        && scope != DESKTOP_ATTACH_SCOPE
     {
         return None;
     }
     Some(parsed)
 }
 
-async fn session_issue_command(
-    home: &Path,
-    parsed: &ParsedArgs,
-    deps: &CliDeps,
-) -> CliOutput {
-    if let Some(raw_scope) = parsed.scope.as_deref() {
-        let scope = raw_scope.trim();
-        if scope != DESKTOP_ATTACH_SCOPE {
-            return CliOutput::err(
-                2,
-                format!("Invalid --scope \"{scope}\". Supported scope: {DESKTOP_ATTACH_SCOPE}."),
-            );
+async fn session_issue_command(home: &Path, parsed: &ParsedArgs, deps: &CliDeps) -> CliOutput {
+    let scope = match parsed.scope.as_deref() {
+        Some(raw_scope) => {
+            let trimmed = raw_scope.trim();
+            if trimmed != DESKTOP_ATTACH_SCOPE {
+                return CliOutput::err(
+                    2,
+                    format!(
+                        "Invalid --scope \"{trimmed}\". Supported scope: {DESKTOP_ATTACH_SCOPE}."
+                    ),
+                );
+            }
+            trimmed.to_string()
         }
-    }
+        None => DESKTOP_ATTACH_SCOPE.to_string(),
+    };
 
     let ttl_seconds = match parsed.ttl.as_deref() {
         Some(raw_ttl) => match raw_ttl.trim().parse::<u64>() {
@@ -1308,7 +1496,9 @@ async fn session_issue_command(
             _ => {
                 return CliOutput::err(
                     2,
-                    format!("Invalid --ttl \"{raw_ttl}\"; expected a positive integer number of seconds."),
+                    format!(
+                        "Invalid --ttl \"{raw_ttl}\"; expected a positive integer number of seconds."
+                    ),
                 );
             }
         },
@@ -1327,17 +1517,30 @@ async fn session_issue_command(
         Err((code, msg)) => return CliOutput::err(code, msg),
     };
 
-    let Some(install_token) = read_install_token(home, parsed.token.as_deref()) else {
-        return CliOutput::err(
-            1,
-            format!(
-                "Local install token not found at \"{}\". Start or initialize the AgentFlow server first.",
-                home.join(INSTALL_TOKEN_FILENAME).display()
-            ),
-        );
+    let install_token = match resolve_install_token(home, parsed.token_file.as_deref()) {
+        ResolvedToken::Found(tok) => tok,
+        ResolvedToken::Missing(path) => {
+            return CliOutput::err(
+                1,
+                format!(
+                    "Local install token not found at \"{}\". Start or initialize the AgentFlow server first.",
+                    path.display()
+                ),
+            );
+        }
+        ResolvedToken::ReadError { path, detail } => {
+            return CliOutput::err(
+                1,
+                format!("Failed to read token file \"{}\": {detail}", path.display()),
+            );
+        }
     };
 
-    let req_body = DeviceIssueRequest { label, ttl_seconds };
+    let req_body = DeviceIssueRequest {
+        scope,
+        label,
+        ttl_seconds,
+    };
     let encoded_req = match serde_json::to_vec(&req_body) {
         Ok(v) => v,
         Err(err) => return CliOutput::err(1, format!("Failed to encode issue request: {err}")),
@@ -1400,17 +1603,15 @@ async fn session_issue_command(
     } else {
         let mut s = String::new();
         let _ = writeln!(s, "Code:        {}", issued.code);
-        let _ = writeln!(s, "Scope:       {}", issued.scope);
         let _ = writeln!(s, "Instance ID: {}", issued.instance_id);
-        let _ = writeln!(s, "Host mode:   {}", issued.host_mode);
-        if let Some(version) = &issued.version {
-            let _ = writeln!(s, "Version:     {version}");
+        let _ = writeln!(s, "Version:     {}", issued.version);
+        if let Some(scope) = &issued.scope {
+            let _ = writeln!(s, "Scope:       {scope}");
+        }
+        if let Some(host_mode) = &issued.host_mode {
+            let _ = writeln!(s, "Host mode:   {host_mode}");
         }
         let _ = writeln!(s, "Expires at:  {}", issued.expires_at);
-        let _ = writeln!(
-            s,
-            "Exchange this single-use code via POST /api/auth/device/exchange on the ssh-attach ingress."
-        );
         s
     };
     if out.contains(&install_token) {

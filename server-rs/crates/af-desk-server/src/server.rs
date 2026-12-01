@@ -29,7 +29,9 @@ use crate::auth::{
     is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
-use crate::boot_hold::{StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path};
+use crate::boot_hold::{
+    StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
+};
 use crate::config::{Config, HostMode};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
