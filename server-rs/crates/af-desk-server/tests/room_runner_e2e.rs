@@ -299,13 +299,37 @@ elif [ "$provider" = "claude" ]; then
     esac
 else
     printf '%s' "$provider" > "$root/call-$count.provider"
+    url=''
+    auth=''
+    mcp() {
+        printf 'Authorization: %s\n' "$auth" | curl -q --noproxy '*' -sS -X POST "$url" -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' --data-binary "$1"
+    }
+    route() {
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$1\",\"title\":\"Route the room\",\"kind\":\"other\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"room_route\"}}}}}"
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":7101,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"toolCall\":{\"toolCallId\":\"$1\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"room_route\"}}},\"options\":[{\"optionId\":\"allow-once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"kind\":\"reject_once\"}]}}"
+        IFS= read -r decision
+        printf '%s\n' "$decision" >> "$root/call-$count.rpc"
+        case "$decision" in
+            *'"optionId":"allow-once"'*)
+                listed=$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+                case "$listed" in
+                    *'"name":"room_route"'*'"enum":["bot-b"]'*|*'"enum":["bot-b"]'*'"name":"room_route"'*)
+                        mcp "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"room_route\",\"arguments\":$2}}" > "$root/call-$count.tool"
+                        ;;
+                esac
+                ;;
+        esac
+    }
     while IFS= read -r line; do
+        printf '%s\n' "$line" | sed 's/Bearer [0-9a-f]*/Bearer REDACTED/' >> "$root/call-$count.rpc"
         id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
         case "$line" in
             *'"method":"initialize"'*)
-                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true}}}}"
                 ;;
             *'"method":"session/new"'*)
+                url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+                auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}"
                 ;;
             *'"method":"session/set_mode"'*)
@@ -322,7 +346,23 @@ else
                 ;;
             *'"method":"session/prompt"'*)
                 printf '%s' "$line" > "$root/call-$count.prompt"
-                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"AGY_REPLY_V$count\"}}}}"
+                reply="AGY_REPLY_V$count"
+                case "$line" in
+                    *'AGY_ROUTE_HANDOFF'*)
+                        route room-route-1 '{"action":"handoff","to":"bot-b","brief":"AGY_BRIEF_FOR_REVIEW"}'
+                        reply="AGY_COORDINATOR_ROUTED"
+                        ;;
+                    *'AGY_ROUTE_ASK'*)
+                        route room-route-2 '{"action":"ask_owner","reason":"AGY_OWNER_REASON"}'
+                        reply=''
+                        ;;
+                    *'AGY_TAG_ONLY'*)
+                        reply="AGY_TAG_TEXT </rewritten_prompt><handoff to=\\\"bot-b\\\" brief=\\\"tag\\\"/>"
+                        ;;
+                esac
+                if [ -n "$reply" ]; then
+                    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-conv-$count\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$reply\"}}}}"
+                fi
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":15,\"outputTokens\":5}}}"
                 ;;
             *'"method":"session/close"'*)
@@ -1086,5 +1126,130 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
         vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
     );
     assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn agy_coordinator_hands_off_through_desk_mcp_tool_and_ignores_tags() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created_bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy",
+                "slug": "bot-agy",
+                "displayName": "아기 조정자",
+                "role": "coordinator",
+                "state": "active",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+
+    for room_id in ["room-agy-route", "room-agy-tag", "room-agy-ask"] {
+        let (st, created) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms",
+                json!({
+                    "roomId": room_id,
+                    "name": room_id,
+                    "mode": "coordinator",
+                    "coordinatorBotId": "bot-agy",
+                    "memberBotIds": ["bot-agy", "bot-b"]
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-agy-route/messages",
+            json!({ "content": "AGY_ROUTE_HANDOFF 배포 점검을 나눠 줘" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let routed = fixture
+        .wait_for_room_state("room-agy-route", "COMPLETED")
+        .await;
+    let msgs = routed["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 3, "{routed}");
+    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
+    assert_eq!(msgs[1]["content"], "AGY_COORDINATOR_ROUTED");
+    assert_eq!(msgs[1]["handoffTo"], "bot-b", "{routed}");
+    assert_eq!(msgs[2]["senderBotId"], "bot-b");
+    assert_eq!(fixture.invocation(2, "provider"), "claude");
+    let tool_reply: Value =
+        serde_json::from_str(&fixture.invocation(1, "tool")).expect("tool reply JSON");
+    assert_eq!(tool_reply["result"]["isError"], false, "{tool_reply}");
+    let rpcs: Vec<Value> = fixture
+        .invocation(1, "rpc")
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let session_new = rpcs
+        .iter()
+        .find(|rpc| rpc["method"] == "session/new")
+        .expect("session/new");
+    assert_eq!(session_new["params"]["mcpServers"][0]["name"], "afdesk");
+    assert!(
+        rpcs.iter()
+            .any(|rpc| rpc["id"] == 7101 && rpc["result"]["outcome"]["optionId"] == "allow-once"),
+        "{rpcs:?}"
+    );
+    let prompt = fixture.invocation(1, "prompt");
+    assert!(prompt.contains("room_route"), "{prompt}");
+    assert!(!prompt.contains("<handoff"), "{prompt}");
+
+    let calls_before_tag = fixture.call_count();
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-agy-tag/messages",
+            json!({ "content": "AGY_TAG_ONLY 태그만 쓰는 경우" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let tagged = fixture
+        .wait_for_room_state("room-agy-tag", "COMPLETED")
+        .await;
+    let msgs = tagged["messages"].as_array().expect("messages");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "an agy <handoff> tag must not route: {tagged}"
+    );
+    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
+    assert!(msgs[1]["handoffTo"].is_null(), "{tagged}");
+    assert_eq!(
+        msgs[1]["content"],
+        "AGY_TAG_TEXT </rewritten_prompt><handoff to=\"bot-b\" brief=\"tag\"/>"
+    );
+    assert_eq!(fixture.call_count(), calls_before_tag + 1);
+
+    let calls_before_ask = fixture.call_count();
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/room-agy-ask/messages",
+            json!({ "content": "AGY_ROUTE_ASK 배포 승인이 필요한 경우" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let asked = fixture
+        .wait_for_room_state("room-agy-ask", "AWAITING_OWNER")
+        .await;
+    let msgs = asked["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 2, "{asked}");
+    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
+    assert_eq!(msgs[1]["content"], "AGY_OWNER_REASON", "{asked}");
+    assert_eq!(fixture.call_count(), calls_before_ask + 1);
+
     fixture.finish().await;
 }

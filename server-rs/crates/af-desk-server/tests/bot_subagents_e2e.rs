@@ -1336,3 +1336,240 @@ async fn api_key_without_endpoint_strips_inherited_base_url_env() {
 
     fx.finish();
 }
+
+const AGY_ROUTING_FAKE: &str = r#"#!/bin/sh
+set -eu
+root='@ROOT@'
+n=0
+if [ -f "$root/agy-count" ]; then read -r n < "$root/agy-count"; fi
+n=$((n + 1))
+printf '%s\n' "$n" > "$root/agy-count"
+url=''
+auth=''
+mcp() {
+  printf 'Authorization: %s\n' "$auth" | curl -q --noproxy '*' -sS -X POST "$url" -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' --data-binary "$1"
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" | sed 's/Bearer [0-9a-f]*/Bearer REDACTED/' >> "$root/agy-rpc-$n.log"
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  sid="agy-main-$n"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true}}}}" ;;
+    *'"method":"session/new"'*)
+      url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"$sid\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}" ;;
+    *'"method":"session/set_mode"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"modeId\":\"plan\"}}" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[하위 에이전트 분석 결과]'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"AGY_SYNTHESIS_DONE\"}}}}" ;;
+        *'AGY_TAG_ONLY'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"tag delegation\\\"}]}</subagent_plan>AGY_DIRECT_ANSWER\"}}}}" ;;
+        *'AGY_DELEGATE'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"read-1\",\"title\":\"Read notes.md\",\"kind\":\"read\",\"rawInput\":{\"path\":\"notes.md\"}}}}"
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$sid\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"mcp-call-1\",\"title\":\"Delegate sub-agents\",\"kind\":\"other\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"delegate_subagents\"}}}}}"
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":7001,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"toolCall\":{\"toolCallId\":\"mcp-call-1\",\"title\":\"Delegate sub-agents\",\"kind\":\"other\",\"_meta\":{\"is_mcp_tool_call\":true,\"mcp\":{\"server\":\"afdesk\",\"tool\":\"delegate_subagents\"}}},\"options\":[{\"optionId\":\"allow-once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"kind\":\"reject_once\"}]}}"
+          IFS= read -r decision
+          printf '%s\n' "$decision" >> "$root/agy-rpc-$n.log"
+          case "$decision" in
+            *'"optionId":"allow-once"'*)
+              listed=$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+              case "$listed" in
+                *'"name":"delegate_subagents"'*) ;;
+                *) listed='' ;;
+              esac
+              case "$listed" in
+                *'"required":["slot","task"]'*'"required":["tasks"]'*)
+                  mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delegate_subagents","arguments":{"tasks":[{"slot":0,"task":"LOG_SCAN_TASK"},{"slot":1,"task":"METRIC_CHECK_TASK"}]}}}' >> "$root/agy-tool-result.log"
+                  printf '\n' >> "$root/agy-tool-result.log" ;;
+              esac ;;
+          esac ;;
+      esac
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":20,\"outputTokens\":5}}}" ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      exit 0 ;;
+    *)
+      if [ -n "$id" ]; then printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"; fi ;;
+  esac
+done
+"#;
+
+fn read_rpc_log(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn agy_primary_delegates_through_desk_mcp_tool_and_ignores_plan_tags() {
+    let fx = ChildServerFixture::start("agy-mcp-routing").await;
+    let sub_log = fx.root.join("sub-calls.log");
+    write_executable(
+        &fx.bin_dir.join("agy"),
+        &AGY_ROUTING_FAKE.replace("@ROOT@", &fx.root.display().to_string()),
+    );
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             printf 'claude:%s\\n' \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"CLAUDE_SUB_DONE\",\"usage\":{{\"input_tokens\":30,\"output_tokens\":10}}}}'\n",
+            sub_log.display()
+        ),
+    );
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            "#!/bin/sh\n\
+             printf 'codex:%s\\n' \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"sub-codex\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"c1\",\"type\":\"agent_message\",\"text\":\"CODEX_SUB_DONE\"}}}}'\n",
+            sub_log.display()
+        ),
+    );
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "agy-orch",
+                "slug": "agy-orch",
+                "displayName": "AGY 총괄",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "claude", "model": "claude-sonnet-5-5", "role": "로그 조사" },
+                        { "harness": "codex", "model": "gpt-6.2-sol", "role": "수치 검증" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            "/api/bots/agy-orch/messages",
+            Some(json!({ "content": "AGY_DELEGATE 로그와 지표를 나눠 분석해 줘" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let chat = fx
+        .wait_bot_messages_terminal("agy-orch", Some("AGY_SYNTHESIS_DONE"))
+        .await;
+    let reply = &chat["messages"][1];
+    assert_eq!(reply["content"], "AGY_SYNTHESIS_DONE", "{chat}");
+    let events = reply["toolEvents"].as_array().expect("toolEvents");
+    let providers: Vec<&str> = events
+        .iter()
+        .filter(|ev| ev["kind"] == "subagent")
+        .filter_map(|ev| ev["provider"].as_str())
+        .collect();
+    assert_eq!(providers, vec!["claude", "codex"], "{events:?}");
+    let names: Vec<&str> = events.iter().filter_map(|ev| ev["name"].as_str()).collect();
+    assert!(names.contains(&"Read notes.md"), "{events:?}");
+    assert!(
+        !names.contains(&"Delegate sub-agents"),
+        "routing tool call must not surface as activity: {events:?}"
+    );
+
+    let sub_calls = fs::read_to_string(&sub_log).expect("sub-agent calls");
+    assert!(sub_calls.contains("LOG_SCAN_TASK"), "{sub_calls}");
+    assert!(sub_calls.contains("METRIC_CHECK_TASK"), "{sub_calls}");
+    let tool_result = fs::read_to_string(fx.root.join("agy-tool-result.log")).expect("tool result");
+    let tool_result: Value = serde_json::from_str(tool_result.trim()).expect("tool result json");
+    assert_eq!(tool_result["result"]["isError"], false, "{tool_result}");
+
+    let planner_rpcs = read_rpc_log(&fx.root.join("agy-rpc-1.log"));
+    let session_new = planner_rpcs
+        .iter()
+        .find(|rpc| rpc["method"] == "session/new")
+        .expect("planner session/new");
+    let servers = session_new["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers");
+    assert_eq!(servers.len(), 1, "{session_new}");
+    assert_eq!(servers[0]["type"], "http");
+    assert_eq!(servers[0]["name"], "afdesk");
+    assert!(
+        servers[0]["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
+        "{session_new}"
+    );
+    assert_eq!(
+        session_new["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+        json!(["afdesk"]),
+        "{session_new}"
+    );
+    let planner_prompt = planner_rpcs
+        .iter()
+        .find(|rpc| rpc["method"] == "session/prompt")
+        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
+        .expect("planner prompt");
+    assert!(
+        planner_prompt.contains("delegate_subagents"),
+        "{planner_prompt}"
+    );
+    assert!(
+        !planner_prompt.contains("<subagent_plan>"),
+        "{planner_prompt}"
+    );
+    assert!(
+        planner_rpcs
+            .iter()
+            .any(|rpc| rpc["id"] == 7001 && rpc["result"]["outcome"]["optionId"] == "allow-once"),
+        "routing permission must be allowed once: {planner_rpcs:?}"
+    );
+    let synthesis_rpcs = read_rpc_log(&fx.root.join("agy-rpc-2.log"));
+    let synthesis_new = synthesis_rpcs
+        .iter()
+        .find(|rpc| rpc["method"] == "session/new")
+        .expect("synthesis session/new");
+    assert_eq!(synthesis_new["params"]["mcpServers"], json!([]));
+    assert!(
+        synthesis_new["params"].get("_meta").is_none(),
+        "{synthesis_new}"
+    );
+
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            "/api/bots/agy-orch/messages",
+            Some(json!({ "content": "AGY_TAG_ONLY 태그만 내보내는 경우" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let chat = fx
+        .wait_bot_messages_terminal("agy-orch", Some("AGY_DIRECT_ANSWER"))
+        .await;
+    let last = chat["messages"]
+        .as_array()
+        .and_then(|msgs| msgs.iter().rev().find(|m| m["role"] == "assistant"))
+        .expect("tag-only reply");
+    assert_eq!(
+        last["content"],
+        "<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"tag delegation\"}]}</subagent_plan>AGY_DIRECT_ANSWER",
+        "agy text is shown verbatim: {chat}"
+    );
+    let sub_calls_after = fs::read_to_string(&sub_log).expect("sub-agent calls");
+    assert_eq!(
+        sub_calls_after.lines().count(),
+        sub_calls.lines().count(),
+        "an agy <subagent_plan> tag must not start sub-agents: {sub_calls_after}"
+    );
+
+    fx.finish();
+}

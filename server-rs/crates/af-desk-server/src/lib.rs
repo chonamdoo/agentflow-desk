@@ -2,6 +2,7 @@
 
 pub mod agy_account;
 pub mod agy_acp;
+pub mod agy_routing;
 pub mod auth;
 pub mod body_limit;
 pub mod boot_hold;
