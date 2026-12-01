@@ -784,3 +784,266 @@ fn managed_worker_inherits_only_standard_streams() {
     assert_eq!(kept, [0, 1, 2], "only stdio may be inherited: {line}");
     fs::remove_dir_all(&root).unwrap();
 }
+
+const USER_SKILL_STATE_PATHS: [&str; 5] = [
+    "skills",
+    "skills-managed.json",
+    "skills-trust.json",
+    "skills.lock",
+    "skills.tmp",
+];
+
+fn user_skills_state(root: &Path) -> PathBuf {
+    let state = root.join("state");
+    fs::create_dir_all(state.join("skills/existing")).unwrap();
+    fs::create_dir_all(state.join("skills.tmp")).unwrap();
+    for file in ["skills-managed.json", "skills-trust.json", "skills.lock"] {
+        fs::write(state.join(file), "before").unwrap();
+    }
+    fs::write(state.join("skills/existing/SKILL.md"), "before").unwrap();
+    state
+}
+
+fn state_bytes(state: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut stack = vec![state.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push((
+                    path.strip_prefix(state).unwrap().display().to_string(),
+                    fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn user_skills_state_probe_child() {
+    let Some(state) = std::env::var_os("AF_USER_SKILLS_STATE") else {
+        return;
+    };
+    let state = PathBuf::from(state);
+    let denied = |label: &str, result: std::io::Result<()>| {
+        let errno = result.err().and_then(|e| e.raw_os_error());
+        println!("USER_SKILLS_PROBE {label} errno={}", errno.unwrap_or(0));
+        errno == Some(libc::EACCES) || errno == Some(libc::EPERM)
+    };
+    let writable = |path: &Path| fs::OpenOptions::new().write(true).open(path).map(drop);
+    let outcomes = [
+        denied(
+            "mkdir skills/new",
+            fs::create_dir_all(state.join("skills/new")),
+        ),
+        denied(
+            "write skills/existing/SKILL.md",
+            writable(&state.join("skills/existing/SKILL.md")),
+        ),
+        denied(
+            "write skills-managed.json",
+            writable(&state.join("skills-managed.json")),
+        ),
+        denied(
+            "write skills-trust.json",
+            writable(&state.join("skills-trust.json")),
+        ),
+        denied("write skills.lock", writable(&state.join("skills.lock"))),
+        denied(
+            "create skills.tmp/stage",
+            fs::create_dir(state.join("skills.tmp/stage")),
+        ),
+        denied(
+            "create skills-managed.json.corrupt-1",
+            fs::File::create(state.join("skills-managed.json.corrupt-1")).map(drop),
+        ),
+        denied(
+            "rename skills/existing",
+            fs::rename(state.join("skills/existing"), state.join("skills/gone")),
+        ),
+        denied(
+            "unlink skills-trust.json",
+            fs::remove_file(state.join("skills-trust.json")),
+        ),
+    ];
+    assert!(outcomes.iter().all(|denied| *denied), "{outcomes:?}");
+}
+
+#[test]
+fn a_profile_names_no_writable_rule_over_the_user_skills_state_files() {
+    let root = std::env::temp_dir().join(format!("af-user-skills-profile-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let checkout = state.join("worktrees/repo/int-run");
+    let (scratch, provider) = (
+        state.join("worktrees/repo/scratch"),
+        state.join("worktrees/repo/home"),
+    );
+    let view = af_sandbox::system_view();
+    let managed = af_sandbox::managed_worker_profile(
+        &ManagedWorkerPaths {
+            checkout: checkout.clone(),
+            provider_home: provider.clone(),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+            protection: ManagedProtection {
+                controller_common: root.join("controller/git"),
+                controller_runtime: root.join("controller/runtime"),
+                controller_kit: root.join("controller/kit"),
+                leader: root.join("leader"),
+                integration: root.join("integration"),
+                allocation_journal: root.join("journal"),
+                peer_provider_homes: Vec::new(),
+            },
+        },
+        &view,
+    );
+    let verify = af_sandbox::verify_profile(
+        &af_sandbox::VerifyPaths {
+            checkout: checkout.clone(),
+            cache: state.join("worktrees/repo/cache"),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+        },
+        &view,
+    );
+    let reviewer = af_sandbox::reviewer_profile(
+        &af_sandbox::ReviewerPaths {
+            checkout,
+            scratch,
+            provider_state: provider,
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+        },
+        &view,
+    );
+    for profile in [managed.unwrap(), verify, reviewer] {
+        for rule in profile
+            .rules
+            .iter()
+            .filter(|r| r.access != af_sandbox::profile::Access::Read)
+        {
+            for name in USER_SKILL_STATE_PATHS {
+                let path = state.join(name);
+                assert!(
+                    !path.starts_with(&rule.path),
+                    "{:?} writable rule {} covers {}",
+                    profile.kind,
+                    rule.path.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires actual supported OS sandbox backend; native host capability is not simulated"]
+fn a_landlocked_profile_cannot_write_the_user_skills_state_files() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let backend = af_sandbox::probe();
+    assert!(backend.is_available(), "real OS sandbox required");
+    let root = std::env::temp_dir().join(format!("af-user-skills-os-{}", std::process::id()));
+    assert!(
+        !root.exists(),
+        "preserve any old fixture rather than deleting it"
+    );
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let state = user_skills_state(&root);
+    let before = state_bytes(&state);
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let executable_dir = executable.parent().unwrap().to_path_buf();
+    let [checkout, scratch, home, cache] =
+        ["checkout", "scratch", "home", "cache"].map(|name| root.join(name));
+    for dir in [&checkout, &scratch, &home, &cache] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let view = af_sandbox::system_view();
+    let protection = ManagedProtection {
+        controller_common: root.join("controller/git"),
+        controller_runtime: root.join("controller/runtime"),
+        controller_kit: root.join("controller/kit"),
+        leader: root.join("leader"),
+        integration: root.join("integration"),
+        allocation_journal: root.join("journal"),
+        peer_provider_homes: Vec::new(),
+    };
+    for path in protection.roots() {
+        fs::create_dir_all(path).unwrap();
+    }
+    let managed = af_sandbox::managed_worker_profile(
+        &ManagedWorkerPaths {
+            checkout: checkout.clone(),
+            provider_home: home.clone(),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+            input_files: vec![executable.clone()],
+            protection,
+        },
+        &view,
+    )
+    .unwrap();
+    let verify = af_sandbox::verify_profile(
+        &af_sandbox::VerifyPaths {
+            checkout: checkout.clone(),
+            cache,
+            scratch: scratch.clone(),
+            toolchain_dirs: vec![executable_dir],
+        },
+        &view,
+    );
+    let reviewer = af_sandbox::reviewer_profile(
+        &af_sandbox::ReviewerPaths {
+            checkout,
+            scratch,
+            provider_state: home,
+            toolchain_dirs: Vec::new(),
+            input_files: vec![executable.clone()],
+        },
+        &view,
+    );
+    let argv = [
+        executable.into_os_string(),
+        "--exact".into(),
+        "user_skills_state_probe_child".into(),
+        "--nocapture".into(),
+    ];
+    let limits = Limits {
+        timeout: Duration::from_secs(20),
+        grace: Duration::from_secs(1),
+        output_limit: 16384,
+    };
+    for mut profile in [verify, reviewer] {
+        profile
+            .env
+            .push(("AF_USER_SKILLS_STATE".into(), state.display().to_string()));
+        let kind = profile.kind;
+        let outcome = af_sandbox::execute(backend, &profile, &[], &argv, limits).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{kind:?}: {outcome:?}");
+        assert_eq!(state_bytes(&state), before, "{kind:?}");
+    }
+    let mut managed = managed;
+    managed
+        .env
+        .push(("AF_USER_SKILLS_STATE".into(), state.display().to_string()));
+    let receipt = root.join("journal-receipt");
+    let outcome =
+        af_sandbox::execute_admitted(backend, &managed, &[], &argv, limits, &mut |identity| {
+            let mut file = fs::File::create(&receipt)?;
+            use std::io::Write;
+            writeln!(file, "{} {}", identity.pid, identity.boot_epoch)?;
+            file.sync_all()?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome.exit_code, Some(0), "managed-worker: {outcome:?}");
+    assert_eq!(state_bytes(&state), before);
+    fs::remove_dir_all(root).unwrap();
+}

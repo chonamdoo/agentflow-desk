@@ -43,6 +43,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use af_install::user_skills::{Class, Managed};
+
 use crate::start::Decls;
 
 pub const PER_SKILL_DEFAULT: u64 = 32 * 1024;
@@ -81,6 +83,7 @@ pub struct Finding {
     pub code: &'static str,
     pub message: String,
     pub refusal: Option<&'static str>,
+    pub reason: Option<&'static str>,
 }
 
 impl Finding {
@@ -93,10 +96,16 @@ impl Finding {
         })
     }
     pub fn value(&self) -> Value {
-        json!({"code": self.code, "message": self.message})
+        match self.reason {
+            Some(reason) => json!({"code": self.code, "message": self.message, "reason": reason}),
+            None => json!({"code": self.code, "message": self.message}),
+        }
     }
     pub fn banner(&self) -> Value {
-        json!({"code": self.code, "text": self.message})
+        match self.reason {
+            Some(reason) => json!({"code": self.code, "text": self.message, "reason": reason}),
+            None => json!({"code": self.code, "text": self.message}),
+        }
     }
 }
 
@@ -105,6 +114,7 @@ fn finding(code: &'static str, message: impl Into<String>) -> Finding {
         code,
         message: message.into(),
         refusal: None,
+        reason: None,
     }
 }
 
@@ -230,7 +240,25 @@ pub struct Skill {
     pub shadows: Vec<String>,
 }
 
+pub(crate) const REPLACES_KIT: &str = "managed user copy replaces kit skill";
+
 impl Skill {
+    pub(crate) fn is_managed(&self) -> bool {
+        self.source["origin"] == "managed"
+    }
+
+    pub(crate) fn managed_facts(&self, row: &mut Value) {
+        if !self.is_managed() {
+            return;
+        }
+        row["origin"] = self.source["origin"].clone();
+        row["release"] = self.source["release"].clone();
+        row["signer"] = self.source["signer"].clone();
+        if self.shadows.iter().any(|s| s == "kit") {
+            row["replaces"] = json!(REPLACES_KIT);
+        }
+    }
+
     /// The bytes the render injects (SKILL.md + every inject file, V24).
     pub fn injected_bytes(&self) -> u64 {
         (self.bytes.len() + self.inject.iter().map(|(_, b)| b.len()).sum::<usize>()) as u64
@@ -395,12 +423,16 @@ impl Set {
                 .iter()
                 .map(|(n, cause)| {
                     let s = self.skills.get(n);
-                    json!({
+                    let mut row = json!({
                         "name": n, "cause": cause,
                         "tier": s.map(|s| s.tier),
                         "sha256": s.map(|s| s.sha256.clone()),
                         "bytes": s.map(Skill::injected_bytes),
-                    })
+                    });
+                    if let Some(s) = s {
+                        s.managed_facts(&mut row);
+                    }
+                    row
                 })
                 .collect();
             out.insert(node.clone(), Value::Array(rows));
@@ -515,6 +547,52 @@ pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Findin
         manifest.required_read,
     ))
 }
+
+fn injected_tree(
+    name: &str,
+    prefix: Option<&str>,
+    tree: &af_install::skill_source::Tree,
+    require_skill_md: bool,
+) -> Result<Injected, Finding> {
+    let label = |file: &str| match prefix {
+        Some(dir) => format!("{dir}/{file}"),
+        None => file.to_owned(),
+    };
+    let body = match tree.get("SKILL.md") {
+        Some(bytes) => bytes.clone(),
+        None if require_skill_md => {
+            return Err(finding("V22", format!("skill {name:?}: no SKILL.md")));
+        }
+        None => Vec::new(),
+    };
+    plain_text(name, &label("SKILL.md"), &body)?;
+    let manifest = match tree.get("manifest.yaml") {
+        Some(m) => manifest_bytes(name, &label("manifest.yaml"), m)?,
+        None => ParsedManifest::default(),
+    };
+    let mut inject = Vec::new();
+    for file in manifest.inject {
+        let part = tree.get(&file).cloned().ok_or_else(|| {
+            refusing(
+                "V22",
+                "unsupported_manifest",
+                format!(
+                    "skill {name:?}: manifest.yaml inject file {} does not exist",
+                    label(&file)
+                ),
+            )
+        })?;
+        plain_text(name, &format!("{} (inject)", label(&file)), &part)?;
+        inject.push((file, part));
+    }
+    Ok((
+        body,
+        manifest.requires,
+        inject,
+        manifest.skip_when,
+        manifest.required_read,
+    ))
+}
 fn team_skills(decls: &Decls) -> Vec<Value> {
     decls
         .team
@@ -537,9 +615,104 @@ fn staged_add<'a>(staging: &'a [Value], name: &str) -> Option<(&'a str, &'a str)
 }
 
 /// A directory-based candidate: `(tier, rel dir, origin, expected digest)`.
-type Candidate = (&'static str, String, &'static str, Option<String>);
+type Candidate = (
+    &'static str,
+    String,
+    &'static str,
+    Option<String>,
+    Option<Managed>,
+);
 
-fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str) -> Vec<Candidate> {
+fn w_s10(reason: &'static str, message: String) -> Finding {
+    Finding {
+        reason: Some(reason),
+        ..finding("W-S10", message)
+    }
+}
+
+fn exits(candidate: &Candidate, shadowable_exit: bool) -> String {
+    let name = candidate.1.rsplit('/').next().unwrap_or_default();
+    match (candidate.0, shadowable_exit) {
+        ("user", true) => format!(
+            "edit/remove `<state root>/{USER_DIR}/{name}`, or write `shadowable: true` in the team declaration"
+        ),
+        ("user", false) => format!("edit/remove `<state root>/{USER_DIR}/{name}`"),
+        (_, true) => {
+            "write `shadowable: true` in the team declaration or remove the local copy".to_owned()
+        }
+        (_, false) => "remove the local copy".to_owned(),
+    }
+}
+
+fn user_candidate(
+    decls: &Decls,
+    name: &str,
+    team_bound: bool,
+    warnings: &mut Vec<Finding>,
+) -> Option<Candidate> {
+    let rel = format!("{USER_DIR}/{name}");
+    let placement = || ("user", rel.clone(), "placement", None, None);
+    let class = decls
+        .user_view
+        .as_ref()
+        .map_or(Class::Placement, |view| view.classify(name));
+    match class {
+        Class::Placement => Some(placement()),
+        Class::Managed(m) if team_bound => {
+            warnings.push(finding(
+                "W-S9",
+                format!(
+                    "skill {name:?}: managed user copy {} ignored — declared by the team",
+                    m.release
+                ),
+            ));
+            None
+        }
+        Class::Managed(m) => Some(("user", rel.clone(), "managed", None, Some(m))),
+        Class::Unlisted(m) => {
+            warnings.push(w_s10(
+                "untrusted_signer",
+                format!(
+                    "skill {name:?}: managed copy {} excluded — signer {} is not a trusted key or its signature does not verify (the directory is left as it is)",
+                    m.release, m.signer
+                ),
+            ));
+            None
+        }
+        Class::TreeMismatch => {
+            warnings.push(w_s10(
+                "tree_mismatch",
+                format!(
+                    "skill {name:?}: managed record does not match the directory — treated as hand-placed"
+                ),
+            ));
+            Some(placement())
+        }
+        Class::RecordUnreadable => {
+            let outcome = if team_bound {
+                "excluded"
+            } else {
+                "treated as hand-placed"
+            };
+            warnings.push(w_s10(
+                "record_unreadable",
+                format!(
+                    "skill {name:?}: the managed record is unreadable or lists this name as lost — origin unknown, {outcome}"
+                ),
+            ));
+            (!team_bound).then(placement)
+        }
+    }
+}
+
+fn local_candidates(
+    leader: &Path,
+    decls: &Decls,
+    staging: &[Value],
+    name: &str,
+    team_bound: bool,
+    warnings: &mut Vec<Finding>,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     if let Some(entry) = decls.skills_local.as_ref().and_then(|l| {
         l["skills"]
@@ -547,7 +720,7 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
             .and_then(|a| a.iter().find(|s| s["name"] == name))
     }) && let Some(path) = entry["path"].as_str()
     {
-        out.push(("local", path.to_owned(), "skills.local.yaml", None));
+        out.push(("local", path.to_owned(), "skills.local.yaml", None, None));
     }
     if let Some((path, digest)) = staged_add(staging, name)
         && let Some(same) = out.iter_mut().find(|c| c.1 == path)
@@ -561,19 +734,24 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
         } else {
             "local"
         };
-        out.push((tier, path.to_owned(), "staging", Some(digest.to_owned())));
+        out.push((
+            tier,
+            path.to_owned(),
+            "staging",
+            Some(digest.to_owned()),
+            None,
+        ));
     }
     let placed = format!("{LOCAL_DIR}/{name}");
     if leader.join(&placed).join("SKILL.md").is_file() && !out.iter().any(|c| c.1 == placed) {
-        out.push(("local", placed, "placement", None));
+        out.push(("local", placed, "placement", None, None));
     }
     // The user tier (§32.x 1b-skill-apply): any entry there is a candidate,
     // so a symlink or a non-regular SKILL.md is V22, never "absent".
-    if let Some(user) = &decls.user_root {
-        let rel = format!("{USER_DIR}/{name}");
-        if std::fs::symlink_metadata(user.join(&rel)).is_ok() {
-            out.push(("user", rel, "placement", None));
-        }
+    if let Some(user) = &decls.user_root
+        && std::fs::symlink_metadata(user.join(format!("{USER_DIR}/{name}"))).is_ok()
+    {
+        out.extend(user_candidate(decls, name, team_bound, warnings));
     }
     out
 }
@@ -823,24 +1001,8 @@ fn team_source(
             &pinned[..pinned.len().min(12)]
         )));
     }
-    let body = tree.get("SKILL.md").cloned().unwrap_or_default();
-    plain_text(name, &format!("{dir}/SKILL.md"), &body)?;
-    let manifest = match tree.get("manifest.yaml") {
-        Some(m) => manifest_bytes(name, &format!("{dir}/manifest.yaml"), m)?,
-        None => ParsedManifest::default(),
-    };
-    let mut inject = Vec::new();
-    for file in manifest.inject {
-        let part = tree.get(&file).cloned().ok_or_else(|| {
-            refusing(
-                "V22",
-                "unsupported_manifest",
-                format!("skill {name:?}: manifest.yaml inject file {dir}/{file} does not exist"),
-            )
-        })?;
-        plain_text(name, &format!("{dir}/{file} (inject)"), &part)?;
-        inject.push((file, part));
-    }
+    let (body, requires, inject, skip_when, required_read) =
+        injected_tree(name, Some(&dir), &tree, false)?;
     Ok(Skill {
         name: name.to_owned(),
         tier: "team",
@@ -848,10 +1010,10 @@ fn team_source(
         sha256: af_core::ledger::sha256_hex(&body),
         bytes: body,
         source: json!({"kind": "team", "source": source, "path": decl["path"], "commit": decl["commit"], "digest": pinned}),
-        requires: manifest.requires,
+        requires,
         inject,
-        skip_when: manifest.skip_when,
-        required_read: manifest.required_read,
+        skip_when,
+        required_read,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
@@ -868,9 +1030,15 @@ pub fn resolve(
     locked: bool,
     warnings: &mut Vec<Finding>,
 ) -> Result<Skill, Finding> {
-    let locals = local_candidates(leader, decls, staging, name);
+    let team_bound = locked || team_decl(decls, name).is_some();
+    let locals = local_candidates(leader, decls, staging, name, team_bound, warnings);
     let candidate = |c: &Candidate| -> Result<Skill, Finding> {
-        let source = json!({"kind": c.0, "path": c.1, "origin": c.2});
+        let mut source = json!({"kind": c.0, "path": c.1, "origin": c.2});
+        if let Some(m) = &c.4 {
+            source["release"] = json!(m.release);
+            source["digest"] = json!(m.digest);
+            source["signer"] = json!(m.signer);
+        }
         from_dir(
             base(leader, decls, c.0),
             name,
@@ -932,8 +1100,10 @@ pub fn resolve(
                 return Err(finding(
                     "V23",
                     format!(
-                        "skill {name:?} is locked by the team (`lock`, or a dependency of a locked skill); {} ({}) may not shadow it — remove the local copy",
-                        c.1, c.2
+                        "skill {name:?} is locked by the team (`lock`, or a dependency of a locked skill); {} ({}) may not shadow it — {}",
+                        c.1,
+                        c.2,
+                        exits(c, false)
                     ),
                 ));
             }
@@ -941,8 +1111,10 @@ pub fn resolve(
                 return Err(finding(
                     "V23",
                     format!(
-                        "skill {name:?} is declared in .agent-flow/team.yaml; {} ({}) shadows it — write `shadowable: true` in the team declaration or remove the local copy",
-                        c.1, c.2
+                        "skill {name:?} is declared in .agent-flow/team.yaml; {} ({}) shadows it — {}",
+                        c.1,
+                        c.2,
+                        exits(c, true)
                     ),
                 ));
             }
@@ -976,7 +1148,7 @@ pub fn resolve(
     let project = format!("{PROJECT_DIR}/{name}");
     let mut all: Vec<Candidate> = locals;
     if leader.join(&project).join("SKILL.md").is_file() && !all.iter().any(|c| c.1 == project) {
-        all.push(("project", project, "placement", None));
+        all.push(("project", project, "placement", None, None));
     }
     let kit_has = kit_has(name);
     if locked && all.len() + usize::from(kit_has) > 1 {
@@ -985,10 +1157,11 @@ pub fn resolve(
         return Err(finding(
             "V23",
             format!(
-                "skill {name:?} is locked by the team (a dependency of a locked skill); {} ({}) may not shadow {} — remove the local copy",
+                "skill {name:?} is locked by the team (a dependency of a locked skill); {} ({}) may not shadow {} — {}",
                 all[0].1,
                 all[0].2,
-                all.get(1).map_or("kit", |c| c.1.as_str())
+                all.get(1).map_or("kit", |c| c.1.as_str()),
+                exits(&all[0], false)
             ),
         ));
     }
@@ -1438,6 +1611,46 @@ pub fn overlay_with_context(
     set
 }
 
+pub(crate) const REMOVING: &str = "제거 중(중단됨)";
+
+pub(crate) fn user_tier_summary(decls: &Decls) -> Value {
+    if let Some(why) = &decls.user_unavailable {
+        return json!({"unavailable": why});
+    }
+    let (Some(root), Some(view)) = (&decls.user_root, &decls.user_view) else {
+        return json!({"available": true, "managed": 0, "excluded": [], "removing": []});
+    };
+    let mut managed = 0usize;
+    let mut excluded: Vec<Value> = Vec::new();
+    let mut names: Vec<String> = std::fs::read_dir(root.join(USER_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| af_decl::schema::is_name(n))
+        .collect();
+    af_core::sort::ord(&mut names);
+    for name in names {
+        let reason = match view.classify(&name) {
+            Class::Placement => continue,
+            Class::Managed(_) => {
+                managed += 1;
+                continue;
+            }
+            Class::Unlisted(_) => "untrusted_signer",
+            Class::TreeMismatch => "tree_mismatch",
+            Class::RecordUnreadable => "record_unreadable",
+        };
+        excluded.push(json!({"name": name, "reason": reason}));
+    }
+    let removing: Vec<Value> = view
+        .removing()
+        .into_iter()
+        .map(|name| json!({"name": name, "state": REMOVING}))
+        .collect();
+    json!({"available": true, "managed": managed, "excluded": excluded, "removing": removing})
+}
+
 /// Every registered skill directory and declaration name (for `list`):
 /// `(name, tier, path|None)` — placement, `skills.local.yaml`, staged
 /// `add`s and the team's declarations.
@@ -1507,6 +1720,50 @@ pub fn registered(
     out
 }
 
+pub(crate) enum ReleaseProblem {
+    Format(String),
+    Budget(String),
+}
+
+pub(crate) fn release_problem(
+    name: &str,
+    tree: &af_install::skill_source::Tree,
+) -> Result<(), ReleaseProblem> {
+    let (body, _, inject, _, _) =
+        injected_tree(name, None, tree, true).map_err(|f| ReleaseProblem::Format(f.message))?;
+    let text = std::str::from_utf8(&body).map_err(|e| ReleaseProblem::Format(e.to_string()))?;
+    if let Some(front) = af_install::frontmatter::parse_frontmatter(text)
+        .map_err(|e| ReleaseProblem::Format(format!("SKILL.md frontmatter does not read ({e})")))?
+        && let Some(declared) = front.get("name")
+        && declared != name
+    {
+        return Err(ReleaseProblem::Format(format!(
+            "SKILL.md frontmatter name {declared:?} is not {name:?}"
+        )));
+    }
+    let injected = body.len() + inject.iter().map(|(_, b)| b.len()).sum::<usize>();
+    if injected as u64 > PER_SKILL_DEFAULT {
+        return Err(ReleaseProblem::Budget(format!(
+            "V24: the injected bytes ({injected}) are over the {PER_SKILL_DEFAULT}-byte per-skill budget"
+        )));
+    }
+    let mut count = 0usize;
+    let mut total = 0usize;
+    for (path, bytes) in tree {
+        if path == "SKILL.md" || path == "manifest.yaml" || inject.iter().any(|(p, _)| p == path) {
+            continue;
+        }
+        if let Some((_, why)) = companion_problem(bytes, count, total) {
+            return Err(ReleaseProblem::Budget(format!(
+                "companion file {path} {why} — `start` would skip it"
+            )));
+        }
+        count += 1;
+        total += bytes.len();
+    }
+    Ok(())
+}
+
 /// Companion-file limits of an index-form skill (§32.x `feat/1b-skill-index`).
 pub const COMPANION_MAX_FILE: usize = 256 * 1024;
 pub const COMPANION_MAX_COUNT: usize = 64;
@@ -1521,6 +1778,24 @@ pub const COMPANION_MAX_TOTAL: usize = 1024 * 1024;
 /// exact same size and plain-text guards.
 pub type Companions = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
 
+fn companion_problem(
+    bytes: &[u8],
+    kept_count: usize,
+    total: usize,
+) -> Option<(&'static str, &'static str)> {
+    if bytes.len() > COMPANION_MAX_FILE {
+        Some(("too_large", "is over the 256 KiB companion file limit"))
+    } else if text_problem(bytes).is_some() {
+        Some(("not_text", "is not plain UTF-8 text"))
+    } else if kept_count >= COMPANION_MAX_COUNT {
+        Some(("too_many", "is past the 64 companion file limit"))
+    } else if total + bytes.len() > COMPANION_MAX_TOTAL {
+        Some(("total_too_large", "is past the 1 MiB companion total limit"))
+    } else {
+        None
+    }
+}
+
 fn collect_companion(
     path: String,
     bytes: Option<Vec<u8>>,
@@ -1528,19 +1803,16 @@ fn collect_companion(
     kept: &mut Vec<(String, Vec<u8>)>,
     skipped: &mut Vec<(String, String)>,
 ) {
-    let reason = match bytes {
-        Some(bytes) if bytes.len() > COMPANION_MAX_FILE => "too_large",
-        Some(bytes) if text_problem(&bytes).is_some() => "not_text",
-        Some(_) if kept.len() == COMPANION_MAX_COUNT => "too_many",
-        Some(bytes) if *total + bytes.len() > COMPANION_MAX_TOTAL => "total_too_large",
-        Some(bytes) => {
-            *total += bytes.len();
-            kept.push((path, bytes));
-            return;
-        }
-        None => "unreadable",
-    };
-    skipped.push((path, reason.to_owned()));
+    match bytes {
+        Some(bytes) => match companion_problem(&bytes, kept.len(), *total) {
+            Some((reason, _)) => skipped.push((path, reason.to_owned())),
+            None => {
+                *total += bytes.len();
+                kept.push((path, bytes));
+            }
+        },
+        None => skipped.push((path, "unreadable".to_owned())),
+    }
 }
 
 fn is_kit_companion_path(path: &str) -> bool {

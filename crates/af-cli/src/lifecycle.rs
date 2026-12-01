@@ -4052,6 +4052,17 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
     report["checkouts"] = json!(checkouts);
     // Starts killed mid-write (§14.1 v2.10.10): the next `start` undoes them.
     report["interrupted_starts"] = crate::journal::interrupted(&w.leader, &w.common);
+    let user_skills_removing: Vec<Value> = state
+        .as_deref()
+        .map(af_install::user_skills::View::load)
+        .map(|v| {
+            v.removing()
+                .into_iter()
+                .map(|name| json!({"name": name, "state": crate::skillset::REMOVING}))
+                .collect()
+        })
+        .unwrap_or_default();
+    report["user_skills_removing"] = json!(user_skills_removing);
     report["selected"] = json!(selected);
     let mut tail = String::new();
     if let Some(run) = &selected

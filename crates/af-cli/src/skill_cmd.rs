@@ -49,6 +49,8 @@ pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--c
                          | af skill completion bash|zsh | af skill (TTY picker) \
                          | af skill apply [--composition <id@ver>] [--drop <seq>] [--dry-run] \
                          | af skill remove <name> [--detach] [--dry-run] \
+                         | af skill user put <name> --from <dir> --signature <file> | af skill user remove <name> \
+                         | af skill user trust-key add <file> | remove <key id> | list [--json] \
                          | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--all] [--json] \
                          | af skill show <name> | af skill check [--composition <id@ver>]";
 
@@ -109,6 +111,8 @@ pub enum Verb {
     /// `feat/1b-skill-sources`).
     Source(crate::skill_source::Verb),
     Preset(crate::playbook::PresetVerb),
+    /// `user put|remove|trust-key …` (§32.x `feat/178-managed-user-skills`).
+    User(crate::skill_user::Verb),
     Help,
 }
 
@@ -196,6 +200,9 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
         "source" | "sync" | "update" | "search" | "completion"
     ) {
         return crate::skill_source::parse(verb, rest).map(Verb::Source);
+    }
+    if verb == "user" {
+        return crate::skill_user::parse(rest).map(Verb::User);
     }
     if verb == "add" {
         // Subjects first, then options (skill-sources §16.3); the first
@@ -440,7 +447,10 @@ pub(crate) fn here() -> Result<Here, (String, u8)> {
 }
 
 pub(crate) fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
-    start::declarations_at(&h.leader, &h.common).map_err(|e| (e.to_string(), 2))
+    let lock = start::lock_user_skills().map_err(|message| (message, 2))?;
+    let mut decls = start::declarations_at(&h.leader, &h.common).map_err(|e| (e.to_string(), 2))?;
+    decls.user_lock = lock;
+    Ok(decls)
 }
 
 /// The default target when the kit ships several compositions.
@@ -518,6 +528,7 @@ fn node_finding(t: &Target, node: &str) -> Option<Finding> {
         .err()
         .map(|f| Finding {
             refusal: None,
+            reason: None,
             code: if f.code == "V26" { "V26" } else { "V25" },
             message: f.message,
         })
@@ -732,6 +743,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                 match effective(&before, node, subject.as_str()) {
                     Some(cause) => errors.push(Finding {
                         refusal: None,
+                        reason: None,
                         code: "V25",
                         message: format!("{subject:?} is already attached to {node:?} ({cause})"),
                     }),
@@ -747,6 +759,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                 match effective(&before, node, subject.as_str()) {
                     None => errors.push(Finding {
                         refusal: None,
+                        reason: None,
                         code: "V25",
                         message: format!(
                             "{subject:?} is not attached to {node:?}; nothing to detach"
@@ -757,6 +770,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                         let locked = before.skills.get(subject).is_some_and(|s| s.locked);
                         errors.push(Finding {
                             refusal: None,
+                            reason: None,
                             code: "V25",
                             message: if locked {
                                 format!("{subject:?} is locked by the team (a dependency of a locked skill) and cannot be detached from {node:?}")
@@ -785,6 +799,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                             Ok(_) => None,
                             Err(why) => Some(Finding {
                                 refusal: None,
+                                reason: None,
                                 code: "V23",
                                 message: format!(
                                     "{path} is under a host skill root and is copied, never registered in place; the copy is refused: {why}"
@@ -799,6 +814,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                     } else if !af_decl::schema::is_name(subject) {
                         errors.push(Finding {
                             refusal: None,
+                            reason: None,
                             code: "V28",
                             message: format!(
                                 "the directory name {subject:?} is not a skill name ([a-z0-9-]{{1,64}})"
@@ -815,6 +831,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                                 {
                                     errors.push(Finding {
                                         refusal: None,
+                                        reason: None,
                                         code: "V25",
                                         message: format!(
                                             "{subject:?} is already attached to {node:?} ({cause})"
@@ -1034,9 +1051,10 @@ pub(crate) fn check_report(
     composition: Option<&str>,
 ) -> Result<(Value, Map<String, Value>), (String, u8)> {
     let h = here()?;
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, composition)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let set = start::settle_user_skills(&mut decls, |d| full(&h, d, &t, &d.skills_staging))
+        .map_err(|m| (m, 2))?;
     let ok = set.errors.is_empty();
     let (render, mut hook_warnings) = render_preview(&t, &set, &h.common);
     let mut warnings = set.warnings.clone();
@@ -1071,22 +1089,33 @@ fn unattached_count(h: &Here, decls: &Decls, set: &Set) -> usize {
 
 fn show(name: &str) -> Outcome {
     let h = here()?;
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, None)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
-    let mut warnings = Vec::new();
-    let skill = match set.skills.get(name) {
-        Some(s) => s.clone(),
-        None => skillset::resolve(
-            &h.leader,
-            &decls,
-            &decls.skills_staging,
-            name,
-            false,
-            &mut warnings,
-        )
-        .map_err(|f| (format!("{}: {}", f.code, f.message), 2))?,
-    };
+    let (set, skill, warnings) = start::settle_user_skills(&mut decls, |d| {
+        let set = full(&h, d, &t, &d.skills_staging);
+        let mut warnings = Vec::new();
+        let skill = match set.skills.get(name) {
+            Some(s) => Ok(s.clone()),
+            None => skillset::resolve(&h.leader, d, &d.skills_staging, name, false, &mut warnings)
+                .map_err(|f| {
+                    let removing = d
+                        .user_view
+                        .as_ref()
+                        .is_some_and(|v| v.removing().iter().any(|n| n == name));
+                    let note = if removing {
+                        format!(
+                            " — {}: `af skill user remove {name}` finishes it",
+                            skillset::REMOVING
+                        )
+                    } else {
+                        String::new()
+                    };
+                    (format!("{}: {}{note}", f.code, f.message), 2)
+                }),
+        };
+        skill.map(|s| (set, s, warnings))
+    })
+    .map_err(|m| (m, 2))??;
     let attached: Vec<Value> = set
         .nodes
         .iter()
@@ -1113,6 +1142,15 @@ fn show(name: &str) -> Outcome {
         "exported": crate::skill_apply::owned_exports(&h.common).remove(name).unwrap_or_default(),
         "warnings": values(&warnings),
     });
+    let mut out = out;
+    skill.managed_facts(&mut out);
+    if decls
+        .user_view
+        .as_ref()
+        .is_some_and(|v| v.removing().iter().any(|n| n == name))
+    {
+        out["removing"] = json!(skillset::REMOVING);
+    }
     Ok((line(&out), 0))
 }
 
@@ -1260,17 +1298,22 @@ fn list(
         text.push_str(&text_nodes(&out["nodes"]));
         return Ok((text, 0));
     }
-    let decls = declarations(&h)?;
+    let mut decls = declarations(&h)?;
     let t = target(&decls, composition)?;
-    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let (set, registered, user_tier) = start::settle_user_skills(&mut decls, |d| {
+        let set = full(&h, d, &t, &d.skills_staging);
+        let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+        let registered: Vec<Value> = skillset::registered(&h.leader, d, &d.skills_staging)
+            .into_iter()
+            .map(|(name, tier, path)| {
+                let on = attached.contains(&&name);
+                json!({"name": name, "tier": tier, "path": path, "attached": on})
+            })
+            .collect();
+        (set, registered, skillset::user_tier_summary(d))
+    })
+    .map_err(|m| (m, 2))?;
     let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
-    let registered: Vec<Value> = skillset::registered(&h.leader, &decls, &decls.skills_staging)
-        .into_iter()
-        .map(|(name, tier, path)| {
-            let on = attached.contains(&&name);
-            json!({"name": name, "tier": tier, "path": path, "attached": on})
-        })
-        .collect();
     let unattached = registered
         .iter()
         .filter(|r| r["attached"] == json!(false) && r["tier"] != "kit")
@@ -1289,10 +1332,7 @@ fn list(
         "warnings": values(&set.warnings),
         "index": "recomputed",
         "exported": exported,
-        "user_tier": match &decls.user_unavailable {
-            None => json!("available"),
-            Some(why) => json!({"unavailable": why}),
-        },
+        "user_tier": user_tier,
     });
     if all {
         // `host` tier (r1 §2.1, B M-10): observed, never attached.
@@ -1309,6 +1349,7 @@ fn list(
                         o["path"].as_str().unwrap_or("")
                     ),
                     refusal: None,
+                    reason: None,
                 });
             }
         }
@@ -1332,6 +1373,18 @@ fn list(
     for f in set.errors.iter().chain(&warnings) {
         text.push_str(&format!("  {} {}\n", f.code, f.message));
     }
+    for r in out["user_tier"]["removing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        text.push_str(&format!(
+            "  user: {} {} (`af skill user remove {}` finishes it)\n",
+            r["name"].as_str().unwrap_or(""),
+            skillset::REMOVING,
+            r["name"].as_str().unwrap_or("")
+        ));
+    }
     for o in out["host_observed"].as_array().into_iter().flatten() {
         text.push_str(&format!(
             "  host: {} {}\n",
@@ -1345,6 +1398,26 @@ fn list(
 
 // --- the status card ------------------------------------------------------------------------
 
+fn managed_mark(b: &BundlePinned, name: &str) -> String {
+    let Some(pin) = b.skills.get(name) else {
+        return String::new();
+    };
+    if pin.source.get("origin").and_then(Value::as_str) != Some("managed") {
+        return String::new();
+    }
+    let field = |key: &str| pin.source.get(key).and_then(Value::as_str).unwrap_or("");
+    let replaces = if pin.shadows.iter().any(|s| s == "kit") {
+        format!("; {}", skillset::REPLACES_KIT)
+    } else {
+        String::new()
+    };
+    format!(
+        " [managed {} signer {}{replaces}]",
+        field("release"),
+        field("signer")
+    )
+}
+
 /// The `status` card line of a run's pinned skills (r1 §3.5): pin and
 /// ledger facts only; `pending` is the caller's staging count.
 pub fn card(records: &[Record], pending: Option<usize>) -> Option<String> {
@@ -1353,7 +1426,7 @@ pub fn card(records: &[Record], pending: Option<usize>) -> Option<String> {
     for (node, placed) in &b.skills_placements {
         let names: Vec<String> = placed
             .iter()
-            .map(|(name, sha, _, _)| format!("{name}@{}", short(sha)))
+            .map(|(name, sha, _, _)| format!("{name}@{}{}", short(sha), managed_mark(b, name)))
             .collect();
         parts.push(format!("{node} {}({})", placed.len(), names.join(", ")));
     }
@@ -1544,6 +1617,7 @@ pub fn run(args: &[String]) -> Outcome {
             *all,
             *json,
         ),
+        Verb::User(v) => crate::skill_user::run(v),
         Verb::Apply(v) => crate::skill_apply::run(v),
         Verb::Source(v) => crate::skill_source::run(v),
         Verb::Preset(v) => crate::playbook::run_preset(match v {
