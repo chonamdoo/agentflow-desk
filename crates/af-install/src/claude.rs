@@ -699,6 +699,7 @@ pub fn managed_hooks_with(hosts: &[&str], prompt_context: bool) -> Value {
                     .find(|h| h.name == hook.name)
                     .map_or(&[], |h| h.events),
                 "omp" | "pi" => crate::extension::events_of(hook.name),
+                "agy" if crate::agy::HOOKS.contains(&hook.name) => &[crate::agy::EVENT],
                 _ => &[],
             };
             if names.is_empty() {

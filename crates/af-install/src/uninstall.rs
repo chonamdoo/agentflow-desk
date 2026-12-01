@@ -399,7 +399,58 @@ fn plan_hooks_file_as(
     };
     let (value, removed) = claude::remove_hooks(value, managed)
         .map_err(|e| format!("{file}: {e}; nothing was written"))?;
-    if removed.is_empty() {
+    push_settings(
+        file,
+        bytes,
+        value,
+        !removed.is_empty(),
+        portable,
+        git,
+        leader,
+        plan,
+    )
+}
+
+fn plan_agy_file(
+    root: &Root,
+    leader: &Path,
+    binaries: &[PathBuf],
+    git: Option<&str>,
+    plan: &mut Vec<Action>,
+) -> Result<(), String> {
+    let file = crate::agy::FILE;
+    let bytes = match root.read(Path::new(file)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "{file}: {e} (symlink or special file); nothing was written"
+            ));
+        }
+    };
+    let value = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|e| format!("{file}: not JSON ({e}); nothing was written"))?;
+    let (value, removed) =
+        crate::agy::remove_managed(value, |hook| crate::agy::is_managed_hook(hook, binaries))
+            .map_err(|e| format!("{file}: {e}; nothing was written"))?;
+    push_settings(file, bytes, value, removed > 0, false, git, leader, plan)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one planned step of a hooks file; every field is a different input"
+)]
+fn push_settings(
+    file: &'static str,
+    bytes: Vec<u8>,
+    value: Value,
+    changed: bool,
+    portable: bool,
+    git: Option<&str>,
+    leader: &Path,
+    plan: &mut Vec<Action>,
+) -> Result<(), String> {
+    if !changed {
         return Ok(());
     }
     match git_tracks(git, leader, file) {
@@ -783,6 +834,18 @@ fn uninstall_inner(
                 return out.refuse(e);
             }
             plan.push(Action::Rmdir(".codex".to_owned()));
+        }
+        Err(_) => {}
+    }
+    match std::fs::symlink_metadata(leader.join(".agents")) {
+        Ok(m) if !m.is_dir() => plan.push(Action::Kept(
+            "kept (symlinked path): .agents — install never writes through it".to_owned(),
+        )),
+        Ok(_) => {
+            if let Err(e) = plan_agy_file(&root, &leader, &binaries, git.as_deref(), &mut plan) {
+                return out.refuse(e);
+            }
+            plan.push(Action::Rmdir(".agents".to_owned()));
         }
         Err(_) => {}
     }

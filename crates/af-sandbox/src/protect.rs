@@ -46,8 +46,8 @@ use std::path::{Path, PathBuf};
 
 /// Host configuration directory names protected under every protected
 /// parent (HOME, the leader, the live worktree; ledger #197).
-pub const HOST_CONFIG_NAMES: [&str; 7] = [
-    ".Codex", ".agents", ".claude", ".codex", ".devin", ".omp", ".pi",
+pub const HOST_CONFIG_NAMES: [&str; 8] = [
+    ".Codex", ".agents", ".claude", ".codex", ".devin", ".gemini", ".omp", ".pi",
 ];
 
 /// Symlink expansions allowed in one resolution (the kernel's limit).

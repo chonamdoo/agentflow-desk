@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod active;
+pub mod agy;
 pub mod claude;
 pub mod exclude;
 pub mod extension;

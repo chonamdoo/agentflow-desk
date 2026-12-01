@@ -30,7 +30,7 @@ use crate::fsutil::{CHANGED, Root};
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt, Step};
 use crate::{
-    active, claude, exclude, extension, fsutil, kitjson, launcher, skills, state_root, target,
+    active, agy, claude, exclude, extension, fsutil, kitjson, launcher, skills, state_root, target,
     toolchain, v1,
 };
 
@@ -45,11 +45,12 @@ usage: af install [--root <dir>] [--profile <id>]... [--hosts <hosts>] [--no-hoo
 Installs agent-flow into the git checkout <dir> (default: the checkout of the
 working directory). A linked worktree is never installed: the leader
 installation is reused. Nothing is written while a run is active.
---hosts is `none`, `auto` (= claude) or a comma list of claude, codex, omp
-and pi: each host's hooks go into its machine-local, untracked file
-(.claude/settings.local.json, .codex/hooks.json, .omp/extensions/ and
-.pi/extensions/agent-flow-hooks.ts); a Codex/OMP/Pi file that cannot stay
-untracked leaves that host unregistered (degraded).
+--hosts is `none`, `auto` (= claude) or a comma list of claude, codex, omp,
+pi and agy: each host's hooks go into its machine-local, untracked file
+(.claude/settings.local.json, .codex/hooks.json, .omp/extensions/,
+.pi/extensions/agent-flow-hooks.ts and the `agent-flow` group of
+.agents/hooks.json); a Codex/OMP/Pi/agy file that cannot stay untracked
+leaves that host unregistered (degraded).
 --registration shared puts Claude's hooks into the tracked .claude/settings.json
 in a portable form (\"$CLAUDE_PROJECT_DIR\"/.agent-flow/bin/af, no machine path)
 for the team to commit; every clone still runs install. `local` (the default)
@@ -173,6 +174,7 @@ pub struct Options {
     pub codex: bool,
     pub omp: bool,
     pub pi: bool,
+    pub agy: bool,
     pub hooks: bool,
     pub ci: bool,
     pub toolchain: BTreeMap<String, PathBuf>,
@@ -270,9 +272,10 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                                 "codex" => &mut opts.codex,
                                 "omp" => &mut opts.omp,
                                 "pi" => &mut opts.pi,
+                                "agy" => &mut opts.agy,
                                 other => {
                                     return Err(format!(
-                                        "--hosts {value}: unknown host {other:?} (claude, codex, omp, pi; or none / auto alone)"
+                                        "--hosts {value}: unknown host {other:?} (claude, codex, omp, pi, agy; or none / auto alone)"
                                     ));
                                 }
                             };
@@ -990,6 +993,7 @@ fn plan_host(
 ) -> Result<HostPlan, String> {
     let (file, dirs, pattern): (&'static str, &'static [&'static str], &'static str) = match host {
         "codex" => (claude::CODEX_FILE, &[".codex"], "/.codex/hooks.json"),
+        "agy" => (agy::FILE, &[".agents"], "/.agents/hooks.json"),
         "omp" => (
             extension::OMP_FILE,
             &[".omp", ".omp/extensions"],
@@ -1019,6 +1023,33 @@ fn plan_host(
         }
     }
     let planned = existing.as_deref().map(fsutil::sha256_hex);
+    if host == "agy" {
+        let parsed = match &existing {
+            None => None,
+            Some(bytes) => Some(
+                serde_json::from_slice::<Value>(bytes)
+                    .map_err(|e| format!("{file} is not JSON ({e})"))?,
+            ),
+        };
+        let merged = agy::merge(parsed, binary, hooks)?;
+        let mut bytes = serde_json::to_vec_pretty(&merged).expect("JSON serialises");
+        bytes.push(b'\n');
+        let backup = (unknown_origin && existing.as_deref().is_some_and(|b| b != bytes.as_slice()))
+            .then(|| existing.clone().unwrap_or_default());
+        let projection = agy::managed_projection(&merged, binary);
+        return Ok(HostPlan {
+            host,
+            file,
+            dirs,
+            pattern,
+            planned,
+            bytes,
+            backup,
+            projection,
+            asset_sha256: None,
+            v1_removed: Vec::new(),
+        });
+    }
     if host == "codex" {
         let mut parsed = match &existing {
             None => None,
@@ -2126,7 +2157,12 @@ fn install_inner(
     // leaves that host unregistered (degraded — D-H16 default, §31).
     let mut host_plans: Vec<HostPlan> = Vec::new();
     let mut host_notes: Vec<String> = Vec::new();
-    for (host, wanted) in [("codex", opts.codex), ("omp", opts.omp), ("pi", opts.pi)] {
+    for (host, wanted) in [
+        ("codex", opts.codex),
+        ("omp", opts.omp),
+        ("pi", opts.pi),
+        ("agy", opts.agy),
+    ] {
         if !wanted {
             continue;
         }
@@ -2153,6 +2189,18 @@ fn install_inner(
                         "codex: review and trust the agent-flow hooks in Codex (/hooks) — until then Codex runs none of them (hook silent)"
                             .to_owned(),
                     );
+                }
+                if host == "agy" {
+                    host_notes.push(
+                        "agy: trust this folder in agy — until then agy loads none of the agent-flow hooks (agent-flow never reads or writes agy's trust)"
+                            .to_owned(),
+                    );
+                    if opts.codex || leader.join(".agents/skills").is_dir() {
+                        host_notes.push(
+                            "warning: skill_export_visible_to: agy — Codex skill copies under .agents/skills are also loaded by agy (not blocked; agy has no switch to keep them from activating on their own)"
+                                .to_owned(),
+                        );
+                    }
                 }
                 host_plans.push(plan);
             }
@@ -2746,6 +2794,10 @@ fn install_inner(
                         &binary_path,
                         opts.hooks,
                     ));
+                }
+                if plan.host == "agy" {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    violations.extend(agy::verify(&value, &binary_path, opts.hooks));
                 }
             }
             _ => violations.push(format!("{} cannot be read back", plan.file)),
