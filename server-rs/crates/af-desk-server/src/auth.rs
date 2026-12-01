@@ -83,12 +83,20 @@ impl AuthConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAttachSession {
+    pub session_id: String,
+    pub bound_origin: String,
+    pub bound_host: String,
+}
+
 pub enum AuthDecision {
     Allow {
         set_cookie: Option<String>,
         strip_query_token: bool,
         resolved_path: String,
         decoded_path: String,
+        attach_session: Option<VerifiedAttachSession>,
     },
     ProxyOnly {
         strip_query_token: bool,
@@ -230,11 +238,15 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
+pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum IngressMode {
     #[default]
     Local,
+    SshAttach {
+        attach_port: u16,
+    },
     TailscaleServe {
         host: String,
     },
@@ -244,6 +256,7 @@ pub enum IngressMode {
 pub struct AuthVerifiers<'a> {
     pub ws_ticket: Option<WsTicketVerifier<'a>>,
     pub cds_bearer: Option<CdsBearerVerifier<'a>>,
+    pub attach_cookie: Option<AttachCookieVerifier<'a>>,
 }
 
 pub fn authorize_request(
@@ -293,6 +306,7 @@ pub fn authorize_request_with_ticket(
         AuthVerifiers {
             ws_ticket: ticket_verifier,
             cds_bearer: None,
+            attach_cookie: None,
         },
     )
 }
@@ -340,6 +354,17 @@ pub fn authorize_request_with_verifiers_and_mode(
         ));
     }
 
+    if let IngressMode::SshAttach { attach_port } = ingress_mode {
+        return authorize_ssh_attach_request(
+            parts,
+            is_ws_upgrade,
+            raw_host_header,
+            skip_csp,
+            verifiers,
+            *attach_port,
+        );
+    }
+
     if matches!(ingress_mode, IngressMode::Local) {
         for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
             if parts.headers.contains_key(*name) {
@@ -381,6 +406,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             }
             norm
         }
+        IngressMode::SshAttach { .. } => unreachable!(),
     };
 
     let mut origin_values = Vec::new();
@@ -423,12 +449,44 @@ pub fn authorize_request_with_verifiers_and_mode(
                     ));
                 }
             }
+            IngressMode::SshAttach { .. } => unreachable!(),
         }
     }
 
     let resolved_path = resolve_pathname(parts.uri.path());
     let decoded_path = decode_hono_path(&resolved_path);
     let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
+
+    if matches!(ingress_mode, IngressMode::TailscaleServe { .. }) {
+        if matches_path_prefix(&decoded_path, "/mcp")
+            || matches_path_prefix(&decoded_path, "/runner")
+        {
+            return AuthDecision::Respond(text_response(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        if decoded_path == "/api/auth/device/issue" {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "local_ingress_required",
+                "Device code issuance is restricted to the local ingress.",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        if decoded_path == "/api/auth/device/exchange" {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "ssh_attach_ingress_required",
+                "Device code exchange is only accepted on the ssh-attach ingress.",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+    }
 
     let bearer_header = extract_bearer_header(parts, is_ws_upgrade);
     let is_cds_bearer = matches!(
@@ -451,6 +509,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 strip_query_token: true,
                 resolved_path,
                 decoded_path,
+                attach_session: None,
             };
         }
         return AuthDecision::Respond(json_error_opts(
@@ -468,13 +527,14 @@ pub fn authorize_request_with_verifiers_and_mode(
                 || PWA_FILES.contains(&decoded_path.as_str())
                 || AUTH_PATHS.contains(&decoded_path.as_str())
         }
-        IngressMode::TailscaleServe { .. } => {
-            PUBLIC_PATHS.contains(&decoded_path.as_str())
-                || matches!(
-                    decoded_path.as_str(),
-                    "/api/auth/pair/exchange" | "/api/auth/status"
-                )
-        }
+        IngressMode::TailscaleServe { .. } => matches!(
+            decoded_path.as_str(),
+            "/api/health"
+                | "/.well-known/afdesk/environment"
+                | "/api/auth/pair/exchange"
+                | "/api/auth/status"
+        ),
+        IngressMode::SshAttach { .. } => unreachable!(),
     };
 
     if is_unauth_allowed_path {
@@ -489,6 +549,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             strip_query_token: false,
             resolved_path,
             decoded_path,
+            attach_session: None,
         };
     }
 
@@ -536,6 +597,7 @@ pub fn authorize_request_with_verifiers_and_mode(
             strip_query_token: false,
             resolved_path,
             decoded_path,
+            attach_session: None,
         };
     }
 
@@ -565,6 +627,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 strip_query_token: false,
                 resolved_path,
                 decoded_path,
+                attach_session: None,
             };
         }
         return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
@@ -582,6 +645,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     strip_query_token: false,
                     resolved_path,
                     decoded_path,
+                    attach_session: None,
                 };
             }
         }
@@ -595,6 +659,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                     strip_query_token: false,
                     resolved_path,
                     decoded_path,
+                    attach_session: None,
                 };
             }
         }
@@ -603,11 +668,237 @@ pub fn authorize_request_with_verifiers_and_mode(
     AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
 }
 
+fn authorize_ssh_attach_request(
+    parts: &Parts,
+    is_ws_upgrade: bool,
+    raw_host_header: Option<&str>,
+    skip_csp: bool,
+    verifiers: AuthVerifiers<'_>,
+    attach_port: u16,
+) -> AuthDecision {
+    for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
+        if parts.headers.contains_key(*name) {
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden proxy header",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+    }
+
+    let raw_host = raw_host_header.unwrap_or("").trim();
+    if !crate::ssh_attach::is_valid_ssh_attach_host(raw_host) {
+        return AuthDecision::Respond(text_response(
+            StatusCode::FORBIDDEN,
+            "Forbidden host",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    let resolved_path = resolve_pathname(parts.uri.path());
+    let decoded_path = decode_hono_path(&resolved_path);
+
+    if is_ssh_attach_denied_path(&parts.method, &decoded_path) {
+        return AuthDecision::Respond(text_response(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    if decoded_path == "/api/auth/device/issue" {
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "local_ingress_required",
+            "Device code issuance is restricted to the local ingress.",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    let origin = match extract_origin_header(parts) {
+        Ok(val) => val,
+        Err(()) => {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Forbidden origin",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+    };
+
+    if matches!(parts.method, Method::GET | Method::HEAD) && decoded_path == "/api/health" {
+        if let Some(ref orig) = origin
+            && !crate::ssh_attach::is_valid_ssh_attach_origin(orig)
+        {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Forbidden origin",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        return AuthDecision::Allow {
+            set_cookie: None,
+            strip_query_token: false,
+            resolved_path,
+            decoded_path,
+            attach_session: None,
+        };
+    }
+
+    if parts.method == Method::POST && decoded_path == "/api/auth/device/exchange" {
+        if has_install_token_credentials(parts) {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "sign_in_required",
+                "Install token credentials are not accepted on ssh-attach ingress.",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        let Some(ref orig) = origin else {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Valid loopback Origin is required for desktop attach exchange.",
+                raw_host_header,
+                skip_csp,
+            ));
+        };
+        if !crate::ssh_attach::is_valid_ssh_attach_origin(orig) {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Valid loopback Origin is required for desktop attach exchange.",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        return AuthDecision::Allow {
+            set_cookie: None,
+            strip_query_token: false,
+            resolved_path,
+            decoded_path,
+            attach_session: None,
+        };
+    }
+
+    let cookie_name = crate::ssh_attach::ssh_attach_cookie_name(attach_port);
+    let session = extract_cookie_token(parts, &cookie_name)
+        .and_then(|token| verifiers.attach_cookie.and_then(|verify| verify(&token)));
+    let Some(session) = session else {
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "sign_in_required",
+            "Desktop attach session required",
+            raw_host_header,
+            skip_csp,
+        ));
+    };
+
+    let is_ws = decoded_path == "/ws"
+        || decoded_path.starts_with("/ws/")
+        || is_ws_upgrade
+        || has_upgrade_header(parts);
+    let is_mutating = !matches!(parts.method, Method::GET | Method::HEAD);
+    match origin.as_deref() {
+        Some(orig) => {
+            if orig != session.bound_origin {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_origin",
+                    "Origin does not match session bound origin.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+        }
+        None => {
+            if is_ws || is_mutating || raw_host != session.bound_host {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_origin",
+                    "Origin does not match session bound origin.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
+        }
+    }
+
+    AuthDecision::Allow {
+        set_cookie: None,
+        strip_query_token: false,
+        resolved_path,
+        decoded_path,
+        attach_session: Some(session),
+    }
+}
+
+fn extract_origin_header(parts: &Parts) -> Result<Option<String>, ()> {
+    let mut values = Vec::new();
+    for val in parts.headers.get_all(ORIGIN) {
+        let s = val.to_str().map_err(|_| ())?;
+        values.push(trim_http_header_ws(s));
+    }
+    if values.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(values.join(", ")))
+    }
+}
+
+fn has_install_token_credentials(parts: &Parts) -> bool {
+    if parts.headers.contains_key(AUTHORIZATION) {
+        return true;
+    }
+    if extract_query_param(parts.uri.query(), "token").is_some() {
+        return true;
+    }
+    for value in parts.headers.get_all(COOKIE) {
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let trimmed = trim_ascii_cookie_bytes(pair);
+            if let Some(eq_idx) = trimmed.iter().position(|&b| b == b'=') {
+                let name = trim_ascii_cookie_bytes(&trimmed[..eq_idx]);
+                if name.starts_with(b"codeden_token_") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
+    if matches_path_prefix(path, "/mcp")
+        || matches_path_prefix(path, "/runner")
+        || matches_path_prefix(path, "/api/shutdown")
+        || matches_path_prefix(path, "/api/secrets")
+        || matches_path_prefix(path, "/api/network/password")
+        || matches_path_prefix(path, "/api/files")
+        || matches_path_prefix(path, "/api/directories")
+        || matches_path_prefix(path, "/api/fs")
+    {
+        return true;
+    }
+    *method == Method::PUT && path == "/api/network"
+}
+
 fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if matches_path_prefix(path, "/api/qa-node")
         || matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
+        || matches_path_prefix(path, "/api/files")
+        || matches_path_prefix(path, "/api/directories")
+        || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
     {
         return true;

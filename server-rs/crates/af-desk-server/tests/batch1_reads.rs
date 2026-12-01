@@ -124,6 +124,7 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-b1".to_string(),
         host_mode: HostMode::Normal,
+        attach_port: None,
         headless_host: true,
         instance_id: "inst-b1".to_string(),
         legacy_upstream: None,

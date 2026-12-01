@@ -1,0 +1,1006 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{
+    Config, DEFAULT_ATTACH_PORT, HostMode, resolve_attach_port,
+};
+use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_tailscale_bin};
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TEST_TOKEN: &str = "b123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MAGIC_DNS: &str = "vm-cd4.tail.ts.net";
+const MAGIC_ORIGIN: &str = "https://vm-cd4.tail.ts.net";
+const FORWARD_HOST: &str = "127.0.0.1:54327";
+const FORWARD_ORIGIN: &str = "http://127.0.0.1:54327";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeskProtocolDeviceExchangeResponse {
+    session_id: String,
+    scope: String,
+    bound_origin: String,
+    expires_at: String,
+    instance_id: String,
+    server_version: String,
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-cd4-ssh-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn make_config(
+    data_dir: &Path,
+    lock_dir: &Path,
+    headless_host: bool,
+    host_mode: HostMode,
+    instance_id: &str,
+    attach_port: Option<u16>,
+    web_dir: Option<PathBuf>,
+) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        attach_port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.9.1-cd4".to_string(),
+        host_mode,
+        headless_host,
+        instance_id: instance_id.to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.to_path_buf(),
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir,
+        migrations_dir: Some(migrations_dir()),
+    }
+}
+
+fn write_stateful_stub_tailscale(dir: &Path, host: &str, state_file: &Path) -> PathBuf {
+    let script_path = dir.join("tailscale-stub");
+    let status_json = format!(
+        r#"{{"BackendState":"Running","Self":{{"DNSName":"{host}.","TailscaleIPs":["100.64.10.21"],"CapMap":{{"https":[]}}}}}}"#
+    );
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '%s\\n' '{status_json}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"{host}:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        status_json = status_json,
+        state = state_file.display(),
+        host = host,
+    );
+    fs::write(&script_path, script).expect("write stub");
+    let mut perms = fs::metadata(&script_path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+    script_path
+}
+
+struct RawResp {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+    json: Value,
+}
+
+async fn send_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> RawResp {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = match body {
+        Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode json")),
+        None => bytes::Bytes::new(),
+    };
+    let mut builder = Request::builder().method(method).uri(path);
+    let mut has_host = false;
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        builder = builder.header(*name, *val);
+    }
+    if !has_host {
+        builder = builder.header(HOST, format!("127.0.0.1:{port}"));
+    }
+    if body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder.body(Full::new(payload)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let json = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    RawResp {
+        status,
+        headers: resp_headers,
+        text,
+        json,
+    }
+}
+
+fn extract_set_cookie(headers: &HeaderMap, name: &str) -> (String, String) {
+    for val in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        if raw.starts_with(&format!("{name}=")) {
+            let pair = raw.split(';').next().unwrap_or("").to_string();
+            return (pair, raw.to_string());
+        }
+    }
+    panic!("missing Set-Cookie {name} in headers: {headers:?}");
+}
+
+async fn issue_and_exchange_attach(
+    srv: &RunningServer,
+    forward_host: &str,
+    forward_origin: &str,
+) -> (u16, String, DeskProtocolDeviceExchangeResponse, String) {
+    let attach_port = srv.ssh_attach_port().expect("ssh_attach_port active");
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let issue = send_req(
+        srv.port(),
+        "POST",
+        "/api/auth/device/issue",
+        &[("authorization", &local_auth)],
+        Some(&json!({ "label": "MacBook GPUI" })),
+    )
+    .await;
+    assert_eq!(issue.status, StatusCode::OK, "issue body: {}", issue.text);
+    assert_eq!(
+        issue.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(!issue.text.contains(TEST_TOKEN));
+    let code = issue.json["code"].as_str().expect("code").to_string();
+    assert!(code.starts_with("afd_"));
+    assert_eq!(issue.json["scope"].as_str(), Some("desktop:attach"));
+    assert_eq!(issue.json["instanceId"].as_str(), Some(srv.instance_id()));
+    assert_eq!(
+        issue.json["hostMode"].as_str(),
+        Some(srv.current_host_mode().as_str())
+    );
+    assert_eq!(issue.json["version"].as_str(), Some("0.9.1-cd4"));
+    assert!(issue.json["expiresAt"].as_str().is_some());
+
+    let health = send_req(
+        attach_port,
+        "GET",
+        "/api/health",
+        &[("host", forward_host), ("origin", forward_origin)],
+        None,
+    )
+    .await;
+    assert_eq!(health.status, StatusCode::OK, "health: {}", health.text);
+    assert_eq!(health.json["instanceId"].as_str(), Some(srv.instance_id()));
+
+    let exchange = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[("host", forward_host), ("origin", forward_origin)],
+        Some(&json!({
+            "code": code,
+            "deviceLabel": "MacBook GPUI",
+            "instanceId": srv.instance_id(),
+        })),
+    )
+    .await;
+    assert_eq!(
+        exchange.status,
+        StatusCode::OK,
+        "exchange body: {}",
+        exchange.text
+    );
+    assert_eq!(
+        exchange
+            .headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let expected_cookie_name = format!("codeden_attach_{attach_port}");
+    let (cookie_pair, raw_cookie) = extract_set_cookie(&exchange.headers, &expected_cookie_name);
+    assert!(raw_cookie.contains("HttpOnly"), "raw cookie: {raw_cookie}");
+    assert!(
+        raw_cookie.contains("SameSite=Strict"),
+        "raw cookie: {raw_cookie}"
+    );
+    assert!(raw_cookie.contains("Path=/"), "raw cookie: {raw_cookie}");
+    assert!(
+        raw_cookie.contains("Max-Age=43200"),
+        "raw cookie: {raw_cookie}"
+    );
+
+    let parsed: DeskProtocolDeviceExchangeResponse =
+        serde_json::from_str(&exchange.text).expect("desk-protocol wire compatibility");
+    assert_eq!(parsed.scope, "desktop:attach");
+    assert_eq!(parsed.bound_origin, forward_origin);
+    assert_eq!(parsed.instance_id, srv.instance_id());
+    assert_eq!(parsed.server_version, "0.9.1-cd4");
+
+    (attach_port, code, parsed, cookie_pair)
+}
+
+#[tokio::test]
+async fn attach_port_resolution_and_headless_gating() {
+    assert_eq!(DEFAULT_ATTACH_PORT, 4327);
+    assert_eq!(resolve_attach_port(None, None, 4317).unwrap(), 4327);
+    assert_eq!(resolve_attach_port(None, None, 0).unwrap(), 0);
+    assert_eq!(resolve_attach_port(Some(4427), None, 4317).unwrap(), 4427);
+    assert_eq!(resolve_attach_port(Some(0), None, 4317).unwrap(), 0);
+    assert_eq!(
+        resolve_attach_port(None, Some("4527"), 4317).unwrap(),
+        4527
+    );
+    assert_eq!(
+        resolve_attach_port(Some(4627), Some("4527"), 4317).unwrap(),
+        4627
+    );
+    assert!(resolve_attach_port(None, Some("not-a-port"), 4317).is_err());
+
+    let root = temp_dir("gating");
+    let non_headless = spawn_server(
+        make_config(
+            &root.join("d1"),
+            &root.join("l1"),
+            false,
+            HostMode::Normal,
+            "inst-non-headless",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn non-headless");
+    assert_eq!(non_headless.ssh_attach_port(), None);
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let issue_disabled = send_req(
+        non_headless.port(),
+        "POST",
+        "/api/auth/device/issue",
+        &[("authorization", &local_auth)],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(issue_disabled.status, StatusCode::NOT_FOUND);
+    non_headless.shutdown().await;
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let free_port = probe_listener.local_addr().expect("addr").port();
+    drop(probe_listener);
+
+    let headless = spawn_server(
+        make_config(
+            &root.join("d2"),
+            &root.join("l2"),
+            true,
+            HostMode::Normal,
+            "inst-headless",
+            Some(free_port),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn headless");
+    assert_eq!(headless.ssh_attach_port(), Some(free_port));
+    headless.shutdown().await;
+
+    let quarantine = spawn_server(
+        make_config(
+            &root.join("d3"),
+            &root.join("l3"),
+            true,
+            HostMode::Quarantine,
+            "inst-quarantine",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn quarantine");
+    assert_eq!(quarantine.ssh_attach_port(), None);
+    quarantine.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
+    let root = temp_dir("e2e");
+    let web_dir = root.join("web");
+    fs::create_dir_all(&web_dir).expect("mkdir web");
+    fs::write(web_dir.join("index.html"), "<!doctype html><h1>AgentFlow</h1>")
+        .expect("write index");
+    let state_file = root.join("ts-state.txt");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file);
+
+    let srv = spawn_server_with_tailscale_bin(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::BootHold,
+            "inst-cd4-e2e",
+            Some(0),
+            Some(web_dir),
+        ),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn server");
+
+    let (attach_port, _code, exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let auth_headers = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_pair.as_str()),
+    ];
+
+    let ui = send_req(attach_port, "GET", "/", &auth_headers, None).await;
+    assert_eq!(ui.status, StatusCode::OK);
+    assert!(ui.text.contains("AgentFlow"));
+
+    let snap = send_req(attach_port, "GET", "/api/snapshot", &auth_headers, None).await;
+    assert_eq!(snap.status, StatusCode::OK, "snap: {}", snap.text);
+
+    let host_status = send_req(attach_port, "GET", "/api/host/status", &auth_headers, None).await;
+    assert_eq!(host_status.status, StatusCode::OK);
+    assert_eq!(host_status.json["mode"].as_str(), Some("boot-hold"));
+    assert_eq!(
+        host_status.json["instanceId"].as_str(),
+        Some("inst-cd4-e2e")
+    );
+
+    let net = send_req(attach_port, "GET", "/api/network", &auth_headers, None).await;
+    assert_eq!(net.status, StatusCode::OK);
+    let devices = net.json["devices"].as_array().expect("devices array");
+    assert!(
+        devices.iter().any(|d| {
+            d["id"].as_str() == Some(exchanged.session_id.as_str())
+                && d["current"].as_bool() == Some(true)
+                && d.get("tokenHash").is_none()
+        }),
+        "expected current attach session in devices: {}",
+        net.text
+    );
+
+    let ts_enable = send_req(
+        attach_port,
+        "POST",
+        "/api/network/tailscale/enable",
+        &auth_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        ts_enable.status,
+        StatusCode::OK,
+        "ts enable: {}",
+        ts_enable.text
+    );
+    let ts_pair = send_req(
+        attach_port,
+        "POST",
+        "/api/network/tailscale/pair",
+        &auth_headers,
+        Some(&json!({ "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(ts_pair.status, StatusCode::OK, "ts pair: {}", ts_pair.text);
+
+    let mut ws_req = format!("ws://127.0.0.1:{attach_port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    ws_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().expect("host"));
+    ws_req
+        .headers_mut()
+        .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+    ws_req
+        .headers_mut()
+        .insert(COOKIE, cookie_pair.parse().expect("cookie"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect on ssh-attach");
+    let first_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("ws hello timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let hello: Value = serde_json::from_str(&first_msg.into_text().expect("text")).expect("json");
+    assert_eq!(hello["type"].as_str(), Some("hello"));
+
+    ws.send(Message::Text(
+        json!({ "type": "ping", "id": "cd4-ping" }).to_string().into(),
+    ))
+    .await
+    .expect("send ping");
+    let pong_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("ws pong timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let pong: Value = serde_json::from_str(&pong_msg.into_text().expect("text")).expect("json");
+    assert_eq!(pong["type"].as_str(), Some("pong"));
+
+    let sign_out = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/sign-out",
+        &auth_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(sign_out.status, StatusCode::OK);
+    let (_, clear_cookie) = extract_set_cookie(
+        &sign_out.headers,
+        &format!("codeden_attach_{attach_port}"),
+    );
+    assert!(clear_cookie.contains("Max-Age=0"), "clear: {clear_cookie}");
+
+    let ws_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Close(_)) | Err(_) => return true,
+                _ => {}
+            }
+        }
+        true
+    })
+    .await;
+    assert!(ws_closed.is_ok(), "ws should close after sign-out");
+
+    let after_sign_out = send_req(attach_port, "GET", "/api/snapshot", &auth_headers, None).await;
+    assert_eq!(after_sign_out.status, StatusCode::UNAUTHORIZED);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ssh_attach_rejects_install_token_replay_expiry_bad_origin_wrong_instance_and_post_restart_cookie()
+{
+    let root = temp_dir("negatives");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+
+    let probe = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let pinned_attach_port = probe.local_addr().expect("addr").port();
+    drop(probe);
+
+    let srv1 = spawn_server(
+        make_config(
+            &data_dir,
+            &lock_dir,
+            true,
+            HostMode::Normal,
+            "inst-srv-1",
+            Some(pinned_attach_port),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn srv1");
+    let (attach_port, used_code, exchanged1, cookie_pair) =
+        issue_and_exchange_attach(&srv1, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let install_cookie = format!("codeden_token_{}={TEST_TOKEN}", srv1.port());
+
+    let unauth_issue = send_req(
+        srv1.port(),
+        "POST",
+        "/api/auth/device/issue",
+        &[],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(unauth_issue.status, StatusCode::UNAUTHORIZED);
+
+    for (path, headers) in [
+        (
+            "/api/snapshot".to_string(),
+            vec![
+                ("host", FORWARD_HOST),
+                ("origin", FORWARD_ORIGIN),
+                ("authorization", local_auth.as_str()),
+            ],
+        ),
+        (
+            "/api/snapshot".to_string(),
+            vec![
+                ("host", FORWARD_HOST),
+                ("origin", FORWARD_ORIGIN),
+                ("cookie", install_cookie.as_str()),
+            ],
+        ),
+        (
+            format!("/api/snapshot?token={TEST_TOKEN}"),
+            vec![("host", FORWARD_HOST), ("origin", FORWARD_ORIGIN)],
+        ),
+    ] {
+        let res = send_req(attach_port, "GET", &path, &headers, None).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "install token on {path}");
+        assert!(res.headers.get(SET_COOKIE).is_none());
+    }
+
+    let issue_for_tok_reject = send_req(
+        srv1.port(),
+        "POST",
+        "/api/auth/device/issue",
+        &[("authorization", &local_auth)],
+        Some(&json!({})),
+    )
+    .await;
+    let code_tok_reject = issue_for_tok_reject.json["code"].as_str().unwrap().to_string();
+
+    let ex_with_bearer = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", FORWARD_ORIGIN),
+            ("authorization", &local_auth),
+        ],
+        Some(&json!({ "code": code_tok_reject, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(ex_with_bearer.status, StatusCode::UNAUTHORIZED);
+
+    let ex_with_cookie = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", FORWARD_ORIGIN),
+            ("cookie", &install_cookie),
+        ],
+        Some(&json!({ "code": code_tok_reject, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(ex_with_cookie.status, StatusCode::UNAUTHORIZED);
+
+    let replay = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[("host", FORWARD_HOST), ("origin", FORWARD_ORIGIN)],
+        Some(&json!({ "code": used_code, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+
+    let missing_origin = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[("host", FORWARD_HOST)],
+        Some(&json!({ "code": code_tok_reject, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(missing_origin.status, StatusCode::FORBIDDEN);
+
+    let bad_origin = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", "http://evil.example:54327"),
+        ],
+        Some(&json!({ "code": code_tok_reject, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(bad_origin.status, StatusCode::FORBIDDEN);
+
+    let wrong_inst = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[("host", FORWARD_HOST), ("origin", FORWARD_ORIGIN)],
+        Some(&json!({ "code": code_tok_reject, "instanceId": "wrong-instance" })),
+    )
+    .await;
+    assert_eq!(wrong_inst.status, StatusCode::CONFLICT);
+
+    let short_ttl_issue = send_req(
+        srv1.port(),
+        "POST",
+        "/api/auth/device/issue",
+        &[("authorization", &local_auth)],
+        Some(&json!({ "ttlSeconds": 1 })),
+    )
+    .await;
+    assert_eq!(short_ttl_issue.status, StatusCode::OK);
+    let short_code = short_ttl_issue.json["code"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let expired = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &[("host", FORWARD_HOST), ("origin", FORWARD_ORIGIN)],
+        Some(&json!({ "code": short_code, "instanceId": "inst-srv-1" })),
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
+
+    let bad_origin_api = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", "http://127.0.0.1:59999"),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_origin_api.status, StatusCode::FORBIDDEN);
+
+    let mut bad_ws_req = format!("ws://127.0.0.1:{attach_port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    bad_ws_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().unwrap());
+    bad_ws_req
+        .headers_mut()
+        .insert(ORIGIN, "http://127.0.0.1:59999".parse().unwrap());
+    bad_ws_req
+        .headers_mut()
+        .insert(COOKIE, cookie_pair.parse().unwrap());
+    match tokio_tungstenite::connect_async(bad_ws_req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected 403 on bad Origin WS upgrade, got {other:?}"),
+    }
+
+    let mut unauth_ws_req = format!("ws://127.0.0.1:{attach_port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    unauth_ws_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().unwrap());
+    unauth_ws_req
+        .headers_mut()
+        .insert(ORIGIN, FORWARD_ORIGIN.parse().unwrap());
+    unauth_ws_req
+        .headers_mut()
+        .insert(AUTHORIZATION, local_auth.parse().unwrap());
+    match tokio_tungstenite::connect_async(unauth_ws_req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 on install-token WS upgrade, got {other:?}"),
+    }
+
+    let (_, _, exchanged2, cookie_pair2) =
+        issue_and_exchange_attach(&srv1, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let revoke = send_req(
+        srv1.port(),
+        "DELETE",
+        &format!("/api/network/devices/{}", exchanged2.session_id),
+        &[("authorization", &local_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(revoke.status, StatusCode::OK);
+    let after_revoke = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", FORWARD_ORIGIN),
+            ("cookie", &cookie_pair2),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(after_revoke.status, StatusCode::UNAUTHORIZED);
+
+    let _ = exchanged1;
+    srv1.shutdown().await;
+
+    let srv2 = spawn_server(
+        make_config(
+            &data_dir,
+            &lock_dir,
+            true,
+            HostMode::Normal,
+            "inst-srv-2",
+            Some(pinned_attach_port),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn srv2");
+    assert_eq!(srv2.ssh_attach_port(), Some(pinned_attach_port));
+
+    let post_restart = send_req(
+        pinned_attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", FORWARD_HOST),
+            ("origin", FORWARD_ORIGIN),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(post_restart.status, StatusCode::UNAUTHORIZED);
+
+    srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remote() {
+    let root = temp_dir("matrix");
+    let state_file = root.join("ts-state.txt");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file);
+
+    let srv = spawn_server_with_tailscale_bin(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-matrix",
+            Some(0),
+            None,
+        ),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn server");
+
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let (attach_port, _code, _exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let ts_enable = send_req(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        &[("authorization", &local_auth)],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(ts_enable.status, StatusCode::OK, "{}", ts_enable.text);
+    let ts_port = ts_enable.json["tsIngressPort"].as_u64().expect("ts port") as u16;
+
+    let ts_pair = send_req(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/pair",
+        &[("authorization", &local_auth)],
+        Some(&json!({ "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(ts_pair.status, StatusCode::OK);
+    let pair_code = ts_pair.json["code"].as_str().unwrap();
+    let env_id = ts_pair.json["environmentId"].as_str().unwrap();
+
+    let ts_exchange = send_req(
+        ts_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        &[("host", MAGIC_DNS), ("origin", MAGIC_ORIGIN)],
+        Some(&json!({
+            "code": pair_code,
+            "deviceName": "Owner Phone",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(ts_exchange.status, StatusCode::OK, "{}", ts_exchange.text);
+    let mobile_token = ts_exchange.json["sessionToken"].as_str().unwrap().to_string();
+    let mobile_auth = format!("Bearer {mobile_token}");
+
+    let local_headers = [("authorization", local_auth.as_str())];
+    let attach_headers = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_pair.as_str()),
+    ];
+    let ts_headers = [
+        ("host", MAGIC_DNS),
+        ("origin", MAGIC_ORIGIN),
+        ("authorization", mobile_auth.as_str()),
+    ];
+
+    let local_mcp = send_req(srv.port(), "POST", "/mcp", &local_headers, Some(&json!({}))).await;
+    assert_ne!(local_mcp.status, StatusCode::NOT_FOUND);
+    let attach_mcp = send_req(attach_port, "POST", "/mcp", &attach_headers, Some(&json!({}))).await;
+    assert_eq!(attach_mcp.status, StatusCode::NOT_FOUND);
+    let ts_mcp = send_req(ts_port, "POST", "/mcp", &ts_headers, Some(&json!({}))).await;
+    assert_eq!(ts_mcp.status, StatusCode::NOT_FOUND);
+
+    let local_runner_status = send_req(srv.port(), "GET", "/runner/status", &local_headers, None).await;
+    assert_eq!(local_runner_status.status, StatusCode::OK);
+    for path in ["/runner", "/runner/status"] {
+        let a = send_req(attach_port, "GET", path, &attach_headers, None).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "attach {path}");
+        let t = send_req(ts_port, "GET", path, &ts_headers, None).await;
+        assert_eq!(t.status, StatusCode::NOT_FOUND, "ts {path}");
+    }
+
+    let local_shutdown_unauth = send_req(srv.port(), "POST", "/api/shutdown", &[], Some(&json!({}))).await;
+    assert_eq!(local_shutdown_unauth.status, StatusCode::UNAUTHORIZED);
+    let attach_shutdown = send_req(
+        attach_port,
+        "POST",
+        "/api/shutdown",
+        &attach_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(attach_shutdown.status, StatusCode::NOT_FOUND);
+    let ts_shutdown = send_req(
+        ts_port,
+        "POST",
+        "/api/shutdown",
+        &ts_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(ts_shutdown.status, StatusCode::FORBIDDEN);
+
+    let local_secrets = send_req(srv.port(), "GET", "/api/secrets", &local_headers, None).await;
+    assert_eq!(local_secrets.status, StatusCode::OK);
+    for (method, path, body) in [
+        ("GET", "/api/secrets", None),
+        ("PUT", "/api/secrets/test.key", Some(json!({ "value": "x" }))),
+        ("PUT", "/api/network", Some(json!({ "enabled": true }))),
+        ("POST", "/api/network/password", Some(json!({ "password": "secret-password" }))),
+        ("GET", "/api/files?path=/etc/hosts", None),
+        ("PUT", "/api/files", Some(json!({ "path": "/tmp/a", "content": "x" }))),
+        ("GET", "/api/directories?path=/tmp", None),
+        ("GET", "/api/fs/list?path=/tmp", None),
+    ] {
+        let a = send_req(attach_port, method, path, &attach_headers, body.as_ref()).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "attach {method} {path}");
+        let t = send_req(ts_port, method, path, &ts_headers, body.as_ref()).await;
+        assert_eq!(t.status, StatusCode::FORBIDDEN, "ts {method} {path}");
+    }
+
+    let local_put_net = send_req(
+        srv.port(),
+        "PUT",
+        "/api/network",
+        &local_headers,
+        Some(&json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(local_put_net.status, StatusCode::OK);
+
+    let attach_issue = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/issue",
+        &attach_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(attach_issue.status, StatusCode::FORBIDDEN);
+    let ts_issue = send_req(
+        ts_port,
+        "POST",
+        "/api/auth/device/issue",
+        &ts_headers,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(ts_issue.status, StatusCode::FORBIDDEN);
+
+    let local_exchange = send_req(
+        srv.port(),
+        "POST",
+        "/api/auth/device/exchange",
+        &local_headers,
+        Some(&json!({ "code": "afd_any" })),
+    )
+    .await;
+    assert_eq!(local_exchange.status, StatusCode::FORBIDDEN);
+    let ts_dev_exchange = send_req(
+        ts_port,
+        "POST",
+        "/api/auth/device/exchange",
+        &ts_headers,
+        Some(&json!({ "code": "afd_any" })),
+    )
+    .await;
+    assert_eq!(ts_dev_exchange.status, StatusCode::FORBIDDEN);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

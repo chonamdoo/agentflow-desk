@@ -27,6 +27,7 @@ const TAILSCALE_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_CLI_OUTPUT_BYTES: usize = 512 * 1024;
 const TAILSCALE_BIN_ENV: &str = "AFDESK_TAILSCALE_BIN";
 const TAILSCALE_OWNER_FILE: &str = "tailscale-serve-owner.json";
+pub const TAILSCALE_DESIRED_FILE: &str = "tailscale-serve-desired.json";
 const DEFAULT_SERVE_PATH: &str = "/";
 const MAX_FOREGROUND_DEPTH: usize = 8;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -188,6 +189,18 @@ struct TailscaleServeOwner {
     pid: u32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleServeDesiredState {
+    pub desired: bool,
+    #[serde(default = "default_serve_port")]
+    pub serve_port: u16,
+}
+
+fn default_serve_port() -> u16 {
+    DEFAULT_TAILSCALE_SERVE_PORT
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveServeSnapshot {
     pub host: String,
@@ -302,6 +315,29 @@ impl TailscaleServeManager {
         self.data_dir.as_ref().map(|d| d.join(TAILSCALE_OWNER_FILE))
     }
 
+    pub fn desired_file_path(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|d| d.join(TAILSCALE_DESIRED_FILE))
+    }
+
+    pub fn read_desired_state(&self) -> Option<TailscaleServeDesiredState> {
+        let path = self.desired_file_path()?;
+        let raw = fs::read_to_string(path).ok()?;
+        let mut parsed = serde_json::from_str::<TailscaleServeDesiredState>(&raw).ok()?;
+        if parsed.serve_port == 0 {
+            parsed.serve_port = DEFAULT_TAILSCALE_SERVE_PORT;
+        }
+        Some(parsed)
+    }
+
+    fn write_desired_state(&self, state: TailscaleServeDesiredState) {
+        let Some(path) = self.desired_file_path() else {
+            return;
+        };
+        let _ = write_json_atomic_durable(&path, &state, true);
+    }
+
     fn read_owner_file(&self) -> Option<TailscaleServeOwner> {
         let path = self.owner_file_path()?;
         let raw = fs::read_to_string(path).ok()?;
@@ -378,6 +414,13 @@ impl TailscaleServeManager {
             .lock()
             .ok()
             .is_some_and(|g| g.active.is_some())
+    }
+
+    pub fn active_ingress_port(&self) -> Option<u16> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.active.as_ref().map(|a| a.ingress_port))
     }
 
     pub fn active_host(&self) -> Option<String> {
@@ -1132,6 +1175,10 @@ impl TailscaleServeManager {
                     guard.last_error = None;
                     guard.last_error_serve_port = None;
                 }
+                self.write_desired_state(TailscaleServeDesiredState {
+                    desired: true,
+                    serve_port: snap.serve_port,
+                });
                 let state = if paired_device_count > 0 {
                     "paired_active"
                 } else {
@@ -1173,14 +1220,22 @@ impl TailscaleServeManager {
         let res = self
             .enable_inner(server_state, serve_port, paired_device_count)
             .await;
-        if let Err(ref err) = res
-            && let Ok(mut guard) = self.runtime.lock()
-        {
-            guard.last_error = Some(TailscaleLastError {
-                code: err.code.to_string(),
-                message: err.message.clone(),
-            });
-            guard.last_error_serve_port = Some(serve_port);
+        match &res {
+            Ok(_) => {
+                self.write_desired_state(TailscaleServeDesiredState {
+                    desired: true,
+                    serve_port,
+                });
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.runtime.lock() {
+                    guard.last_error = Some(TailscaleLastError {
+                        code: err.code.to_string(),
+                        message: err.message.clone(),
+                    });
+                    guard.last_error_serve_port = Some(serve_port);
+                }
+            }
         }
         res
     }
@@ -1424,6 +1479,15 @@ impl TailscaleServeManager {
 
     pub async fn disable(&self, paired_device_count: u32) -> Result<TailscaleStatus, TailscaleServeError> {
         let _guard = self.transition_lock.lock().await;
+        let desired_port = self
+            .snapshot_active()
+            .map(|snap| snap.serve_port)
+            .or_else(|| self.read_desired_state().map(|s| s.serve_port))
+            .unwrap_or(DEFAULT_TAILSCALE_SERVE_PORT);
+        self.write_desired_state(TailscaleServeDesiredState {
+            desired: false,
+            serve_port: desired_port,
+        });
         let err_opt = self.teardown_active().await;
         if let Some(err) = err_opt {
             if let Ok(mut guard) = self.runtime.lock() {
@@ -1440,6 +1504,22 @@ impl TailscaleServeManager {
             guard.last_error_serve_port = None;
         }
         Ok(self.status(paired_device_count, false).await)
+    }
+
+    pub async fn restore_desired_serve(
+        &self,
+        server_state: Arc<ServerState>,
+        paired_device_count: u32,
+    ) -> bool {
+        let Some(desired_state) = self.read_desired_state() else {
+            return false;
+        };
+        if !desired_state.desired {
+            return false;
+        }
+        self.enable(server_state, desired_state.serve_port, paired_device_count)
+            .await
+            .is_ok()
     }
 
     pub async fn shutdown(&self) {
@@ -2581,6 +2661,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2751,6 +2832,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2841,6 +2923,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2941,6 +3024,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3067,6 +3151,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3231,6 +3316,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
+        attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,

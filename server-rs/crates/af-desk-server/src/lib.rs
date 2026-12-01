@@ -28,6 +28,7 @@ pub mod session_runner;
 pub mod setup_status;
 pub mod skills_sync;
 pub mod shadow_log;
+pub mod ssh_attach;
 pub mod ssh_config;
 pub mod static_web;
 pub mod tailscale_serve;

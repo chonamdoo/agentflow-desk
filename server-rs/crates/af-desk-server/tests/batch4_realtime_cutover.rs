@@ -119,6 +119,7 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-b4".to_string(),
         instance_id: "b4-inst".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,

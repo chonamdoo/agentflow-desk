@@ -59,6 +59,7 @@ fn test_config(port: u16, host_mode: HostMode) -> Config {
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-test".to_string(),
         host_mode,
+        attach_port: None,
         headless_host: true,
         instance_id: "inst-wave0".to_string(),
         legacy_upstream: None,

@@ -113,6 +113,8 @@ pub struct Batch3Context<'a> {
     pub body: &'a [u8],
 }
 
+static LOCAL_INGRESS: crate::auth::IngressMode = crate::auth::IngressMode::Local;
+
 impl<'a> Batch3Context<'a> {
     pub fn as_batch2(&self) -> Batch2Context<'a> {
         Batch2Context {
@@ -120,6 +122,11 @@ impl<'a> Batch3Context<'a> {
             state: self.b2,
             server_state: None,
             tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &LOCAL_INGRESS,
+            attach_session: None,
+            origin: None,
+            bearer_token: None,
             tailscale_ingress_host: None,
             tailscale_authenticated: false,
             data_dir: self.data_dir,

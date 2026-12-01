@@ -1,0 +1,500 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server_with_tailscale_bin};
+use af_desk_server::tailscale_serve::TAILSCALE_DESIRED_FILE;
+use http::StatusCode;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "c123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MAGIC_DNS: &str = "vm-serve.tail.ts.net";
+const MAGIC_ORIGIN: &str = "https://vm-serve.tail.ts.net";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-cd4-desired-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn make_config(
+    data_dir: &Path,
+    lock_dir: &Path,
+    headless_host: bool,
+    host_mode: HostMode,
+    instance_id: &str,
+) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        attach_port: Some(0),
+        token: TEST_TOKEN.to_string(),
+        version: "0.9.1-desired".to_string(),
+        host_mode,
+        headless_host,
+        instance_id: instance_id.to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.to_path_buf(),
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    }
+}
+
+fn write_stateful_stub_tailscale(
+    dir: &Path,
+    host: &str,
+    state_file: &Path,
+    args_log: &Path,
+) -> PathBuf {
+    let script_path = dir.join("tailscale-desired-stub");
+    let status_json = format!(
+        r#"{{"BackendState":"Running","Self":{{"DNSName":"{host}.","TailscaleIPs":["100.64.20.30"],"CapMap":{{"https":[]}}}}}}"#
+    );
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n\
+           printf '%s\\n' '{status_json}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--json\" ]; then\n\
+           if [ -s \"{state}\" ]; then\n\
+             IFS='|' read -r sp tgt < \"{state}\"\n\
+             printf '{{\"Web\":{{\"{host}:%s\":{{\"Handlers\":{{\"/\":{{\"Proxy\":\"%s\"}}}}}}}}}}\\n' \"$sp\" \"$tgt\"\n\
+           else\n\
+             printf '{{}}\\n'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ]; then\n\
+           sp=\"${{4#--https=}}\"\n\
+           printf '%s|%s\\n' \"$sp\" \"$5\" > \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+           rm -f \"{state}\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+        log = args_log.display(),
+        status_json = status_json,
+        state = state_file.display(),
+        host = host,
+    );
+    fs::write(&script_path, script).expect("write stub");
+    let mut perms = fs::metadata(&script_path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+    script_path
+}
+
+async fn send_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    origin_header: Option<&str>,
+    bearer: Option<&str>,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = match json_body {
+        Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode")),
+        None => bytes::Bytes::new(),
+    };
+    let host_val = host_header
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, host_val);
+    if let Some(orig) = origin_header {
+        builder = builder.header(ORIGIN, orig);
+    }
+    if let Some(tok) = bearer {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if json_body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder.body(Full::new(payload)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn enable_and_pair_mobile(srv: &RunningServer) -> (u16, String) {
+    let (st, enabled) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/enable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "enable: {enabled}");
+    assert_eq!(enabled["enabled"].as_bool(), Some(true));
+    let ts_port = enabled["tsIngressPort"].as_u64().expect("ts port") as u16;
+
+    let (st, pair) = send_http(
+        srv.port(),
+        "POST",
+        "/api/network/tailscale/pair",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pair: {pair}");
+    let code = pair["code"].as_str().expect("pair code");
+    let env_id = pair["environmentId"].as_str().expect("env id");
+
+    let (st, ex) = send_http(
+        ts_port,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        None,
+        Some(&json!({
+            "code": code,
+            "deviceName": "Owner iPhone",
+            "env": env_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "exchange: {ex}");
+    let session_token = ex["sessionToken"].as_str().expect("sessionToken").to_string();
+    (ts_port, session_token)
+}
+
+#[tokio::test]
+async fn desired_serve_persists_and_auto_restores_across_restarts_in_normal_and_boot_hold() {
+    let root = temp_dir("restore");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv1 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-1"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn srv1");
+
+    let (ts_port1, mobile_token) = enable_and_pair_mobile(&srv1).await;
+    let (st, _) = send_http(
+        ts_port1,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let desired_path = data_dir.join(TAILSCALE_DESIRED_FILE);
+    assert!(desired_path.exists());
+    let desired_json: Value =
+        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired"))
+            .expect("parse desired");
+    assert_eq!(desired_json["desired"].as_bool(), Some(true));
+    assert_eq!(desired_json["servePort"].as_u64(), Some(443));
+
+    srv1.shutdown().await;
+    assert!(!state_file.exists(), "shutdown should tear down live serve route");
+
+    let srv2 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-2"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn srv2");
+    assert!(srv2.tailscale_enabled(), "serve should auto-restore in normal mode");
+    let ts_port2 = srv2.tailscale_ingress_port().expect("restored ts port");
+    let (st, _) = send_http(
+        ts_port2,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "existing mobile session passes after normal restart");
+    srv2.shutdown().await;
+
+    let srv3 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::BootHold, "inst-3"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn srv3");
+    assert_eq!(srv3.current_host_mode(), HostMode::BootHold);
+    assert!(
+        srv3.tailscale_enabled(),
+        "serve should auto-restore in boot-hold mode"
+    );
+    let ts_port3 = srv3.tailscale_ingress_port().expect("boot-hold ts port");
+    let (st, _) = send_http(
+        ts_port3,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "existing mobile session passes after boot-hold restart");
+    srv3.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn startup_runs_stale_cleanup_before_restoring_desired_serve() {
+    let root = temp_dir("stale-before-restore");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv1 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-s1"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn srv1");
+    let (_, mobile_token) = enable_and_pair_mobile(&srv1).await;
+    srv1.shutdown().await;
+
+    fs::write(&state_file, "443|http://127.0.0.1:49999\n").expect("write stale route");
+    fs::write(
+        data_dir.join("tailscale-serve-owner.json"),
+        json!({
+            "host": MAGIC_DNS,
+            "serve_port": 443,
+            "path": "/",
+            "ingress_port": 49999,
+            "pid": 999999
+        })
+        .to_string(),
+    )
+    .expect("write stale owner");
+    fs::write(&args_log, "").expect("clear log");
+
+    let srv2 = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-s2"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn srv2");
+    assert!(srv2.tailscale_enabled());
+
+    let lines: Vec<String> = fs::read_to_string(&args_log)
+        .expect("read log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    let off_idx = lines
+        .iter()
+        .position(|l| l.starts_with("serve ") && l.ends_with(" off"))
+        .expect("stale off command logged");
+    let bg_idx = lines
+        .iter()
+        .position(|l| l.starts_with("serve --bg "))
+        .expect("restore --bg command logged");
+    assert!(
+        off_idx < bg_idx,
+        "stale cleanup must run before auto-restore: {lines:?}"
+    );
+
+    let ts_port2 = srv2.tailscale_ingress_port().expect("ts port");
+    let (st, _) = send_http(
+        ts_port2,
+        "GET",
+        "/api/snapshot",
+        Some(MAGIC_DNS),
+        Some(MAGIC_ORIGIN),
+        Some(&mobile_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    srv2.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn disable_clears_desired_and_blocks_auto_restore_and_remote_requests_fail() {
+    let root = temp_dir("disable");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    let srv_fresh = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-fresh"),
+        None,
+        Some(stub_bin.clone()),
+    )
+    .await
+    .expect("spawn fresh");
+    assert!(!srv_fresh.tailscale_enabled());
+    assert_eq!(srv_fresh.tailscale_ingress_port(), None);
+
+    let (old_ts_port, _mobile_token) = enable_and_pair_mobile(&srv_fresh).await;
+
+    let (st, disabled) = send_http(
+        srv_fresh.port(),
+        "POST",
+        "/api/network/tailscale/disable",
+        None,
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "disable: {disabled}");
+    assert_eq!(disabled["enabled"].as_bool(), Some(false));
+
+    let desired_json: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join(TAILSCALE_DESIRED_FILE)).expect("read desired"),
+    )
+    .expect("parse desired");
+    assert_eq!(desired_json["desired"].as_bool(), Some(false));
+    srv_fresh.shutdown().await;
+
+    let srv_after = spawn_server_with_tailscale_bin(
+        make_config(&data_dir, &lock_dir, true, HostMode::Normal, "inst-after"),
+        None,
+        Some(stub_bin),
+    )
+    .await
+    .expect("spawn after disable");
+    assert!(!srv_after.tailscale_enabled());
+    assert_eq!(srv_after.tailscale_ingress_port(), None);
+    assert!(
+        TcpStream::connect(("127.0.0.1", old_ts_port))
+            .await
+            .is_err(),
+        "old tailscale ingress port must remain closed after disable+restart"
+    );
+    srv_after.shutdown().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn non_headless_quarantine_and_adopting_do_not_restore_serve_and_clean_stale_route() {
+    let root = temp_dir("no-restore-modes");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_file = root.join("ts-state.txt");
+    let args_log = root.join("ts-args.log");
+    let stub_bin = write_stateful_stub_tailscale(&root, MAGIC_DNS, &state_file, &args_log);
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::write(
+        data_dir.join(TAILSCALE_DESIRED_FILE),
+        json!({ "desired": true, "servePort": 443 }).to_string(),
+    )
+    .expect("write desired");
+
+    for (headless, mode, label) in [
+        (false, HostMode::Normal, "non-headless"),
+        (true, HostMode::Quarantine, "quarantine"),
+        (true, HostMode::Adopting, "adopting"),
+    ] {
+        fs::write(&state_file, "443|http://127.0.0.1:49998\n").expect("write stale route");
+        fs::write(
+            data_dir.join("tailscale-serve-owner.json"),
+            json!({
+                "host": MAGIC_DNS,
+                "serve_port": 443,
+                "path": "/",
+                "ingress_port": 49998,
+                "pid": 999998
+            })
+            .to_string(),
+        )
+        .expect("write stale owner");
+
+        let srv = spawn_server_with_tailscale_bin(
+            make_config(&data_dir, &lock_dir, headless, mode, label),
+            None,
+            Some(stub_bin.clone()),
+        )
+        .await
+        .expect("spawn server");
+        assert!(!srv.tailscale_enabled(), "{label} must not restore serve");
+        assert_eq!(srv.tailscale_ingress_port(), None, "{label} no ts port");
+        assert_eq!(srv.ssh_attach_port(), None, "{label} no ssh-attach port");
+        assert!(!state_file.exists(), "{label} must clean up stale serve route");
+        srv.shutdown().await;
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

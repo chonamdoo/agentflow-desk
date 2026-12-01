@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use bytes::{Buf, Bytes};
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
+    TRANSFER_ENCODING,
+};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
@@ -23,10 +26,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, AuthVerifiers, IngressMode, authorize_request_with_mode,
-    authorize_request_with_verifiers_and_mode, decode_hono_path, first_host_header,
-    forbidden_network_response, has_upgrade_header, has_valid_cds_bearer_for_host,
-    is_loopback_ip, joined_host_header, resolve_pathname,
+    AuthConfig, AuthDecision, AuthVerifiers, IngressMode, VerifiedAttachSession,
+    authorize_request_with_mode, authorize_request_with_verifiers_and_mode, decode_hono_path,
+    first_host_header, forbidden_network_response, has_upgrade_header,
+    has_valid_cds_bearer_for_host, is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
@@ -58,6 +61,7 @@ use crate::routes_wave0::{
     try_handle_wave0,
 };
 use crate::shadow_log::ShadowLogger;
+use crate::ssh_attach::SshAttachManager;
 use crate::static_web::{WellKnownContext, try_handle_static_web, try_handle_well_known};
 use crate::tailscale_serve::TailscaleServeManager;
 
@@ -84,6 +88,7 @@ pub struct ServerState {
     pub batch4_state: Arc<Batch4State>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
     pub tailscale_serve: Arc<TailscaleServeManager>,
+    pub ssh_attach: Arc<SshAttachManager>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -111,7 +116,15 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(config, bound_port, resume_handler, trust_anchors, None).await
+        Self::from_config_inner(
+            config,
+            bound_port,
+            resume_handler,
+            trust_anchors,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn from_config_inner(
@@ -120,6 +133,7 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
         isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+        test_tailscale_bin: Option<PathBuf>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -184,6 +198,17 @@ impl ServerState {
             } else {
                 None
             },
+        ));
+        if let Some(bin) = test_tailscale_bin {
+            tailscale_serve.set_test_binary(Some(bin));
+        }
+        let ssh_attach_enabled = config.headless_host
+            && matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
+            && config.legacy_upstream.is_none();
+        let ssh_attach = Arc::new(SshAttachManager::new(
+            ssh_attach_enabled,
+            config.instance_id.clone(),
+            config.version.clone(),
         ));
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
@@ -280,11 +305,44 @@ impl ServerState {
             batch4_state,
             model_discovery,
             tailscale_serve,
+            ssh_attach,
             skills_sync,
             qa_browser,
             shutdown_tx,
             resume_deadline_tx,
         })
+    }
+
+    pub async fn start_headless_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
+        let allow_headless_ingresses = state.config.headless_host
+            && matches!(state.config.host_mode, HostMode::Normal | HostMode::BootHold)
+            && state.config.legacy_upstream.is_none();
+        if !allow_headless_ingresses {
+            return Ok(());
+        }
+        let attach_port = state.config.effective_attach_port();
+        let listener = TcpListener::bind(("127.0.0.1", attach_port)).await?;
+        let bound_port = listener.local_addr()?.port();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_tailscale_ingress(
+            listener,
+            Arc::clone(state),
+            IngressMode::SshAttach {
+                attach_port: bound_port,
+            },
+            MAX_CONCURRENT_CONNECTIONS,
+            stop_rx,
+        ));
+        state.ssh_attach.set_listener_handle(bound_port, stop_tx, task);
+
+        if state.data_dir.is_some() {
+            let paired_count = state.batch2_state.mobile_session_count();
+            let _ = state
+                .tailscale_serve
+                .restore_desired_serve(Arc::clone(state), paired_count)
+                .await;
+        }
+        Ok(())
     }
 
     pub fn release_lock(&self) {
@@ -404,6 +462,22 @@ impl RunningServer {
         self.local_addr.port()
     }
 
+    pub fn ssh_attach_port(&self) -> Option<u16> {
+        self.state.ssh_attach.bound_port()
+    }
+
+    pub fn tailscale_ingress_port(&self) -> Option<u16> {
+        self.state.tailscale_serve.active_ingress_port()
+    }
+
+    pub fn tailscale_enabled(&self) -> bool {
+        self.state.tailscale_serve.is_enabled()
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.state.config.instance_id
+    }
+
     pub fn current_host_mode(&self) -> HostMode {
         self.state.host_state.current_mode()
     }
@@ -504,31 +578,22 @@ pub async fn spawn_server_with_trust_anchors(
     resume_handler: Option<ResumeHandler>,
     trust_anchors: af_skills_sync::TrustAnchors,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let listener = bind_listener(&config.host, config.port).await?;
-    let local_addr = listener.local_addr()?;
-    let state = Arc::new(
-        ServerState::from_config_with_trust_anchors(
-            config,
-            local_addr.port(),
-            resume_handler,
-            trust_anchors,
-        )
-        .await?,
-    );
-    let server_state = Arc::clone(&state);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        serve_with_shutdown(listener, server_state, async {
-            let _ = shutdown_rx.await;
-        })
-        .await
-    });
-    Ok(RunningServer {
-        local_addr,
-        state,
-        shutdown_tx: Some(shutdown_tx),
-        task,
-    })
+    spawn_server_inner(config, resume_handler, trust_anchors, None, None).await
+}
+
+pub async fn spawn_server_with_tailscale_bin(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    test_tailscale_bin: Option<PathBuf>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+        None,
+        test_tailscale_bin,
+    )
+    .await
 }
 
 /// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
@@ -538,18 +603,42 @@ pub async fn spawn_server_with_isolated_discovery(
     bin_dir: PathBuf,
     disable_live_discovery: bool,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        af_skills_sync::TrustAnchors::compiled(),
+        Some((home, bin_dir, disable_live_discovery)),
+        None,
+    )
+    .await
+}
+
+async fn spawn_server_inner(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    trust_anchors: af_skills_sync::TrustAnchors,
+    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    test_tailscale_bin: Option<PathBuf>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
     let state = Arc::new(
         ServerState::from_config_inner(
             config,
             local_addr.port(),
-            None,
-            af_skills_sync::TrustAnchors::compiled(),
-            Some((home, bin_dir, disable_live_discovery)),
+            resume_handler,
+            trust_anchors,
+            isolated_discovery,
+            test_tailscale_bin,
         )
         .await?,
     );
+    if let Err(err) = ServerState::start_headless_ingresses(&state).await {
+        state.ssh_attach.shutdown().await;
+        state.tailscale_serve.shutdown().await;
+        state.release_lock();
+        return Err(Box::new(err));
+    }
     let server_state = Arc::clone(&state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -700,6 +789,7 @@ where
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;
     }
+    state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();
     Ok(())
@@ -848,6 +938,7 @@ struct AuthParts {
     resolved_path: String,
     decoded_path: String,
     proxy_only: bool,
+    attach_session: Option<VerifiedAttachSession>,
 }
 
 enum FramingState {
@@ -1312,6 +1403,7 @@ struct LifecycleCall {
     skip_csp: bool,
     ingress_mode: IngressMode,
     tailscale_authenticated: bool,
+    attach_session: Option<VerifiedAttachSession>,
     is_resume_call: bool,
     is_shutdown_call: bool,
     reply_tx: oneshot::Sender<Result<Response<BoxBody>, std::io::Error>>,
@@ -1362,6 +1454,7 @@ async fn run_lifecycle_call(
         skip_csp: call.skip_csp,
         ingress_mode: call.ingress_mode,
         tailscale_authenticated: call.tailscale_authenticated,
+        attach_session: call.attach_session,
         is_resume_call: call.is_resume_call,
         is_shutdown_call: call.is_shutdown_call,
         peer_closed: None,
@@ -1378,7 +1471,7 @@ struct ConnCtx {
     framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
-    native_ws_tx: mpsc::UnboundedSender<NativeWsFuture>,
+    native_ws_tx: mpsc::UnboundedSender<(NativeWsFuture, Option<String>)>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
     lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
@@ -1528,12 +1621,32 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
             _ = tunnel.run() => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
         }
-    } else if let Ok(ws_fut) = native_ws_rx.try_recv()
+    } else if let Ok((ws_fut, ws_session_id)) = native_ws_rx.try_recv()
         && !*shutdown_rx.borrow()
     {
+        let mut revoke_rx = ws_session_id
+            .as_ref()
+            .map(|_| state.ssh_attach.subscribe_revocations());
         tokio::select! {
             _ = ws_fut => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
+            _ = async {
+                match (ws_session_id.as_deref(), revoke_rx.as_mut()) {
+                    (Some(sid), Some(rx)) => {
+                        loop {
+                            match rx.recv().await {
+                                Ok(revoked_id) if revoked_id == "*" || revoked_id == sid => break,
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
 }
@@ -1610,12 +1723,14 @@ fn dispatch_service_request(
             strip_query_token,
             resolved_path,
             decoded_path,
+            attach_session,
         } => AuthParts {
             set_cookie,
             strip_query_token,
             resolved_path,
             decoded_path,
             proxy_only: false,
+            attach_session,
         },
         AuthDecision::ProxyOnly {
             strip_query_token,
@@ -1626,6 +1741,7 @@ fn dispatch_service_request(
             decoded_path: decode_hono_path(&resolved_path),
             resolved_path,
             proxy_only: true,
+            attach_session: None,
         },
         AuthDecision::Respond(_) => {
             return Box::pin(handle_http_request(
@@ -1679,6 +1795,7 @@ fn dispatch_service_request(
         skip_csp,
         ingress_mode: ctx.ingress_mode,
         tailscale_authenticated: false,
+        attach_session: auth_parts.attach_session,
         is_resume_call,
         is_shutdown_call,
         reply_tx,
@@ -1734,10 +1851,18 @@ async fn handle_http_request(
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
     };
+    let attach_check = |token: &str| state.ssh_attach.verify_cookie_token(token);
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
             ws_ticket: Some(&ticket_check),
             cds_bearer: Some(&cds_check),
+            attach_cookie: Some(&attach_check),
+        }
+    } else if state.upstream.is_none() {
+        AuthVerifiers {
+            ws_ticket: None,
+            cds_bearer: None,
+            attach_cookie: Some(&attach_check),
         }
     } else {
         AuthVerifiers::default()
@@ -1761,12 +1886,14 @@ async fn handle_http_request(
             strip_query_token,
             resolved_path,
             decoded_path,
+            attach_session,
         } => AuthParts {
             set_cookie,
             strip_query_token,
             resolved_path,
             decoded_path,
             proxy_only: false,
+            attach_session,
         },
         AuthDecision::ProxyOnly {
             strip_query_token,
@@ -1777,11 +1904,13 @@ async fn handle_http_request(
             decoded_path: decode_hono_path(&resolved_path),
             resolved_path,
             proxy_only: true,
+            attach_session: None,
         },
         AuthDecision::Respond(resp) => {
             let resolved_path = resolve_pathname(parts.uri.path());
             let decoded_path = decode_hono_path(&resolved_path);
-            if resp.status() == StatusCode::UNAUTHORIZED
+            if matches!(ingress_mode, IngressMode::Local)
+                && resp.status() == StatusCode::UNAUTHORIZED
                 && !is_ws_upgrade
                 && matches!(parts.method, Method::GET | Method::HEAD)
                 && decoded_path == "/readyz"
@@ -1792,6 +1921,7 @@ async fn handle_http_request(
                     resolved_path,
                     decoded_path,
                     proxy_only: false,
+                    attach_session: None,
                 }
             } else {
                 drain_early_body(&parts.headers, body).await;
@@ -1901,6 +2031,7 @@ async fn handle_http_request(
                 skip_csp,
                 ingress_mode,
                 tailscale_authenticated,
+                attach_session: auth_parts.attach_session,
                 is_resume_call,
                 is_shutdown_call,
                 reply_tx,
@@ -2038,7 +2169,8 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let _ = ctx.native_ws_tx.send(fut);
+                let ws_session_id = auth_parts.attach_session.as_ref().map(|s| s.session_id.clone());
+                let _ = ctx.native_ws_tx.send((fut, ws_session_id));
             }
             return Ok(resp);
         }
@@ -2073,6 +2205,7 @@ async fn handle_http_request(
         skip_csp,
         ingress_mode,
         tailscale_authenticated,
+        attach_session: auth_parts.attach_session,
         is_resume_call,
         is_shutdown_call,
         peer_closed: cancel_on_disconnect.then_some(ctx.peer_closed),
@@ -2092,6 +2225,7 @@ struct OwnedDispatchArgs {
     skip_csp: bool,
     ingress_mode: IngressMode,
     tailscale_authenticated: bool,
+    attach_session: Option<VerifiedAttachSession>,
     is_resume_call: bool,
     is_shutdown_call: bool,
     peer_closed: Option<watch::Receiver<bool>>,
@@ -2157,13 +2291,14 @@ async fn dispatch_authenticated(
         skip_csp,
         ingress_mode,
         tailscale_authenticated,
+        attach_session,
         peer_closed,
         ..
     } = args;
     let csp_host_ref = csp_host.as_deref();
     let tailscale_ingress_host = match &ingress_mode {
         IngressMode::TailscaleServe { host } => Some(host.as_str()),
-        IngressMode::Local => None,
+        IngressMode::Local | IngressMode::SshAttach { .. } => None,
     };
 
     if is_boot_hold_blocked(state, &parts.method, &decoded_path, proxy_only) {
@@ -2302,11 +2437,35 @@ async fn dispatch_authenticated(
                 parts.method == Method::HEAD,
             ));
         }
+        let origin_header = parts
+            .headers
+            .get(ORIGIN)
+            .and_then(|val| val.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bearer_token = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|val| val.to_str().ok())
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+                    Some(trimmed[7..].trim())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty());
         let batch2_ctx = Batch2Context {
             db,
             state: &state.batch2_state,
             server_state: Some(Arc::clone(state)),
             tailscale_serve: Some(&state.tailscale_serve),
+            ssh_attach: Some(&state.ssh_attach),
+            ingress_mode: &ingress_mode,
+            attach_session: attach_session.as_ref(),
+            origin: origin_header,
+            bearer_token,
             tailscale_ingress_host,
             tailscale_authenticated,
             data_dir,

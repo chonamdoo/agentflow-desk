@@ -108,6 +108,7 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
         migrations_dir: Some(migrations_dir()),
         version: "0.2.0-678-685".to_string(),
         instance_id: "inst-678-685".to_string(),
+        attach_port: None,
         headless_host: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,

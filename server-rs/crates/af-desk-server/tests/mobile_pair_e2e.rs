@@ -46,6 +46,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     Config {
         host: "127.0.0.1".to_string(),
         port: 0,
+        attach_port: None,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-pair".to_string(),
         host_mode: HostMode::Normal,
