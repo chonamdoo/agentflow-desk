@@ -643,10 +643,7 @@ impl World {
     }
 
     fn kit_surface(&self) -> Vec<PathBuf> {
-        vec![
-            self.record.binary_path(),
-            self.common.join("agent-flow").join("kit").join("kit.json"),
-        ]
+        kit_surface_paths(&self.leader, &self.common, &self.record)
     }
 
     fn snapshot(&self) -> snapshot::Snapshot {
@@ -678,6 +675,35 @@ impl World {
             af_install::launcher::launcher_as_bare(word, cwd, Some(&self.record))
         }
     }
+}
+
+fn kit_surface_paths(leader: &Path, common: &Path, record: &KitRecord) -> Vec<PathBuf> {
+    let mut paths = vec![
+        record.binary_path(),
+        common.join("agent-flow").join("kit").join("kit.json"),
+    ];
+    if let Some(regs) = record.value["host_registrations"].as_object() {
+        for reg in regs.values() {
+            let Some(file) = reg.get("file").and_then(Value::as_str) else {
+                continue;
+            };
+            if file.is_empty() || snapshot::SURFACE.contains(&file) {
+                continue;
+            }
+            let rel = Path::new(file);
+            if !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            let full = leader.join(rel);
+            if !paths.contains(&full) {
+                paths.push(full);
+            }
+        }
+    }
+    paths
 }
 
 enum Session {
@@ -4348,5 +4374,73 @@ mod rework_tests {
         assert!(
             kept.contains("<review-output reviewer=\"a\" seq=\"1\">\ncopy: /p sha256 s bytes 9\n")
         );
+    }
+
+    #[test]
+    fn kit_surface_paths_includes_valid_registered_hosts_and_skips_unsafe_or_duplicate_entries() {
+        let leader = Path::new("/tmp/leader");
+        let common = Path::new("/tmp/leader/.git");
+        let make_record = |regs: Value| KitRecord {
+            value: json!({
+                "binary": {"path": "/tmp/leader/.git/agent-flow/kit/bin/af"},
+                "host_registrations": regs,
+            })
+            .as_object()
+            .expect("json object")
+            .clone(),
+        };
+
+        let table: &[(Value, &[&str])] = &[
+            (
+                json!({
+                    "claude": {"file": ".claude/settings.local.json"},
+                    "codex": {"file": ".codex/hooks.json"},
+                    "agy": {"file": ".agents/hooks.json"},
+                    "omp": {"file": ".omp/extensions/agent-flow-hooks.ts"},
+                    "pi": {"file": ".pi/extensions/agent-flow-hooks.ts"},
+                    "future": {"file": ".future/hooks.json"},
+                }),
+                &[
+                    ".agents/hooks.json",
+                    ".codex/hooks.json",
+                    ".future/hooks.json",
+                    ".omp/extensions/agent-flow-hooks.ts",
+                    ".pi/extensions/agent-flow-hooks.ts",
+                ],
+            ),
+            (
+                json!({
+                    "claude": {"file": ".claude/settings.json"},
+                    "dup": {"file": ".claude/settings.json"},
+                    "empty": {"file": ""},
+                    "parent": {"file": "../escape.json"},
+                    "nested_parent": {"file": ".codex/../escape.json"},
+                    "abs": {"file": "/etc/passwd"},
+                    "dot": {"file": "./.codex/hooks.json"},
+                    "missing_file": {},
+                    "non_string": {"file": 123},
+                }),
+                &[".claude/settings.json"],
+            ),
+            (Value::Null, &[]),
+            (json!([]), &[]),
+            (json!("not-an-object"), &[]),
+        ];
+
+        for (regs, expected_rels) in table {
+            let record = make_record(regs.clone());
+            let got = kit_surface_paths(leader, common, &record);
+            assert_eq!(
+                got[0],
+                PathBuf::from("/tmp/leader/.git/agent-flow/kit/bin/af")
+            );
+            assert_eq!(got[1], common.join("agent-flow/kit/kit.json"));
+            let mut got_hosts: Vec<PathBuf> = got[2..].to_vec();
+            got_hosts.sort();
+            let mut expected_hosts: Vec<PathBuf> =
+                expected_rels.iter().map(|rel| leader.join(rel)).collect();
+            expected_hosts.sort();
+            assert_eq!(got_hosts, expected_hosts, "regs={regs}");
+        }
     }
 }
