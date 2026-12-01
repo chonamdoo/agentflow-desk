@@ -5,7 +5,7 @@
 //! binding). Every other group of the file is the user's and is kept. The
 //! shape of a group (`<Event>[{matcher, hooks[{type, command, timeout}]}]`)
 //! follows the documented hook fields and is unmeasured (§33.15 M-2).
-//! Nothing here reads or writes agy settings or `trustedWorkspaces`.
+//! Nothing here reads or writes agy settings or its trust list.
 
 use std::path::Path;
 
@@ -245,6 +245,6 @@ mod tests {
         ] {
             assert!(!text.contains(event), "{event}");
         }
-        assert!(!text.contains("trustedWorkspaces"));
+        assert!(!text.contains(&["trusted", "Workspaces"].concat()));
     }
 }

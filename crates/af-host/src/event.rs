@@ -1064,7 +1064,7 @@ mod tests {
         let mut payload = json!({
             "hookEventName": name,
             "conversationId": "6f1c2d3e-0000-4000-8000-000000000001",
-            "transcriptPath": "/home/u/.gemini/antigravity-cli/brain/c/.system_generated/logs/transcript.jsonl",
+            "transcriptPath": "/home/u/agy/brain/c/transcript.jsonl",
             "cwd": "/repo",
             "modelName": "m",
             "lastUserInput": "SECRET-USER-WORDS",
@@ -1176,6 +1176,7 @@ mod tests {
             "boom",
             "exit status",
             "exit status 1 ",
+            "exit status 1\nmore",
             "Exit code 1",
             "exit status 999",
             "exit status -1",
