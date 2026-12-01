@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -23,8 +25,8 @@ use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
 use crate::theme::{
     ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
-    ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, neutral_chip,
-    primary_action_style, radius, status_pill,
+    ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, primary_action_style,
+    radius, status_pill, well_surface,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -32,6 +34,8 @@ use crate::ui_components::{
 };
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
+
+pub(crate) type SettingsLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
 
 /// Available native sections inside `SettingsPane`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -333,11 +337,64 @@ const BUILTIN_SECRET_KEYS: &[(&str, &str)] = &[
 ];
 
 const AUTONOMY_LEVEL_CARDS: &[(&str, &str, &str)] = &[
-    ("read_only", "읽기 전용", "파일을 읽고 점검만 수행하며 수정·커밋·푸시는 하지 않습니다."),
-    ("supervised", "승인 필요", "모든 파일 수정과 명령 실행 전에 사용자 승인을 요청합니다."),
-    ("auto", "자동 (권장)", "작업트리 내 편집과 일반 명령은 자동 실행하고 위험 작업만 묻습니다."),
-    ("full", "전체 허용", "작업트리 내부에서는 추가 승인 요청 없이 실행합니다."),
+    (
+        "read_only",
+        "읽기 전용",
+        "파일을 읽고 점검만 하며 수정·커밋·푸시는 하지 않습니다.",
+    ),
+    (
+        "supervised",
+        "승인 필요",
+        "모든 파일 수정과 명령 실행 전에 사람 승인을 요청합니다.",
+    ),
+    (
+        "auto",
+        "자동 · 워크스페이스 편집 (기본 권장)",
+        "작업트리 안의 파일 편집과 일반 명령을 자동으로 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+    ),
+    (
+        "full",
+        "전체 허용 (위험 · 모든 확인 건너뛰기)",
+        "확인 창과 샌드박스 제한을 건너뛰고 모든 도구를 바로 실행합니다. 신뢰할 수 있는 작업에만 사용하세요.",
+    ),
 ];
+
+fn autonomy_badge_spec(level: &str) -> (&'static str, &'static str, StatusTone) {
+    match level {
+        "read_only" => ("○", "읽기만", StatusTone::Idle),
+        "supervised" => ("●", "매번 확인", StatusTone::Needs),
+        "auto" => ("✓", "기본 권장", StatusTone::Done),
+        "full" => ("!", "위험", StatusTone::Failed),
+        _ => ("•", "기타", StatusTone::Idle),
+    }
+}
+
+fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "read_only" | "readonly" | "read-only" => Some("read_only"),
+        "supervised" => Some("supervised"),
+        "auto" => Some("auto"),
+        "full" => Some("full"),
+        _ => None,
+    }
+}
+
+fn resolve_project_autonomy(proj: &Project, global_default: &str) -> String {
+    normalize_autonomy_level(proj.autonomy.as_deref())
+        .or_else(|| normalize_autonomy_level(Some(proj.autonomy_mode.as_str())))
+        .or_else(|| normalize_autonomy_level(Some(global_default)))
+        .unwrap_or("auto")
+        .to_string()
+}
+
+fn autonomy_label_ko(level: &str) -> &str {
+    AUTONOMY_LEVEL_CARDS
+        .iter()
+        .find(|(id, _, _)| *id == level)
+        .map(|(_, title, _)| *title)
+        .unwrap_or(level)
+}
 
 const DICTATION_LANGUAGES: &[(&str, &str)] = &[
     ("auto", "자동 감지"),
@@ -390,6 +447,7 @@ pub struct SettingsPane {
     pub field_bounds: HashMap<SettingsTextField, Bounds<Pixels>>,
     pub field_caret_x: HashMap<SettingsTextField, Pixels>,
     cursor_blink: CursorBlink,
+    pub(crate) layout_probe: Option<SettingsLayoutProbe>,
     callbacks: SettingsPaneCallbacks,
 }
 
@@ -439,7 +497,22 @@ impl SettingsPane {
             field_bounds: HashMap::new(),
             field_caret_x: HashMap::new(),
             cursor_blink: CursorBlink::default(),
+            layout_probe: None,
             callbacks,
+        }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        if let Some(probe) = &self.layout_probe {
+            let cap = Rc::clone(probe);
+            el.on_children_prepainted(move |children, _, _| {
+                let mut sink = cap.borrow_mut();
+                for (ix, child) in children.iter().enumerate() {
+                    sink.push((format!("{tag}[{ix}]"), *child));
+                }
+            })
+        } else {
+            el
         }
     }
 
@@ -488,6 +561,10 @@ impl SettingsPane {
         self.settings = doc;
         self.busy = false;
         cx.notify();
+    }
+
+    fn effective_project_autonomy(&self, proj: &Project) -> String {
+        resolve_project_autonomy(proj, &self.settings.autonomy.default)
     }
 
     /// Applies an updated project patch result (`agentCiEnv` and defaults).
@@ -1134,6 +1211,7 @@ impl SettingsPane {
             .child(
                 div()
                     .flex_shrink_0()
+                    .min_w_0()
                     .max_w_full()
                     .flex()
                     .flex_wrap()
@@ -2200,31 +2278,50 @@ impl SettingsPane {
 
         let mut autonomy_card = Self::render_section_card(
             palette,
-            "기본 실행 권한 (Autonomy)",
-            Some("프로젝트·세션별 재정의가 없을 때 적용되는 기본 권한 수준입니다."),
+            "기본 실행 권한",
+            Some("사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다."),
         );
-        let mut level_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let mut level_grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(8.0));
         for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
-            let active = self.settings.autonomy.default == *lvl;
+            let active =
+                normalize_autonomy_level(Some(&self.settings.autonomy.default)).unwrap_or("auto")
+                    == *lvl;
+            let is_full = *lvl == "full";
+            let (glyph, badge_label, badge_tone) = autonomy_badge_spec(lvl);
             let lvl_owned = (*lvl).to_string();
+            let card_bg = if active && is_full {
+                danger_bg
+            } else if active {
+                palette.tint_bg(palette.ember)
+            } else {
+                rgb(palette.s2)
+            };
+            let card_border = if active && is_full {
+                danger_border
+            } else if active {
+                palette.tint_border(palette.ember)
+            } else {
+                rgba(palette.line)
+            };
+            let title_color = if active && is_full {
+                danger_fg
+            } else if active {
+                rgb(palette.ember)
+            } else {
+                rgb(palette.fg)
+            };
             level_grid = level_grid.child(
                 div()
                     .id(SharedString::from(format!("settings-autonomy-{lvl}")))
                     .flex_1()
                     .min_w(px(220.0))
+                    .max_w_full()
                     .p(px(12.0))
                     .rounded(px(radius::LG))
-                    .bg(if active {
-                        palette.tint_bg(palette.ember)
-                    } else {
-                        rgb(palette.s2)
-                    })
+                    .bg(card_bg)
                     .border_1()
-                    .border_color(if active {
-                        palette.tint_border(palette.ember)
-                    } else {
-                        rgba(palette.line)
-                    })
+                    .border_color(card_border)
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2236,35 +2333,72 @@ impl SettingsPane {
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(
+                    .gap(px(6.0))
+                    .child(self.probe_children(
+                        "autonomy-card-hdr",
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .max_w_full()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active {
-                                        rgb(palette.ember)
-                                    } else {
-                                        rgb(palette.fg)
-                                    })
+                                    .text_color(title_color)
                                     .child(*title),
                             )
-                            .child(neutral_chip(palette, *lvl)),
-                    )
+                            .child(status_pill(palette, glyph, badge_label, badge_tone)),
+                    ))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg3))
                             .child(*desc),
                     ),
             );
         }
-        autonomy_card = autonomy_card.child(level_grid);
+        autonomy_card = autonomy_card.child(self.probe_children("autonomy-grid", level_grid));
+        let any_full_active =
+            normalize_autonomy_level(Some(&self.settings.autonomy.default)) == Some("full")
+                || self
+                    .selected_project_id
+                    .as_ref()
+                    .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+                    .is_some_and(|p| self.effective_project_autonomy(p) == "full");
+        let guard_notice = if any_full_active {
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(11.5))
+                .text_color(danger_fg)
+                .child("경고: 전체 허용(위험) 모드가 켜져 있습니다. 사람이 연 코딩 세션은 확인과 샌드박스 제한을 건너뛰며 실행됩니다. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한됩니다.")
+        } else {
+            well_surface(palette)
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(9.0))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg2))
+                .child("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.")
+        };
+        autonomy_card =
+            autonomy_card.child(self.probe_children("autonomy-guard-notice", div().w_full().min_w_0().child(guard_notice)));
         col = col.child(autonomy_card);
 
         let mut proj_card = Self::render_section_card(
@@ -2307,7 +2441,7 @@ impl SettingsPane {
                 let ci_on = self.project_ci_env.get(&proj.id).copied().unwrap_or(true);
                 let pid_ci = proj.id.clone();
                 let pid_wf = proj.id.clone();
-                let current_autonomy = proj.autonomy_mode.clone();
+                let current_autonomy = self.effective_project_autonomy(&proj);
                 let current_prov = proj
                     .default_provider
                     .clone()
@@ -2346,9 +2480,15 @@ impl SettingsPane {
                     .child(Self::render_setting_row(
                         palette,
                         "프로젝트 기본 권한 모드",
-                        Some(format!("현재: {current_autonomy}")),
+                        Some(format!("현재: {}", autonomy_label_ko(&current_autonomy))),
                         {
-                            let mut apills = div().flex().flex_wrap().gap(px(4.0));
+                            let mut apills = div()
+                                .w_full()
+                                .min_w_0()
+                                .max_w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let pid_au = proj.id.clone();
                                 let lvl_s = (*lvl).to_string();
@@ -2357,25 +2497,19 @@ impl SettingsPane {
                                     *title,
                                     current_autonomy == *lvl,
                                     palette,
-                                    move |this, _, cx| {
-                                        if let Some(p) =
-                                            this.projects.iter_mut().find(|x| x.id == pid_au)
-                                        {
-                                            p.autonomy_mode = lvl_s.clone();
-                                        }
+                                    move |this, _, _| {
                                         (this.callbacks.on_patch_project)(
                                             pid_au.clone(),
                                             ProjectSettingsPatch {
-                                                autonomy_mode: Some(lvl_s.clone()),
+                                                autonomy: Some(lvl_s.clone()),
                                                 ..Default::default()
                                             },
                                         );
-                                        cx.notify();
                                     },
                                     cx,
                                 ));
                             }
-                            apills
+                            self.probe_children("proj-autonomy-pills", apills)
                         },
                     ))
                     .child(Self::render_setting_row(
@@ -4282,8 +4416,8 @@ pub fn measure_settings_pane_layout_in_window(
         default_provider: Some("claude".to_string()),
         default_model: Some("opus".to_string()),
         default_effort: Some("medium".to_string()),
-        autonomy: None,
-        autonomy_mode: "auto".to_string(),
+        autonomy: Some("auto".to_string()),
+        autonomy_mode: "assisted".to_string(),
         pinned: true,
         sort_order: 0,
         kind: "github".to_string(),
@@ -4382,107 +4516,174 @@ pub fn measure_settings_pane_layout_in_window(
 
     for mode in themes {
         for tab in SettingsTab::ALL {
-            pane.update(cx, |p, cx| {
-                p.theme_mode = mode;
-                p.active_tab = tab;
-                cx.notify();
-            });
-
-            for (win_w, win_h) in viewports {
-                let container_w = (win_w - 260.0).min(win_w);
-                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-                let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
-                    Rc::new(RefCell::new(Vec::new()));
-
-                let outer_capture = Rc::clone(&outer_slot);
-                let inner_capture = Rc::clone(&children_slot);
-
-                let content = pane.update(cx, |p, cx| {
-                    p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+            let autonomy_modes: &[&str] = if tab == SettingsTab::Environment {
+                &["auto", "full"]
+            } else {
+                &["auto"]
+            };
+            for &autonomy_default in autonomy_modes {
+                pane.update(cx, |p, cx| {
+                    p.theme_mode = mode;
+                    p.active_tab = tab;
+                    p.settings.autonomy.default = autonomy_default.to_string();
+                    cx.notify();
                 });
-                let measured_content = div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .min_w_0()
-                    .on_children_prepainted(move |children, _, _| {
-                        inner_capture.borrow_mut().extend(children);
-                    })
-                    .child(content);
-                let mut root = div()
-                    .w(px(container_w))
-                    .px(px(24.0))
-                    .py(px(24.0))
-                    .flex()
-                    .justify_center()
-                    .on_children_prepainted(move |children, _, _| {
-                        if let Some(first) = children.first().copied() {
-                            *outer_capture.borrow_mut() = Some(first);
+
+                for (win_w, win_h) in viewports {
+                    let container_w = (win_w - 260.0).min(win_w);
+                    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                    let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let probe_slot: SettingsLayoutProbe =
+                        Rc::new(RefCell::new(Vec::new()));
+
+                    let outer_capture = Rc::clone(&outer_slot);
+                    let inner_capture = Rc::clone(&children_slot);
+
+                    let content = pane.update(cx, |p, cx| {
+                        p.layout_probe = Some(Rc::clone(&probe_slot));
+                        p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+                    });
+                    let measured_content = div()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .min_w_0()
+                        .on_children_prepainted(move |children, _, _| {
+                            inner_capture.borrow_mut().extend(children);
+                        })
+                        .child(content);
+                    let mut root = div()
+                        .w(px(container_w))
+                        .px(px(24.0))
+                        .py(px(24.0))
+                        .flex()
+                        .justify_center()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(first) = children.first().copied() {
+                                *outer_capture.borrow_mut() = Some(first);
+                            }
+                        })
+                        .child(measured_content)
+                        .into_any_element();
+
+                    let available = size(
+                        AvailableSpace::Definite(px(container_w)),
+                        AvailableSpace::Definite(px(win_h)),
+                    );
+                    root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+                    pane.update(cx, |p, _| {
+                        p.layout_probe = None;
+                    });
+
+                    let root_bounds = outer_slot
+                        .borrow()
+                        .ok_or_else(|| format!("missing root bounds for {tab:?} at {win_w}x{win_h}"))?;
+                    let inner_children = children_slot.borrow();
+                    if inner_children.is_empty() {
+                        return Err(format!("missing inner children for {tab:?} at {win_w}x{win_h}"));
+                    }
+
+                    let outer_left = 24.0_f32;
+                    let outer_right = container_w - 24.0_f32;
+                    let root_left = f32::from(root_bounds.left());
+                    let root_right = f32::from(root_bounds.right());
+                    let root_width = f32::from(root_bounds.size.width);
+                    let root_height = f32::from(root_bounds.size.height);
+
+                    if root_width <= 0.0 || root_height <= 0.0 {
+                        return Err(format!(
+                            "zero-size settings pane on {tab:?} at {win_w}x{win_h} ({mode:?}): {root_width}x{root_height}"
+                        ));
+                    }
+                    if root_left < outer_left - 0.5 || root_right > outer_right + 0.5 {
+                        return Err(format!(
+                            "horizontal overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
+                        ));
+                    }
+                    if let (Some(first_c), Some(last_c)) = (inner_children.first(), inner_children.last()) {
+                        let top_pad = f32::from(first_c.top()) - f32::from(root_bounds.top());
+                        let bottom_pad = f32::from(root_bounds.bottom()) - f32::from(last_c.bottom());
+                        if (top_pad - bottom_pad).abs() > 1.5 {
+                            return Err(format!(
+                                "asymmetric vertical padding on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): top={top_pad:.1} bottom={bottom_pad:.1}"
+                            ));
                         }
-                    })
-                    .child(measured_content)
-                    .into_any_element();
-
-                let available = size(
-                    AvailableSpace::Definite(px(container_w)),
-                    AvailableSpace::Definite(px(win_h)),
-                );
-                root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
-
-                let root_bounds = outer_slot
-                    .borrow()
-                    .ok_or_else(|| format!("missing root bounds for {tab:?} at {win_w}x{win_h}"))?;
-                let inner_children = children_slot.borrow();
-                if inner_children.is_empty() {
-                    return Err(format!("missing inner children for {tab:?} at {win_w}x{win_h}"));
-                }
-
-                let outer_left = 24.0_f32;
-                let outer_right = container_w - 24.0_f32;
-                let root_left = f32::from(root_bounds.left());
-                let root_right = f32::from(root_bounds.right());
-                let root_width = f32::from(root_bounds.size.width);
-                let root_height = f32::from(root_bounds.size.height);
-
-                if root_width <= 0.0 || root_height <= 0.0 {
-                    return Err(format!(
-                        "zero-size settings pane on {tab:?} at {win_w}x{win_h} ({mode:?}): {root_width}x{root_height}"
-                    ));
-                }
-                if root_left < outer_left - 0.5 || root_right > outer_right + 0.5 {
-                    return Err(format!(
-                        "horizontal overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
-                    ));
-                }
-                for (c_ix, child_bounds) in inner_children.iter().enumerate() {
-                    let c_left = f32::from(child_bounds.left());
-                    let c_right = f32::from(child_bounds.right());
-                    let c_w = f32::from(child_bounds.size.width);
-                    let c_h = f32::from(child_bounds.size.height);
-                    if c_w <= 0.0 || c_h <= 0.0 {
-                        return Err(format!(
-                            "zero-size child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w}x{c_h}"
-                        ));
                     }
-                    if c_left < root_left - 0.5 || c_right > root_right + 0.5 {
-                        return Err(format!(
-                            "child #{c_ix} overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): child=[{c_left}..{c_right}] root=[{root_left}..{root_right}]"
-                        ));
+                    for (c_ix, child_bounds) in inner_children.iter().enumerate() {
+                        let c_left = f32::from(child_bounds.left());
+                        let c_right = f32::from(child_bounds.right());
+                        let c_w = f32::from(child_bounds.size.width);
+                        let c_h = f32::from(child_bounds.size.height);
+                        if c_w <= 0.0 || c_h <= 0.0 {
+                            return Err(format!(
+                                "zero-size child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w}x{c_h}"
+                            ));
+                        }
+                        if c_w < 28.0 && c_h > 44.0 {
+                            return Err(format!(
+                                "vertical crush child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w:.1}x{c_h:.1}"
+                            ));
+                        }
+                        if c_left < root_left - 0.5 || c_right > root_right + 0.5 {
+                            return Err(format!(
+                                "child #{c_ix} overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): child=[{c_left}..{c_right}] root=[{root_left}..{root_right}]"
+                            ));
+                        }
+                    }
+
+                    let probed = probe_slot.borrow();
+                    if tab == SettingsTab::Environment {
+                        for req in [
+                            "autonomy-grid",
+                            "autonomy-card-hdr",
+                            "autonomy-guard-notice",
+                            "proj-autonomy-pills",
+                        ] {
+                            if !probed.iter().any(|(tag, _)| tag.starts_with(req)) {
+                                return Err(format!(
+                                    "missing probe tag '{req}' on Environment ({autonomy_default}) at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                        }
+                    }
+                    for (tag, pb) in probed.iter() {
+                        let pw = f32::from(pb.size.width);
+                        let ph = f32::from(pb.size.height);
+                        let pl = f32::from(pb.left());
+                        let pr = f32::from(pb.right());
+                        if pw <= 0.0 || ph <= 0.0 {
+                            return Err(format!(
+                                "zero-size probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): {pw}x{ph}"
+                            ));
+                        }
+                        if pw < 28.0 && ph > 44.0 {
+                            return Err(format!(
+                                "vertical crush probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): {pw:.1}x{ph:.1}"
+                            ));
+                        }
+                        if pl < root_left - 0.5 || pr > root_right + 0.5 {
+                            return Err(format!(
+                                "probe overflow {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): [{pl:.1}..{pr:.1}] outside [{root_left:.1}..{root_right:.1}]"
+                            ));
+                        }
+                    }
+
+                    if autonomy_default == "auto" {
+                        measurements.push(SettingsLayoutMeasurement {
+                            theme: mode,
+                            tab,
+                            window_width: win_w,
+                            window_height: win_h,
+                            container_width: container_w,
+                            outer_left,
+                            outer_right,
+                            root_left,
+                            root_right,
+                            root_width,
+                            root_height,
+                        });
                     }
                 }
-
-                measurements.push(SettingsLayoutMeasurement {
-                    theme: mode,
-                    tab,
-                    window_width: win_w,
-                    window_height: win_h,
-                    container_width: container_w,
-                    outer_left,
-                    outer_right,
-                    root_left,
-                    root_right,
-                    root_width,
-                    root_height,
-                });
             }
         }
     }
@@ -4535,16 +4736,60 @@ mod tests {
             "루트 디렉터리",
             "글로벌 킬 스위치",
             "원격 HTTPS 엔드포인트",
+            "당신",
+            "AI 제공자",
+            "사용자 승인",
         ] {
             assert!(!prod_src.contains(stale), "stale literal copy: {stale}");
         }
+        assert!(!prod_src.contains(concat!("rgb", "(0x")));
+        assert!(!prod_src.contains(concat!("rgba", "(0x")));
         for required in [
             "AgentFlow 데이터 폴더",
             "저장 폴더 경로",
             "자동 작업 전체 긴급 정지",
             "허용된 외부 모델 주소(HTTPS)",
+            "자동 · 워크스페이스 편집 (기본 권장)",
+            "전체 허용 (위험 · 모든 확인 건너뛰기)",
         ] {
             assert!(prod_src.contains(required), "missing updated copy: {required}");
         }
+    }
+
+    #[test]
+    fn effective_project_autonomy_prefers_session_autonomy_over_workflow_assisted() {
+        let mut proj = Project {
+            id: "p1".to_string(),
+            name: "P1".to_string(),
+            slug: "p1".to_string(),
+            path: "/tmp/p1".to_string(),
+            is_git_repo: true,
+            default_branch: None,
+            default_provider: None,
+            default_model: None,
+            default_effort: None,
+            autonomy: None,
+            autonomy_mode: "assisted".to_string(),
+            pinned: false,
+            sort_order: 0,
+            kind: "local".to_string(),
+            github: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            archived_at: None,
+        };
+        assert_eq!(resolve_project_autonomy(&proj, "auto"), "auto");
+        assert_eq!(resolve_project_autonomy(&proj, "full"), "full");
+        assert_eq!(resolve_project_autonomy(&proj, "unknown"), "auto");
+
+        proj.autonomy_mode = "supervised".to_string();
+        assert_eq!(resolve_project_autonomy(&proj, "auto"), "supervised");
+
+        proj.autonomy = Some("  FULL ".to_string());
+        assert_eq!(resolve_project_autonomy(&proj, "auto"), "full");
+
+        assert_eq!(normalize_autonomy_level(Some("ReadOnly")), Some("read_only"));
+        assert_eq!(normalize_autonomy_level(Some(" read-only ")), Some("read_only"));
+        assert_eq!(normalize_autonomy_level(Some("SUPERVISED")), Some("supervised"));
     }
 }

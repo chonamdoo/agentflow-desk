@@ -91,6 +91,8 @@ pub struct SessionRecord {
     pub session_mode: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lens: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub start_meta: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

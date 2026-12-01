@@ -167,6 +167,7 @@ pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         af_scope,
         session_mode,
         lens,
+        start_meta,
     })
 }
 

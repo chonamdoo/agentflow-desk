@@ -16,7 +16,7 @@ use af_desk_server::lock::is_pid_alive;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
     CliTurnInvocationInput, MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, RolePromptContext,
-    ToolProfile, build_cli_turn_invocation, build_role_system_prompt_for_date,
+    ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation, build_role_system_prompt_for_date,
     current_utc_date_instruction, finalize_capped_stream_bytes, is_safe_child_pgid,
     tool_profile_for_session_role,
 };
@@ -938,6 +938,7 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
         role_prompt: Some(&pm_prompt),
         handoff_context: None,
         tool_profile: ToolProfile::WriteWorker,
+        permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
     });
     assert!(!write_inv.args.iter().any(|arg| arg == "--tools"));
     let bot_ro = build_bot_pass_invocation(

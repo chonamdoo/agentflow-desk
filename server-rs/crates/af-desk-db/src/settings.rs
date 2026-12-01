@@ -177,6 +177,56 @@ pub fn resolve_enabled_provider(
     })
 }
 
+/// Normalizes an Option 1 workspace autonomy level (`read_only`, `supervised`, `auto`, or `full`).
+pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("read_only" | "readonly" | "read-only") => Some("read_only"),
+        Some("supervised") => Some("supervised"),
+        Some("auto") => Some("auto"),
+        Some("full") => Some("full"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_unattended_started_by(started_by: &Value) -> bool {
+    let kind = match started_by {
+        Value::String(s) => s.trim(),
+        Value::Object(obj) => obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default(),
+        _ => "",
+    };
+    !kind.is_empty()
+        && !kind.eq_ignore_ascii_case("human")
+        && !kind.eq_ignore_ascii_case("user")
+}
+
+pub(crate) fn is_unattended_session_input(input: &Value) -> bool {
+    let has_automation_run = input
+        .get("automationRunId")
+        .or_else(|| input.get("automation_run_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_automation_run {
+        return true;
+    }
+    input
+        .get("startedBy")
+        .is_some_and(is_unattended_started_by)
+}
+
+pub(crate) fn with_autonomy_explicit_meta(start_meta: Option<&Value>, explicit: bool) -> Value {
+    let mut map = start_meta
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert("autonomyExplicit".to_string(), Value::Bool(explicit));
+    Value::Object(map)
+}
+
 /// Resolves an enabled provider into `body["provider"]` using explicit override, preference, project, role, default, and known fallbacks.
 pub fn resolve_session_body_with_enabled_provider(
     db: &crate::DeskDb,
@@ -216,11 +266,9 @@ pub fn resolve_session_body_with_enabled_provider(
     if let Some(pref) = preferred_provider {
         push_unique(pref);
     }
-    if let Some(pid) = project_id
-        && let Ok(project) = db.get_project(pid)
-        && let Some(def) = project.default_provider
-    {
-        push_unique(&def);
+    let project = project_id.and_then(|pid| db.get_project(pid).ok());
+    if let Some(def) = project.as_ref().and_then(|p| p.default_provider.as_deref()) {
+        push_unique(def);
     }
     if let Some(role_prov) = settings
         .get("providers")
@@ -253,6 +301,25 @@ pub fn resolve_session_body_with_enabled_provider(
         json!({})
     };
     let resolved_account_id = resolve_session_account_id(db, &chosen, body);
+    let explicit_autonomy = normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
+    let unattended = is_unattended_session_input(body);
+    let (resolved_autonomy, autonomy_explicit) = if let Some(explicit) = explicit_autonomy {
+        (explicit, true)
+    } else if unattended {
+        ("supervised", false)
+    } else {
+        let project_autonomy = project.as_ref().and_then(|p| {
+            normalize_autonomy_level(p.autonomy.as_deref())
+                .or_else(|| normalize_autonomy_level(Some(p.autonomy_mode.as_str())))
+        });
+        let settings_autonomy = normalize_autonomy_level(
+            settings
+                .get("autonomy")
+                .and_then(|a| a.get("default"))
+                .and_then(Value::as_str),
+        );
+        (project_autonomy.or(settings_autonomy).unwrap_or("auto"), false)
+    };
     if let Some(obj) = out.as_object_mut() {
         obj.insert("provider".to_string(), Value::String(chosen));
         match resolved_account_id {
@@ -263,6 +330,12 @@ pub fn resolve_session_body_with_enabled_provider(
                 obj.remove("accountId");
             }
         }
+        obj.insert(
+            "autonomy".to_string(),
+            Value::String(resolved_autonomy.to_string()),
+        );
+        let next_meta = with_autonomy_explicit_meta(obj.get("startMeta"), autonomy_explicit);
+        obj.insert("startMeta".to_string(), next_meta);
     }
     Ok(out)
 }
@@ -324,6 +397,9 @@ pub fn default_settings_json() -> Value {
             "disabled": [],
             "default": "claude",
             "roles": {}
+        },
+        "autonomy": {
+            "default": "auto"
         },
         "factory": {
             "enabled": false,
@@ -906,6 +982,140 @@ mod tests {
                 ..
             }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option1_autonomy_defaults_inheritance_and_unattended_protection() {
+        assert_eq!(
+            normalize_autonomy_level(Some("read_only")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some(" readonly ")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some("read-only")),
+            Some("read_only")
+        );
+        assert_eq!(normalize_autonomy_level(Some("auto")), Some("auto"));
+        assert_eq!(
+            normalize_autonomy_level(Some(" SUPERVISED ")),
+            Some("supervised")
+        );
+        assert_eq!(normalize_autonomy_level(Some("full")), Some("full"));
+        assert_eq!(normalize_autonomy_level(Some("assisted")), None);
+        assert_eq!(normalize_autonomy_level(Some("")), None);
+        assert_eq!(normalize_autonomy_level(None), None);
+
+        let defs = default_settings_json();
+        assert_eq!(defs["autonomy"]["default"], json!("auto"));
+
+        let dir = temp_dir("option1-autonomy");
+        let db =
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let (proj, _) = db
+            .create_project(&json!({ "path": proj_dir.display().to_string(), "name": "Opt1" }))
+            .expect("create project");
+
+        let human_default = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("human default");
+        assert_eq!(human_default["autonomy"], json!("auto"));
+        assert_eq!(human_default["startMeta"]["autonomyExplicit"], json!(false));
+
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "full" } }))
+            .expect("set global full");
+        let human_settings_full = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "pm",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("human inherits settings full");
+        assert_eq!(human_settings_full["autonomy"], json!("full"));
+        assert_eq!(
+            human_settings_full["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        let unattended_blocked = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude", "startedBy": { "kind": "cron" } }),
+        )
+        .expect("unattended blocked");
+        assert_eq!(unattended_blocked["autonomy"], json!("supervised"));
+        assert_eq!(
+            unattended_blocked["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        db.update_project(&proj.id, &json!({ "autonomy": "supervised" }))
+            .expect("set project autonomy");
+        let human_proj_override = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("project autonomy overrides settings");
+        assert_eq!(human_proj_override["autonomy"], json!("supervised"));
+        assert_eq!(
+            human_proj_override["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+
+        let human_explicit = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex", "autonomy": "full" }),
+        )
+        .expect("explicit overrides project");
+        assert_eq!(human_explicit["autonomy"], json!("full"));
+        assert_eq!(
+            human_explicit["startMeta"]["autonomyExplicit"],
+            json!(true)
+        );
+
+        db.update_project(&proj.id, &json!({ "autonomy": null }))
+            .expect("clear project autonomy");
+        db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "read_only" } }))
+            .expect("set global read_only");
+        let human_read_only = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "worker",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "codex" }),
+        )
+        .expect("human inherits settings read_only");
+        assert_eq!(human_read_only["autonomy"], json!("read_only"));
+        assert_eq!(
+            human_read_only["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

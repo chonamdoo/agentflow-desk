@@ -1730,7 +1730,12 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(orch_agy.contains("Beta Mobile"));
 
     let worker_args = &turns[7].1;
-    assert!(!worker_args.iter().any(|a| a == "--append-system-prompt"));
+    let wsys_idx = worker_args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("claude worker receives default unified instructions");
+    assert!(worker_args[wsys_idx + 1].contains("[Global Instructions]"));
+    assert!(worker_args[wsys_idx + 1].contains("기본 점검 기준 (10항목)"));
     let worker_joined = worker_args.join("\n");
     assert!(!worker_joined.contains("AgentFlow Project Manager"));
     assert!(!worker_joined.contains("AgentFlow Home Orchestrator"));
@@ -1864,12 +1869,17 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
             .windows(2)
             .any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=high")
     );
-    let (handoff, current_prompt) = turns[1]
+    let (prefix, current_prompt) = turns[1]
         .1
         .last()
         .unwrap()
         .split_once("\n\n[User Message]\n")
         .expect("switched provider receives handoff");
+    assert!(prefix.starts_with("[Role & Workspace Context]\n[Global Instructions]\n"));
+    let handoff_idx = prefix
+        .find("[Previous Conversation Handoff]\n")
+        .expect("switched provider receives previous conversation handoff section");
+    let handoff = &prefix[handoff_idx..];
     assert!(handoff.starts_with("[Previous Conversation Handoff]\n"));
     assert!(handoff.contains("keep this context"));
     assert!(handoff.contains("provider-ok"));

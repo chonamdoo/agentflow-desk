@@ -92,6 +92,7 @@ fn sample_agent_files() -> (Vec<AgentConfigFileDescriptor>, AgentConfigFileConte
         exists: true,
         content: "# 에이전트 기본 지침\n\n- 모든 응답은 한국어로 명확하게 작성합니다.\n- 변경 후 테스트를 실행합니다.\n".to_string(),
         sha256: "0123456789abcdef0123456789abcdef".to_string(),
+        ..Default::default()
     };
     (files, loaded)
 }

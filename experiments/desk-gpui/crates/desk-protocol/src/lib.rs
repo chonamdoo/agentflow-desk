@@ -80,14 +80,14 @@ pub use af_ops::{
 pub use agent_config::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigFilesResponse, AgentConfigHooksResponse, AgentConfigMcpResponse,
-    AgentConfigSkillsResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem,
-    BiometricChallengeResponse, BotTicketActionResponse, ChannelActionTicket,
-    ChannelIngressResponse, ChannelOkResponse, ChannelPairingRecord, ChannelPairingsResponse,
-    ChannelTicketsResponse, ConfirmChannelPairingBody, ConfirmChannelPairingResponse,
-    CreateChannelTicketRequest, InboundEmailPreviewRequest, InboundEmailPreviewResponse,
-    InboundTestRequest, InboundTestResponse, LoadedSessionAgentConfig,
-    RequestChannelPairingBody, RequestChannelPairingResponse, WriteAgentConfigFileRequest,
-    WriteAgentConfigFileResponse,
+    AgentConfigSkillsResponse, AgentConfigSyncCliRequest, AgentConfigSyncCliResponse,
+    AgentHookItem, AgentMcpServerItem, AgentSkillItem, BiometricChallengeResponse,
+    BotTicketActionResponse, ChannelActionTicket, ChannelIngressResponse, ChannelOkResponse,
+    ChannelPairingRecord, ChannelPairingsResponse, ChannelTicketsResponse, CliSyncTargetOutcome,
+    ConfirmChannelPairingBody, ConfirmChannelPairingResponse, CreateChannelTicketRequest,
+    InboundEmailPreviewRequest, InboundEmailPreviewResponse, InboundTestRequest,
+    InboundTestResponse, LoadedSessionAgentConfig, RequestChannelPairingBody,
+    RequestChannelPairingResponse, WriteAgentConfigFileRequest, WriteAgentConfigFileResponse,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,

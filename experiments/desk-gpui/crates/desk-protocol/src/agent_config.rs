@@ -404,6 +404,8 @@ pub struct AgentConfigFileDescriptor {
     #[serde(default)]
     pub exists: bool,
     #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
@@ -421,14 +423,32 @@ pub struct AgentConfigFileDescriptor {
     pub modified_at: Option<String>,
     #[serde(default)]
     pub on_demand: Option<bool>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
 }
 
 impl AgentConfigFileDescriptor {
+    pub fn is_primary(&self) -> bool {
+        matches!(self.role.as_deref(), Some("primary"))
+            || self.root.eq_ignore_ascii_case("agentflow")
+            || self.path.eq_ignore_ascii_case("INSTRUCTIONS.md")
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        matches!(self.role.as_deref(), Some("legacy"))
+            || (!self.is_primary()
+                && (self.path.eq_ignore_ascii_case("CLAUDE.md")
+                    || self.path.eq_ignore_ascii_case("AGENTS.md")
+                    || self.path.eq_ignore_ascii_case("GEMINI.md")))
+    }
+
     pub fn resolved_provider(&self) -> &str {
         if let Some(p) = self.provider.as_deref().filter(|s| !s.is_empty()) {
             return p;
         }
-        if self.root.eq_ignore_ascii_case("codex") || self.path.eq_ignore_ascii_case("AGENTS.md") {
+        if self.is_primary() {
+            "all"
+        } else if self.root.eq_ignore_ascii_case("codex") || self.path.eq_ignore_ascii_case("AGENTS.md") {
             "codex"
         } else {
             "claude"
@@ -450,7 +470,9 @@ impl AgentConfigFileDescriptor {
         if let Some(k) = self.kind.as_deref().filter(|s| !s.is_empty()) {
             return k;
         }
-        if self.path.contains("skills") {
+        if self.is_primary() {
+            "instructions"
+        } else if self.path.contains("skills") {
             "skill"
         } else if self.path.contains("agents") && !self.path.eq_ignore_ascii_case("AGENTS.md") {
             "subagent"
@@ -487,6 +509,8 @@ pub struct AgentConfigFileContent {
     pub path: String,
     #[serde(default)]
     pub exists: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_default: bool,
     #[serde(default)]
     pub content: String,
     #[serde(default)]
@@ -781,6 +805,42 @@ pub struct AgentConfigDiffResponse {
     pub items: Vec<Value>,
     #[serde(default)]
     pub result: Option<Value>,
+}
+
+/// Per-target outcome returned by `POST /api/agent-config/sync-cli`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliSyncTargetOutcome {
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+}
+
+/// Request payload for `POST /api/agent-config/sync-cli`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigSyncCliRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+}
+
+/// Response from `POST /api/agent-config/sync-cli`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigSyncCliResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub outcomes: Vec<CliSyncTargetOutcome>,
 }
 
 impl DeskClient {
@@ -1101,6 +1161,28 @@ impl DeskClient {
         self.send_agent_config_url(Method::POST, url, Some(body))
             .await
     }
+
+    /// Calls `POST /api/agent-config/sync-cli`.
+    pub async fn sync_agent_config_to_cli(
+        &self,
+        project_id: Option<&str>,
+        targets: Option<&[String]>,
+    ) -> Result<AgentConfigSyncCliResponse, DeskError> {
+        let clean_project = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let url = self.url_with_optional_project(
+            "api/agent-config/sync-cli",
+            clean_project.as_deref(),
+        )?;
+        let body = AgentConfigSyncCliRequest {
+            project_id: clean_project,
+            targets: targets.map(|items| items.to_vec()),
+        };
+        self.send_agent_config_url(Method::POST, url, Some(&body))
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1230,5 +1312,144 @@ mod tests {
         assert_eq!(v["pairingId"], "pair-99");
         assert_eq!(v["confirmationCode"], "ABCD1234");
         assert_eq!(v["confirmedHuman"], true);
+    }
+
+    #[test]
+    fn decodes_primary_and_legacy_file_roles_and_cli_sync_outcomes() {
+        let files: AgentConfigFilesResponse = serde_json::from_value(json!({
+            "files": [
+                {
+                    "root": "agentflow",
+                    "path": "INSTRUCTIONS.md",
+                    "exists": true,
+                    "role": "primary",
+                    "provider": "all",
+                    "scope": "project"
+                },
+                {
+                    "root": "claude",
+                    "path": "CLAUDE.md",
+                    "exists": true,
+                    "role": "legacy"
+                },
+                {
+                    "root": "codex",
+                    "path": "AGENTS.md",
+                    "exists": false
+                }
+            ],
+            "autoMemoryDir": "/tmp/auto-memory"
+        }))
+        .unwrap();
+        assert_eq!(files.files.len(), 3);
+        assert!(files.files[0].is_primary());
+        assert!(!files.files[0].is_legacy());
+        assert_eq!(files.files[0].resolved_provider(), "all");
+        assert_eq!(files.files[0].resolved_kind(), "instructions");
+        assert!(files.files[1].is_legacy());
+        assert!(!files.files[1].is_primary());
+        assert!(files.files[2].is_legacy());
+
+        let sync_resp: AgentConfigSyncCliResponse = serde_json::from_value(json!({
+            "ok": true,
+            "outcomes": [
+                { "root": "claude", "path": "CLAUDE.md", "status": "synced", "backupPath": "/Users/test/.claude/CLAUDE.md.bak-123" },
+                { "root": "codex", "path": "AGENTS.md", "status": "skipped", "reason": "not installed" },
+                { "root": "agy", "path": "GEMINI.md", "status": "error", "reason": "symlink rejected" }
+            ]
+        }))
+        .unwrap();
+        assert!(sync_resp.ok);
+        assert_eq!(sync_resp.outcomes.len(), 3);
+        assert_eq!(sync_resp.outcomes[0].status, "synced");
+        assert_eq!(
+            sync_resp.outcomes[0].backup_path.as_deref(),
+            Some("/Users/test/.claude/CLAUDE.md.bak-123")
+        );
+        assert_eq!(sync_resp.outcomes[1].reason.as_deref(), Some("not installed"));
+        assert_eq!(sync_resp.outcomes[2].status, "error");
+
+        let sync_null: AgentConfigSyncCliResponse =
+            serde_json::from_value(json!({ "ok": false, "outcomes": null })).unwrap();
+        assert!(!sync_null.ok);
+        assert!(sync_null.outcomes.is_empty());
+
+        let default_content: AgentConfigFileContent = serde_json::from_value(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "exists": false,
+            "isDefault": true,
+            "content": "# 기본 지침",
+            "sha256": "abc"
+        }))
+        .unwrap();
+        assert!(!default_content.exists);
+        assert!(default_content.is_default);
+
+        let omitted_default: AgentConfigFileContent = serde_json::from_value(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "exists": true,
+            "content": "# 사용자 지침",
+            "sha256": "def"
+        }))
+        .unwrap();
+        assert!(!omitted_default.is_default);
+
+        let null_default: AgentConfigFileContent = serde_json::from_value(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "exists": false,
+            "isDefault": null,
+            "content": "",
+            "sha256": ""
+        }))
+        .unwrap();
+        assert!(!null_default.is_default);
+    }
+
+    #[tokio::test]
+    async fn sync_agent_config_to_cli_posts_project_query_and_targets_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp_body = serde_json::to_string(&json!({
+                "ok": true,
+                "outcomes": [
+                    { "root": "claude", "path": "CLAUDE.md", "status": "synced" }
+                ]
+            }))
+            .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(http.as_bytes()).await.unwrap();
+            raw
+        });
+
+        let cfg = crate::DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let targets = vec!["claude".to_string()];
+        let res = client
+            .sync_agent_config_to_cli(Some("proj-1"), Some(&targets))
+            .await
+            .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.outcomes.len(), 1);
+        assert_eq!(res.outcomes[0].root, "claude");
+        assert_eq!(res.outcomes[0].status, "synced");
+
+        let req_raw = server.await.unwrap();
+        assert!(req_raw.starts_with("POST /api/agent-config/sync-cli?projectId=proj-1 "));
+        assert!(req_raw.contains("\"targets\":[\"claude\"]"));
     }
 }

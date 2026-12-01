@@ -15,6 +15,7 @@ use af_redact::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::agent_instructions::load_effective_instructions;
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoomRoute, RoomRouteAction, RoomRouteSpec, RoutingCall, RoutingToolset};
 use crate::bot_chat_runner::{
@@ -28,8 +29,8 @@ use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, ProviderCli, ToolProfile,
-    UsagePersistenceTarget, UsageSnapshotSink, is_agy_provider, merge_activity_events,
-    persist_usage_snapshot, resolve_agy_env_for_session,
+    UsagePersistenceTarget, UsageSnapshotSink, combine_role_and_shared_instructions,
+    is_agy_provider, merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
@@ -498,26 +499,32 @@ fn room_mode_contract(mode: &str, targeted_single: bool, via_routing_tool: bool)
     }
 }
 
-fn build_room_role_prompt(
-    bot: &Value,
-    instructions: Option<&str>,
-    snapshot: &RoomExecutionSnapshot,
-    active_members: &[String],
-    bots_by_id: &HashMap<String, Value>,
-    mode_contract: &str,
+struct RoomRolePromptParams<'a> {
+    bot: &'a Value,
+    instructions: Option<&'a str>,
+    shared_instructions: Option<&'a str>,
+    snapshot: &'a RoomExecutionSnapshot,
+    active_members: &'a [String],
+    bots_by_id: &'a HashMap<String, Value>,
+    mode_contract: &'a str,
     remaining_hops: usize,
-) -> String {
-    let bot_id = bot["botId"].as_str().unwrap_or("bot");
-    let display_name = sanitize_display_name(bot, bot_id);
-    let role = bot["role"].as_str().unwrap_or("assistant");
-    let roster_lines: Vec<String> = active_members
+}
+
+fn build_room_role_prompt(params: &RoomRolePromptParams<'_>) -> String {
+    let bot_id = params.bot["botId"].as_str().unwrap_or("bot");
+    let display_name = sanitize_display_name(params.bot, bot_id);
+    let role = params.bot["role"].as_str().unwrap_or("assistant");
+    let roster_lines: Vec<String> = params
+        .active_members
         .iter()
         .map(|member_id| {
-            let member_name = bots_by_id
+            let member_name = params
+                .bots_by_id
                 .get(member_id)
                 .map(|b| sanitize_display_name(b, member_id))
                 .unwrap_or_else(|| member_id.clone());
-            let member_role = bots_by_id
+            let member_role = params
+                .bots_by_id
                 .get(member_id)
                 .and_then(|b| b["role"].as_str())
                 .unwrap_or("assistant");
@@ -526,14 +533,24 @@ fn build_room_role_prompt(
         .collect();
 
     let mut out = format!(
-        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {}, remaining hops: {remaining_hops})\nInvited Bots:\n{}\n\n{mode_contract}",
-        snapshot.name,
-        snapshot.mode,
+        "You are {display_name} (id: {bot_id}). Your role is {role}.\n{ROOM_RESPONSE_GUIDANCE}\n\n[Group Room Context]\nRoom: {} (mode: {}, remaining hops: {})\nInvited Bots:\n{}\n\n{}",
+        params.snapshot.name,
+        params.snapshot.mode,
+        params.remaining_hops,
         roster_lines.join("\n"),
+        params.mode_contract,
     );
-    if let Some(custom) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(custom) = params.instructions.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("\n\n[Bot Instructions]\n");
         out.push_str(custom);
+    }
+    if let Some(shared) = params
+        .shared_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\n\n");
+        out.push_str(shared);
     }
     out
 }
@@ -962,17 +979,19 @@ async fn execute_single_room_bot_cli(
         None
     };
     let mode_contract = room_mode_contract(&snapshot.mode, targeted_single, routing.is_some());
+    let shared_instructions = load_effective_instructions(&runtime.data_dir, None);
 
     if !is_deep_drill_bot(bot) {
-        let role_prompt = build_room_role_prompt(
+        let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
             bot,
-            instructions.as_deref(),
+            instructions: instructions.as_deref(),
+            shared_instructions: shared_instructions.as_deref(),
             snapshot,
             active_members,
             bots_by_id,
             mode_contract,
             remaining_hops,
-        );
+        });
         let label = format!("{display_name} 응답 생성 중…");
         return match run_room_cli_pass(
             &RoomCliRunParams {
@@ -1017,7 +1036,11 @@ async fn execute_single_room_bot_cli(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let pass1_role_prompt = build_deep_drill_pass1_role_prompt(&identity, pass1_instructions);
+    let pass1_role_prompt = combine_role_and_shared_instructions(
+        Some(build_deep_drill_pass1_role_prompt(&identity, pass1_instructions)),
+        shared_instructions.clone(),
+    )
+    .unwrap_or_default();
     let pass1_label = bot_progress_label(&display_name, "pass1");
     let pass1_output = match run_room_cli_pass(
         &RoomCliRunParams {
@@ -1071,15 +1094,16 @@ async fn execute_single_room_bot_cli(
     } else {
         redact_room_response(&extracted)
     };
-    let pass2_role_prompt = build_room_role_prompt(
+    let pass2_role_prompt = build_room_role_prompt(&RoomRolePromptParams {
         bot,
-        None,
+        instructions: None,
+        shared_instructions: shared_instructions.as_deref(),
         snapshot,
         active_members,
         bots_by_id,
         mode_contract,
         remaining_hops,
-    );
+    });
     let pass2_label = bot_progress_label(&display_name, "pass2");
     match run_room_cli_pass(
         &RoomCliRunParams {
@@ -1728,5 +1752,52 @@ mod tests {
                 allow_summary: true,
             }))
         );
+    }
+
+    #[test]
+    fn room_role_prompt_appends_shared_instructions_without_altering_bot_instructions() {
+        let dir = std::env::temp_dir().join(format!("room-shared-inst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            crate::agent_instructions::global_instructions_path(&dir),
+            "Room global guidance.",
+        )
+        .expect("write global instructions");
+
+        let shared = load_effective_instructions(&dir, None);
+        let bot = json!({ "botId": "bot-a", "displayName": "Alpha", "role": "reviewer" });
+        let mut bots_by_id = HashMap::new();
+        bots_by_id.insert("bot-a".to_string(), bot.clone());
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-1".to_string(),
+            name: "Design Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: Some("bot-a".to_string()),
+            state: "ACTIVE".to_string(),
+            turn_owner: None,
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            members: vec!["bot-a".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let prompt = build_room_role_prompt(&RoomRolePromptParams {
+            bot: &bot,
+            instructions: Some("Check edge cases."),
+            shared_instructions: shared.as_deref(),
+            snapshot: &snapshot,
+            active_members: &["bot-a".to_string()],
+            bots_by_id: &bots_by_id,
+            mode_contract: "Coordinator mode",
+            remaining_hops: 4,
+        });
+        assert!(prompt.contains("[Bot Instructions]\nCheck edge cases."));
+        assert!(prompt.contains("[Global Instructions]\nRoom global guidance."));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

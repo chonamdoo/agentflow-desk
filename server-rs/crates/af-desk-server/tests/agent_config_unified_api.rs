@@ -1,0 +1,1086 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::agent_instructions::DEFAULT_AGENTFLOW_INSTRUCTIONS_MD;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "agent-config-unified-test-token-0123456789abcdef0123456789";
+const ISOLATED_ENV_KEY: &str = "AF_AGENT_CONFIG_TEST_ISOLATED";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn run_with_isolated_home(test_name: &str) -> bool {
+    if std::env::var(ISOLATED_ENV_KEY).ok().as_deref() == Some("1") {
+        return false;
+    }
+    let home = unique_temp_dir("isolated-home");
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new(exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env("HOME", &home)
+        .env(ISOLATED_ENV_KEY, "1")
+        .output()
+        .expect("spawn isolated test");
+    let _ = fs::remove_dir_all(&home);
+    assert!(
+        out.status.success(),
+        "isolated test `{test_name}` failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-agentcfg-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-unified-test".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-agentcfg-test".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    }
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode json"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn unified_instructions_crud_files_diff_and_sync_cli() {
+    if run_with_isolated_home("unified_instructions_crud_files_diff_and_sync_cli") {
+        return;
+    }
+    let root = unique_temp_dir("crud-sync");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    let proj_dir = root.join("project");
+    let outside_dir = root.join("outside");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
+    fs::create_dir_all(home_dir.join(".codex")).expect("mkdir .codex");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "UnifiedProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create project: {created_proj}");
+    let pid = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, global_list) = http_req(port, Method::GET, "/api/agent-config/files", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(global_list["autoMemoryDir"], Value::Null);
+    let global_files = global_list["files"].as_array().expect("files");
+    assert_eq!(global_files[0]["root"], "agentflow");
+    assert_eq!(global_files[0]["path"], "INSTRUCTIONS.md");
+    assert_eq!(global_files[0]["role"], "primary");
+    assert_eq!(global_files[0]["scope"], "user");
+    assert_eq!(global_files[0]["exists"], false);
+    assert_eq!(global_files[0]["isDefault"], true);
+    assert!(
+        global_files
+            .iter()
+            .skip(1)
+            .all(|f| f["role"] == "legacy")
+    );
+
+    let (st, missing_global) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(missing_global["exists"], false);
+    assert_eq!(missing_global["isDefault"], true);
+    assert_eq!(missing_global["content"], DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+    let default_sha = missing_global["sha256"]
+        .as_str()
+        .expect("default sha256")
+        .to_string();
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
+
+    let (st, default_diff_same) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": DEFAULT_AGENTFLOW_INSTRUCTIONS_MD
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(default_diff_same["changed"], false);
+    assert_eq!(default_diff_same["isDefault"], true);
+    assert_eq!(default_diff_same["diff"], "");
+
+    let (st, default_diff_edit) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": format!("{DEFAULT_AGENTFLOW_INSTRUCTIONS_MD}\nExtra team rule\n")
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(default_diff_edit["changed"], true);
+    assert_eq!(default_diff_edit["isDefault"], true);
+    assert!(
+        default_diff_edit["diff"]
+            .as_str()
+            .expect("diff")
+            .contains("+Extra team rule")
+    );
+
+    let (st, default_sync) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "targets": ["claude"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "default sync-cli: {default_sync}");
+    assert_eq!(default_sync["ok"], true);
+    let default_synced_claude =
+        fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read default synced");
+    assert!(default_synced_claude.contains("기본 점검 기준"));
+    assert!(default_synced_claude.contains("8가지 설계·작성 원칙"));
+
+    let (st, default_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "role": "agent",
+            "title": "Default Instructions Session",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create default session: {default_sess}");
+    let default_sid = default_sess["sessionId"]
+        .as_str()
+        .expect("default sessionId")
+        .to_string();
+    let (st, default_loaded) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{default_sid}/agent-config/loaded"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let default_loaded_files = default_loaded["files"].as_array().expect("loaded files");
+    assert!(
+        default_loaded_files
+            .iter()
+            .any(|f| f["root"] == "agentflow" && f["role"] == "primary" && f["isDefault"] == true)
+    );
+
+    let (st, put_global) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": "Always run tests before finishing.\n",
+            "expectedSha256": default_sha
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put global: {put_global}");
+    assert_eq!(put_global["ok"], true);
+    let global_sha = put_global["sha256"].as_str().expect("sha256").to_string();
+    assert_eq!(
+        fs::read_to_string(data_dir.join("INSTRUCTIONS.md")).expect("read global file"),
+        "Always run tests before finishing.\n"
+    );
+
+    let (st, read_global) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_global["exists"], true);
+    assert_eq!(read_global["isDefault"], false);
+    assert_eq!(read_global["content"], "Always run tests before finishing.\n");
+    assert_eq!(read_global["sha256"], global_sha);
+
+    let (st, conflict_put) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": "Stale overwrite",
+            "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(conflict_put["error"]["code"], "file_changed");
+
+    let (st, exists_post) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "content": "Duplicate create"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(exists_post["error"]["code"], "file_exists");
+
+    let (st, put_proj) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "projectId": pid,
+            "content": "Keep API handlers stateless.\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put project: {put_proj}");
+    assert_eq!(
+        fs::read_to_string(proj_dir.join(".agent-flow/INSTRUCTIONS.md")).expect("read project file"),
+        "Keep API handlers stateless.\n"
+    );
+
+    let (st, read_proj) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=agentflow&projectId={pid}&path=INSTRUCTIONS.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_proj["exists"], true);
+    assert_eq!(read_proj["content"], "Keep API handlers stateless.\n");
+
+    let (st, proj_list) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/files?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auto_mem = proj_list["autoMemoryDir"]
+        .as_str()
+        .expect("autoMemoryDir should be populated for projectId");
+    assert!(auto_mem.ends_with("/memory"));
+    let proj_files = proj_list["files"].as_array().expect("proj files");
+    assert_eq!(proj_files[0]["root"], "agentflow");
+    assert_eq!(proj_files[0]["role"], "primary");
+    assert_eq!(proj_files[0]["scope"], "project");
+    assert_eq!(proj_files[0]["exists"], true);
+    assert_eq!(proj_files[0]["projectId"], pid);
+    assert!(proj_files.iter().any(|f| f["root"] == "project" && f["path"] == "CLAUDE.md" && f["role"] == "legacy"));
+    assert!(proj_files.iter().any(|f| f["root"] == "project" && f["path"] == "AGENTS.md" && f["role"] == "legacy"));
+
+    let (st, diff_changed) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "projectId": pid,
+            "content": "Keep API handlers stateless.\nVerify clippy before merge.\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "diff changed: {diff_changed}");
+    assert_eq!(diff_changed["ok"], true);
+    assert_eq!(diff_changed["changed"], true);
+    let diff_text = diff_changed["diff"].as_str().expect("diff string");
+    assert!(diff_text.contains("--- a/INSTRUCTIONS.md"));
+    assert!(diff_text.contains("+Verify clippy before merge."));
+    assert_eq!(diff_changed["additions"], 1);
+    assert_eq!(diff_changed["deletions"], 0);
+
+    let (st, diff_same) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "projectId": pid,
+            "content": "Keep API handlers stateless.\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diff_same["changed"], false);
+    assert_eq!(diff_same["diff"], "");
+
+    let outside_target = outside_dir.join("untouched.md");
+    fs::write(&outside_target, "DO_NOT_OVERWRITE").expect("write outside");
+    #[cfg(unix)]
+    symlink(&outside_target, home_dir.join(".codex/AGENTS.md")).expect("symlink codex AGENTS.md");
+
+    let (st, sync_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sync-cli: {sync_resp}");
+    assert_eq!(sync_resp["ok"], false);
+    let outcomes = sync_resp["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 3);
+    let claude_out = outcomes
+        .iter()
+        .find(|o| o["root"] == "claude")
+        .expect("claude outcome");
+    assert_eq!(claude_out["status"], "synced");
+    let backup_path = claude_out["backupPath"]
+        .as_str()
+        .expect("backupPath should be created when overwriting existing CLI file");
+    assert!(Path::new(backup_path).exists(), "backup file must exist at {backup_path}");
+    let backup_contents = fs::read_to_string(backup_path).expect("read backup file");
+    assert_eq!(backup_contents, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+
+    let synced_claude =
+        fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read synced claude");
+    assert_eq!(synced_claude, "Always run tests before finishing.\n");
+    assert!(!synced_claude.contains("[Global Instructions]"));
+    assert!(!synced_claude.contains("[Project Instructions]"));
+    assert!(!synced_claude.contains("Keep API handlers stateless."));
+
+    let (st, sync_unchanged) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "projectId": pid, "targets": ["claude"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sync-cli unchanged: {sync_unchanged}");
+    assert_eq!(sync_unchanged["ok"], true);
+    let unchanged_out = &sync_unchanged["outcomes"][0];
+    assert_eq!(unchanged_out["status"], "unchanged");
+    assert!(unchanged_out.get("backupPath").is_none() || unchanged_out["backupPath"].is_null());
+
+    let codex_out = outcomes
+        .iter()
+        .find(|o| o["root"] == "codex")
+        .expect("codex outcome");
+    assert_eq!(codex_out["status"], "error");
+    assert_eq!(
+        fs::read_to_string(&outside_target).expect("outside untouched"),
+        "DO_NOT_OVERWRITE"
+    );
+
+    let agy_out = outcomes
+        .iter()
+        .find(|o| o["root"] == "agy")
+        .expect("agy outcome");
+    assert_eq!(agy_out["status"], "skipped");
+
+    let (st, del_proj) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/agent-config/file?root=agentflow&projectId={pid}&path=INSTRUCTIONS.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_proj["ok"], true);
+    assert_eq!(del_proj["deleted"], true);
+    assert!(!proj_dir.join(".agent-flow/INSTRUCTIONS.md").exists());
+    assert!(data_dir.join("INSTRUCTIONS.md").exists());
+
+    let (st, del_global) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_global["deleted"], true);
+    assert!(!data_dir.join("INSTRUCTIONS.md").exists());
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
+    if run_with_isolated_home("loaded_session_hooks_skills_and_mcp_stubs_return_real_results") {
+        return;
+    }
+    let root = unique_temp_dir("loaded-mcp");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    let proj_dir = root.join("project");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
+    fs::create_dir_all(proj_dir.join(".agent-flow/skills/lint-guard")).expect("mkdir proj skill");
+    fs::create_dir_all(data_dir.join("skills-cache/releases/audit-skill/1.0.0"))
+        .expect("mkdir cached skill");
+
+    fs::write(data_dir.join("INSTRUCTIONS.md"), "Global instructions rule.\n")
+        .expect("write global instructions");
+    fs::write(
+        proj_dir.join(".agent-flow/INSTRUCTIONS.md"),
+        "Project instructions rule.\n",
+    )
+    .expect("write project instructions");
+    fs::write(
+        home_dir.join(".claude/settings.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [{ "type": "command", "command": "echo pre-tool" }]
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write settings.json");
+    fs::write(
+        proj_dir.join(".agent-flow/skills/lint-guard/SKILL.md"),
+        "# lint-guard\n",
+    )
+    .expect("write SKILL.md");
+    fs::write(
+        proj_dir.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "local-tools": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": ["server.js"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write .mcp.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "LoadedProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, sess_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "role": "agent",
+            "title": "Config Inspection",
+            "provider": "claude",
+            "mcpServers": [
+                {
+                    "name": "local-tools",
+                    "type": "stdio",
+                    "command": "node",
+                    "args": ["server.js"]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create session: {sess_resp}");
+    let sid = sess_resp["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let (st, loaded) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/agent-config/loaded"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "loaded: {loaded}");
+    assert_eq!(loaded["sessionId"], sid);
+    assert_eq!(loaded["provider"], "claude");
+    assert!(loaded["files"].as_array().expect("files").len() >= 2);
+    assert_eq!(loaded["hooks"].as_array().expect("hooks").len(), 1);
+    assert_eq!(loaded["skills"].as_array().expect("skills").len(), 2);
+    assert_eq!(
+        loaded["mcpServers"].as_array().expect("mcpServers").len(),
+        1
+    );
+
+    let (st, hooks_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/hooks?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hooks = hooks_resp["items"].as_array().expect("hooks items");
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["event"], "PreToolUse");
+    assert_eq!(hooks[0]["command"], "echo pre-tool");
+
+    let (st, skills_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/skills?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let skills = skills_resp["items"].as_array().expect("skills items");
+    assert_eq!(skills.len(), 2);
+    assert!(skills.iter().any(|s| s["name"] == "lint-guard"));
+    assert!(skills.iter().any(|s| s["name"] == "audit-skill"));
+
+    let initial_mcp = json!({
+        "servers": {
+            "filesystem": {
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                "enabled": true
+            }
+        }
+    });
+    let (st, mcp_put) = http_req(port, Method::PUT, "/api/agent-config/mcp", Some(initial_mcp)).await;
+    assert_eq!(st, StatusCode::OK, "put mcp: {mcp_put}");
+
+    let (st, mcp_diff_add) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/diff",
+        Some(json!({
+            "name": "docs-http",
+            "spec": {
+                "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "enabled": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mcp diff: {mcp_diff_add}");
+    assert_eq!(mcp_diff_add["changed"], true);
+    let mcp_diff_text = mcp_diff_add["diff"].as_str().expect("mcp diff text");
+    assert!(mcp_diff_text.contains("agent-config-mcp.json"));
+    assert!(mcp_diff_text.contains("docs-http"));
+
+    let (st, mcp_diff_same) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/diff",
+        Some(json!({
+            "servers": {
+                "filesystem": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                    "enabled": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_diff_same["changed"], false);
+    assert_eq!(mcp_diff_same["diff"], "");
+
+    let (st, mcp_test_saved) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({ "name": "filesystem" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_test_saved["ok"], true);
+    assert_eq!(mcp_test_saved["valid"], true);
+    assert_eq!(mcp_test_saved["transport"], "stdio");
+
+    let (st, mcp_test_http_ok) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "name": "remote",
+            "spec": {
+                "type": "streamable-http",
+                "url": "https://api.example.com/mcp",
+                "headers": { "Authorization": "Bearer ${TOKEN}" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_test_http_ok["ok"], true);
+    assert_eq!(mcp_test_http_ok["valid"], true);
+
+    let (st, mcp_test_bad_stdio) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "name": "broken-stdio",
+            "spec": { "type": "stdio", "command": "   ", "args": [123] }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_test_bad_stdio["ok"], false);
+    assert_eq!(mcp_test_bad_stdio["valid"], false);
+    assert!(
+        mcp_test_bad_stdio["errors"]
+            .as_array()
+            .expect("errors")
+            .len()
+            >= 2
+    );
+
+    let (st, mcp_test_bad_url) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "name": "broken-url",
+            "spec": { "type": "http", "url": "ftp://invalid.example.com/mcp" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_test_bad_url["ok"], false);
+    assert_eq!(mcp_test_bad_url["valid"], false);
+
+    let (st, mcp_test_missing) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({ "name": "does-not-exist" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(mcp_test_missing["error"]["code"], "server_not_found");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn agentflow_root_enforces_forbidden_paths_and_rejects_symlinks() {
+    if run_with_isolated_home("agentflow_root_enforces_forbidden_paths_and_rejects_symlinks") {
+        return;
+    }
+    let root = unique_temp_dir("sec-guards");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("project");
+    let outside_dir = root.join("outside");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(proj_dir.join(".agent-flow/runtime")).expect("mkdir runtime");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    fs::write(
+        data_dir.join("remote-access.json"),
+        r#"{"enabled":false,"devices":[]}"#,
+    )
+    .expect("write remote-access");
+    fs::write(proj_dir.join(".credentials.json"), r#"{"token":"secret"}"#).expect("write cred");
+    fs::write(proj_dir.join(".env"), "API_KEY=secret\n").expect("write .env");
+    fs::write(
+        proj_dir.join(".agent-flow/runtime/state.json"),
+        r#"{"state":"secret"}"#,
+    )
+    .expect("write state");
+    fs::write(outside_dir.join("secret.md"), "SECRET_OUTSIDE").expect("write outside");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "GuardProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+
+    for forbidden in [".credentials.json", ".env", "remote-access.json"] {
+        let (st_get, body_get) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=agentflow&path={forbidden}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::FORBIDDEN);
+        assert_eq!(body_get["error"]["code"], "forbidden_file");
+
+        let (st_proj, body_proj) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=project&projectId={pid}&path={forbidden}"),
+            None,
+        )
+        .await;
+        if forbidden != "remote-access.json" {
+            assert_eq!(st_proj, StatusCode::FORBIDDEN, "{body_proj}");
+            assert_eq!(body_proj["error"]["code"], "forbidden_file");
+        }
+    }
+
+    for invalid_rel in ["remote-access.json", "desk.db", "../secret.md", "sub/INSTRUCTIONS.md"] {
+        let enc: String = url::form_urlencoded::byte_serialize(invalid_rel.as_bytes()).collect();
+        let (st, _) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=agentflow&path={enc}"),
+            None,
+        )
+        .await;
+        assert!(matches!(st, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN));
+    }
+
+    #[cfg(unix)]
+    {
+        symlink(
+            outside_dir.join("secret.md"),
+            data_dir.join("INSTRUCTIONS.md"),
+        )
+        .expect("symlink global INSTRUCTIONS.md");
+
+        let (st_get, _) = http_req(
+            port,
+            Method::GET,
+            "/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md",
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::BAD_REQUEST);
+
+        let (st_put, _) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "agentflow",
+                "path": "INSTRUCTIONS.md",
+                "content": "OVERWRITTEN"
+            })),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("secret.md")).expect("outside untouched"),
+            "SECRET_OUTSIDE"
+        );
+
+        let (st_sync, body_sync) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/sync-cli",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_sync, StatusCode::BAD_REQUEST);
+        assert_eq!(body_sync["error"]["code"], "invalid_path");
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_diff() {
+    if run_with_isolated_home("project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_diff") {
+        return;
+    }
+    let root = unique_temp_dir("root-symlinks");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    let proj_dir = root.join("project");
+    let outside_dir = root.join("outside");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    fs::write(proj_dir.join("AGENTS.md"), "KEEP_PROJECT_AGENTS\n").expect("write AGENTS.md");
+    symlink(proj_dir.join("AGENTS.md"), proj_dir.join("CLAUDE.md"))
+        .expect("symlink project CLAUDE.md -> AGENTS.md");
+
+    fs::create_dir_all(proj_dir.join("real_sub")).expect("mkdir real_sub");
+    fs::write(proj_dir.join("real_sub/note.md"), "KEEP_SUB_NOTE\n").expect("write note.md");
+    symlink(proj_dir.join("real_sub"), proj_dir.join("link_sub"))
+        .expect("symlink project link_sub -> real_sub");
+
+    fs::write(home_dir.join(".claude/real.md"), "KEEP_CLAUDE_REAL\n").expect("write real.md");
+    symlink(
+        home_dir.join(".claude/real.md"),
+        home_dir.join(".claude/CLAUDE.md"),
+    )
+    .expect("symlink ~/.claude/CLAUDE.md -> real.md");
+
+    fs::create_dir_all(outside_dir.join("codex_real")).expect("mkdir codex_real");
+    fs::write(outside_dir.join("codex_real/AGENTS.md"), "KEEP_CODEX\n")
+        .expect("write codex AGENTS.md");
+    symlink(outside_dir.join("codex_real"), home_dir.join(".codex"))
+        .expect("symlink ~/.codex -> outside/codex_real");
+
+    let sym_proj_real = outside_dir.join("proj_real");
+    fs::create_dir_all(&sym_proj_real).expect("mkdir proj_real");
+    fs::write(sym_proj_real.join("CLAUDE.md"), "KEEP_SYM_PROJ\n").expect("write sym proj CLAUDE");
+    let sym_proj_link = root.join("sym_project");
+    symlink(&sym_proj_real, &sym_proj_link).expect("symlink sym_project -> proj_real");
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "SymlinkProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, sym_proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "SymlinkBaseProj", "path": sym_proj_link.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sym_pid = sym_proj_resp["project"]["id"]
+        .as_str()
+        .expect("sym_pid")
+        .to_string();
+
+    for (root_name, rel, query_pid) in [
+        ("project", "CLAUDE.md", Some(pid.as_str())),
+        ("project", "link_sub/note.md", Some(pid.as_str())),
+        ("project", "CLAUDE.md", Some(sym_pid.as_str())),
+        ("claude", "CLAUDE.md", None),
+        ("codex", "AGENTS.md", None),
+    ] {
+        let qs = match query_pid {
+            Some(p) => format!("root={root_name}&projectId={p}&path={rel}"),
+            None => format!("root={root_name}&path={rel}"),
+        };
+        let (st_get, body_get) =
+            http_req(port, Method::GET, &format!("/api/agent-config/file?{qs}"), None).await;
+        assert_eq!(st_get, StatusCode::BAD_REQUEST, "GET {qs}: {body_get}");
+        assert_eq!(body_get["error"]["code"], "invalid_path");
+
+        let (st_put, body_put) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": root_name,
+                "projectId": query_pid,
+                "path": rel,
+                "content": "HIJACKED\n"
+            })),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::BAD_REQUEST, "PUT {qs}: {body_put}");
+        assert_eq!(body_put["error"]["code"], "invalid_path");
+
+        let (st_diff, body_diff) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": root_name,
+                "projectId": query_pid,
+                "path": rel,
+                "content": "HIJACKED\n"
+            })),
+        )
+        .await;
+        assert_eq!(st_diff, StatusCode::BAD_REQUEST, "DIFF {qs}: {body_diff}");
+        assert_eq!(body_diff["error"]["code"], "invalid_path");
+
+        let (st_del, body_del) = http_req(
+            port,
+            Method::DELETE,
+            &format!("/api/agent-config/file?{qs}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::BAD_REQUEST, "DELETE {qs}: {body_del}");
+        assert_eq!(body_del["error"]["code"], "invalid_path");
+    }
+
+    assert_eq!(
+        fs::read_to_string(proj_dir.join("AGENTS.md")).expect("project AGENTS.md intact"),
+        "KEEP_PROJECT_AGENTS\n"
+    );
+    assert_eq!(
+        fs::read_to_string(proj_dir.join("real_sub/note.md")).expect("real_sub intact"),
+        "KEEP_SUB_NOTE\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join(".claude/real.md")).expect("claude real.md intact"),
+        "KEEP_CLAUDE_REAL\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside_dir.join("codex_real/AGENTS.md")).expect("codex intact"),
+        "KEEP_CODEX\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sym_proj_real.join("CLAUDE.md")).expect("sym proj intact"),
+        "KEEP_SYM_PROJ\n"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

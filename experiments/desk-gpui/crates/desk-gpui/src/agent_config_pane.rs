@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor, AgentHookItem,
-    AgentMcpServerItem, AgentSkillItem, DeskClient, LoadedSessionAgentConfig,
-    WriteAgentConfigFileRequest,
+    AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
+    AgentConfigSyncCliResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem, DeskClient,
+    LoadedSessionAgentConfig, WriteAgentConfigFileRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -30,7 +30,7 @@ use crate::ui_components::render_block_scroll_viewport;
 
 actions!(desk_agent_config, [AgentConfigPaste, AgentConfigCopy]);
 
-const NEW_FILE_ROOTS: [&str; 3] = ["claude", "codex", "project"];
+const NEW_FILE_ROOTS: [&str; 4] = ["project", "agentflow", "claude", "codex"];
 const EDITOR_GUTTER_WIDTH_PX: f32 = 34.0;
 const EDITOR_TEXT_PAD_X_PX: f32 = 10.0;
 const EDITOR_TOP_PAD_PX: f32 = 10.0;
@@ -38,6 +38,9 @@ const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
 
 /// Callback triggered when returning from `AgentConfigPane` to Settings.
 pub type BackToSettingsCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+/// Optional callback delegating manual CLI sync through `BackendController`.
+pub type SyncCliCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// Optional layout probe sink recording child element bounds during prepaint.
 pub type AgentConfigLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
@@ -332,6 +335,293 @@ fn summarize_loaded_entry(item: &Value, fallback_label: &str) -> String {
     fallback_label.to_string()
 }
 
+/// Structured file, hook, or skill summary item rendered in the `Loaded` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedDetailItem {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub badges: Vec<String>,
+    pub status_pill: Option<(&'static str, &'static str, StatusTone)>,
+}
+
+fn non_empty_str_field(item: &Value, key: &str) -> Option<String> {
+    item.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn format_provider_label_ko(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => "Claude · Codex · AGY".to_string(),
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "agy" => "AGY".to_string(),
+        "" => "미지정".to_string(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn format_scope_label_ko(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "project" => "프로젝트".to_string(),
+        "user" | "global" => "글로벌".to_string(),
+        other if !other.is_empty() => raw.trim().to_string(),
+        _ => "기타".to_string(),
+    }
+}
+
+/// Parses `LoadedSessionAgentConfig.files` into Korean summary items with role and scope badges.
+pub fn parse_loaded_file_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let title = non_empty_str_field(item, "path")
+                .or_else(|| non_empty_str_field(item, "name"))
+                .unwrap_or_else(|| summarize_loaded_entry(item, &format!("파일 {}", idx + 1)));
+            let role = non_empty_str_field(item, "role");
+            let root = non_empty_str_field(item, "root");
+            let is_primary = role.as_deref() == Some("primary")
+                || root.as_deref() == Some("agentflow")
+                || title.ends_with("INSTRUCTIONS.md");
+            let is_legacy = role.as_deref() == Some("legacy");
+            let mut badges = Vec::new();
+            if is_primary {
+                badges.push("공통 지침".to_string());
+            } else if is_legacy {
+                badges.push("기존 CLI 파일".to_string());
+            }
+            if let Some(scope) = non_empty_str_field(item, "scope") {
+                badges.push(format_scope_label_ko(&scope));
+            }
+            if let Some(provider) = non_empty_str_field(item, "provider") {
+                badges.push(format_provider_label_ko(&provider));
+            }
+            let status_pill = item.get("exists").and_then(Value::as_bool).map(|exists| {
+                if exists {
+                    ("✓", "적용됨", StatusTone::Done)
+                } else {
+                    ("○", "미생성", StatusTone::Idle)
+                }
+            });
+            let subtitle = non_empty_str_field(item, "absolutePath").filter(|abs| abs != &title);
+            LoadedDetailItem {
+                title,
+                subtitle,
+                badges,
+                status_pill,
+            }
+        })
+        .collect()
+}
+
+/// Parses `LoadedSessionAgentConfig.hooks` into Korean summary items.
+pub fn parse_loaded_hook_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let title = non_empty_str_field(item, "event")
+                .or_else(|| non_empty_str_field(item, "name"))
+                .unwrap_or_else(|| summarize_loaded_entry(item, &format!("훅 {}", idx + 1)));
+            let mut badges = Vec::new();
+            if let Some(matcher) = non_empty_str_field(item, "matcher") {
+                badges.push(matcher);
+            }
+            if let Some(provider) = non_empty_str_field(item, "provider") {
+                badges.push(format_provider_label_ko(&provider));
+            }
+            if let Some(scope) = non_empty_str_field(item, "scope") {
+                badges.push(format_scope_label_ko(&scope));
+            }
+            let status_pill = item.get("enabled").and_then(Value::as_bool).map(|enabled| {
+                if enabled {
+                    ("✓", "활성", StatusTone::Done)
+                } else {
+                    ("⏸", "비활성", StatusTone::Idle)
+                }
+            });
+            let subtitle =
+                non_empty_str_field(item, "command").or_else(|| non_empty_str_field(item, "file"));
+            LoadedDetailItem {
+                title,
+                subtitle,
+                badges,
+                status_pill,
+            }
+        })
+        .collect()
+}
+
+/// Parses `LoadedSessionAgentConfig.skills` into Korean summary items.
+pub fn parse_loaded_skill_items(items: &[Value]) -> Vec<LoadedDetailItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let title = non_empty_str_field(item, "name")
+                .or_else(|| non_empty_str_field(item, "title"))
+                .unwrap_or_else(|| summarize_loaded_entry(item, &format!("스킬 {}", idx + 1)));
+            let mut badges = Vec::new();
+            if let Some(provider) = non_empty_str_field(item, "provider") {
+                badges.push(format_provider_label_ko(&provider));
+            }
+            if let Some(visibility) = non_empty_str_field(item, "visibility") {
+                badges.push(visibility);
+            }
+            if let Some(scope) = non_empty_str_field(item, "scope") {
+                badges.push(format_scope_label_ko(&scope));
+            }
+            let status_pill = item.get("enabled").and_then(Value::as_bool).map(|enabled| {
+                if enabled {
+                    ("✓", "켜짐", StatusTone::Done)
+                } else {
+                    ("○", "꺼짐", StatusTone::Idle)
+                }
+            });
+            let subtitle = non_empty_str_field(item, "path");
+            LoadedDetailItem {
+                title,
+                subtitle,
+                badges,
+                status_pill,
+            }
+        })
+        .collect()
+}
+
+pub fn preferred_default_file(
+    files: &[AgentConfigFileDescriptor],
+) -> Option<&AgentConfigFileDescriptor> {
+    files
+        .iter()
+        .find(|f| f.is_primary())
+        .or_else(|| files.iter().find(|f| f.exists))
+        .or_else(|| files.first())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportInstructionsError {
+    EmptySource,
+    AlreadyIncluded,
+}
+
+/// Merges a legacy CLI instruction file into `INSTRUCTIONS.md` without duplicating existing text.
+pub fn merge_imported_instructions(
+    existing: &str,
+    legacy_path: &str,
+    imported: &str,
+) -> Result<String, ImportInstructionsError> {
+    let trimmed_import = imported.trim();
+    if trimmed_import.is_empty() {
+        return Err(ImportInstructionsError::EmptySource);
+    }
+    let trimmed_existing = existing.trim();
+    if trimmed_existing.is_empty() {
+        return Ok(imported.to_string());
+    }
+    if trimmed_existing.contains(trimmed_import) {
+        return Err(ImportInstructionsError::AlreadyIncluded);
+    }
+    Ok(format!(
+        "{}\n\n## {legacy_path}에서 가져온 지침\n\n{}",
+        existing.trim_end(),
+        trimmed_import
+    ))
+}
+
+/// Formats `POST /api/agent-config/sync-cli` target outcomes into a Korean status or error banner.
+pub fn format_cli_sync_banner(resp: &AgentConfigSyncCliResponse) -> Result<String, String> {
+    if resp.outcomes.is_empty() {
+        return if resp.ok {
+            Ok("동기화할 설치된 CLI가 감지되지 않았습니다.".to_string())
+        } else {
+            Err("설치된 CLI 동기화에 실패했습니다.".to_string())
+        };
+    }
+    let mut parts = Vec::with_capacity(resp.outcomes.len());
+    let mut synced_count = 0usize;
+    let mut error_count = 0usize;
+    for outcome in &resp.outcomes {
+        let cli_label = format_provider_label_ko(&outcome.root);
+        let path_label = if outcome.path.trim().is_empty() {
+            outcome.root.as_str()
+        } else {
+            outcome.path.trim()
+        };
+        let reason = outcome
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let backup = outcome
+            .backup_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match outcome.status.trim().to_ascii_lowercase().as_str() {
+            "synced" => {
+                synced_count += 1;
+                if let Some(bp) = backup {
+                    parts.push(format!("{cli_label}({path_label}) 동기화됨 · 백업: {bp}"));
+                } else {
+                    parts.push(format!("{cli_label}({path_label}) 동기화됨"));
+                }
+            }
+            "unchanged" => {
+                parts.push(format!("{cli_label}({path_label}) 변경 없음"));
+            }
+            "skipped" => {
+                let detail = reason.unwrap_or("건너뜀");
+                parts.push(format!("{cli_label} 건너뜀({detail})"));
+            }
+            "error" => {
+                error_count += 1;
+                let detail = reason.unwrap_or("쓰기 실패");
+                parts.push(format!("{cli_label} 오류({detail})"));
+            }
+            other => {
+                let detail = reason.unwrap_or(other);
+                parts.push(format!("{cli_label}: {detail}"));
+            }
+        }
+    }
+    let joined = parts.join(" · ");
+    if error_count > 0 || (!resp.ok && synced_count == 0) {
+        Err(format!("CLI 수동 동기화 실패 — {joined}"))
+    } else {
+        Ok(format!("CLI 수동 동기화 결과 — {joined}"))
+    }
+}
+
+fn format_file_header_label(
+    sel_root: &str,
+    sel_path: &str,
+    project_id: Option<&str>,
+    files: &[AgentConfigFileDescriptor],
+) -> String {
+    if let Some(desc) = files
+        .iter()
+        .find(|f| f.root == sel_root && f.path == sel_path)
+        && let Some(abs) = desc.absolute_path.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        return abs.to_string();
+    }
+    if sel_root.eq_ignore_ascii_case("agentflow") {
+        if project_id.is_some() {
+            format!(".agent-flow/{sel_path}")
+        } else {
+            format!("AgentFlow/{sel_path}")
+        }
+    } else if sel_root.eq_ignore_ascii_case("project") {
+        format!("<project>/{sel_path}")
+    } else {
+        format!("~/.{sel_root}/{sel_path}")
+    }
+}
+
 /// Builds a `PUT /api/agent-config/mcp` JSON payload inserting or updating one server entry.
 pub fn build_mcp_upsert_payload(
     existing: &BTreeMap<String, Value>,
@@ -417,6 +707,7 @@ pub struct AgentConfigPane {
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<Runtime>>,
     on_back_to_settings: Option<BackToSettingsCallback>,
+    on_sync_cli: Option<SyncCliCallback>,
     projects: Vec<AgentConfigProjectRef>,
     sessions: Vec<AgentConfigSessionRef>,
     selected_project_id: Option<String>,
@@ -444,6 +735,7 @@ pub struct AgentConfigPane {
     skills: Vec<AgentSkillItem>,
     loading: bool,
     busy: bool,
+    pub(crate) pending_cli_sync_confirm: bool,
     error_message: Option<String>,
     status_banner: Option<String>,
     pub(crate) scroll: ScrollHandle,
@@ -484,6 +776,7 @@ impl AgentConfigPane {
             client_slot: None,
             runtime: None,
             on_back_to_settings: None,
+            on_sync_cli: None,
             projects: Vec::new(),
             sessions: Vec::new(),
             selected_project_id: None,
@@ -511,6 +804,7 @@ impl AgentConfigPane {
             skills: Vec::new(),
             loading: false,
             busy: false,
+            pending_cli_sync_confirm: false,
             error_message: None,
             status_banner: None,
             scroll: ScrollHandle::new(),
@@ -551,6 +845,10 @@ impl AgentConfigPane {
 
     pub fn set_on_back_to_settings(&mut self, cb: BackToSettingsCallback) {
         self.on_back_to_settings = Some(cb);
+    }
+
+    pub fn set_on_sync_cli(&mut self, cb: SyncCliCallback) {
+        self.on_sync_cli = Some(cb);
     }
 
     pub fn set_snapshot_data(&mut self, data: AgentConfigSnapshotData, cx: &mut Context<Self>) {
@@ -705,11 +1003,7 @@ impl AgentConfigPane {
                         view.auto_memory_dir = files_resp.auto_memory_dir;
                         view.mcp_map = mcp_map;
                         if view.selected_file.is_none()
-                            && let Some(first) = view
-                                .files
-                                .iter()
-                                .find(|f| f.exists)
-                                .or_else(|| view.files.first())
+                            && let Some(first) = preferred_default_file(&view.files)
                         {
                             let root = first.root.clone();
                             let path = first.path.clone();
@@ -1178,6 +1472,160 @@ impl AgentConfigPane {
                 match result {
                     Ok(cfg) => {
                         view.loaded_session_config = Some(cfg);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn sync_to_installed_clis(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.pending_cli_sync_confirm = false;
+        let project_id = self.selected_project_id.clone();
+        if let Some(cb) = &self.on_sync_cli {
+            self.busy = true;
+            self.error_message = None;
+            self.status_banner = None;
+            cx.notify();
+            cb(project_id);
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.error_message = None;
+        self.status_banner = None;
+        cx.notify();
+
+        self.spawn_backend_task(
+            cx,
+            async move {
+                client
+                    .sync_agent_config_to_cli(project_id.as_deref(), None)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |view, result, cx| {
+                view.apply_cli_sync_result(None, result, cx);
+            },
+        );
+    }
+
+    pub fn apply_cli_sync_result(
+        &mut self,
+        _project_id: Option<&str>,
+        result: Result<AgentConfigSyncCliResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        self.pending_cli_sync_confirm = false;
+        match result {
+            Ok(resp) => match format_cli_sync_banner(&resp) {
+                Ok(msg) => {
+                    self.error_message = None;
+                    self.status_banner = Some(msg);
+                    if self.client_slot.is_some() {
+                        self.reload_all(cx);
+                    }
+                }
+                Err(err) => {
+                    self.status_banner = None;
+                    self.error_message = Some(err);
+                }
+            },
+            Err(err) => {
+                self.status_banner = None;
+                self.error_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn import_legacy_to_primary(
+        &mut self,
+        legacy_root: String,
+        legacy_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let project_id = self.selected_project_id.clone();
+        let legacy_path_display = legacy_path.clone();
+        self.busy = true;
+        self.error_message = None;
+        self.status_banner = None;
+        cx.notify();
+
+        self.spawn_backend_task(
+            cx,
+            async move {
+                let legacy = client
+                    .get_agent_config_file(&legacy_root, &legacy_path, project_id.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !legacy.exists {
+                    return Err(format!("{legacy_path} 파일이 존재하지 않습니다."));
+                }
+                let primary = client
+                    .get_agent_config_file("agentflow", "INSTRUCTIONS.md", project_id.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match merge_imported_instructions(&primary.content, &legacy_path, &legacy.content) {
+                    Ok(merged) => {
+                        let req = WriteAgentConfigFileRequest {
+                            root: "agentflow".to_string(),
+                            path: "INSTRUCTIONS.md".to_string(),
+                            content: merged,
+                            project_id,
+                            expected_sha256: (!primary.sha256.is_empty()).then_some(primary.sha256),
+                        };
+                        let resp = client
+                            .put_agent_config_file(&req)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok((true, resp.sha256))
+                    }
+                    Err(ImportInstructionsError::EmptySource) => {
+                        Err(format!("가져올 {legacy_path} 내용이 비어 있습니다."))
+                    }
+                    Err(ImportInstructionsError::AlreadyIncluded) => {
+                        Ok((false, primary.sha256))
+                    }
+                }
+            },
+            move |view, result, cx| {
+                view.busy = false;
+                match result {
+                    Ok((changed, _)) => {
+                        view.file_diff = None;
+                        view.status_banner = Some(if changed {
+                            format!("{legacy_path_display} 내용을 공통 지침(INSTRUCTIONS.md)으로 가져왔습니다.")
+                        } else {
+                            format!("{legacy_path_display} 내용이 이미 공통 지침에 포함되어 있습니다.")
+                        });
+                        view.open_file("agentflow".to_string(), "INSTRUCTIONS.md".to_string(), cx);
+                        view.reload_all(cx);
                     }
                     Err(err) => {
                         view.error_message = Some(err);
@@ -1686,6 +2134,7 @@ impl AgentConfigPane {
             .as_ref()
             .is_some_and(|f| f.content != self.file_draft.text());
         let exists = self.loaded_file.as_ref().is_some_and(|f| f.exists);
+        let is_default = self.loaded_file.as_ref().is_some_and(|f| f.is_default);
         let new_root = NEW_FILE_ROOTS[self.new_file_root_idx % NEW_FILE_ROOTS.len()];
 
         let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
@@ -1826,85 +2275,55 @@ impl AgentConfigPane {
                     .child("감지된 구성 파일이 없습니다."),
             );
         } else {
+            let mut primary_indices = Vec::new();
+            let mut other_indices = Vec::new();
+            let mut legacy_indices = Vec::new();
             for (ix, file) in self.files.iter().enumerate() {
-                let selected = self
-                    .selected_file
-                    .as_ref()
-                    .is_some_and(|(r, p)| r == &file.root && p == &file.path);
-                let r = file.root.clone();
-                let p = file.path.clone();
+                if file.is_primary() {
+                    primary_indices.push(ix);
+                } else if file.is_legacy() {
+                    legacy_indices.push(ix);
+                } else {
+                    other_indices.push(ix);
+                }
+            }
+            for ix in primary_indices.into_iter().chain(other_indices) {
+                list_col = list_col.child(self.render_file_list_card(
+                    ix,
+                    &self.files[ix],
+                    false,
+                    palette,
+                    cx,
+                ));
+            }
+            if !legacy_indices.is_empty() {
                 list_col = list_col.child(
                     div()
-                        .id(("agent-file-row", ix))
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(radius::MD))
-                        .bg(if selected {
-                            rgb(palette.s2)
-                        } else {
-                            rgb(palette.sunk)
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_file(r.clone(), p.clone(), cx);
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
+                        .min_w_0()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(rgba(palette.line))
                         .child(self.probe_children(
-                            "files-row-hdr",
+                            "files-legacy-hdr",
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if file.exists {
-                                            rgb(palette.fg)
-                                        } else {
-                                            rgb(palette.fg3)
-                                        })
-                                        .child(file.display_title().to_string()),
-                                )
-                                .child(status_pill(
-                                    palette,
-                                    if file.exists { "✓" } else { "+" },
-                                    if file.exists { "있음" } else { "미생성" },
-                                    if file.exists {
-                                        StatusTone::Done
-                                    } else {
-                                        StatusTone::Idle
-                                    },
-                                )),
-                        ))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(10.5))
-                                .text_color(rgb(palette.fg4))
-                                .child(format!(
-                                    "{} · {}",
-                                    file.resolved_provider(),
-                                    file.resolved_scope()
-                                )),
-                        ),
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg3))
+                                .child("기존 CLI 파일 (참고 · 가져오기)"),
+                        )),
                 );
+                for ix in legacy_indices {
+                    list_col = list_col.child(self.render_file_list_card(
+                        ix,
+                        &self.files[ix],
+                        true,
+                        palette,
+                        cx,
+                    ));
+                }
             }
         }
 
@@ -1930,7 +2349,26 @@ impl AgentConfigPane {
             .gap(px(10.0));
 
         if let Some((sel_root, sel_path)) = &self.selected_file {
-            let header_label = format!("~/.{sel_root}/{sel_path}");
+            let header_label = format_file_header_label(
+                sel_root,
+                sel_path,
+                self.selected_project_id.as_deref(),
+                &self.files,
+            );
+            let sel_desc = self
+                .files
+                .iter()
+                .find(|f| &f.root == sel_root && &f.path == sel_path);
+            let sel_is_primary = sel_desc.is_some_and(AgentConfigFileDescriptor::is_primary)
+                || sel_root.eq_ignore_ascii_case("agentflow")
+                || sel_path.eq_ignore_ascii_case("INSTRUCTIONS.md");
+            let sel_is_legacy = !sel_is_primary
+                && (sel_desc.is_some_and(AgentConfigFileDescriptor::is_legacy)
+                    || sel_path.eq_ignore_ascii_case("CLAUDE.md")
+                    || sel_path.eq_ignore_ascii_case("AGENTS.md")
+                    || sel_path.eq_ignore_ascii_case("GEMINI.md"));
+            let import_root = sel_root.clone();
+            let import_path = sel_path.clone();
             let mut toolbar = self.probe_children(
                 "files-toolbar",
                 div()
@@ -1961,7 +2399,21 @@ impl AgentConfigPane {
                                     .text_color(rgb(palette.fg))
                                     .child(header_label),
                             )
-                            .when(!exists, |row| row.child(neutral_chip(palette, "새 파일")))
+                            .when(sel_is_primary, |row| {
+                                row.child(wrapping_neutral_chip(
+                                    palette,
+                                    "공통 지침 · Claude / Codex / AGY 자동 적용",
+                                ))
+                            })
+                            .when(sel_is_legacy, |row| {
+                                row.child(wrapping_neutral_chip(palette, "기존 CLI 참고 파일"))
+                            })
+                            .when(is_default, |row| {
+                                row.child(status_pill(palette, "✓", "기본 내장", StatusTone::Done))
+                            })
+                            .when(!exists && !is_default, |row| {
+                                row.child(neutral_chip(palette, "새 파일"))
+                            })
                             .when(dirty, |row| {
                                 row.child(status_pill(palette, "●", "수정됨", StatusTone::Needs))
                             }),
@@ -1974,6 +2426,21 @@ impl AgentConfigPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
+                            .when(sel_is_legacy && exists, |row| {
+                                row.child(render_action_chip(
+                                    "agent-file-import-primary",
+                                    "공통 지침으로 가져오기",
+                                    !self.busy,
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.import_legacy_to_primary(
+                                            import_root.clone(),
+                                            import_path.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
                             .child(render_action_chip(
                                 "agent-file-revert",
                                 "되돌리기",
@@ -2158,6 +2625,154 @@ impl AgentConfigPane {
                 .child(list_col)
                 .child(editor_col),
         ))
+    }
+
+    fn render_file_list_card(
+        &self,
+        ix: usize,
+        file: &AgentConfigFileDescriptor,
+        is_legacy: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let selected = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|(r, p)| r == &file.root && p == &file.path);
+        let r = file.root.clone();
+        let p = file.path.clone();
+        let r_import = file.root.clone();
+        let p_import = file.path.clone();
+        let is_primary = file.is_primary();
+        let title_text = if is_primary {
+            "공통 지침 (INSTRUCTIONS.md)".to_string()
+        } else {
+            file.display_title().to_string()
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(radius::MD))
+            .bg(if selected {
+                rgb(palette.s2)
+            } else {
+                rgb(palette.sunk)
+            })
+            .border_1()
+            .border_color(if selected {
+                palette.active_border()
+            } else {
+                rgba(palette.line)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .id(("agent-file-row", ix))
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_file(r.clone(), p.clone(), cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(self.probe_children(
+                        "files-row-hdr",
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if file.exists || is_primary {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .child(title_text),
+                            )
+                            .child(status_pill(
+                                palette,
+                                if file.exists || file.is_default == Some(true) {
+                                    "✓"
+                                } else {
+                                    "+"
+                                },
+                                if file.exists {
+                                    "있음"
+                                } else if file.is_default == Some(true) {
+                                    "기본 내장"
+                                } else {
+                                    "미생성"
+                                },
+                                if file.exists || file.is_default == Some(true) {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            )),
+                    ))
+                    .when(is_primary, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg2))
+                                .child("공통 지침 · Claude / Codex / AGY 자동 적용"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child(format!(
+                                "{} · {}",
+                                format_provider_label_ko(file.resolved_provider()),
+                                format_scope_label_ko(file.resolved_scope())
+                            )),
+                    ),
+            )
+            .when(is_legacy && file.exists, |card| {
+                card.child(self.probe_children(
+                    "files-legacy-actions",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .child(render_action_chip(
+                            ("agent-import-legacy", ix),
+                            "공통 지침으로 가져오기",
+                            !self.busy,
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.import_legacy_to_primary(
+                                    r_import.clone(),
+                                    p_import.clone(),
+                                    cx,
+                                );
+                            }),
+                        )),
+                ))
+            })
     }
 
     fn render_mcp_tab(
@@ -2807,45 +3422,31 @@ impl AgentConfigPane {
                 }
                 card = card.child(mcp_box);
 
-                for (title, items, fallback_prefix) in [
-                    ("적용된 파일", &loaded.files, "파일"),
-                    ("적용된 훅", &loaded.hooks, "훅"),
-                    ("적용된 스킬", &loaded.skills, "스킬"),
-                ] {
-                    if !items.is_empty() {
-                        let mut list_box = div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0));
-                        for (idx, item) in items.iter().enumerate() {
-                            let label = summarize_loaded_entry(
-                                item,
-                                &format!("{fallback_prefix} {}", idx + 1),
-                            );
-                            list_box = list_box.child(wrapping_neutral_chip(palette, label));
-                        }
-                        card = card.child(
-                            well_surface(palette)
-                                .w_full()
-                                .min_w_0()
-                                .p(px(10.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child(format!("{title} ({})", items.len())),
-                                )
-                                .child(self.probe_children("loaded-extra-chips", list_box)),
-                        );
-                    }
-                }
+                let file_items = parse_loaded_file_items(&loaded.files);
+                let hook_items = parse_loaded_hook_items(&loaded.hooks);
+                let skill_items = parse_loaded_skill_items(&loaded.skills);
+                card = card
+                    .child(self.render_loaded_detail_section(
+                        "적용된 지침 · 파일",
+                        "적용된 구성 파일이 없습니다.",
+                        &file_items,
+                        "loaded-files-hdr",
+                        palette,
+                    ))
+                    .child(self.render_loaded_detail_section(
+                        "적용된 훅",
+                        "적용된 훅이 없습니다.",
+                        &hook_items,
+                        "loaded-hooks-hdr",
+                        palette,
+                    ))
+                    .child(self.render_loaded_detail_section(
+                        "적용된 스킬",
+                        "적용된 스킬이 없습니다.",
+                        &skill_items,
+                        "loaded-skills-hdr",
+                        palette,
+                    ));
             }
             root = root.child(card);
         } else {
@@ -2859,6 +3460,103 @@ impl AgentConfigPane {
             );
         }
         root
+    }
+
+    fn render_loaded_detail_section(
+        &self,
+        title: &str,
+        empty_msg: &'static str,
+        items: &[LoadedDetailItem],
+        hdr_probe_tag: &'static str,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let mut section = well_surface(palette)
+            .w_full()
+            .min_w_0()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("{title} ({})", items.len())),
+            );
+        if items.is_empty() {
+            return section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(empty_msg),
+            );
+        }
+        for item in items {
+            let mut badge_row = div()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            for badge in &item.badges {
+                badge_row = badge_row.child(wrapping_neutral_chip(palette, badge.clone()));
+            }
+            if let Some((glyph, label, tone)) = item.status_pill {
+                badge_row = badge_row.child(status_pill(palette, glyph, label, tone));
+            }
+            let item_card = div()
+                .w_full()
+                .min_w_0()
+                .p(px(8.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(self.probe_children(
+                    hdr_probe_tag,
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(item.title.clone()),
+                        )
+                        .when(!item.badges.is_empty() || item.status_pill.is_some(), |row| {
+                            row.child(self.probe_children("loaded-extra-chips", badge_row))
+                        }),
+                ))
+                .when_some(item.subtitle.clone(), |card, sub| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child(sub),
+                    )
+                });
+            section = section.child(item_card);
+        }
+        section
     }
 
     fn render_hooks_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
@@ -3132,7 +3830,7 @@ impl AgentConfigPane {
                                 .max_w_full()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.fg3))
-                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬을 직접 편집합니다."),
+                                .child("공통 지침(INSTRUCTIONS.md) · MCP 서버 · 적용된 설정 · 훅 · 스킬을 한곳에서 관리합니다."),
                         ),
                 )
                 .child(
@@ -3189,6 +3887,17 @@ impl AgentConfigPane {
                             .max_w_full()
                             .whitespace_normal(),
                         )
+                        .child(render_action_chip(
+                            "agent-cfg-sync-cli",
+                            "설치된 CLI에 수동 동기화",
+                            !self.busy,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.pending_cli_sync_confirm = !this.pending_cli_sync_confirm;
+                                this.error_message = None;
+                                cx.notify();
+                            }),
+                        ))
                         .child(render_action_chip(
                             "agent-cfg-refresh",
                             "새로고침",
@@ -3257,6 +3966,79 @@ impl AgentConfigPane {
             .gap(px(16.0))
             .child(header)
             .child(tab_strip);
+
+        if self.pending_cli_sync_confirm {
+            let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
+            body_col = body_col.child(
+                self.probe_children(
+                    "cli-sync-confirm-banner",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(920.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(palette.active_border())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .max_w_full()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.fg))
+                                .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
+                        )
+                        .child(
+                            div()
+                                .max_w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(render_action_chip(
+                                    "agent-cli-sync-cancel",
+                                    "취소",
+                                    !self.busy,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pending_cli_sync_confirm = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .id("agent-cli-sync-confirm")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .when(!self.busy, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    this.sync_to_installed_clis(cx);
+                                                },
+                                            ))
+                                        })
+                                        .child("확인 · 동기화 실행"),
+                                ),
+                        ),
+                ),
+            );
+        }
 
         if let Some(err) = self.error_message.as_deref() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -4205,5 +4987,161 @@ mod tests {
         }
         assert!(!prod_source.contains(concat!("rgb", "(0x")));
         assert!(!prod_source.contains(concat!("rgba", "(0x")));
+    }
+
+    #[test]
+    fn preferred_default_file_picks_primary_instructions_even_before_creation() {
+        let files = vec![
+            AgentConfigFileDescriptor {
+                root: "claude".to_string(),
+                path: "CLAUDE.md".to_string(),
+                exists: true,
+                role: Some("legacy".to_string()),
+                ..Default::default()
+            },
+            AgentConfigFileDescriptor {
+                root: "agentflow".to_string(),
+                path: "INSTRUCTIONS.md".to_string(),
+                exists: false,
+                role: Some("primary".to_string()),
+                ..Default::default()
+            },
+        ];
+        let picked = preferred_default_file(&files).unwrap();
+        assert_eq!(picked.root, "agentflow");
+        assert_eq!(picked.path, "INSTRUCTIONS.md");
+    }
+
+    #[test]
+    fn merge_imported_instructions_handles_empty_append_and_duplicate() {
+        assert_eq!(
+            merge_imported_instructions("", "CLAUDE.md", "  \n "),
+            Err(ImportInstructionsError::EmptySource)
+        );
+        assert_eq!(
+            merge_imported_instructions("", "CLAUDE.md", "규칙 A"),
+            Ok("규칙 A".to_string())
+        );
+        assert_eq!(
+            merge_imported_instructions("기존 규칙\n\n규칙 A", "CLAUDE.md", "규칙 A"),
+            Err(ImportInstructionsError::AlreadyIncluded)
+        );
+        let merged = merge_imported_instructions("기존 규칙", "CLAUDE.md", "새 규칙").unwrap();
+        assert!(merged.contains("기존 규칙"));
+        assert!(merged.contains("## CLAUDE.md에서 가져온 지침"));
+        assert!(merged.contains("새 규칙"));
+    }
+
+    #[test]
+    fn format_cli_sync_banner_summarizes_outcomes_and_errors() {
+        let ok_resp = AgentConfigSyncCliResponse {
+            ok: true,
+            outcomes: vec![
+                desk_protocol::CliSyncTargetOutcome {
+                    root: "claude".to_string(),
+                    path: "CLAUDE.md".to_string(),
+                    status: "synced".to_string(),
+                    reason: None,
+                    backup_path: Some("/Users/test/.claude/CLAUDE.md.bak-123".to_string()),
+                },
+                desk_protocol::CliSyncTargetOutcome {
+                    root: "codex".to_string(),
+                    path: "AGENTS.md".to_string(),
+                    status: "skipped".to_string(),
+                    reason: Some("미설치".to_string()),
+                    backup_path: None,
+                },
+                desk_protocol::CliSyncTargetOutcome {
+                    root: "agy".to_string(),
+                    path: "GEMINI.md".to_string(),
+                    status: "unchanged".to_string(),
+                    reason: None,
+                    backup_path: None,
+                },
+            ],
+        };
+        let banner = format_cli_sync_banner(&ok_resp).unwrap();
+        assert!(banner.contains("Claude(CLAUDE.md) 동기화됨 · 백업: /Users/test/.claude/CLAUDE.md.bak-123"));
+        assert!(banner.contains("Codex 건너뜀(미설치)"));
+        assert!(banner.contains("AGY(GEMINI.md) 변경 없음"));
+
+        let err_resp = AgentConfigSyncCliResponse {
+            ok: false,
+            outcomes: vec![desk_protocol::CliSyncTargetOutcome {
+                root: "agy".to_string(),
+                path: "GEMINI.md".to_string(),
+                status: "error".to_string(),
+                reason: Some("심볼릭 링크 차단".to_string()),
+                backup_path: None,
+            }],
+        };
+        let err_msg = format_cli_sync_banner(&err_resp).unwrap_err();
+        assert!(err_msg.contains("AGY 오류(심볼릭 링크 차단)"));
+
+        let partial_err_resp = AgentConfigSyncCliResponse {
+            ok: false,
+            outcomes: vec![
+                desk_protocol::CliSyncTargetOutcome {
+                    root: "claude".to_string(),
+                    path: "CLAUDE.md".to_string(),
+                    status: "synced".to_string(),
+                    reason: None,
+                    backup_path: None,
+                },
+                desk_protocol::CliSyncTargetOutcome {
+                    root: "codex".to_string(),
+                    path: "AGENTS.md".to_string(),
+                    status: "error".to_string(),
+                    reason: Some("권한 거부".to_string()),
+                    backup_path: None,
+                },
+            ],
+        };
+        let partial_err_msg = format_cli_sync_banner(&partial_err_resp).unwrap_err();
+        assert!(partial_err_msg.contains("Claude(CLAUDE.md) 동기화됨"));
+        assert!(partial_err_msg.contains("Codex 오류(권한 거부)"));
+    }
+
+    #[test]
+    fn loaded_detail_parsers_extract_korean_badges_and_metadata() {
+        let files = parse_loaded_file_items(&[json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "role": "primary",
+            "scope": "project",
+            "provider": "all",
+            "exists": true,
+            "absolutePath": "/tmp/repo/.agent-flow/INSTRUCTIONS.md"
+        })]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].title, "INSTRUCTIONS.md");
+        assert!(files[0].badges.contains(&"공통 지침".to_string()));
+        assert!(files[0].badges.contains(&"프로젝트".to_string()));
+        assert!(files[0].badges.contains(&"Claude · Codex · AGY".to_string()));
+
+        let hooks = parse_loaded_hook_items(&[json!({
+            "event": "PreToolUse",
+            "matcher": "Bash",
+            "provider": "claude",
+            "scope": "project",
+            "command": "sh tools/lint.sh",
+            "enabled": true
+        })]);
+        assert_eq!(hooks[0].title, "PreToolUse");
+        assert_eq!(hooks[0].subtitle.as_deref(), Some("sh tools/lint.sh"));
+        assert!(hooks[0].badges.contains(&"Bash".to_string()));
+
+        let skills = parse_loaded_skill_items(&[json!({
+            "name": "write-for-work",
+            "provider": "agentflow",
+            "visibility": "켜짐",
+            "path": "skills/write-for-work/SKILL.md",
+            "enabled": true
+        })]);
+        assert_eq!(skills[0].title, "write-for-work");
+        assert_eq!(
+            skills[0].subtitle.as_deref(),
+            Some("skills/write-for-work/SKILL.md")
+        );
     }
 }

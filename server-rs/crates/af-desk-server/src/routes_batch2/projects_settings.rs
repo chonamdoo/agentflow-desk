@@ -194,6 +194,21 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    if let Some(val) = body.get("autonomy") {
+                        let valid = val.is_null()
+                            || val
+                                .as_str()
+                                .is_some_and(|raw| af_desk_db::normalize_autonomy_level(Some(raw)).is_some());
+                        if !valid {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_autonomy",
+                                "Field 'autonomy' must be 'read_only', 'supervised', 'auto', 'full', or null",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    }
                     let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
                     return Some(match res {
                         Ok(proj) => {
