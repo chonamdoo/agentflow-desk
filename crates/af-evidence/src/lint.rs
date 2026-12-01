@@ -7,6 +7,8 @@ use serde_json::{Value as J, json};
 
 use crate::glob;
 
+pub type FileLines<'a> = dyn FnMut(&[u8]) -> Result<Option<u64>, String> + 'a;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddedLine {
     pub no: u32,
@@ -414,7 +416,7 @@ fn exceeds(value: usize, limit: Option<u64>) -> bool {
 fn size_limits(
     limits: &Limits,
     files: &[&FileAdds],
-    file_lines: &mut dyn FnMut(&[u8]) -> Result<Option<u64>, String>,
+    file_lines: &mut FileLines<'_>,
     report: &mut Report,
 ) -> Result<(), String> {
     let mut total = 0usize;
@@ -464,7 +466,7 @@ pub fn run(
     spec: &Spec,
     files: &[FileAdds],
     root: &str,
-    file_lines: &mut dyn FnMut(&[u8]) -> Result<Option<u64>, String>,
+    file_lines: &mut FileLines<'_>,
 ) -> Result<Report, String> {
     let scoped = in_scope(spec, files, root);
     let mut report = Report::default();
