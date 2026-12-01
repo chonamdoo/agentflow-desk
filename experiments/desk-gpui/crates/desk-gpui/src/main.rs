@@ -145,7 +145,7 @@ use crate::media_preview::{
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
-    ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers_with_settings,
+    ModelSelection, PickerProvider, clamp_effort_for_model, parse_picker_providers_with_registry,
     resolve_selected_model,
 };
 use crate::new_session_modal::{
@@ -1289,6 +1289,7 @@ struct ProjectDeleteBlockerBannerState {
 /// Resolves the account ID to send when starting a draft session for `provider`, preferring an
 /// explicit `preferred_account_id` and otherwise selecting the highest-priority ready enabled account.
 fn resolve_account_id_for_provider(
+    registry: &desk_protocol::ProviderRegistry,
     accounts: &[ProviderAccountWithStatus],
     provider: Option<&str>,
     preferred_account_id: Option<&str>,
@@ -1296,16 +1297,17 @@ fn resolve_account_id_for_provider(
     let target_provider = provider
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map(crate::provider_accounts_view::normalize_provider_id);
+        .map(|p| registry.normalize_or_raw(p));
 
     if let Some(pref_id) = preferred_account_id.map(str::trim).filter(|id| !id.is_empty())
         && let Some(matched) = accounts.iter().find(|item| {
             item.account.id == pref_id
                 && item.account.enabled
                 && item.account.archived_at.is_none()
-                && target_provider.is_none_or(|p| {
-                    crate::provider_accounts_view::normalize_provider_id(&item.account.provider_kind)
-                        == p
+                && target_provider.as_deref().is_none_or(|p| {
+                    registry
+                        .normalize_or_raw(&item.account.provider_kind)
+                        .eq_ignore_ascii_case(p)
                 })
         })
     {
@@ -1318,9 +1320,9 @@ fn resolve_account_id_for_provider(
         .filter(|item| {
             item.account.enabled
                 && item.account.archived_at.is_none()
-                && crate::provider_accounts_view::normalize_provider_id(
-                    &item.account.provider_kind,
-                ) == target_provider
+                && registry
+                    .normalize_or_raw(&item.account.provider_kind)
+                    .eq_ignore_ascii_case(&target_provider)
         })
         .min_by_key(|item| {
             (
@@ -1348,31 +1350,29 @@ struct SessionModelMeta {
     status: String,
 }
 
-fn normalize_session_provider_id(id: &str) -> &str {
-    let trimmed = id.trim();
-    if trimmed.eq_ignore_ascii_case("claude-code") {
-        "claude"
-    } else if trimmed.eq_ignore_ascii_case("antigravity") {
-        "agy"
-    } else {
-        trimmed
-    }
+fn normalize_session_provider_id(
+    registry: &desk_protocol::ProviderRegistry,
+    id: &str,
+) -> String {
+    registry.normalize_or_raw(id)
 }
 
 fn resolve_session_model_patch(
+    registry: &desk_protocol::ProviderRegistry,
     current_provider: Option<&str>,
     selection: &ModelSelection,
     accounts: &[ProviderAccountWithStatus],
 ) -> (Option<String>, Option<Option<String>>) {
-    let next_norm = normalize_session_provider_id(&selection.provider);
+    let next_norm = normalize_session_provider_id(registry, &selection.provider);
     let same_provider = current_provider
-        .map(normalize_session_provider_id)
-        .is_some_and(|curr| !curr.is_empty() && curr == next_norm);
+        .map(|raw| normalize_session_provider_id(registry, raw))
+        .is_some_and(|curr| !curr.is_empty() && curr.eq_ignore_ascii_case(&next_norm));
     if same_provider {
         (None, None)
     } else {
-        let account_id = resolve_account_id_for_provider(accounts, Some(next_norm), None);
-        (Some(next_norm.to_string()), Some(account_id))
+        let account_id =
+            resolve_account_id_for_provider(registry, accounts, Some(&next_norm), None);
+        (Some(next_norm), Some(account_id))
     }
 }
 
@@ -1386,12 +1386,13 @@ struct ConfirmedSessionModelPatch<'a> {
 }
 
 fn apply_session_model_patch_confirmed(
+    registry: &desk_protocol::ProviderRegistry,
     pending: &mut HashMap<String, (u64, ModelSelection)>,
     sessions_meta: &mut HashMap<String, SessionModelMeta>,
     session_providers: &mut HashMap<String, String>,
     confirmed: ConfirmedSessionModelPatch<'_>,
 ) -> bool {
-    let normalized_provider = normalize_session_provider_id(confirmed.provider).to_string();
+    let normalized_provider = normalize_session_provider_id(registry, confirmed.provider);
     let is_latest_gen = pending
         .get(confirmed.session_id)
         .is_some_and(|(gen_id, _)| *gen_id == confirmed.patch_gen);
@@ -1415,6 +1416,7 @@ fn apply_session_model_patch_confirmed(
 }
 
 fn apply_session_model_patch_failed(
+    registry: &desk_protocol::ProviderRegistry,
     pending: &mut HashMap<String, (u64, ModelSelection)>,
     sessions_meta: &HashMap<String, SessionModelMeta>,
     session_providers: &mut HashMap<String, String>,
@@ -1429,7 +1431,7 @@ fn apply_session_model_patch_failed(
     }
     pending.remove(session_id);
     if let Some(meta) = sessions_meta.get(session_id) {
-        let prev_provider = normalize_session_provider_id(&meta.provider).to_string();
+        let prev_provider = normalize_session_provider_id(registry, &meta.provider);
         if prev_provider.is_empty() {
             session_providers.remove(session_id);
         } else {
@@ -1454,6 +1456,7 @@ fn studios_think_entry_visible() -> bool {
 }
 
 fn resolve_active_session_selection(
+    registry: &desk_protocol::ProviderRegistry,
     meta: &SessionModelMeta,
     picker_providers: &[PickerProvider],
     role_def: Option<&ModelSelection>,
@@ -1465,14 +1468,16 @@ fn resolve_active_session_selection(
     } else {
         return None;
     };
-    let provider = normalize_session_provider_id(raw_provider).to_string();
+    let provider = normalize_session_provider_id(registry, raw_provider);
     if provider.is_empty() {
         return None;
     }
     let provider_info = picker_providers
         .iter()
-        .find(|p| normalize_session_provider_id(&p.id) == provider);
-    let role_matches = role_def.filter(|d| normalize_session_provider_id(&d.provider) == provider);
+        .find(|p| normalize_session_provider_id(registry, &p.id).eq_ignore_ascii_case(&provider));
+    let role_matches = role_def.filter(|d| {
+        normalize_session_provider_id(registry, &d.provider).eq_ignore_ascii_case(&provider)
+    });
     let model = meta
         .model
         .clone()
@@ -1561,6 +1566,8 @@ struct DeskApp {
     provider_account_search_input: Entity<ProviderAccountSearchInput>,
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
+    provider_registry: desk_protocol::ProviderRegistry,
+    provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>>,
     refreshing_usage: bool,
     quota_connection_generation: Arc<AtomicU64>,
     settings_document_connection: Arc<AtomicU64>,
@@ -1830,6 +1837,8 @@ impl DeskApp {
             Arc::new(Mutex::new(args.session_id.clone()));
         let provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>> =
+            Arc::new(Mutex::new(Default::default()));
 
         let quota_connection_generation = Arc::new(AtomicU64::new(0));
         let settings_document_connection = Arc::new(AtomicU64::new(u64::MAX));
@@ -1838,12 +1847,14 @@ impl DeskApp {
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
+        let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
         let provider_accounts_for_model = provider_accounts_slot.clone();
+        let provider_registry_for_model = provider_registry_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
@@ -1874,8 +1885,15 @@ impl DeskApp {
                 let project_id = draft_project_for_send.lock().expect("draft project").clone();
                 let picked = draft_model_for_send.lock().expect("draft model");
                 let provider = picked.as_ref().map(|m| m.provider.clone());
+                let registry = provider_registry_for_send
+                    .lock()
+                    .expect("provider registry")
+                    .clone();
                 let account_id = resolve_account_id_for_provider(
-                    &provider_accounts_for_send.lock().expect("provider accounts"), provider.as_deref(), None,
+                    &registry,
+                    &provider_accounts_for_send.lock().expect("provider accounts"),
+                    provider.as_deref(),
+                    None,
                 );
                 desk_protocol::StartSessionRequest {
                     project_id, provider, account_id,
@@ -1902,7 +1920,12 @@ impl DeskApp {
                         .lock()
                         .expect("session_providers");
                     let current_provider = providers_guard.get(&sid).cloned();
+                    let registry = provider_registry_for_model
+                        .lock()
+                        .expect("provider_registry")
+                        .clone();
                     let (next_provider, next_account_id) = resolve_session_model_patch(
+                        &registry,
                         current_provider.as_deref(),
                         &selection,
                         &provider_accounts_for_model
@@ -1924,6 +1947,7 @@ impl DeskApp {
                             account_id: next_account_id,
                         },
                         None,
+                        registry,
                     );
                 } else {
                     *draft_model_for_change.lock().expect("draft_model") = Some(selection.clone());
@@ -2708,6 +2732,9 @@ impl DeskApp {
         let backend_af_wf_kit = backend.clone();
         let backend_af_wf_model_default = backend.clone();
         let backend_af_wf_apply_all = backend.clone();
+        let af_wf_save_registry = provider_registry_slot.clone();
+        let af_wf_comp_save_registry = provider_registry_slot.clone();
+        let af_wf_bulk_registry = provider_registry_slot.clone();
         let af_wf_close_tx = backend.ui_tx.clone();
         let af_workflow_modal = cx.new(|cx| {
             AfWorkflowModal::new(
@@ -2723,7 +2750,11 @@ impl DeskApp {
                         backend_af_wf_check.check_af_composition(pid, yaml);
                     }),
                     on_save: Arc::new(move |save, req| {
-                        backend_af_wf_save.save_af_composition(save, req);
+                        let registry = af_wf_comp_save_registry
+                            .lock()
+                            .expect("provider_registry")
+                            .clone();
+                        backend_af_wf_save.save_af_composition(save, req, registry);
                     }),
                     on_delete: Arc::new(move |pid, id| {
                         backend_af_wf_delete.delete_af_composition(pid, id);
@@ -2732,16 +2763,26 @@ impl DeskApp {
                         backend_af_wf_kit.install_project_kit(pid);
                     }),
                     on_save_model_default: Arc::new(move |connection, key, default| {
+                        let registry = af_wf_save_registry
+                            .lock()
+                            .expect("provider_registry")
+                            .clone();
                         let patch =
-                            crate::af_workflow_codec::build_workflow_default_settings_patch(
+                            crate::af_workflow_codec::build_workflow_default_settings_patch_with_registry(
+                                &registry,
                                 &key,
                                 default.as_ref(),
                             );
                         backend_af_wf_model_default.patch_provider_settings(connection, patch);
                     }),
                     on_apply_all_model_defaults: Arc::new(move |connection, keys, default| {
+                        let registry = af_wf_bulk_registry
+                            .lock()
+                            .expect("provider_registry")
+                            .clone();
                         let patch =
                             crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
+                                &registry,
                                 &keys,
                                 default.as_ref(),
                             );
@@ -3108,6 +3149,8 @@ impl DeskApp {
             session_providers_slot,
             picker_providers: Vec::new(),
             settings_providers: serde_json::Value::Null,
+            provider_registry: Default::default(),
+            provider_registry_slot,
             sessions_meta: HashMap::new(),
             project_defaults: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -3797,7 +3840,12 @@ impl DeskApp {
                 Some(pending)
             } else if let Some(meta) = self.sessions_meta.get(sid) {
                 let role_def = self.resolve_role_default(&meta.role);
-                resolve_active_session_selection(meta, &self.picker_providers, role_def.as_ref())
+                resolve_active_session_selection(
+                    &self.provider_registry,
+                    meta,
+                    &self.picker_providers,
+                    role_def.as_ref(),
+                )
             } else {
                 None
             }
@@ -4341,11 +4389,36 @@ impl DeskApp {
                 p.theme_mode = self.theme_mode;
             });
             self.refreshing_usage = false;
+            self.provider_registry = Default::default();
+            *self
+                .provider_registry_slot
+                .lock()
+                .expect("provider_registry") = Default::default();
+            self.setup_state.registry = Default::default();
             self.provider_accounts_state = Default::default();
             self.provider_accounts_slot.lock().expect("provider accounts").clear();
-            self.new_session_modal.update(cx, |m, _| m.state.sync_accounts(Vec::new()));
-            self.add_bot_modal.update(cx, |m, _| m.state.sync_accounts(Vec::new()));
-            self.reports_pane.update(cx, |pane, cx| pane.clear_connection_quota(cx));
+            self.new_session_modal.update(cx, |m, _| {
+                m.state.set_registry(Default::default());
+                m.state.sync_accounts(Vec::new());
+            });
+            self.add_bot_modal.update(cx, |m, cx| {
+                m.state.sync_accounts(Vec::new());
+                m.set_registry(Default::default(), cx);
+            });
+            self.bots_pane.update(cx, |pane, cx| pane.set_registry(Default::default(), cx));
+            self.agent_config_pane.update(cx, |pane, _| pane.set_registry(Default::default()));
+            self.global_search_modal.update(cx, |modal, _| modal.set_registry(Default::default()));
+            self.reports_pane.update(cx, |pane, cx| {
+                pane.set_registry(Default::default());
+                pane.clear_connection_quota(cx);
+            });
+            self.af_start_modal
+                .update(cx, |m, _| m.state.set_registry(Default::default()));
+            self.af_workflow_modal
+                .update(cx, |m, _| m.state.set_registry(Default::default()));
+            self.add_account_modal
+                .update(cx, |m, _| m.state.set_registry(Default::default()));
+            self.mcp_install_modal.update(cx, |m, _| m.state.set_registry(Default::default()));
             cx.notify();
         }
         if msg.from_previous_quota_connection(generation) || self.backend.superseded_quota_request(&msg) {
@@ -5870,10 +5943,11 @@ impl DeskApp {
                             let provider_norm = sub
                                 .provider
                                 .as_deref()
-                                .map(normalize_session_provider_id)
+                                .map(|raw| {
+                                    normalize_session_provider_id(&self.provider_registry, raw)
+                                })
                                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-                                .unwrap_or("")
-                                .to_string();
+                                .unwrap_or_default();
                             if !provider_norm.is_empty() {
                                 self.session_providers_slot
                                     .lock()
@@ -6599,6 +6673,7 @@ impl DeskApp {
                         .lock()
                         .expect("session_providers");
                     apply_session_model_patch_confirmed(
+                        &self.provider_registry,
                         &mut pending_guard,
                         &mut self.sessions_meta,
                         &mut providers_guard,
@@ -6614,7 +6689,8 @@ impl DeskApp {
                         .get(&session_id)
                         .is_some_and(|role| role == "orchestrator");
                     if is_orchestrator {
-                        let norm_provider = normalize_session_provider_id(&provider).to_string();
+                        let norm_provider =
+                            normalize_session_provider_id(&self.provider_registry, &provider);
                         if !norm_provider.is_empty() {
                             self.backend.update_role_provider_defaults(
                                 "orchestrator",
@@ -6645,6 +6721,7 @@ impl DeskApp {
                         .lock()
                         .expect("session_providers");
                     apply_session_model_patch_failed(
+                        &self.provider_registry,
                         &mut pending_guard,
                         &self.sessions_meta,
                         &mut providers_guard,
@@ -6900,13 +6977,27 @@ impl DeskApp {
                     .project_defaults
                     .get(&project_id)
                     .and_then(|d| d.provider.clone())
-                    .unwrap_or_else(|| "claude".to_string());
+                    .filter(|p| {
+                        self.provider_registry
+                            .resolve(p)
+                            .is_some_and(|d| d.enabled && d.capabilities.af_coding_delegation)
+                    })
+                    .or_else(|| {
+                        self.provider_registry
+                            .descriptors()
+                            .iter()
+                            .find(|d| d.enabled && d.capabilities.af_coding_delegation)
+                            .map(|d| d.id.clone())
+                    })
+                    .unwrap_or_default();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
                 let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
+                let af_registry = self.provider_registry.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.af_start_modal.update(cx, |modal, cx| {
+                    modal.state.set_registry(af_registry);
                     modal.state.reset_for_project(
                         project_id.clone(),
                         project_name,
@@ -7172,9 +7263,11 @@ impl DeskApp {
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
                 let bot_opts = self.bot_options.clone();
+                let mcp_registry = self.provider_registry.clone();
                 self.show_mcp_install_modal = true;
                 self.pending_mcp_install_focus = true;
                 self.mcp_install_modal.update(cx, |modal, cx| {
+                    modal.state.set_registry(mcp_registry);
                     modal
                         .state
                         .open(*entry, existing.map(|e| *e), bot_opts);
@@ -7458,6 +7551,7 @@ impl DeskApp {
                         );
                         let should_enter = should_auto_enter_setup(
                             &status,
+                            &self.provider_registry,
                             self.setup_state.settings_setup_completed,
                             self.setup_state.auto_entry_evaluated,
                             user_navigated_away,
@@ -7583,9 +7677,11 @@ impl DeskApp {
             BackendMsg::OpenAddAccountModal(connection) => {
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let host_kind = self.provider_accounts_state.host_kind;
+                let account_registry = self.provider_registry.clone();
                 self.show_add_account_modal = true;
                 self.pending_add_account_focus = true;
                 self.add_account_modal.update(cx, |m, cx| {
+                    m.state.set_registry(account_registry);
                     m.state.reset(host_kind);
                     m.theme_mode = self.theme_mode;
                     cx.notify();
@@ -7595,7 +7691,9 @@ impl DeskApp {
             BackendMsg::CloseAddAccountModal(_) => {
                 self.show_add_account_modal = false;
                 let host_kind = self.provider_accounts_state.host_kind;
+                let account_registry = self.provider_registry.clone();
                 self.add_account_modal.update(cx, |m, cx| {
+                    m.state.set_registry(account_registry);
                     m.state.reset(host_kind);
                     cx.notify();
                 });
@@ -8212,12 +8310,22 @@ impl DeskApp {
         let mut project_defaults = HashMap::new();
 
         if let Some(snap) = &state.snapshot {
+            let registry = snap.provider_registry();
+            self.provider_registry = registry.clone();
+            *self
+                .provider_registry_slot
+                .lock()
+                .expect("provider_registry") = registry.clone();
+            self.setup_state.registry = registry.clone();
             let settings_doc = desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings);
             self.setup_state.settings_setup_completed =
                 desk_protocol::is_setup_completed_in_settings(&snap.settings)
                     || settings_doc.is_setup_completed();
-            self.picker_providers =
-                parse_picker_providers_with_settings(&snap.runner.providers, &settings_doc.models);
+            self.picker_providers = parse_picker_providers_with_registry(
+                &registry,
+                &snap.runner.providers,
+                &settings_doc.models,
+            );
             self.settings_pane.update(cx, |p, cx| {
                 p.sync_from_snapshot(
                     &snap.settings,
@@ -8234,15 +8342,18 @@ impl DeskApp {
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             self.af_workflow_defaults =
-                crate::af_workflow_codec::parse_workflow_defaults_from_settings(&snap.settings);
+                crate::af_workflow_codec::parse_workflow_defaults_from_settings(
+                    &registry,
+                    &snap.settings,
+                );
             self.provider_accounts_state.sync_from_snapshot(snap);
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
             }
-            for prov in &snap.runner.providers {
-                provider_ids.push(prov.id.clone());
+            for id in registry.ids() {
+                provider_ids.push(id.to_string());
             }
             if let Some(af) = &snap.af {
                 self.surface_state.apply_board_snapshot(af);
@@ -8525,14 +8636,7 @@ impl DeskApp {
 
         let disabled_providers = self.provider_accounts_state.disabled_providers.clone();
         if state.snapshot.is_some() {
-            let effective_provider_ids = if provider_ids.is_empty() {
-                ["claude", "codex", "agy"]
-                    .iter()
-                    .map(|id| (*id).to_string())
-                    .collect()
-            } else {
-                provider_ids
-            };
+            let effective_provider_ids = provider_ids;
             if self
                 .picker_providers
                 .iter()
@@ -8592,13 +8696,17 @@ impl DeskApp {
                     }
                 }
             }
+            let snap_registry = self.provider_registry.clone();
             self.global_search_modal.update(cx, |modal, cx| {
+                modal.set_registry(snap_registry.clone());
                 modal.set_snapshot_context(search_projects, search_sessions, cx);
             });
             self.reports_pane.update(cx, |pane, cx| {
+                pane.set_registry(snap_registry.clone());
                 pane.set_snapshot_context(report_projects, report_sessions, cx);
             });
             self.new_session_modal.update(cx, |modal, cx| {
+                modal.state.set_registry(snap_registry);
                 modal.state.sync_disabled_providers(disabled_providers);
                 modal
                     .state
@@ -8653,7 +8761,9 @@ impl DeskApp {
             })
             .collect();
         let active_sid_for_cfg = self.active_session_id.clone();
+        let cfg_registry = self.provider_registry.clone();
         self.agent_config_pane.update(cx, |pane, cx| {
+            pane.set_registry(cfg_registry);
             pane.sync_workspace_context(
                 agent_cfg_projects,
                 agent_cfg_sessions,
@@ -8779,7 +8889,7 @@ impl DeskApp {
             for (sid, (_, sel)) in pending_guard.iter() {
                 session_providers.insert(
                     sid.clone(),
-                    normalize_session_provider_id(&sel.provider).to_string(),
+                    normalize_session_provider_id(&self.provider_registry, &sel.provider),
                 );
             }
         }
@@ -8802,15 +8912,19 @@ impl DeskApp {
             }
         }
         let bot_picker_providers = self.picker_providers.clone();
+        let snap_registry = self.provider_registry.clone();
         self.bots_pane.update(cx, |pane, cx| {
+            pane.set_registry(snap_registry.clone(), cx);
             pane.set_picker_providers(bot_picker_providers.clone(), cx);
         });
         self.add_bot_modal.update(cx, |modal, cx| {
+            modal.set_registry(snap_registry.clone(), cx);
             modal.set_providers(bot_picker_providers, cx);
         });
         let af_start_picker_providers = self.enabled_picker_providers();
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
+            modal.state.set_registry(snap_registry.clone());
             modal.state.set_picker_providers(af_start_picker_providers);
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();
@@ -8818,9 +8932,16 @@ impl DeskApp {
         let af_wf_picker_providers = self.enabled_picker_providers();
         let af_wf_defaults = self.af_workflow_defaults.clone();
         self.af_workflow_modal.update(cx, |modal, cx| {
+            modal.state.set_registry(snap_registry.clone());
             modal.state.set_picker_providers(af_wf_picker_providers);
             modal.state.sync_workflow_defaults(af_wf_defaults);
             cx.notify();
+        });
+        self.mcp_install_modal.update(cx, |modal, _| {
+            modal.state.set_registry(snap_registry.clone());
+        });
+        self.add_account_modal.update(cx, |modal, _| {
+            modal.state.set_registry(snap_registry);
         });
         self.sync_thread_model_picker(cx);
 
@@ -12349,7 +12470,9 @@ impl DeskApp {
         if self.refreshing_usage {
             return;
         }
-        self.refreshing_usage = self.backend.refresh_all_provider_usage(connection);
+        self.refreshing_usage = self
+            .backend
+            .refresh_all_provider_usage(connection, self.provider_registry.clone());
         cx.notify();
     }
 
@@ -14488,6 +14611,7 @@ mod tests {
             server_version: "0.7.7".to_string(),
             generated_at: "2026-11-27T00:00:00Z".to_string(),
             settings: serde_json::json!({}),
+            providers: Vec::new(),
             projects: Vec::new(),
             sessions: vec![make_session("proj-sess-1", "pm", "2026-11-27T01:00:00Z", false)],
             archived_session_counts: Default::default(),
@@ -15149,26 +15273,63 @@ mod tests {
             ),
         ];
 
+        fn sample_registry() -> desk_protocol::ProviderRegistry {
+            let make = |id: &str, display_name: &str, aliases: &[&str]| {
+                desk_protocol::ProviderDescriptorDto {
+                    id: id.to_string(),
+                    display_name: display_name.to_string(),
+                    aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                    enabled: true,
+                    setup_label: display_name.to_string(),
+                    setup_subtitle: String::new(),
+                    login_command: None,
+                    login_deferred_to_session: false,
+                    manual_refresh_only: false,
+                    model_refresh: desk_protocol::ModelRefreshDto::Background,
+                    capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                    cli_sync_supported: false,
+                    cli_sync_path: None,
+                    config_root: None,
+                }
+            };
+            desk_protocol::ProviderRegistry::new(vec![
+                make("claude", "Claude", &["claude-code"]),
+                make("codex", "Codex", &[]),
+                make("agy", "Antigravity", &["antigravity"]),
+            ])
+        }
+        let registry = sample_registry();
+
         assert_eq!(
-            resolve_account_id_for_provider(&accounts, Some("agy"), None).as_deref(),
+            resolve_account_id_for_provider(&registry, &accounts, Some("agy"), None).as_deref(),
             Some("agy-primary")
         );
         assert_eq!(
-            resolve_account_id_for_provider(&accounts, Some("agy"), Some("agy-backup")).as_deref(),
+            resolve_account_id_for_provider(&registry, &accounts, Some("agy"), Some("agy-backup"))
+                .as_deref(),
             Some("agy-backup")
         );
         assert_eq!(
-            resolve_account_id_for_provider(&accounts, Some("agy"), Some("agy-disabled"))
-                .as_deref(),
+            resolve_account_id_for_provider(
+                &registry,
+                &accounts,
+                Some("agy"),
+                Some("agy-disabled")
+            )
+            .as_deref(),
             Some("agy-primary")
         );
         assert_eq!(
-            resolve_account_id_for_provider(&accounts, Some("claude-code"), None).as_deref(),
+            resolve_account_id_for_provider(&registry, &accounts, Some("claude-code"), None)
+                .as_deref(),
             Some("claude-1")
         );
-        assert_eq!(resolve_account_id_for_provider(&accounts, None, None), None);
         assert_eq!(
-            resolve_account_id_for_provider(&accounts, Some("codex"), None),
+            resolve_account_id_for_provider(&registry, &accounts, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_account_id_for_provider(&registry, &accounts, Some("codex"), None),
             None
         );
     }
@@ -15231,6 +15392,29 @@ mod tests {
                 error_message: None,
             },
         };
+        let make_desc = |id: &str, display_name: &str, aliases: &[&str]| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        let registry = desk_protocol::ProviderRegistry::new(vec![
+            make_desc("claude", "Claude", &["claude-code"]),
+            make_desc("codex", "Codex", &[]),
+            make_desc("agy", "Antigravity", &["antigravity"]),
+        ]);
         let accounts = vec![make_acc("claude-1", "claude"), make_acc("agy-1", "agy")];
         let same = ModelSelection {
             provider: "claude".to_string(),
@@ -15238,11 +15422,11 @@ mod tests {
             effort: Some("high".to_string()),
         };
         assert_eq!(
-            resolve_session_model_patch(Some("claude"), &same, &accounts),
+            resolve_session_model_patch(&registry, Some("claude"), &same, &accounts),
             (None, None)
         );
         assert_eq!(
-            resolve_session_model_patch(Some("claude-code"), &same, &accounts),
+            resolve_session_model_patch(&registry, Some("claude-code"), &same, &accounts),
             (None, None)
         );
 
@@ -15252,7 +15436,7 @@ mod tests {
             effort: None,
         };
         assert_eq!(
-            resolve_session_model_patch(Some("claude"), &to_agy, &accounts),
+            resolve_session_model_patch(&registry, Some("claude"), &to_agy, &accounts),
             (Some("agy".to_string()), Some(Some("agy-1".to_string())))
         );
 
@@ -15262,7 +15446,12 @@ mod tests {
             effort: Some("medium".to_string()),
         };
         assert_eq!(
-            resolve_session_model_patch(Some("claude"), &to_codex_unconfigured, &accounts),
+            resolve_session_model_patch(
+                &registry,
+                Some("claude"),
+                &to_codex_unconfigured,
+                &accounts
+            ),
             (Some("codex".to_string()), Some(None))
         );
     }
@@ -15304,6 +15493,28 @@ mod tests {
                 }],
             },
         ];
+        let make_desc = |id: &str, display_name: &str, aliases: &[&str]| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        let registry = desk_protocol::ProviderRegistry::new(vec![
+            make_desc("claude", "Claude", &["claude-code"]),
+            make_desc("agy", "Antigravity", &["antigravity"]),
+        ]);
         let claude_legacy = SessionModelMeta {
             role: "pm".to_string(),
             provider: "claude-code".to_string(),
@@ -15316,7 +15527,7 @@ mod tests {
             status: "idle".to_string(),
         };
         assert_eq!(
-            resolve_active_session_selection(&claude_legacy, &providers, None),
+            resolve_active_session_selection(&registry, &claude_legacy, &providers, None),
             Some(ModelSelection {
                 provider: "claude".to_string(),
                 model: Some("opus".to_string()),
@@ -15329,7 +15540,7 @@ mod tests {
             ..claude_legacy
         };
         assert_eq!(
-            resolve_active_session_selection(&agy_legacy, &providers, None),
+            resolve_active_session_selection(&registry, &agy_legacy, &providers, None),
             Some(ModelSelection {
                 provider: "agy".to_string(),
                 model: Some("gemini-3".to_string()),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
-    AfStartRunRequest,
+    AfStartRunRequest, ProviderRegistry,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -35,25 +35,57 @@ pub enum AfStartProviderChoice {
     Provider(String),
 }
 
+fn supports_af_coding_delegation(registry: &ProviderRegistry, raw: &str) -> bool {
+    registry
+        .resolve(raw)
+        .is_some_and(|desc| desc.enabled && desc.capabilities.af_coding_delegation)
+}
+
+fn first_coding_delegation_provider(registry: &ProviderRegistry) -> Option<String> {
+    registry
+        .descriptors()
+        .iter()
+        .find(|desc| desc.enabled && desc.capabilities.af_coding_delegation)
+        .map(|desc| desc.id.clone())
+}
+
 impl AfStartProviderChoice {
-    pub fn label_ko(&self, default_provider: &str, providers: &[PickerProvider]) -> String {
+    pub fn label_ko(
+        &self,
+        registry: &ProviderRegistry,
+        default_provider: &str,
+        providers: &[PickerProvider],
+    ) -> String {
         match self {
             Self::FollowDefault => {
-                let resolved = normalize_af_provider_id(default_provider)
-                    .unwrap_or_else(|| "claude".to_string());
-                let display = af_provider_display_name(&resolved, providers);
-                format!("기본값 따름 ({display})")
+                let resolved = normalize_af_provider_id(registry, default_provider)
+                    .filter(|id| supports_af_coding_delegation(registry, id))
+                    .or_else(|| first_coding_delegation_provider(registry))
+                    .unwrap_or_default();
+                let display = af_provider_display_name(registry, &resolved, providers);
+                if display.is_empty() {
+                    "기본값 따름".to_string()
+                } else {
+                    format!("기본값 따름 ({display})")
+                }
             }
-            Self::Provider(id) => af_provider_display_name(id, providers),
+            Self::Provider(id) => af_provider_display_name(registry, id, providers),
         }
     }
 
-    pub fn resolve_wire_provider(&self, default_provider: &str) -> String {
+    pub fn resolve_wire_provider(
+        &self,
+        registry: &ProviderRegistry,
+        default_provider: &str,
+        _providers: &[PickerProvider],
+    ) -> String {
         match self {
-            Self::FollowDefault => normalize_af_provider_id(default_provider)
-                .unwrap_or_else(|| "claude".to_string()),
+            Self::FollowDefault => normalize_af_provider_id(registry, default_provider)
+                .filter(|id| supports_af_coding_delegation(registry, id))
+                .or_else(|| first_coding_delegation_provider(registry))
+                .unwrap_or_default(),
             Self::Provider(id) => {
-                normalize_af_provider_id(id).unwrap_or_else(|| "claude".to_string())
+                normalize_af_provider_id(registry, id).unwrap_or_else(|| id.trim().to_string())
             }
         }
     }
@@ -86,6 +118,7 @@ pub enum AfStartModelSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct AfStartModalState {
+    pub registry: ProviderRegistry,
     pub project_id: String,
     pub project_name: String,
     pub default_provider: String,
@@ -109,6 +142,10 @@ pub struct AfStartModalState {
 }
 
 impl AfStartModalState {
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+    }
+
     pub fn reset_for_project(
         &mut self,
         project_id: String,
@@ -117,8 +154,10 @@ impl AfStartModalState {
     ) {
         self.project_id = project_id;
         self.project_name = project_name;
-        self.default_provider = normalize_af_provider_id(&default_provider)
-            .unwrap_or_else(|| "claude".to_string());
+        self.default_provider = normalize_af_provider_id(&self.registry, &default_provider)
+            .filter(|id| supports_af_coding_delegation(&self.registry, id))
+            .or_else(|| first_coding_delegation_provider(&self.registry))
+            .unwrap_or_default();
         self.selected_selector = "core-stage1".to_string();
         self.active_field = AfStartInputField::Title;
         self.title_composer.clear();
@@ -136,11 +175,14 @@ impl AfStartModalState {
             return;
         }
         self.picker_providers = providers;
-        let wire = self
-            .provider_choice
-            .resolve_wire_provider(&self.default_provider);
+        let wire = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
         if let Some(current_effort) = self.selected_effort.as_deref() {
             self.selected_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
@@ -167,14 +209,18 @@ impl AfStartModalState {
             self.provider_choice = def
                 .provider
                 .as_deref()
-                .and_then(normalize_af_provider_id)
+                .and_then(|p| normalize_af_provider_id(&self.registry, p))
+                .filter(|id| supports_af_coding_delegation(&self.registry, id))
                 .map(AfStartProviderChoice::Provider)
                 .unwrap_or(AfStartProviderChoice::FollowDefault);
             self.selected_model = def.model;
-            let wire = self
-                .provider_choice
-                .resolve_wire_provider(&self.default_provider);
+            let wire = self.provider_choice.resolve_wire_provider(
+                &self.registry,
+                &self.default_provider,
+                &self.picker_providers,
+            );
             self.selected_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
@@ -191,13 +237,11 @@ impl AfStartModalState {
 
     pub fn available_provider_choices(&self) -> Vec<AfStartProviderChoice> {
         let mut choices = vec![AfStartProviderChoice::FollowDefault];
-        if self.picker_providers.is_empty() {
-            for pid in ["claude", "codex", "agy"] {
-                choices.push(AfStartProviderChoice::Provider(pid.to_string()));
-            }
-        } else {
+        if !self.picker_providers.is_empty() {
             for prov in &self.picker_providers {
-                if let Some(norm) = normalize_af_provider_id(&prov.id) {
+                if let Some(norm) = normalize_af_provider_id(&self.registry, &prov.id)
+                    && supports_af_coding_delegation(&self.registry, &norm)
+                {
                     let choice = AfStartProviderChoice::Provider(norm);
                     if !choices.contains(&choice) {
                         choices.push(choice);
@@ -205,8 +249,17 @@ impl AfStartModalState {
                 }
             }
         }
+        for desc in self.registry.descriptors() {
+            if desc.enabled && desc.capabilities.af_coding_delegation {
+                let choice = AfStartProviderChoice::Provider(desc.id.clone());
+                if !choices.contains(&choice) {
+                    choices.push(choice);
+                }
+            }
+        }
         if let AfStartProviderChoice::Provider(ref active) = self.provider_choice
-            && let Some(norm) = normalize_af_provider_id(active)
+            && let Some(norm) = normalize_af_provider_id(&self.registry, active)
+            && supports_af_coding_delegation(&self.registry, &norm)
         {
             let choice = AfStartProviderChoice::Provider(norm);
             if !choices.contains(&choice) {
@@ -223,17 +276,26 @@ impl AfStartModalState {
     }
 
     pub fn available_models(&self) -> Vec<PickerModelOption> {
-        let wire = self
-            .provider_choice
-            .resolve_wire_provider(&self.default_provider);
-        resolve_af_models_for_provider(&self.picker_providers, &wire)
+        let wire = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
+        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire)
     }
 
     pub fn available_efforts(&self) -> Vec<String> {
-        let wire = self
-            .provider_choice
-            .resolve_wire_provider(&self.default_provider);
-        available_af_efforts_for_model(&self.picker_providers, &wire, self.selected_model.as_deref())
+        let wire = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
+        available_af_efforts_for_model(
+            &self.registry,
+            &self.picker_providers,
+            &wire,
+            self.selected_model.as_deref(),
+        )
     }
 
     pub fn select_provider(&mut self, choice: AfStartProviderChoice) {
@@ -256,11 +318,14 @@ impl AfStartModalState {
             self.selected_effort = None;
             return;
         }
-        let wire = self
-            .provider_choice
-            .resolve_wire_provider(&self.default_provider);
+        let wire = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
         if let Some(current_effort) = self.selected_effort.as_deref() {
             self.selected_effort = clamp_af_effort_for_model(
+                &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
@@ -275,10 +340,13 @@ impl AfStartModalState {
             self.selected_effort = None;
             return;
         }
-        let wire = self
-            .provider_choice
-            .resolve_wire_provider(&self.default_provider);
+        let wire = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
         self.selected_effort = clamp_af_effort_for_model(
+            &self.registry,
             &self.picker_providers,
             &wire,
             self.selected_model.as_deref(),
@@ -384,13 +452,24 @@ impl AfStartModalState {
                     .filter(|s| !s.is_empty()),
             )
             .map(|e| format!("worker={e}"));
+        let wire_provider = self.provider_choice.resolve_wire_provider(
+            &self.registry,
+            &self.default_provider,
+            &self.picker_providers,
+        );
+        if wire_provider.trim().is_empty()
+            || !supports_af_coding_delegation(&self.registry, &wire_provider)
+        {
+            return Err(
+                "코딩 위임을 지원하는 프로바이더가 없습니다. 설정에서 연결 상태를 확인해 주세요."
+                    .to_string(),
+            );
+        }
         let managed = model.as_ref().map(|_| true);
         Ok(AfStartRunRequest {
             project: self.project_id.clone(),
             title,
-            provider: self
-                .provider_choice
-                .resolve_wire_provider(&self.default_provider),
+            provider: wire_provider,
             task: task_text,
             composition: Some(composition),
             model,
@@ -1203,7 +1282,12 @@ impl Render for AfStartTaskModal {
                 let active = self.state.selected_selector == *id;
                 let sel_val = (*id).to_string();
                 let model_badge = lookup_workflow_default(&self.state.workflow_defaults, id)
-                    .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
+                    .and_then(|d| {
+                        d.badge_label_with_providers_ko(
+                            &self.state.registry,
+                            &self.state.picker_providers,
+                        )
+                    });
                 let label = match model_badge {
                     Some(badge) => format!("{} · {badge}", builtin_flow_label_ko(id)),
                     None => builtin_flow_label_ko(id),
@@ -1243,7 +1327,12 @@ impl Render for AfStartTaskModal {
                     item.label.clone()
                 };
                 let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &selector)
-                    .and_then(|d| d.badge_label_with_providers_ko(&self.state.picker_providers));
+                    .and_then(|d| {
+                        d.badge_label_with_providers_ko(
+                            &self.state.registry,
+                            &self.state.picker_providers,
+                        )
+                    });
                 let label = match model_badge {
                     Some(badge) => format!("{base_label} · {badge}"),
                     None => base_label,
@@ -1306,7 +1395,11 @@ impl Render for AfStartTaskModal {
             .enumerate()
         {
             let active = self.state.provider_choice == choice;
-            let label = choice.label_ko(&self.state.default_provider, &self.state.picker_providers);
+            let label = choice.label_ko(
+                &self.state.registry,
+                &self.state.default_provider,
+                &self.state.picker_providers,
+            );
             provider_row = provider_row.child(
                 div()
                     .id(("af-start-provider", pidx))
@@ -1389,10 +1482,11 @@ impl Render for AfStartTaskModal {
 
         let available_models = self.state.available_models();
         let models_empty = available_models.is_empty();
-        let active_provider_id = self
-            .state
-            .provider_choice
-            .resolve_wire_provider(&self.state.default_provider);
+        let active_provider_id = self.state.provider_choice.resolve_wire_provider(
+            &self.state.registry,
+            &self.state.default_provider,
+            &self.state.picker_providers,
+        );
         let active_provider_info = self
             .state
             .picker_providers
@@ -1779,6 +1873,7 @@ mod tests {
     #[test]
     fn start_modal_builds_af_start_request_with_selected_composition_and_provider() {
         let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
         state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "codex".to_string());
         state
             .title_composer
@@ -1801,6 +1896,7 @@ mod tests {
     #[test]
     fn start_modal_surfaces_422_and_409_refusal_banners_with_collapsed_diagnostics() {
         let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
         state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
 
         let closed = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
@@ -1842,6 +1938,42 @@ mod tests {
         );
     }
 
+    fn sample_af_start_registry(include_fourth: bool) -> ProviderRegistry {
+        let make = |id: &str, display_name: &str, enabled: bool, delegation: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: Vec::new(),
+                enabled,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback: delegation,
+                    af_coding_delegation: delegation,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        let mut items = vec![
+            make("claude", "Claude", true, true),
+            make("codex", "Codex", true, true),
+            make("agy", "Antigravity", true, false),
+        ];
+        if include_fourth {
+            items.push(make("acme", "Acme CLI", true, true));
+            items.push(make("disabled_cli", "Disabled CLI", false, true));
+        }
+        ProviderRegistry::new(items)
+    }
+
     #[test]
     fn start_modal_builds_request_with_selected_model_and_effort_and_resets_on_provider_switch() {
         let providers = crate::model_picker::parse_picker_providers(&[
@@ -1880,6 +2012,7 @@ mod tests {
         ]);
 
         let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
         state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
         state.set_picker_providers(providers);
         state.title_composer.replace_text_in_range(None, "모델 지정 테스트");
@@ -1945,6 +2078,7 @@ mod tests {
         );
 
         let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
         state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
         state.sync_workflow_defaults(defaults);
         state.title_composer.replace_text_in_range(None, "기본 모델 자동 적용");
@@ -2066,6 +2200,7 @@ mod tests {
         );
 
         let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(true));
         state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
         state.set_picker_providers(providers);
         state.sync_workflow_defaults(defaults);
@@ -2108,15 +2243,25 @@ mod tests {
         assert_eq!(req_refactor.managed, None);
 
         let choices = state.available_provider_choices();
-        assert!(choices.contains(&AfStartProviderChoice::Provider("agy".to_string())));
+        assert!(choices.contains(&AfStartProviderChoice::Provider("claude".to_string())));
+        assert!(choices.contains(&AfStartProviderChoice::Provider("codex".to_string())));
+        assert!(choices.contains(&AfStartProviderChoice::Provider("acme".to_string())));
+        assert!(!choices.contains(&AfStartProviderChoice::Provider("agy".to_string())));
+        assert!(!choices.contains(&AfStartProviderChoice::Provider("disabled_cli".to_string())));
+
+        state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
+        let req_fourth = state.build_request().expect("fourth coding delegation provider");
+        assert_eq!(req_fourth.provider, "acme");
+
+        state.select_provider(AfStartProviderChoice::Provider("disabled_cli".to_string()));
+        assert!(state.build_request().is_err());
+
         state.select_provider(AfStartProviderChoice::Provider("agy".to_string()));
-        state.select_model(Some("gemini-4-neon-high".to_string()));
-        state.select_effort(Some("ultra".to_string()));
-        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
-        let req_agy = state.build_request().expect("agy manual override request");
-        assert_eq!(req_agy.provider, "agy");
-        assert_eq!(req_agy.model.as_deref(), Some("worker=gemini-4-neon-high"));
-        assert_eq!(req_agy.effort.as_deref(), Some("worker=ultra"));
-        assert_eq!(req_agy.managed, Some(true));
+        assert!(state.build_request().is_err());
+
+        let mut empty_state = AfStartModalState::default();
+        empty_state.reset_for_project("proj-1".to_string(), "Desk".to_string(), String::new());
+        empty_state.title_composer.replace_text_in_range(None, "빈 프로바이더 차단");
+        assert!(empty_state.build_request().is_err());
     }
 }

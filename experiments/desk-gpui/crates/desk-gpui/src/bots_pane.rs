@@ -11,10 +11,10 @@ use desk_protocol::{
     BotBrowserWallEvent, BotCapability, BotChannelBinding, BotChannelBindingMode,
     BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding, BotProviderPreference,
     BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus,
-    GenUiBlock, HostMode, McpPreviewServer, QaJobState, QaPlatform, QaRequest, QaRequestState,
-    QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
-    RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent,
-    RoomSummary, SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest,
+    GenUiBlock, HostMode, McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest,
+    QaRequestState, QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision,
+    RecoveryFailureKind, RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
+    RoomProgressEvent, RoomSummary, SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest,
     WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
     WorkflowRunStepsResponse, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
     project_bot_liveness, read_firing,
@@ -49,7 +49,7 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    ModelSelection, PickerModelOption, PickerProvider, effort_label_ko, format_picker_trigger_label,
+    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
     normalize_selection, render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
 };
@@ -1295,12 +1295,14 @@ pub struct BotsPane {
     remote_destination: Option<String>,
     host_mode: HostMode,
     connected: bool,
+    registry: ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
     optimistic_bot_models: HashMap<String, ModelSelection>,
+    raw_subagent_configs_by_bot: HashMap<String, BotSubagentConfig>,
     subagent_configs_by_bot: HashMap<String, BotSubagentConfig>,
     subagent_editor_open_by_bot: HashSet<String>,
     mention_candidates: Vec<BotMentionCandidate>,
@@ -1422,12 +1424,14 @@ impl BotsPane {
             remote_destination: None,
             host_mode: HostMode::Normal,
             connected: true,
+            registry: ProviderRegistry::default(),
             picker_providers: Vec::new(),
             model_picker_open: false,
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
             optimistic_bot_models: HashMap::new(),
+            raw_subagent_configs_by_bot: HashMap::new(),
             subagent_configs_by_bot: HashMap::new(),
             subagent_editor_open_by_bot: HashSet::new(),
             mention_candidates: Vec::new(),
@@ -2081,7 +2085,7 @@ impl BotsPane {
             .optimistic_bot_models
             .get(bot_id)
             .or_else(|| self.bot_model_pref_by_bot.get(bot_id))?;
-        format_bot_model_badge(Some(&sel.provider), sel.model.as_deref())
+        format_bot_model_badge(&self.registry, Some(&sel.provider), sel.model.as_deref())
     }
 
     pub fn apply_room_progress_event(&mut self, ev: RoomProgressEvent, cx: &mut Context<Self>) {
@@ -2570,6 +2574,26 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn effective_subagent_config(&self, raw: &BotSubagentConfig) -> BotSubagentConfig {
+        if self.registry.is_empty() {
+            raw.normalized()
+        } else {
+            normalize_subagent_config_for_mode(&self.registry, raw)
+        }
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry, cx: &mut Context<Self>) {
+        if self.registry != registry {
+            self.registry = registry;
+            self.subagent_configs_by_bot = self
+                .raw_subagent_configs_by_bot
+                .iter()
+                .map(|(bot_id, raw)| (bot_id.clone(), self.effective_subagent_config(raw)))
+                .collect();
+            cx.notify();
+        }
+    }
+
     pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
         if self.picker_providers != providers {
             self.picker_providers = providers;
@@ -2584,9 +2608,13 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         if let Some(cfg) = config {
+            self.raw_subagent_configs_by_bot
+                .insert(bot_id.to_string(), cfg.normalized());
+            let effective = self.effective_subagent_config(&cfg);
             self.subagent_configs_by_bot
-                .insert(bot_id.to_string(), normalize_subagent_config_for_mode(&cfg));
+                .insert(bot_id.to_string(), effective);
         } else {
+            self.raw_subagent_configs_by_bot.remove(bot_id);
             self.subagent_configs_by_bot.remove(bot_id);
         }
         cx.notify();
@@ -2608,7 +2636,22 @@ impl BotsPane {
         if !self.picker_providers.is_empty() {
             return self.picker_providers.clone();
         }
-        default_bots_pane_provider_catalog()
+        self.registry
+            .descriptors()
+            .iter()
+            .map(|desc| PickerProvider {
+                id: desc.id.clone(),
+                display_name: if desc.display_name.trim().is_empty() {
+                    desc.id.clone()
+                } else {
+                    desc.display_name.clone()
+                },
+                supports_effort: desc.capabilities.reasoning_effort,
+                discovery_status: None,
+                discovery_error: None,
+                models: Vec::new(),
+            })
+            .collect()
     }
 
     fn mutate_bot_subagent_config(
@@ -2617,14 +2660,19 @@ impl BotsPane {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut BotSubagentConfig, &[PickerProvider]),
     ) {
+        if self.registry.is_empty() {
+            return;
+        }
         let providers = self.effective_subagent_providers();
         let entry = self
             .subagent_configs_by_bot
             .entry(bot_id.to_string())
             .or_default();
         f(entry, &providers);
-        let updated = normalize_subagent_config_for_mode(entry);
+        let updated = normalize_subagent_config_for_mode(&self.registry, entry);
         *entry = updated.clone();
+        self.raw_subagent_configs_by_bot
+            .insert(bot_id.to_string(), updated.clone());
         if let Some(save) = &self.on_save_subagent_config {
             save(bot_id.to_string(), updated);
         }
@@ -5758,6 +5806,7 @@ impl BotsPane {
                     has_later_user_message,
                     can_submit_a2ui,
                     palette,
+                    &self.registry,
                     self.text_selection.clone(),
                     self.focus_handle.clone(),
                     &self.mention_candidates,
@@ -6733,7 +6782,9 @@ impl BotsPane {
                 })
                 .unwrap_or_else(|| bot_id.clone());
             let badge = speaker
-                .and_then(|s| format_bot_model_badge(s.provider.as_deref(), s.model.as_deref()))
+                .and_then(|s| {
+                    format_bot_model_badge(&self.registry, s.provider.as_deref(), s.model.as_deref())
+                })
                 .or_else(|| self.bot_model_badge(bot_id));
             let display_name = match badge {
                 Some(b) => format!("{base_name} · {b}"),
@@ -7464,14 +7515,16 @@ impl BotsPane {
                     .child(sender_label),
             );
             if !is_user {
-                let model_badge =
-                    format_bot_model_badge(msg.provider.as_deref(), msg.model.as_deref()).or_else(
-                        || {
-                            msg.sender_bot_id
-                                .as_deref()
-                                .and_then(|id| self.bot_model_badge(id))
-                        },
-                    );
+                let model_badge = format_bot_model_badge(
+                    &self.registry,
+                    msg.provider.as_deref(),
+                    msg.model.as_deref(),
+                )
+                .or_else(|| {
+                    msg.sender_bot_id
+                        .as_deref()
+                        .and_then(|id| self.bot_model_badge(id))
+                });
                 if let Some(badge) = model_badge {
                     meta_row = meta_row.child(render_bot_model_badge(&badge, palette));
                 }
@@ -7591,18 +7644,21 @@ impl BotsPane {
             let room_subagent_items: Vec<BotSubagentActivityItem> = msg
                 .tool_events
                 .iter()
-                .filter_map(parse_subagent_tool_event_value)
+                .filter_map(|val| parse_subagent_tool_event_value(&self.registry, val))
                 .collect();
-            if let Some(sub_strip) = render_bot_subagent_event_strip(&room_subagent_items, palette) {
+            if let Some(sub_strip) =
+                render_bot_subagent_event_strip(&self.registry, &room_subagent_items, palette)
+            {
                 room_card = room_card.child(sub_strip);
             }
             let room_tool_payloads: Vec<BotChatToolEventPayload> = msg
                 .tool_events
                 .iter()
-                .filter(|val| parse_subagent_tool_event_value(val).is_none())
+                .filter(|val| parse_subagent_tool_event_value(&self.registry, val).is_none())
                 .filter_map(|val| serde_json::from_value::<BotChatToolEventPayload>(val.clone()).ok())
                 .collect();
-            let room_activity_items = collect_bot_activity_pill_items(&room_tool_payloads);
+            let room_activity_items =
+                collect_bot_activity_pill_items(&self.registry, &room_tool_payloads);
             if let Some(strip) = render_bot_activity_pill_strip(&room_activity_items, palette) {
                 room_card = room_card.child(strip);
             }
@@ -8299,7 +8355,7 @@ impl BotsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let config = normalize_subagent_config_for_mode(
+        let config = self.effective_subagent_config(
             &self
                 .subagent_configs_by_bot
                 .get(&bot.bot_id)
@@ -8307,8 +8363,11 @@ impl BotsPane {
                 .unwrap_or_default(),
         );
         let editor_open = self.subagent_editor_open_by_bot.contains(&bot.bot_id);
-        let providers =
-            filter_subagent_providers_for_mode(&self.effective_subagent_providers(), &config.mode);
+        let providers = filter_subagent_providers_for_mode(
+            &self.registry,
+            &self.effective_subagent_providers(),
+            &config.mode,
+        );
         let mode_label = match config.mode.as_str() {
             "off" => "끄기",
             "manual" => "직접 지정",
@@ -8399,9 +8458,11 @@ impl BotsPane {
         if !config.sub_agents.is_empty() && !editor_open {
             let mut slots_preview = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
             for spec in &config.sub_agents {
-                if let Some(label) =
-                    format_bot_model_badge(Some(&spec.harness), spec.model.as_deref())
-                {
+                if let Some(label) = format_bot_model_badge(
+                    &self.registry,
+                    Some(&spec.harness),
+                    spec.model.as_deref(),
+                ) {
                     let full = match spec.effort.as_deref() {
                         Some(eff) => format!("{label} · {}", effort_label_ko(eff)),
                         None => label,
@@ -8456,19 +8517,13 @@ impl BotsPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.mutate_bot_subagent_config(&bid, cx, |cfg, catalog| {
                             cfg.mode = wire.to_string();
-                            if wire == "manual" && cfg.sub_agents.is_empty() {
-                                let harness = catalog
-                                    .first()
-                                    .map(|p| p.id.clone())
-                                    .unwrap_or_else(|| "claude".to_string());
-                                let model = catalog
-                                    .iter()
-                                    .find(|p| p.id == harness)
-                                    .and_then(|p| p.models.first())
-                                    .map(|m| m.id.clone());
+                            if wire == "manual"
+                                && cfg.sub_agents.is_empty()
+                                && let Some(prov) = catalog.first()
+                            {
                                 cfg.sub_agents.push(BotSubagentSpec {
-                                    harness,
-                                    model,
+                                    harness: prov.id.clone(),
+                                    model: prov.models.first().map(|m| m.id.clone()),
                                     ..Default::default()
                                 });
                             }
@@ -8804,20 +8859,23 @@ impl BotsPane {
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let registry = this.registry.clone();
                         this.mutate_bot_subagent_config(&bid_add, cx, |cfg, catalog| {
                             if cfg.sub_agents.len() >= 3 {
                                 return;
                             }
-                            let eligible = filter_subagent_providers_for_mode(catalog, &cfg.mode);
+                            let eligible =
+                                filter_subagent_providers_for_mode(&registry, catalog, &cfg.mode);
+                            if eligible.is_empty() {
+                                return;
+                            }
                             let next_ix = cfg.sub_agents.len();
-                            let prov = eligible.get(next_ix % eligible.len().max(1));
-                            let harness = prov
-                                .map(|p| p.id.clone())
-                                .unwrap_or_else(|| "claude".to_string());
-                            let model = prov.and_then(|p| p.models.first()).map(|m| m.id.clone());
+                            let Some(prov) = eligible.get(next_ix % eligible.len()) else {
+                                return;
+                            };
                             cfg.sub_agents.push(BotSubagentSpec {
-                                harness,
-                                model,
+                                harness: prov.id.clone(),
+                                model: prov.models.first().map(|m| m.id.clone()),
                                 ..Default::default()
                             });
                         });
@@ -11488,24 +11546,27 @@ fn render_bot_assistant_markdown_blocks(
     container
 }
 
-fn is_auto_poolable_subagent_harness(harness: &str) -> bool {
-    !matches!(
-        harness.trim().to_ascii_lowercase().as_str(),
-        "agy" | "antigravity"
-    )
+fn is_auto_poolable_subagent_harness(registry: &ProviderRegistry, harness: &str) -> bool {
+    registry
+        .resolve(harness)
+        .is_some_and(|desc| desc.capabilities.auto_fallback)
 }
 
-fn normalize_subagent_config_for_mode(config: &BotSubagentConfig) -> BotSubagentConfig {
+fn normalize_subagent_config_for_mode(
+    registry: &ProviderRegistry,
+    config: &BotSubagentConfig,
+) -> BotSubagentConfig {
     let mut normalized = config.normalized();
     if normalized.mode == "auto" {
         normalized
             .sub_agents
-            .retain(|spec| is_auto_poolable_subagent_harness(&spec.harness));
+            .retain(|spec| is_auto_poolable_subagent_harness(registry, &spec.harness));
     }
     normalized
 }
 
 fn filter_subagent_providers_for_mode(
+    registry: &ProviderRegistry,
     providers: &[PickerProvider],
     mode: &str,
 ) -> Vec<PickerProvider> {
@@ -11514,7 +11575,7 @@ fn filter_subagent_providers_for_mode(
     }
     providers
         .iter()
-        .filter(|provider| is_auto_poolable_subagent_harness(&provider.id))
+        .filter(|provider| is_auto_poolable_subagent_harness(registry, &provider.id))
         .cloned()
         .collect()
 }
@@ -11573,63 +11634,6 @@ pub fn format_bot_subagent_badge(config: &BotSubagentConfig) -> Option<(String, 
     }
 }
 
-fn default_bots_pane_provider_catalog() -> Vec<PickerProvider> {
-    let make_model = |id: &str, label: &str| PickerModelOption {
-        id: id.to_string(),
-        label: label.to_string(),
-        resolved_id: None,
-        description: None,
-        efforts: vec![
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-            "xhigh".to_string(),
-        ],
-        default_effort: None,
-        is_default: true,
-    };
-    vec![
-        PickerProvider {
-            id: "claude".to_string(),
-            display_name: "Claude".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![
-                make_model("sonnet", "Sonnet"),
-                make_model("opus", "Opus"),
-            ],
-        },
-        PickerProvider {
-            id: "codex".to_string(),
-            display_name: "Codex".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![
-                make_model("gpt-5.4", "GPT-5.4"),
-                make_model("gpt-5.4-mini", "GPT-5.4 Mini"),
-            ],
-        },
-        PickerProvider {
-            id: "gemini".to_string(),
-            display_name: "Gemini".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![make_model("gemini-2.5-pro", "Gemini 2.5 Pro")],
-        },
-        PickerProvider {
-            id: "cursor".to_string(),
-            display_name: "Cursor".to_string(),
-            supports_effort: false,
-            discovery_status: None,
-            discovery_error: None,
-            models: vec![make_model("default", "기본 모델")],
-        },
-    ]
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotSubagentActivityItem {
     pub is_failover: bool,
@@ -11653,14 +11657,10 @@ fn normalize_subagent_summary(raw: Option<&str>) -> String {
     }
 }
 
-fn is_known_provider_token(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "claude" | "codex" | "gemini" | "cursor" | "agy" | "antigravity"
-    )
-}
-
-fn extract_provider_model_from_pair(text: &str) -> (Option<String>, Option<String>) {
+fn extract_provider_model_from_pair(
+    registry: &ProviderRegistry,
+    text: &str,
+) -> (Option<String>, Option<String>) {
     let clean = text.trim();
     if clean.is_empty() {
         return (None, None);
@@ -11668,20 +11668,23 @@ fn extract_provider_model_from_pair(text: &str) -> (Option<String>, Option<Strin
     if let Some((left, right)) = clean.split_once('·') {
         let p = left.trim();
         let m = right.trim();
-        if is_known_provider_token(p) {
+        if let Some(desc) = registry.resolve(p) {
             return (
-                Some(p.to_ascii_lowercase()),
+                Some(desc.id.clone()),
                 (!m.is_empty()).then(|| m.to_string()),
             );
         }
     }
-    if is_known_provider_token(clean) {
-        return (Some(clean.to_ascii_lowercase()), None);
+    if let Some(desc) = registry.resolve(clean) {
+        return (Some(desc.id.clone()), None);
     }
     (None, None)
 }
 
-pub fn parse_subagent_tool_event_value(val: &serde_json::Value) -> Option<BotSubagentActivityItem> {
+pub fn parse_subagent_tool_event_value(
+    registry: &ProviderRegistry,
+    val: &serde_json::Value,
+) -> Option<BotSubagentActivityItem> {
     let obj = val.as_object()?;
     let str_field = |keys: &[&str]| -> Option<String> {
         for key in keys {
@@ -11749,7 +11752,7 @@ pub fn parse_subagent_tool_event_value(val: &serde_json::Value) -> Option<BotSub
                     .filter(|s| !s.is_empty());
             }
         } else {
-            let (p, m) = extract_provider_model_from_pair(&detail);
+            let (p, m) = extract_provider_model_from_pair(registry, &detail);
             if provider.is_none() {
                 provider = p;
             }
@@ -11770,6 +11773,7 @@ pub fn parse_subagent_tool_event_value(val: &serde_json::Value) -> Option<BotSub
 }
 
 pub fn parse_subagent_tool_event_payload(
+    registry: &ProviderRegistry,
     ev: &BotChatToolEventPayload,
 ) -> Option<BotSubagentActivityItem> {
     let kind_or_tool = ev
@@ -11844,7 +11848,7 @@ pub fn parse_subagent_tool_event_payload(
         if text.starts_with('{') {
             continue;
         }
-        let (p, m) = extract_provider_model_from_pair(text);
+        let (p, m) = extract_provider_model_from_pair(registry, text);
         if provider.is_none() {
             provider = p;
         }
@@ -11856,7 +11860,7 @@ pub fn parse_subagent_tool_event_payload(
     if role.is_none()
         && let Some(name) = ev.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        let (p, _) = extract_provider_model_from_pair(name);
+        let (p, _) = extract_provider_model_from_pair(registry, name);
         if p.is_none() && !matches!(name.to_ascii_lowercase().as_str(), "subagent" | "sub_agent") {
             role = Some(name.to_string());
         }
@@ -11887,15 +11891,17 @@ pub fn parse_subagent_tool_event_payload(
 }
 
 pub fn collect_subagent_activity_items(
+    registry: &ProviderRegistry,
     events: &[BotChatToolEventPayload],
 ) -> Vec<BotSubagentActivityItem> {
     events
         .iter()
-        .filter_map(parse_subagent_tool_event_payload)
+        .filter_map(|ev| parse_subagent_tool_event_payload(registry, ev))
         .collect()
 }
 
 pub fn render_bot_subagent_event_strip(
+    registry: &ProviderRegistry,
     items: &[BotSubagentActivityItem],
     palette: &'static ThemePalette,
 ) -> Option<gpui::Div> {
@@ -11915,14 +11921,17 @@ pub fn render_bot_subagent_event_strip(
             "error" | "failed" => ("✕", "오류".to_string(), StatusTone::Failed),
             other => ("○", other.to_string(), StatusTone::Idle),
         };
-        let model_label =
-            format_bot_model_badge(item.provider.as_deref(), item.model.as_deref())
-                .or_else(|| {
-                    item.provider
-                        .as_deref()
-                        .map(format_provider_display_name)
-                        .filter(|s| !s.is_empty())
-                });
+        let model_label = format_bot_model_badge(
+            registry,
+            item.provider.as_deref(),
+            item.model.as_deref(),
+        )
+        .or_else(|| {
+            item.provider
+                .as_deref()
+                .map(|raw| format_provider_display_name(registry, raw))
+                .filter(|s| !s.is_empty())
+        });
         let kind_label = if item.is_failover {
             "한도 자동 전환"
         } else {
@@ -11982,14 +11991,15 @@ pub fn render_bot_subagent_event_strip(
 }
 
 /// Normalizes tool, skill, and peer-bot activity events into pill-strip tuples.
-pub fn collect_bot_activity_pill_items(
-    events: &[BotChatToolEventPayload],
-) -> Vec<(&str, &str, Option<&str>)> {
+pub fn collect_bot_activity_pill_items<'a>(
+    registry: &ProviderRegistry,
+    events: &'a [BotChatToolEventPayload],
+) -> Vec<(&'a str, &'a str, Option<&'a str>)> {
     events
         .iter()
         .filter(|ev| {
             parse_bot_call_events(std::slice::from_ref(ev)).is_empty()
-                && parse_subagent_tool_event_payload(ev).is_none()
+                && parse_subagent_tool_event_payload(registry, ev).is_none()
         })
         .filter_map(|ev| {
             let name = ev
@@ -12164,6 +12174,7 @@ fn render_chat_message_bubble(
     has_later_user_message: bool,
     can_submit_a2ui: bool,
     palette: &'static ThemePalette,
+    registry: &ProviderRegistry,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     mention_candidates: &[BotMentionCandidate],
@@ -12443,12 +12454,12 @@ fn render_chat_message_bubble(
         body = body.child(call_list);
     }
 
-    let subagent_items = collect_subagent_activity_items(&msg.tool_events);
-    if let Some(sub_strip) = render_bot_subagent_event_strip(&subagent_items, palette) {
+    let subagent_items = collect_subagent_activity_items(registry, &msg.tool_events);
+    if let Some(sub_strip) = render_bot_subagent_event_strip(registry, &subagent_items, palette) {
         body = body.child(sub_strip);
     }
 
-    let activity_items = collect_bot_activity_pill_items(&msg.tool_events);
+    let activity_items = collect_bot_activity_pill_items(registry, &msg.tool_events);
     if let Some(strip) = render_bot_activity_pill_strip(&activity_items, palette) {
         body = body.child(strip);
     }
@@ -15388,8 +15399,41 @@ mod tests {
         assert_eq!(build_update_room_members_request(&[]), None);
     }
 
+    fn sample_bots_test_registry() -> ProviderRegistry {
+        let make = |id: &str, display_name: &str, aliases: &[&str], auto_fallback: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    routing_tools: false,
+                    auto_fallback,
+                    af_coding_delegation: auto_fallback,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        ProviderRegistry::new(vec![
+            make("claude", "Claude", &["claude-code"], true),
+            make("codex", "Codex", &[], true),
+            make("gemini", "Gemini", &[], true),
+            make("agy", "Antigravity", &["antigravity"], false),
+        ])
+    }
+
     #[test]
     fn collect_bot_activity_pill_items_accepts_kind_name_detail_and_legacy_tool() {
+        let registry = sample_bots_test_registry();
         let server_tool: BotChatToolEventPayload = serde_json::from_str(
             r#"{"kind":"skill","name":"deep-drill","detail":"Pass 1"}"#,
         )
@@ -15402,7 +15446,7 @@ mod tests {
         )
         .expect("legacy tool payload");
         let payloads = [server_tool, collab_bot, legacy_tool];
-        let items = collect_bot_activity_pill_items(&payloads);
+        let items = collect_bot_activity_pill_items(&registry, &payloads);
         assert_eq!(
             items,
             vec![
@@ -15589,11 +15633,15 @@ mod tests {
         )
         .expect("error payload");
 
-        let sub_items = collect_subagent_activity_items(&[
-            done_payload.clone(),
-            handed_back_payload.clone(),
-            err_payload.clone(),
-        ]);
+        let registry = sample_bots_test_registry();
+        let sub_items = collect_subagent_activity_items(
+            &registry,
+            &[
+                done_payload.clone(),
+                handed_back_payload.clone(),
+                err_payload.clone(),
+            ],
+        );
         assert_eq!(sub_items.len(), 3);
         assert_eq!(sub_items[0].provider.as_deref(), Some("codex"));
         assert_eq!(sub_items[0].model.as_deref(), Some("gpt-5.4"));
@@ -15619,7 +15667,8 @@ mod tests {
             "status": "done",
             "summary": "직접 응답"
         });
-        let room_item = parse_subagent_tool_event_value(&direct_room_val).expect("room subagent");
+        let room_item =
+            parse_subagent_tool_event_value(&registry, &direct_room_val).expect("room subagent");
         assert!(!room_item.is_failover);
         assert_eq!(room_item.provider.as_deref(), Some("codex"));
         assert_eq!(room_item.model.as_deref(), Some("gpt-5.4"));
@@ -15632,24 +15681,29 @@ mod tests {
             "status": "done",
             "summary": "한도 도달로 전환됨"
         });
-        let failover_item = parse_subagent_tool_event_value(&failover_val).expect("failover event");
+        let failover_item =
+            parse_subagent_tool_event_value(&registry, &failover_val).expect("failover event");
         assert!(failover_item.is_failover);
         assert_eq!(failover_item.summary, "한도 도달로 전환됨");
 
         assert!(
-            collect_bot_activity_pill_items(&[done_payload, handed_back_payload, err_payload])
-                .is_empty()
+            collect_bot_activity_pill_items(
+                &registry,
+                &[done_payload, handed_back_payload, err_payload],
+            )
+            .is_empty()
         );
 
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
         let light = ThemePalette::for_mode(ThemeMode::Light);
-        assert!(render_bot_subagent_event_strip(&sub_items, dark).is_some());
-        assert!(render_bot_subagent_event_strip(&sub_items, light).is_some());
-        assert!(render_bot_subagent_event_strip(&[], dark).is_none());
+        assert!(render_bot_subagent_event_strip(&registry, &sub_items, dark).is_some());
+        assert!(render_bot_subagent_event_strip(&registry, &sub_items, light).is_some());
+        assert!(render_bot_subagent_event_strip(&registry, &[], dark).is_none());
     }
 
     #[test]
     fn subagent_auto_mode_prunes_and_excludes_agy_while_manual_preserves_it() {
+        let registry = sample_bots_test_registry();
         let manual_with_agy = BotSubagentConfig {
             mode: "manual".to_string(),
             max_concurrency: 2,
@@ -15671,31 +15725,80 @@ mod tests {
                 },
             ],
         };
-        let preserved = normalize_subagent_config_for_mode(&manual_with_agy);
+        let preserved = normalize_subagent_config_for_mode(&registry, &manual_with_agy);
         assert_eq!(preserved.mode, "manual");
         assert_eq!(preserved.sub_agents.len(), 3);
 
         let mut switched_to_auto = preserved;
         switched_to_auto.mode = "auto".to_string();
-        let pruned = normalize_subagent_config_for_mode(&switched_to_auto);
+        let pruned = normalize_subagent_config_for_mode(&registry, &switched_to_auto);
         assert_eq!(pruned.mode, "auto");
         assert_eq!(pruned.sub_agents.len(), 1);
         assert_eq!(pruned.sub_agents[0].harness, "codex");
 
-        let mut catalog = default_bots_pane_provider_catalog();
-        catalog.push(PickerProvider {
-            id: "agy".to_string(),
-            display_name: "Antigravity".to_string(),
-            supports_effort: true,
-            discovery_status: None,
-            discovery_error: None,
-            models: Vec::new(),
-        });
-        let auto_providers = filter_subagent_providers_for_mode(&catalog, "auto");
+        let catalog: Vec<PickerProvider> = registry
+            .descriptors()
+            .iter()
+            .map(|desc| PickerProvider {
+                id: desc.id.clone(),
+                display_name: desc.display_name.clone(),
+                supports_effort: desc.capabilities.reasoning_effort,
+                discovery_status: None,
+                discovery_error: None,
+                models: Vec::new(),
+            })
+            .collect();
+        let auto_providers = filter_subagent_providers_for_mode(&registry, &catalog, "auto");
         assert!(auto_providers.iter().all(|p| p.id != "agy"));
         assert!(auto_providers.iter().any(|p| p.id == "codex"));
-        let manual_providers = filter_subagent_providers_for_mode(&catalog, "manual");
+        let manual_providers = filter_subagent_providers_for_mode(&registry, &catalog, "manual");
         assert!(manual_providers.iter().any(|p| p.id == "agy"));
+
+        let empty_registry = ProviderRegistry::default();
+        let empty_auto = filter_subagent_providers_for_mode(&empty_registry, &catalog, "auto");
+        assert!(empty_auto.is_empty());
+
+        let raw_before_reset = BotSubagentConfig {
+            mode: "auto".to_string(),
+            max_concurrency: 2,
+            failover_on_limit: true,
+            sub_agents: vec![
+                BotSubagentSpec {
+                    harness: "claude".to_string(),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: "codex".to_string(),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: "agy".to_string(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut raw_configs: HashMap<String, BotSubagentConfig> = HashMap::new();
+        raw_configs.insert("bot-1".to_string(), raw_before_reset.normalized());
+        let preserved_across_reset: HashMap<String, BotSubagentConfig> = raw_configs
+            .iter()
+            .map(|(id, raw)| (id.clone(), raw.normalized()))
+            .collect();
+        let restored_after_snapshot: HashMap<String, BotSubagentConfig> = raw_configs
+            .iter()
+            .map(|(id, raw)| {
+                (
+                    id.clone(),
+                    normalize_subagent_config_for_mode(&registry, raw),
+                )
+            })
+            .collect();
+        assert_eq!(preserved_across_reset["bot-1"].sub_agents.len(), 3);
+        let restored_harnesses: Vec<&str> = restored_after_snapshot["bot-1"]
+            .sub_agents
+            .iter()
+            .map(|s| s.harness.as_str())
+            .collect();
+        assert_eq!(restored_harnesses, vec!["claude", "codex"]);
     }
 
     #[test]

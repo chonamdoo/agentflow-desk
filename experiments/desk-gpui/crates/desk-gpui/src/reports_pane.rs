@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse,
-    UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    ProviderRegistry, TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
+    UsageLimitsResponse, UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -18,7 +19,6 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::global_search_modal::provider_display_name;
 use crate::icons::{IconName, icon_svg};
 use crate::schedule_pane::{
     CivilDate, add_days, days_from_civil, local_date_time_from_utc_ms, parse_utc_offset_hhmm,
@@ -28,8 +28,8 @@ use crate::theme::{
     neutral_chip, primary_action_style, radius, status_pill,
 };
 use crate::ui_components::{
-    quota_period_name, quota_reading, quota_reset_label, quota_reset_passed, render_block_scroll_viewport, render_quota_meter,
-    truncate_utf8_preview,
+    format_provider_display_name, quota_period_name, quota_reading, quota_reset_label,
+    quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
 };
 
 actions!(desk_reports, [ReportsPaste]);
@@ -430,6 +430,7 @@ pub struct ReportsPane {
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
     theme_mode: ThemeMode,
+    registry: ProviderRegistry,
     tz_offset_minutes: i32,
     preset: ReportRangePreset,
     from_date: String,
@@ -492,6 +493,7 @@ impl ReportsPane {
             cursor_blink: CursorBlink::default(),
             scroll_handle: ScrollHandle::new(),
             theme_mode: ThemeMode::Dark,
+            registry: ProviderRegistry::default(),
             tz_offset_minutes,
             preset: ReportRangePreset::ThirtyDays,
             from_date,
@@ -543,6 +545,10 @@ impl ReportsPane {
             self.theme_mode = mode;
             cx.notify();
         }
+    }
+
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
     }
 
     /// Updates project and session lists from the latest snapshot.
@@ -1628,6 +1634,7 @@ fn sorted_report_quota_windows(windows: &mut Vec<&UsageRateLimitWindowRecord>, n
 }
 
 fn render_rate_limits_section(
+    registry: &ProviderRegistry,
     windows: &[UsageRateLimitWindowRecord],
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
@@ -1702,10 +1709,17 @@ fn render_rate_limits_section(
         );
     }
 
-    card.child(render_quota_grid(windows, accounts, warn_percent, palette))
+    card.child(render_quota_grid(
+        registry,
+        windows,
+        accounts,
+        warn_percent,
+        palette,
+    ))
 }
 
 pub(crate) fn render_quota_grid(
+    registry: &ProviderRegistry,
     windows: &[UsageRateLimitWindowRecord],
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
@@ -1723,12 +1737,12 @@ pub(crate) fn render_quota_grid(
     for ((prov, id), mut items) in groups {
         sorted_report_quota_windows(&mut items, now);
         let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
-        let display = provider_display_name(prov);
+        let display = format_provider_display_name(registry, prov);
         let label = account.map(|a| a.label.trim()).filter(|s| !s.is_empty());
         let title = match label {
-            Some(s) if s.starts_with(display) => s.to_owned(),
+            Some(s) if s.starts_with(&display) => s.to_owned(),
             Some(s) => format!("{display} · {s}"),
-            None if id.is_empty() || id.starts_with("default:") => display.to_string(),
+            None if id.is_empty() || id.starts_with("default:") => display,
             None => format!("{display} · {id}"),
         };
         let mut p_card = div()
@@ -1807,6 +1821,7 @@ pub(crate) fn render_quota_grid(
 
 /// Snapshot input shared between live [`ReportsPane`] rendering and CoreText/Taffy layout verification.
 pub struct ReportsRenderSnapshot<'a> {
+    pub registry: &'a ProviderRegistry,
     pub from_date: &'a str,
     pub to_date: &'a str,
     pub preset: ReportRangePreset,
@@ -2786,7 +2801,7 @@ pub fn render_reports_inner(
                     palette,
                     format!(
                         "{} · {} ${:.2}/${:.2} ({})",
-                        provider_display_name(&p.provider),
+                        format_provider_display_name(snap.registry, &p.provider),
                         p.label.as_deref().unwrap_or(&p.model),
                         p.input_per_m_tok,
                         p.output_per_m_tok,
@@ -2904,6 +2919,7 @@ pub fn render_reports_inner(
     ))
     .child(spend_card)
     .child(render_rate_limits_section(
+        snap.registry,
         snap.limits,
         snap.quota_accounts,
         snap.rate_limit_warn_percent,
@@ -3089,6 +3105,7 @@ impl Render for ReportsPane {
             .unwrap_or(85);
 
         let snap = ReportsRenderSnapshot {
+            registry: &self.registry,
             from_date: &self.from_date,
             to_date: &self.to_date,
             preset: self.preset,
@@ -3439,9 +3456,11 @@ mod tests {
             id: "p-1".to_string(),
             name: "Alpha".to_string(),
         }];
+        let empty_registry = ProviderRegistry::default();
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             let snap = ReportsRenderSnapshot {
+                registry: &empty_registry,
                 from_date: "2026-11-01",
                 to_date: "2026-11-30",
                 preset: ReportRangePreset::ThirtyDays,

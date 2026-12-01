@@ -301,6 +301,37 @@ fn verify_bounds_no_clipping(
     }
 }
 
+fn audit_agent_config_registry(count: usize) -> desk_protocol::ProviderRegistry {
+    let make = |id: &str, name: &str, root: Option<&str>, sync_path: &str| {
+        desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: name.to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: false,
+            manual_refresh_only: false,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+            cli_sync_supported: true,
+            cli_sync_path: Some(sync_path.to_string()),
+            config_root: root.map(str::to_string),
+        }
+    };
+    let mut items = Vec::new();
+    if count >= 3 {
+        items.push(make("claude", "Claude", Some("claude"), ".claude/CLAUDE.md"));
+        items.push(make("codex", "Codex", Some("codex"), ".codex/AGENTS.md"));
+        items.push(make("agy", "Antigravity", None, ".gemini/GEMINI.md"));
+    }
+    if count >= 4 {
+        items.push(make("acme", "Acme CLI", Some("acme"), ".acme/ACME.md"));
+    }
+    desk_protocol::ProviderRegistry::new(items)
+}
+
 fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     let mut measured_count = 0usize;
@@ -392,16 +423,24 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         for (theme_name, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
             let palette = ThemePalette::for_mode(mode);
 
-            for tab in AgentConfigTab::ALL {
-                let body = agent_pane.update(cx, |pane, cx| {
-                    pane.theme_mode = mode;
-                    pane.active_tab = tab;
-                    pane.render_body_for_palette(palette, window, cx)
-                });
-                let (outer, children) = measure_element_children(window, cx, center_w, win_h, body);
-                let label = format!("agent_config[{vp_name}][{theme_name}][{:?}]", tab);
-                verify_bounds_no_clipping(&label, center_w, outer, &children, &mut failures);
-                measured_count += 1;
+            for (reg_tag, reg_count) in [("0p", 0usize), ("3p", 3), ("4p", 4)] {
+                let registry = audit_agent_config_registry(reg_count);
+                for tab in AgentConfigTab::ALL {
+                    let body = agent_pane.update(cx, |pane, cx| {
+                        pane.theme_mode = mode;
+                        pane.active_tab = tab;
+                        pane.set_registry(registry.clone());
+                        pane.render_body_for_palette(palette, window, cx)
+                    });
+                    let (outer, children) =
+                        measure_element_children(window, cx, center_w, win_h, body);
+                    let label = format!(
+                        "agent_config[{vp_name}][{theme_name}][{reg_tag}][{:?}]",
+                        tab
+                    );
+                    verify_bounds_no_clipping(&label, center_w, outer, &children, &mut failures);
+                    measured_count += 1;
+                }
             }
 
             for tab in [

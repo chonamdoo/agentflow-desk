@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
-    HostDeploymentKind, KNOWN_PROVIDER_IDS, ProviderAccountAuthMode, ProviderAccountWithStatus,
-    ProviderInfo, RateLimitWindow, Snapshot,
+    HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountWithStatus, ProviderInfo,
+    ProviderRegistry, RateLimitWindow, Snapshot,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
@@ -89,19 +89,16 @@ pub struct ProviderToggleRow {
     pub can_toggle: bool,
 }
 
-pub fn normalize_provider_id(id: &str) -> &str {
-    match id.trim() {
-        "claude-code" => "claude",
-        other => other,
-    }
-}
-
-pub fn is_provider_in_disabled_list(id: &str, disabled: &[String]) -> bool {
-    let norm = normalize_provider_id(id);
+pub fn is_provider_in_disabled_list(
+    registry: &ProviderRegistry,
+    id: &str,
+    disabled: &[String],
+) -> bool {
+    let norm = registry.normalize_or_raw(id);
     !norm.is_empty()
         && disabled
             .iter()
-            .any(|entry| normalize_provider_id(entry) == norm)
+            .any(|entry| registry.normalize_or_raw(entry).eq_ignore_ascii_case(&norm))
 }
 
 pub fn extract_disabled_providers_from_settings(settings: &Value) -> Vec<String> {
@@ -138,6 +135,7 @@ pub enum ProviderSettingsAction {
 
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
+    pub registry: ProviderRegistry,
     pub installed_providers: Vec<ProviderInfo>,
     pub disabled_providers: Vec<String>,
     pub accounts: Vec<ProviderAccountWithStatus>,
@@ -158,6 +156,7 @@ pub struct ProviderAccountsViewState {
 impl Default for ProviderAccountsViewState {
     fn default() -> Self {
         Self {
+            registry: ProviderRegistry::default(),
             installed_providers: Vec::new(),
             disabled_providers: Vec::new(),
             accounts: Vec::new(),
@@ -226,6 +225,7 @@ pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> Strin
 
 impl ProviderAccountsViewState {
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
+        self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
         self.sync_from_settings(&snap.settings);
     }
@@ -254,47 +254,57 @@ impl ProviderAccountsViewState {
     }
 
     pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
-        is_provider_in_disabled_list(provider_id, &self.disabled_providers)
+        is_provider_in_disabled_list(&self.registry, provider_id, &self.disabled_providers)
     }
 
     pub fn provider_toggle_rows(&self) -> Vec<ProviderToggleRow> {
         let mut rows: Vec<ProviderToggleRow> = Vec::new();
-        if self.installed_providers.is_empty() {
-            for id in KNOWN_PROVIDER_IDS {
-                rows.push(ProviderToggleRow {
-                    id: (*id).to_string(),
-                    display_name: display_provider_name(id).to_string(),
-                    model_count: 0,
-                    is_disabled: self.is_provider_disabled(id),
-                    can_toggle: true,
-                });
-            }
-        } else {
-            for p in &self.installed_providers {
-                let norm = normalize_provider_id(&p.id);
+        for desc in self.registry.descriptors() {
+            let model_count = self
+                .installed_providers
+                .iter()
+                .find(|p| self.registry.normalize_or_raw(&p.id) == desc.id)
+                .map(|p| p.models.len())
+                .unwrap_or(0);
+            let display_name = if desc.display_name.trim().is_empty() {
+                display_provider_name(&self.registry, &desc.id)
+            } else {
+                desc.display_name.clone()
+            };
+            rows.push(ProviderToggleRow {
+                id: desc.id.clone(),
+                display_name,
+                model_count,
+                is_disabled: self.is_provider_disabled(&desc.id),
+                can_toggle: true,
+            });
+        }
+        for p in &self.installed_providers {
+            let norm = self.registry.normalize_or_raw(&p.id);
+            if !norm.is_empty() && !rows.iter().any(|r| r.id == norm) {
                 let display_name = if p.display_name.trim().is_empty() {
-                    display_provider_name(norm).to_string()
+                    display_provider_name(&self.registry, &norm)
                 } else {
                     p.display_name.clone()
                 };
                 rows.push(ProviderToggleRow {
-                    id: norm.to_string(),
+                    id: norm.clone(),
                     display_name,
                     model_count: p.models.len(),
-                    is_disabled: self.is_provider_disabled(norm),
-                    can_toggle: KNOWN_PROVIDER_IDS.contains(&norm),
+                    is_disabled: self.is_provider_disabled(&norm),
+                    can_toggle: self.registry.resolve(&norm).is_some(),
                 });
             }
         }
         for disabled_id in &self.disabled_providers {
-            let norm = normalize_provider_id(disabled_id);
+            let norm = self.registry.normalize_or_raw(disabled_id);
             if !norm.is_empty() && !rows.iter().any(|r| r.id == norm) {
                 rows.push(ProviderToggleRow {
-                    id: norm.to_string(),
-                    display_name: display_provider_name(norm).to_string(),
+                    id: norm.clone(),
+                    display_name: display_provider_name(&self.registry, &norm),
                     model_count: 0,
                     is_disabled: true,
-                    can_toggle: KNOWN_PROVIDER_IDS.contains(&norm),
+                    can_toggle: self.registry.resolve(&norm).is_some(),
                 });
             }
         }
@@ -355,7 +365,7 @@ impl ProviderAccountsViewState {
                 }
                 _ => continue,
             };
-            let provider_key = normalize_provider_id(&item.account.provider_kind).to_string();
+            let provider_key = self.registry.normalize_or_raw(&item.account.provider_kind);
             let replace = match selected.get(&provider_key) {
                 None => true,
                 Some((best_tier, _)) => tier < *best_tier,
@@ -377,16 +387,16 @@ impl ProviderAccountsViewState {
             .any(|id| id == account_id)
     }
 
-    pub fn account_matches_query(item: &ProviderAccountWithStatus, query: &str) -> bool {
+    pub fn account_matches_query(&self, item: &ProviderAccountWithStatus, query: &str) -> bool {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return true;
         }
         let acct = &item.account;
         let status = &item.status;
-        let provider_norm = normalize_provider_id(&acct.provider_kind);
-        let provider_display = display_provider_name(&acct.provider_kind);
-        let provider_norm_display = display_provider_name(provider_norm);
+        let provider_norm = self.registry.normalize_or_raw(&acct.provider_kind);
+        let provider_display = display_provider_name(&self.registry, &acct.provider_kind);
+        let provider_norm_display = display_provider_name(&self.registry, &provider_norm);
         let (auth_ko, _) = auth_state_badge(status.auth_state);
         let auth_wire = auth_state_search_key(status.auth_state);
         let auth_mode_ko = auth_mode_text(acct.auth_mode);
@@ -395,9 +405,9 @@ impl ProviderAccountsViewState {
         let haystack = [
             acct.label.as_str(),
             acct.provider_kind.as_str(),
-            provider_norm,
-            provider_display,
-            provider_norm_display,
+            provider_norm.as_str(),
+            provider_display.as_str(),
+            provider_norm_display.as_str(),
             acct.id.as_str(),
             status.account_email.as_deref().unwrap_or(""),
             auth_ko,
@@ -408,13 +418,14 @@ impl ProviderAccountsViewState {
 
         trimmed.split_whitespace().all(|token| {
             let needle = token.to_lowercase();
-            let norm_needle = normalize_provider_id(&needle);
+            let norm_needle = self.registry.normalize_or_raw(&needle);
             haystack.iter().any(|field| {
                 if field.is_empty() {
                     return false;
                 }
                 let lower = field.to_lowercase();
-                lower.contains(&needle) || (norm_needle != needle && lower.contains(norm_needle))
+                lower.contains(&needle)
+                    || (norm_needle != needle && lower.contains(norm_needle.as_str()))
             })
         })
     }
@@ -423,7 +434,7 @@ impl ProviderAccountsViewState {
         self.accounts
             .iter()
             .enumerate()
-            .filter(|(_, item)| Self::account_matches_query(item, query))
+            .filter(|(_, item)| self.account_matches_query(item, query))
             .collect()
     }
 
@@ -468,21 +479,43 @@ impl ProviderAccountsViewState {
                 continue;
             }
             let (status, warning) = status_bar_auth_copy(item.status.auth_state);
-            let fallback = if is_manual_refresh_only_provider(&a.provider_kind) && connected {
+            let fallback = if is_manual_refresh_only_provider(&self.registry, &a.provider_kind)
+                && connected
+            {
                 "수동 새로고침"
             } else if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 "주간 한도 미확인"
             } else {
                 status
             };
-            meters.push(build_account_meter(&a.id, &a.provider_kind, &a.label, &raw, now, offset, fallback, warning));
+            meters.push(build_account_meter(
+                &self.registry,
+                &a.id,
+                &a.provider_kind,
+                &a.label,
+                &raw,
+                now,
+                offset,
+                fallback,
+                warning,
+            ));
         }
         for ((provider, account), raw) in by_account {
             if !self.is_provider_disabled(provider) && raw.iter().any(|w| !window_expired(w, now)) {
                 let label = raw.iter().find_map(|w| w.account_label.as_deref()).unwrap_or_else(|| {
                     if account.starts_with("default:") { "" } else { account.as_ref() }
                 });
-                meters.push(build_account_meter(&account, provider, label, &raw, now, offset, "한도 미확인", false));
+                meters.push(build_account_meter(
+                    &self.registry,
+                    &account,
+                    provider,
+                    label,
+                    &raw,
+                    now,
+                    offset,
+                    "한도 미확인",
+                    false,
+                ));
             }
         }
         meters
@@ -543,23 +576,30 @@ impl ProviderAccountsViewState {
     }
 }
 
-pub fn is_manual_refresh_only_provider(kind: &str) -> bool {
-    desk_protocol::provider_accounts::is_manual_refresh_only_provider(kind, "")
+pub const ACCOUNT_ENDPOINT_PROVIDER_KINDS: [&str; 3] = ["ollama", "lmstudio", "openai_compat"];
+
+pub fn is_manual_refresh_only_provider(registry: &ProviderRegistry, kind: &str) -> bool {
+    desk_protocol::provider_accounts::is_manual_refresh_only_provider(registry, kind, "")
 }
 
-pub fn display_provider_name(kind: &str) -> &str {
-    match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "agy" => "Antigravity",
-        "cursor" => "Cursor",
-        "grok" => "Grok",
-        "gemini" => "Gemini",
-        "ollama" => "Ollama",
-        "lmstudio" => "LM Studio",
-        "openai_compat" => "OpenAI 호환",
-        _ => kind,
+pub fn display_account_only_provider_name(kind: &str) -> Option<&'static str> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "ollama" => Some("Ollama"),
+        "lmstudio" => Some("LM Studio"),
+        "openai_compat" => Some("OpenAI 호환"),
+        "grok" => Some("Grok"),
+        _ => None,
     }
+}
+
+pub fn display_provider_name(registry: &ProviderRegistry, kind: &str) -> String {
+    if registry.resolve(kind).is_some() {
+        return registry.display_name(kind);
+    }
+    if let Some(account_only) = display_account_only_provider_name(kind) {
+        return account_only.to_string();
+    }
+    kind.trim().to_string()
 }
 
 fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
@@ -604,7 +644,7 @@ fn build_status_bar_window(w: &RateLimitWindow, now: i64, offset: Option<chrono:
 }
 
 #[expect(clippy::too_many_arguments, reason = "Render one account with its observed windows and authentication fallback")]
-fn build_account_meter(account: &str, provider: &str, label: &str, raw: &[&RateLimitWindow],
+fn build_account_meter(registry: &ProviderRegistry, account: &str, provider: &str, label: &str, raw: &[&RateLimitWindow],
                        now: i64, offset: Option<chrono::FixedOffset>, fallback: &str, auth_warning: bool) -> StatusBarQuotaMeter {
     let mut windows: Vec<_> = raw.iter()
         .filter(|w| !window_expired(w, now) || quota_period_name(&w.window_id).0 == 0)
@@ -613,11 +653,11 @@ fn build_account_meter(account: &str, provider: &str, label: &str, raw: &[&RateL
     let primary_window = windows.iter().max_by_key(|w| {
         (w.is_limited, w.is_warning, w.remaining_percent.map(std::cmp::Reverse))
     }).cloned();
-    let name = display_provider_name(provider);
+    let name = display_provider_name(registry, provider);
     let label = label.trim();
-    let label = if label.is_empty() || label.eq_ignore_ascii_case(name) {
-        name.to_string()
-    } else if label.starts_with(name) {
+    let label = if label.is_empty() || label.eq_ignore_ascii_case(&name) {
+        name
+    } else if label.starts_with(&name) {
         label.to_string()
     } else {
         format!("{name} · {label}")
@@ -1041,7 +1081,8 @@ fn render_provider_accounts_settings_observed_internal(
             let acct = &item.account;
             let status = &item.status;
             let is_active_account = active_ids.contains(acct.id.as_str());
-            let is_manual_only = is_manual_refresh_only_provider(&acct.provider_kind);
+            let is_manual_only =
+                is_manual_refresh_only_provider(&state.registry, &acct.provider_kind);
             let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
             let windows =
                 quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
@@ -1121,7 +1162,7 @@ fn render_provider_accounts_settings_observed_internal(
                                         .text_color(rgb(palette.text_secondary))
                                         .child(format!(
                                             "{} · {}",
-                                            display_provider_name(&acct.provider_kind),
+                                            display_provider_name(&state.registry, &acct.provider_kind),
                                             auth_mode_text(acct.auth_mode)
                                         )),
                                 )
@@ -1982,9 +2023,37 @@ mod tests {
         }
     }
 
+    fn sample_accounts_test_registry() -> ProviderRegistry {
+        let make = |id: &str, display_name: &str, aliases: &[&str]| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        ProviderRegistry::new(vec![
+            make("claude", "Claude", &["claude-code"]),
+            make("codex", "Codex", &[]),
+            make("agy", "Antigravity", &["antigravity"]),
+            make("gemini", "Gemini", &[]),
+        ])
+    }
+
     #[test]
     fn separates_per_account_status_bar_meters_and_filters_chain_candidates() {
         let mut state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct("a1", "claude", "Claude 개인", AccountAuthState::Ready, true),
                 mk_acct(
@@ -2066,6 +2135,7 @@ mod tests {
     #[test]
     fn status_bar_meters_emit_auth_statuses_and_orphan_windows() {
         let state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct(
                     "default:claude",
@@ -2146,6 +2216,7 @@ mod tests {
             Some("vault:provider-account.acct-api-err.apiKey".to_string());
 
         let state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct(
                     "default:claude",
@@ -2224,6 +2295,7 @@ mod tests {
         assert_eq!(meters[2].account_key, "acct-api-err");
 
         let single_claude_state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct(
                     "default:claude",
@@ -2266,9 +2338,40 @@ mod tests {
         );
     }
 
+    fn test_registry() -> ProviderRegistry {
+        ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                aliases: vec!["claude-code".to_string()],
+                enabled: true,
+                setup_label: "Claude Code".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                enabled: true,
+                setup_label: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: vec!["antigravity".to_string()],
+                enabled: true,
+                setup_label: "Antigravity (agy)".to_string(),
+                login_deferred_to_session: true,
+                manual_refresh_only: true,
+                ..Default::default()
+            },
+        ])
+    }
+
     #[test]
     fn provider_toggle_rows_and_chain_candidates_respect_disabled_settings() {
         let mut state = ProviderAccountsViewState {
+            registry: test_registry(),
             installed_providers: vec![
                 ProviderInfo {
                     id: "claude".to_string(),
@@ -2308,14 +2411,17 @@ mod tests {
         assert!(state.is_provider_disabled("gemini"));
 
         let rows = state.provider_toggle_rows();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].id, "claude");
         assert!(rows[0].is_disabled);
         assert_eq!(rows[0].model_count, 1);
         assert_eq!(rows[1].id, "codex");
         assert!(!rows[1].is_disabled);
-        assert_eq!(rows[2].id, "gemini");
-        assert!(rows[2].is_disabled);
+        assert_eq!(rows[2].id, "agy");
+        assert!(!rows[2].is_disabled);
+        assert_eq!(rows[3].id, "gemini");
+        assert!(rows[3].is_disabled);
+        assert!(!rows[3].can_toggle);
 
         let eligible: Vec<&str> = state
             .eligible_chain_candidates()
@@ -2340,6 +2446,7 @@ mod tests {
         let a3 = mk_acct("acct-codex", "codex", "Codex CLI", AccountAuthState::Error, false);
 
         let state = ProviderAccountsViewState {
+            registry: test_registry(),
             accounts: vec![a1, a2, a3],
             ..Default::default()
         };
@@ -2411,6 +2518,7 @@ mod tests {
         archived.account.archived_at = Some("2026-11-28T00:00:00Z".to_string());
 
         let state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             disabled_providers: vec!["gemini".to_string()],
             accounts: vec![
                 archived,
@@ -2537,6 +2645,7 @@ mod tests {
     #[test]
     fn multi_window_status_bar_meters_sort_windows_format_resets_and_skip_expired() {
         let state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
             accounts: vec![
                 mk_acct("c1", "claude", "Claude", AccountAuthState::Ready, true),
                 mk_acct("x1", "codex", "Codex", AccountAuthState::Ready, true),
@@ -2712,7 +2821,9 @@ mod tests {
 
     #[test]
     fn agy_accounts_use_manual_refresh_copy_without_auto_polling_wording() {
+        let registry = test_registry();
         let state = ProviderAccountsViewState {
+            registry: registry.clone(),
             accounts: vec![
                 mk_acct(
                     "default:agy",
@@ -2732,9 +2843,9 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(is_manual_refresh_only_provider("agy"));
-        assert!(is_manual_refresh_only_provider("Antigravity"));
-        assert!(!is_manual_refresh_only_provider("codex"));
+        assert!(is_manual_refresh_only_provider(&registry, "agy"));
+        assert!(is_manual_refresh_only_provider(&registry, "Antigravity"));
+        assert!(!is_manual_refresh_only_provider(&registry, "codex"));
 
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 2);

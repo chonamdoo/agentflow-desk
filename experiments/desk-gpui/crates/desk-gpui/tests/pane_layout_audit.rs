@@ -1433,6 +1433,7 @@ fn measure_qa_marketplace_media_accounts_banners(
 
     let acct_probe = new_probe();
     let acct_state = ProviderAccountsViewState {
+        registry: Default::default(),
         installed_providers: vec![ProviderInfo {
             id: "anthropic".to_string(),
             display_name: "Anthropic".to_string(),

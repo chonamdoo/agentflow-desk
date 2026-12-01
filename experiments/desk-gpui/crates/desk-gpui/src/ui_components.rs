@@ -5,7 +5,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use desk_protocol::{BotApprovalCard, McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker};
+use desk_protocol::{
+    BotApprovalCard, McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker, ProviderRegistry,
+};
 use gpui::{
     AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, ScrollHandle, Stateful, Styled, Window, anchored, deferred,
@@ -1461,19 +1463,17 @@ pub fn render_delete_blocker_banner(
         )
 }
 
-pub fn format_provider_display_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "codex" => "Codex".to_string(),
-        "claude" => "Claude".to_string(),
-        "agy" | "antigravity" => "Agy".to_string(),
-        _ => trimmed.to_string(),
-    }
+pub fn format_provider_display_name(registry: &ProviderRegistry, raw: &str) -> String {
+    registry.display_name(raw)
 }
 
-pub fn format_bot_model_badge(provider: Option<&str>, model: Option<&str>) -> Option<String> {
+pub fn format_bot_model_badge(
+    registry: &ProviderRegistry,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
     let clean_provider = provider
-        .map(format_provider_display_name)
+        .map(|raw| format_provider_display_name(registry, raw))
         .filter(|s| !s.is_empty());
     let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
     match (clean_provider, clean_model) {
@@ -1482,6 +1482,69 @@ pub fn format_bot_model_badge(provider: Option<&str>, model: Option<&str>) -> Op
         (None, Some(m)) => Some(m.to_string()),
         (None, None) => None,
     }
+}
+
+pub fn render_provider_label(
+    registry: &ProviderRegistry,
+    id: &str,
+    palette: &'static ThemePalette,
+) -> Div {
+    let label = format_provider_display_name(registry, id);
+    let (fg, bg, border) = palette.chip_colors();
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(7.0))
+        .py(px(1.5))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family(crate::theme::MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS3))
+        .line_height(px(type_scale::LH_XS3))
+        .text_color(fg)
+        .child(label)
+}
+
+#[allow(dead_code)]
+pub fn render_provider_chip(
+    element_id: impl Into<gpui::ElementId>,
+    registry: &ProviderRegistry,
+    provider_id: &str,
+    active: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let label = format_provider_display_name(registry, provider_id);
+    div()
+        .id(element_id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(radius::PILL))
+        .bg(if active {
+            rgb(palette.s3)
+        } else {
+            rgb(palette.s2)
+        })
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(if active {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if active {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg3)
+        })
+        .cursor_pointer()
+        .child(label)
 }
 
 pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Div {
@@ -2052,22 +2115,51 @@ mod tests {
 
     #[test]
     fn bot_model_badge_formats_canonical_provider_and_model_labels() {
+        let registry = ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                aliases: vec!["claude-code".to_string()],
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: vec!["antigravity".to_string()],
+                ..Default::default()
+            },
+        ]);
         assert_eq!(
-            format_bot_model_badge(Some("codex"), Some("gpt-5.4")).as_deref(),
+            format_bot_model_badge(&registry, Some("codex"), Some("gpt-5.4")).as_deref(),
             Some("Codex · gpt-5.4")
         );
         assert_eq!(
-            format_bot_model_badge(Some("claude"), Some("claude-opus-4-6")).as_deref(),
+            format_bot_model_badge(&registry, Some("claude-code"), Some("claude-opus-4-6"))
+                .as_deref(),
             Some("Claude · claude-opus-4-6")
         );
         assert_eq!(
-            format_bot_model_badge(Some("agy"), None).as_deref(),
-            Some("Agy")
+            format_bot_model_badge(&registry, Some("agy"), None).as_deref(),
+            Some("Antigravity")
         );
         assert_eq!(
-            format_bot_model_badge(None, Some("gemini-2.5-pro")).as_deref(),
+            format_bot_model_badge(&registry, Some("custom-x"), None).as_deref(),
+            Some("custom-x")
+        );
+        assert_eq!(
+            format_bot_model_badge(&registry, None, Some("gemini-2.5-pro")).as_deref(),
             Some("gemini-2.5-pro")
         );
-        assert_eq!(format_bot_model_badge(Some("  "), None), None);
+        assert_eq!(format_bot_model_badge(&registry, Some("  "), None), None);
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let _ = render_provider_label(&registry, "agy", palette);
+            let _ = render_provider_chip("chip-test", &registry, "claude", true, palette);
+        }
     }
 }

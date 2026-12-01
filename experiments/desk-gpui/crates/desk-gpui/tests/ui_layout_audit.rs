@@ -1321,6 +1321,182 @@ fn audit_other_modals(
     }
 }
 
+fn audit_provider_registry(count: usize) -> desk_protocol::ProviderRegistry {
+    let make = |id: &str, name: &str, delegation: bool, effort: bool| {
+        desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: name.to_string(),
+            setup_subtitle: format!("{name} 구독 CLI"),
+            login_command: Some(format!("{id} login")),
+            login_deferred_to_session: !delegation,
+            manual_refresh_only: !delegation,
+            model_refresh: if delegation {
+                desk_protocol::ModelRefreshDto::Background
+            } else {
+                desk_protocol::ModelRefreshDto::Manual
+            },
+            capabilities: desk_protocol::ProviderCapabilitiesDto {
+                reasoning_effort: effort,
+                routing_tools: !delegation,
+                auto_fallback: delegation,
+                af_coding_delegation: delegation,
+            },
+            cli_sync_supported: true,
+            cli_sync_path: Some(format!(".{id}/AGENTS.md")),
+            config_root: delegation.then(|| id.to_string()),
+        }
+    };
+    let mut items = Vec::new();
+    if count >= 3 {
+        items.push(make("claude", "Claude", true, true));
+        items.push(make("codex", "Codex", true, true));
+        items.push(make("agy", "Antigravity", false, false));
+    }
+    if count >= 4 {
+        items.push(make("acme", "Acme CLI", true, true));
+    }
+    desk_protocol::ProviderRegistry::new(items)
+}
+
+fn audit_provider_registry_variants(
+    window: &mut Window,
+    cx: &mut App,
+    palette: &'static ThemePalette,
+    mode_label: &str,
+    failures: &mut Vec<String>,
+) {
+    let theme_mode = if mode_label == "light" {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    for (reg_tag, count) in [("0p", 0usize), ("3p", 3), ("4p", 4)] {
+        let registry = audit_provider_registry(count);
+        let add_bot = cx.new(|cx| {
+            let mut m = AddBotModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
+            m.theme_mode = theme_mode;
+            m.set_registry(registry.clone(), cx);
+            m
+        });
+        let af_start = cx.new(|cx| {
+            let mut m = AfStartTaskModal::new(
+                cx,
+                AfStartModalCallbacks {
+                    on_submit: Arc::new(|_| {}),
+                    on_open_workflow_editor: Arc::new(|_, _| {}),
+                    on_install_kit: Arc::new(|_| {}),
+                    on_refresh_models: Arc::new(|_| {}),
+                    on_open_tasks_pr: Arc::new(|| {}),
+                    on_close: Arc::new(|| {}),
+                },
+            );
+            m.theme_mode = theme_mode;
+            m.state.set_registry(registry.clone());
+            m.state.reset_for_project(
+                "proj-1".to_string(),
+                "레지스트리 감사 프로젝트".to_string(),
+                registry.ids().first().copied().unwrap_or_default().to_string(),
+            );
+            m
+        });
+        let af_wf_probe: crate::bots_pane::LayoutProbe =
+            Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let af_wf = cx.new(|cx| {
+            let mut m = AfWorkflowModal::new(
+                cx,
+                AfWorkflowModalCallbacks {
+                    on_refresh: Arc::new(|_, _| {}),
+                    on_refresh_models: Arc::new(|_| {}),
+                    on_check: Arc::new(|_, _| {}),
+                    on_save: Arc::new(|_, _| {}),
+                    on_delete: Arc::new(|_, _| {}),
+                    on_install_kit: Arc::new(|_| {}),
+                    on_save_model_default: Arc::new(|_, _, _| {}),
+                    on_apply_all_model_defaults: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|| {}),
+                },
+            );
+            m.theme_mode = theme_mode;
+            m.layout_probe = Some(Arc::clone(&af_wf_probe));
+            m.state.set_registry(registry.clone());
+            m.state.project_name = "레지스트리 감사 프로젝트".to_string();
+            m.state.clone_builtin_template("core-stage1");
+            m.state.active_tab = AfWorkflowTab::Stages;
+            m
+        });
+
+        for &(win_w, win_h) in &WINDOW_SIZES {
+            add_bot.update(cx, |m, _| {
+                m.state.open_blank_form();
+                m.state.set_subagent_mode(crate::add_bot_modal::SubagentModeChoice::Manual);
+            });
+            let bot_form_b = measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
+            check_scrim_fit(
+                &format!("add_bot[{mode_label}][{reg_tag}]:CreateForm"),
+                win_w,
+                win_h,
+                bot_form_b,
+                failures,
+            );
+            let form_vp = add_bot.read_with(cx, |m, _| m.form_scroll.bounds());
+            if f32::from(form_vp.bottom()) > f32::from(bot_form_b.bottom()) + 0.5 {
+                failures.push(format!(
+                    "add_bot[{mode_label}][{reg_tag}]:CreateForm@{win_w}x{win_h}: form_vp bottom {:.1} > card_b {:.1}",
+                    f32::from(form_vp.bottom()),
+                    f32::from(bot_form_b.bottom())
+                ));
+            }
+
+            add_bot.update(cx, |m, _| {
+                m.state.open_create_room();
+                m.state.apply_room_preset(0);
+            });
+            let bot_room_b = measure_scrim_modal(window, cx, win_w, win_h, palette, add_bot.clone());
+            check_scrim_fit(
+                &format!("add_bot[{mode_label}][{reg_tag}]:CreateRoom"),
+                win_w,
+                win_h,
+                bot_room_b,
+                failures,
+            );
+
+            let start_b = measure_scrim_modal(window, cx, win_w, win_h, palette, af_start.clone());
+            check_scrim_fit(
+                &format!("af_start_modal[{mode_label}][{reg_tag}]"),
+                win_w,
+                win_h,
+                start_b,
+                failures,
+            );
+
+            af_wf_probe.lock().expect("af_wf_probe").clear();
+            let wf_b = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
+            check_scrim_fit(
+                &format!("af_workflow[{mode_label}][{reg_tag}]:Stages"),
+                win_w,
+                win_h,
+                wf_b,
+                failures,
+            );
+            let map = af_wf_probe.lock().expect("af_wf_probe");
+            for key in ["af-stage-title-0", "af-stage-title-1", "af-stage-title-2", "af-model-card-title"] {
+                if let Some(b) = map.get(key).copied() {
+                    check_no_vertical_crush(
+                        &format!("af_workflow[{mode_label}][{reg_tag}]:{key}"),
+                        win_w,
+                        win_h,
+                        b,
+                        failures,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     for (mode, label) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
@@ -1329,6 +1505,7 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         audit_model_picker(window, cx, palette, label, &mut failures);
         audit_add_bot_modal(window, cx, palette, label, &mut failures);
         audit_other_modals(window, cx, palette, label, &mut failures);
+        audit_provider_registry_variants(window, cx, palette, label, &mut failures);
     }
     failures
 }

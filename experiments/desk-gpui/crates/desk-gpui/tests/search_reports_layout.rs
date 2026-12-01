@@ -319,7 +319,9 @@ fn measure_search_modal(
     palette: &'static ThemePalette,
 ) -> Result<(), String> {
     let (projects, providers, sessions, hits) = make_search_fixture(hit_count);
+    let empty_registry = desk_protocol::ProviderRegistry::default();
     let snap = GlobalSearchRenderSnapshot {
+        registry: &empty_registry,
         query,
         executed_query: "검색어",
         projects: &projects,
@@ -428,7 +430,9 @@ fn measure_reports_pane(
         reports_pane::ReportQuotaAccount { id: "acct-claude-1".into(), label: "개인".into(), provider: "claude".into(), subscribed: true },
         reports_pane::ReportQuotaAccount { id: "acct-claude-2".into(), label: "회사".into(), provider: "claude".into(), subscribed: true },
     ];
+    let empty_registry = desk_protocol::ProviderRegistry::default();
     let snap = ReportsRenderSnapshot {
+        registry: &empty_registry,
         from_date: "2026-11-01",
         to_date: "2026-11-30",
         preset: ReportRangePreset::ThirtyDays,
@@ -569,7 +573,8 @@ fn measure_narrow_quota_card(window: &mut Window, cx: &mut App, palette: &'stati
     let width = px(172.0);
     let bounds = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&bounds);
-    let grid = reports_pane::render_quota_grid(&[], &accounts, 85, palette)
+    let empty_registry = desk_protocol::ProviderRegistry::default();
+    let grid = reports_pane::render_quota_grid(&empty_registry, &[], &accounts, 85, palette)
         .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
     let mut host = div().w(width).child(grid).into_any_element();
     host.prepaint_as_root(point(px(0.0), px(0.0)), size(AvailableSpace::Definite(width), AvailableSpace::MinContent), window, cx);

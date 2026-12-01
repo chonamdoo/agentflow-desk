@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,22 +12,36 @@ use af_desk_db::{
 };
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use crate::agent_instructions::{load_effective_instructions, project_instructions_path};
+use crate::agent_instructions::project_instructions_path;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
-use crate::agy_acp::{AcpTurnPlan, AcpTurnRequest, build_agy_acp_invocation, run_agy_acp_turn};
+use crate::agy_acp::AcpTurnPlan;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, execute_bot_turn, mentions_estopped_bot, prepare_bot_chat_turn,
     resolve_mentioned_bot,
+};
+use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
+use crate::providers::drivers::{
+    self, ProviderCli, TurnHandles, json_f64, json_i64, json_object_has_error_signal,
+    non_empty_trimmed, parse_json_objects_rev, run_turn,
+};
+use crate::providers::{
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
+    ResolvedPermission, StreamDialect, SupportedProvider, TurnInstructions, TurnRequest,
+    TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::turn_files::FileEvidence;
+
+pub use crate::providers::drivers::{
+    build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
+    is_safe_child_pgid,
+};
+pub(crate) use crate::providers::drivers::append_capped_chunk;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
@@ -48,10 +60,7 @@ const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
 pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
 /// Hard byte cap for buffered provider CLI stderr (64 KiB).
 pub const MAX_CLI_STDERR_BYTES: usize = 65_536;
-const PIPE_READ_CHUNK_BYTES: usize = 8_192;
 const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
-const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 
 /// Structural tool-access tier enforced via provider CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,7 +143,7 @@ pub fn resolve_turn_permission_policy(
     resolve_turn_permission_policy_with_effective(session, tool_profile, &session.autonomy)
 }
 
-fn effective_permission_policy(
+pub(crate) fn effective_permission_policy(
     tool_profile: ToolProfile,
     requested: TurnPermissionPolicy,
 ) -> TurnPermissionPolicy {
@@ -151,7 +160,7 @@ fn effective_permission_policy(
     }
 }
 
-fn effective_tool_profile_for_policy(
+pub(crate) fn effective_tool_profile_for_policy(
     tool_profile: ToolProfile,
     policy: TurnPermissionPolicy,
 ) -> ToolProfile {
@@ -218,43 +227,6 @@ pub fn effective_session_tool_profile_with_autonomy(
 /// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
 pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     effective_session_tool_profile_with_autonomy(session, &session.autonomy)
-}
-
-pub(crate) fn apply_unattended_cli_guards(
-    provider: &str,
-    invocation: &mut CliInvocation,
-    unattended_non_full: bool,
-) {
-    if !unattended_non_full {
-        return;
-    }
-    match normalize_provider_id(&provider.trim().to_ascii_lowercase()) {
-        "claude" => {
-            if !invocation
-                .args
-                .iter()
-                .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="))
-            {
-                invocation.args.push("--permission-mode".to_string());
-                invocation.args.push("dontAsk".to_string());
-            }
-        }
-        "codex" => {
-            if !invocation
-                .args
-                .iter()
-                .any(|arg| arg.contains("approval_policy="))
-                && !invocation.args.is_empty()
-            {
-                let insert_at = invocation.args.len() - 1;
-                invocation.args.splice(
-                    insert_at..insert_at,
-                    ["-c".to_string(), "approval_policy=\"never\"".to_string()],
-                );
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Lifecycle trace identifiers correlating provider invocations across `@bot` handoffs.
@@ -365,155 +337,15 @@ pub struct SpawnTurnParams {
     pub is_queued_recovery: bool,
 }
 
-pub(crate) fn is_agy_provider(provider: &str) -> bool {
-    matches!(
-        provider.trim().to_ascii_lowercase().as_str(),
-        "agy" | "antigravity"
-    )
-}
-
-fn canonical_provider_bin_name(provider: &str) -> Option<&'static str> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => Some("claude"),
-        "codex" => Some("codex"),
-        "agy" | "antigravity" => Some("agy"),
-        "cursor" => Some("cursor"),
-        "gemini" => Some("gemini"),
-        _ => None,
-    }
-}
-
-fn parse_node_version_tuple(name: &str) -> (u64, u64, u64) {
-    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
-    let mut parts = trimmed.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|s| {
-            let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse::<u64>().ok()
-        })
-        .unwrap_or(0);
-    (major, minor, patch)
-}
-
-fn newest_nvm_node_bin(home_dir: &Path) -> Option<PathBuf> {
-    let node_root = home_dir.join(".nvm").join("versions").join("node");
-    let entries = fs::read_dir(&node_root).ok()?;
-    let mut candidates: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let bin_dir = path.join("bin");
-        if !bin_dir.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let ver = parse_node_version_tuple(&name.to_string_lossy());
-        candidates.push((ver, bin_dir));
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    candidates.into_iter().next().map(|(_, dir)| dir)
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
-/// Builds an enriched `PATH` including standard Homebrew, local, nvm node, npm-global, and cargo bin directories.
-pub fn build_enriched_path(home_dir: Option<&Path>, env_path: Option<&str>) -> String {
-    build_enriched_path_with_system_dirs(
-        home_dir,
-        env_path,
-        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
-    )
-}
-
-/// Builds an enriched `PATH` using explicit system fallback directories for deterministic discovery tests.
-pub fn build_enriched_path_with_system_dirs(
-    home_dir: Option<&Path>,
-    env_path: Option<&str>,
-    system_dirs: &[&Path],
-) -> String {
-    let mut ordered: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
-            ordered.push(dir);
-        }
-    };
-
-    if let Some(raw_path) = env_path {
-        for dir in std::env::split_paths(raw_path) {
-            push_unique(dir);
-        }
-    }
-    if let Some(home) = home_dir {
-        push_unique(home.join(".local").join("bin"));
-    }
-    for sys_dir in system_dirs {
-        push_unique((*sys_dir).to_path_buf());
-    }
-    if let Some(home) = home_dir {
-        if let Some(nvm_bin) = newest_nvm_node_bin(home) {
-            push_unique(nvm_bin);
-        }
-        push_unique(home.join(".npm-global").join("bin"));
-        push_unique(home.join(".cargo").join("bin"));
-    }
-
-    match std::env::join_paths(&ordered) {
-        Ok(joined) => joined.to_string_lossy().into_owned(),
-        Err(_) => ordered
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(":"),
-    }
-}
-
-fn resolve_provider_binary_in_dirs(
-    provider: &str,
-    home_dir: Option<&Path>,
-    env_path: Option<&str>,
-    system_dirs: &[&Path],
-) -> Option<PathBuf> {
-    let bin_name = canonical_provider_bin_name(provider)?;
-    let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
-    for dir in std::env::split_paths(&enriched) {
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
 pub fn probe_installed_provider_binary(
     provider: &str,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
-    resolve_provider_binary_in_dirs(
-        provider,
-        home_dir,
-        env_path,
-        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
-    )
+    SupportedProvider::from_id(provider)
+        .ok()
+        .and_then(|official| drivers::probe_installed_provider_binary(official, home_dir, env_path))
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
@@ -522,12 +354,9 @@ pub fn resolve_provider_binary(
     home_dir: Option<&Path>,
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
-    resolve_provider_binary_with_system_dirs(
-        provider,
-        home_dir,
-        env_path,
-        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
-    )
+    SupportedProvider::from_id(provider)
+        .ok()
+        .and_then(|official| drivers::resolve_provider_binary(official, home_dir, env_path))
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
@@ -537,20 +366,9 @@ pub fn resolve_provider_binary_with_system_dirs(
     env_path: Option<&str>,
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
-    if let Ok(override_bin) = std::env::var("AFDESK_TEST_PROVIDER_BIN") {
-        let trimmed = override_bin.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    resolve_provider_binary_in_dirs(provider, home_dir, env_path, system_dirs)
-}
-
-fn is_safe_effort_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    SupportedProvider::from_id(provider).ok().and_then(|official| {
+        drivers::resolve_provider_binary_with_system_dirs(official, home_dir, env_path, system_dirs)
+    })
 }
 
 fn sanitize_inline_field(raw: &str) -> String {
@@ -619,42 +437,10 @@ const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str =
 const AGENTFLOW_NAMING_INSTRUCTION: &str =
     "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
 
-const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
-    "--strict-mcp-config",
-    "--disable-slash-commands",
-    "--no-chrome",
-];
-
-const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
-    "--disable",
-    "browser_use",
-    "--disable",
-    "browser_use_external",
-    "--disable",
-    "browser_use_full_cdp_access",
-    "--disable",
-    "in_app_browser",
-    "--disable",
-    "computer_use",
-    "--disable",
-    "plugins",
-    "--disable",
-    "remote_plugin",
-    "--disable",
-    "apps",
-    "--disable",
-    "skill_search",
-    "--disable",
-    "skill_mcp_dependency_install",
-    "--enable",
-    "skip_host_skill_discovery",
-    "-c",
-    "mcp_servers={}",
-    "-c",
-    "plugins={}",
-    "-c",
-    r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
-];
+#[cfg(test)]
+use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
+#[cfg(test)]
+use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
 
 /// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
 pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
@@ -836,50 +622,11 @@ pub(crate) fn format_conversation_handoff<'a, T: Eq + Hash>(
     Some(format!("{HANDOFF_HEADER}\n{}", lines.join("\n")))
 }
 
-fn format_cli_prompt(
-    prompt: &str,
-    role_prompt: Option<&str>,
-    handoff_context: Option<&str>,
-) -> String {
-    let mut formatted = String::new();
-    if let Some(role_prompt) = role_prompt {
-        formatted.push_str("[Role & Workspace Context]\n");
-        formatted.push_str(role_prompt);
-        formatted.push_str("\n\n");
-    }
-    if let Some(handoff_context) = handoff_context {
-        formatted.push_str(handoff_context);
-        formatted.push_str("\n\n");
-    }
-    if !formatted.is_empty() {
-        formatted.push_str("[User Message]\n");
-    }
-    formatted.push_str(prompt);
-    formatted
-}
-
+#[cfg(test)]
 fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool {
     let has_resume = resume_token.map(str::trim).is_some_and(|s| !s.is_empty());
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => true,
-        "codex" | "agy" | "antigravity" => !has_resume,
-        _ => false,
-    }
-}
-
-pub(crate) fn combine_role_and_shared_instructions(
-    role_prompt: Option<String>,
-    shared_instructions: Option<String>,
-) -> Option<String> {
-    match (
-        role_prompt.filter(|s| !s.trim().is_empty()),
-        shared_instructions.filter(|s| !s.trim().is_empty()),
-    ) {
-        (Some(role), Some(inst)) => Some(format!("{role}\n\n{inst}")),
-        (Some(role), None) => Some(role),
-        (None, Some(inst)) => Some(inst),
-        (None, None) => None,
-    }
+    SupportedProvider::from_id(provider)
+        .is_ok_and(|official| official.descriptor().instructions.channel.needs_role_prompt(has_resume))
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
@@ -905,254 +652,56 @@ pub fn build_cli_invocation(
     })
 }
 
-fn append_claude_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
-    match profile {
-        ToolProfile::NoTools => {
-            args.push("--tools".to_string());
-            args.push(String::new());
-        }
-        ToolProfile::ReadOnlyExplorer => {
-            args.push("--tools".to_string());
-            args.push("Read,Grep,Glob".to_string());
-        }
-        ToolProfile::WriteWorker => {}
+/// Builds the CLI argument vector and environment overrides for a single official provider turn, failing fast on unsupported providers.
+pub fn try_build_cli_turn_invocation(
+    input: &CliTurnInvocationInput<'_>,
+) -> Result<CliInvocation, ProviderError> {
+    let provider = SupportedProvider::from_id(input.provider)?;
+    let mut account_env = AccountRuntimeEnv::default();
+    if let Some(agy) = input.agy_env {
+        account_env
+            .env
+            .extend(agy.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-}
-
-fn append_claude_permission_args(args: &mut Vec<String>, policy: TurnPermissionPolicy) {
-    match policy {
-        TurnPermissionPolicy::WorkspaceAutoEdit => {
-            args.push("--permission-mode".to_string());
-            args.push("acceptEdits".to_string());
-        }
-        TurnPermissionPolicy::FullBypass => {
-            args.push("--dangerously-skip-permissions".to_string());
-        }
-        TurnPermissionPolicy::UnattendedReject => {
-            args.push("--permission-mode".to_string());
-            args.push("dontAsk".to_string());
-        }
-        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
-    }
-}
-
-fn append_codex_tool_profile_args(
-    args: &mut Vec<String>,
-    profile: ToolProfile,
-    is_resume: bool,
-) {
-    match profile {
-        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
-            if is_resume {
-                args.push("-c".to_string());
-                args.push("sandbox_mode=\"read-only\"".to_string());
-            } else {
-                args.push("--sandbox".to_string());
-                args.push("read-only".to_string());
-            }
-        }
-        ToolProfile::WriteWorker => {}
-    }
-}
-
-fn append_codex_permission_args(args: &mut Vec<String>, policy: TurnPermissionPolicy) {
-    match policy {
-        TurnPermissionPolicy::WorkspaceAutoEdit => {
-            args.push("-c".to_string());
-            args.push("sandbox_mode=\"workspace-write\"".to_string());
-            args.push("-c".to_string());
-            args.push("approval_policy=\"never\"".to_string());
-        }
-        TurnPermissionPolicy::FullBypass => {
-            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-        }
-        TurnPermissionPolicy::UnattendedReject => {
-            args.push("-c".to_string());
-            args.push("approval_policy=\"never\"".to_string());
-        }
-        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
-    }
-}
-
-fn append_gemini_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
-    match profile {
-        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
-            args.push("--approval-mode".to_string());
-            args.push("plan".to_string());
-            args.push("--sandbox".to_string());
-        }
-        ToolProfile::WriteWorker => {}
-    }
-}
-
-fn append_cursor_tool_profile_args(args: &mut Vec<String>, profile: ToolProfile) {
-    match profile {
-        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
-            args.push("--mode".to_string());
-            args.push("plan".to_string());
-        }
-        ToolProfile::WriteWorker => {}
-    }
+    let instructions = TurnInstructions::compose(
+        input.role_prompt.map(ToOwned::to_owned),
+        EffectiveInstructions::empty_for_compat(),
+    );
+    let transport = provider.launch(&TurnRequest {
+        prompt: input.prompt,
+        resume_token: input.resume_token,
+        model: input.model,
+        effort: input.effort,
+        instructions: &instructions,
+        handoff_context: input.handoff_context,
+        permission: ResolvedPermission::from_parts(
+            input.tool_profile,
+            input.permission_policy,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &account_env,
+        routing: None,
+    });
+    Ok(match transport {
+        TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+            args: spawn.args,
+            env: spawn.env,
+            env_remove: spawn.env_remove,
+            acp_turn: None,
+        },
+        TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+            args: spawn.args,
+            env: spawn.env,
+            env_remove: spawn.env_remove,
+            acp_turn: Some(plan),
+        },
+    })
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
-    let mut args = Vec::new();
-    let clean_resume = input.resume_token.map(str::trim).filter(|s| !s.is_empty());
-    let clean_model = input
-        .model
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
-    let clean_effort = input.effort.map(str::trim).filter(|s| !s.is_empty());
-    let clean_role_prompt = input.role_prompt.map(str::trim).filter(|s| !s.is_empty());
-    let available_handoff = input
-        .handoff_context
-        .map(str::trim)
-        .filter(|context| !context.is_empty());
-    let handoff_context = available_handoff.filter(|_| input.resume_token.is_none());
-    let prefixed_role_prompt = clean_role_prompt.filter(|_| clean_resume.is_none());
-    let effective_policy = effective_permission_policy(input.tool_profile, input.permission_policy);
-    let effective_profile =
-        effective_tool_profile_for_policy(input.tool_profile, effective_policy);
-
-    match input.provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => {
-            args.push("-p".to_string());
-            args.push(format_cli_prompt(input.prompt, None, handoff_context));
-            args.push("--output-format".to_string());
-            args.push("stream-json".to_string());
-            args.push("--verbose".to_string());
-            args.extend(
-                CLAUDE_SESSION_ISOLATION_ARGS
-                    .iter()
-                    .map(|arg| (*arg).to_string()),
-            );
-            if let Some(rp) = clean_role_prompt {
-                args.push("--append-system-prompt".to_string());
-                args.push(rp.to_string());
-            }
-            if let Some(tok) = clean_resume {
-                args.push("--resume".to_string());
-                args.push(tok.to_string());
-            }
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            if let Some(e) = clean_effort {
-                args.push("--effort".to_string());
-                args.push(e.to_string());
-            }
-            append_claude_tool_profile_args(&mut args, effective_profile);
-            append_claude_permission_args(&mut args, effective_policy);
-        }
-        "codex" => {
-            args.push("exec".to_string());
-            if let Some(tok) = clean_resume {
-                args.push("resume".to_string());
-                args.push(tok.to_string());
-            }
-            args.push("--json".to_string());
-            args.push("--skip-git-repo-check".to_string());
-            args.extend(
-                CODEX_SESSION_ISOLATION_ARGS
-                    .iter()
-                    .map(|arg| (*arg).to_string()),
-            );
-            if let Some(m) = clean_model {
-                args.push("-m".to_string());
-                args.push(m.to_string());
-            }
-            if let Some(e) = clean_effort {
-                let norm_effort = e.to_ascii_lowercase();
-                if is_safe_effort_token(&norm_effort) {
-                    args.push("-c".to_string());
-                    args.push(format!("model_reasoning_effort={norm_effort}"));
-                }
-            }
-            append_codex_tool_profile_args(&mut args, effective_profile, clean_resume.is_some());
-            append_codex_permission_args(&mut args, effective_policy);
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
-        }
-        "agy" | "antigravity" => {
-            return build_agy_acp_invocation(
-                AcpTurnPlan {
-                    prompt: format_cli_prompt(input.prompt, prefixed_role_prompt, handoff_context),
-                    fallback_prompt: clean_resume.map(|_| {
-                        format_cli_prompt(input.prompt, clean_role_prompt, available_handoff)
-                    }),
-                    resume_session_id: clean_resume.map(str::to_string),
-                    model: clean_model.map(str::to_string),
-                    effort: clean_effort.map(str::to_string),
-                    tool_profile: effective_profile,
-                    permission_policy: effective_policy,
-                    routing: None,
-                },
-                input.agy_env,
-            );
-        }
-        "gemini" => {
-            args.push("-p".to_string());
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
-            args.push("--output-format".to_string());
-            args.push("json".to_string());
-            if let Some(tok) = clean_resume {
-                args.push("--resume".to_string());
-                args.push(tok.to_string());
-            }
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            append_gemini_tool_profile_args(&mut args, effective_profile);
-        }
-        "cursor" => {
-            args.push("-p".to_string());
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
-            args.push("--output-format".to_string());
-            args.push("json".to_string());
-            if let Some(tok) = clean_resume {
-                args.push("--resume".to_string());
-                args.push(tok.to_string());
-            }
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            append_cursor_tool_profile_args(&mut args, effective_profile);
-        }
-        _ => {
-            args.push("-p".to_string());
-            args.push(format_cli_prompt(
-                input.prompt,
-                prefixed_role_prompt,
-                handoff_context,
-            ));
-            if let Some(m) = clean_model {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-        }
-    }
-
-    CliInvocation {
-        args,
-        env: BTreeMap::new(),
-        env_remove: Vec::new(),
-        acp_turn: None,
-    }
+    try_build_cli_turn_invocation(input).unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Resolved provider, model, and effort for a workflow default or per-step override.
@@ -1183,13 +732,9 @@ pub fn normalize_workflow_default_key(selector_or_id: &str) -> String {
 }
 
 fn normalize_workflow_provider(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "claude" | "claude-code" => Some("claude".to_string()),
-        "codex" => Some("codex".to_string()),
-        "agy" | "antigravity" => Some("agy".to_string()),
-        _ => None,
-    }
+    SupportedProvider::from_id(raw?)
+        .ok()
+        .map(|provider| provider.id().to_string())
 }
 
 fn normalize_workflow_model(raw: Option<&str>) -> Option<String> {
@@ -1278,7 +823,7 @@ pub fn resolve_workflow_models(
 ) -> (ResolvedWorkflowStepModel, BTreeMap<String, ResolvedWorkflowStepModel>) {
     let fallback = ResolvedWorkflowStepModel {
         provider: normalize_workflow_provider(fallback_provider)
-            .unwrap_or_else(|| "claude".to_string()),
+            .unwrap_or_else(|| SupportedProvider::ALL[0].id().to_string()),
         model: None,
         effort: None,
         inherited: true,
@@ -1328,55 +873,6 @@ pub fn resolve_workflow_step_invocation(
         agy_env,
     );
     (resolved, invocation)
-}
-
-fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn parse_single_json_payload(stdout: &str) -> Option<Value> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && val.is_object()
-    {
-        return Some(val);
-    }
-    for line in trimmed.lines().rev() {
-        let candidate = line.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(candidate)
-            && val.is_object()
-        {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn extract_codex_item_text(item: &Value) -> Option<String> {
-    if let Some(text) = non_empty_trimmed(item.get("text")) {
-        return Some(text);
-    }
-    let arr = item.get("content").and_then(Value::as_array)?;
-    let mut parts = Vec::new();
-    for entry in arr {
-        if let Some(txt) = non_empty_trimmed(entry.get("text")) {
-            parts.push(txt);
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
 }
 
 const MAX_TOOL_EVENTS_PER_OUTPUT: usize = 32;
@@ -1473,29 +969,7 @@ pub(crate) fn summarize_tool_input(input: Option<&Value>) -> String {
     String::new()
 }
 
-fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return match val {
-            Value::Array(items) => items,
-            other => vec![other],
-        };
-    }
-    trimmed
-        .lines()
-        .filter_map(|line| {
-            let candidate = line.trim();
-            (!candidate.is_empty())
-                .then(|| serde_json::from_str::<Value>(candidate).ok())
-                .flatten()
-        })
-        .collect()
-}
-
-fn extract_preformatted_activity_events(val: &Value, out: &mut Vec<Value>) {
+pub(crate) fn extract_preformatted_activity_events(val: &Value, out: &mut Vec<Value>) {
     let Some(arr) = val
         .get("toolEvents")
         .or_else(|| val.get("tool_events"))
@@ -1554,7 +1028,7 @@ fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
+pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
     if depth >= 6 || out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
         return;
     }
@@ -1601,7 +1075,7 @@ fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: u
     }
 }
 
-fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
+pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
     match item.get("type").and_then(Value::as_str) {
         Some("command_execution") => {
             let detail = item
@@ -1647,173 +1121,25 @@ fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn is_claude_terminal_record(value: &Value) -> bool {
-    matches!(value["type"].as_str(), Some("result" | "error"))
-        || (value.get("type").is_none() && (value["result"].is_string() || json_object_has_error_signal(value)))
-}
-
-fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
-    let values = parse_json_values_fwd(stdout);
-    let mut tool_events = Vec::new();
-    for val in &values {
-        extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
-    }
-    ParsedCliOutput {
-        text: result.filter(|v| !json_object_has_error_signal(v)).and_then(|v| {
-            let keys: &[&str] = if v["type"] == "result" {
-                &["result", "response", "text"]
-            } else {
-                &["result"]
-            };
-            keys.iter().find_map(|key| non_empty_trimmed(v.get(*key)))
-        }).unwrap_or_default(),
-        resume_token: result.and_then(|v| non_empty_trimmed(v.get("session_id")))
-            .or_else(|| values.iter().rev().find_map(|v| non_empty_trimmed(v.get("session_id")))),
-        tool_events,
-    }
-}
-
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
-    parse_captured_cli_output(provider, stdout, false, None)
-}
-
-fn parse_captured_cli_output(provider: &str, stdout: &str, truncated: bool, streamed_files: Option<bool>) -> ParsedCliOutput {
-    let trimmed = stdout.trim();
-    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
-    let fallback_text = |evidence: &Option<FileEvidence>| {
-        if streamed_files.unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
-            || (truncated && trimmed.starts_with(['{', '['])) {
-            String::new()
-        } else {
-            trimmed.to_owned()
+    match SupportedProvider::from_id(provider) {
+        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
+            StreamDialect::ClaudeStreamJson,
+            stdout,
+            false,
+            None,
+        ),
+        Ok(SupportedProvider::Codex) => {
+            drivers::parse_captured_output_for_dialect(StreamDialect::CodexJsonl, stdout, false, None)
         }
-    };
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => {
-            let mut tracker = StreamingUsageTracker::new("claude", None);
-            tracker.feed_bytes(stdout.as_bytes());
-            tracker.flush_remaining();
-            parse_claude_output(stdout, tracker.claude_terminal.as_ref())
-        }
-        "codex" => {
-            let mut resume_token: Option<String> = None;
-            let mut last_text: Option<String> = None;
-            let mut tool_events = Vec::new();
-            for line in stdout.lines() {
-                let candidate = line.trim();
-                if candidate.is_empty() {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(candidate) else {
-                    continue;
-                };
-                extract_preformatted_activity_events(&val, &mut tool_events);
-                if let Some(e) = &mut evidence { e.codex(&val); }
-                if let Some(tid) = non_empty_trimmed(val.get("thread_id"))
-                    .or_else(|| non_empty_trimmed(val.get("session_id")))
-                {
-                    resume_token = Some(tid);
-                }
-                if val.get("type").and_then(Value::as_str) == Some("item.completed")
-                    && let Some(item) = val.get("item")
-                {
-                    if matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("agent_message" | "assistant_message")
-                    ) && let Some(txt) = extract_codex_item_text(item)
-                    {
-                        last_text = Some(txt);
-                        continue;
-                    }
-                    extract_codex_item_tool_event(item, &mut tool_events);
-                    continue;
-                }
-                if let Some(txt) = non_empty_trimmed(val.get("last_agent_message"))
-                    .or_else(|| {
-                        val.get("msg")
-                            .and_then(|m| non_empty_trimmed(m.get("last_agent_message")))
-                    })
-                    .or_else(|| non_empty_trimmed(val.get("result")))
-                {
-                    last_text = Some(txt);
-                }
-            }
-            ParsedCliOutput {
-                text: last_text.unwrap_or_else(|| fallback_text(&evidence)),
-                resume_token,
-                tool_events,
-            }
-        }
-        "agy" | "antigravity" | "gemini" | "cursor" => {
-            let values = parse_json_values_fwd(stdout);
-            let mut tool_events = Vec::new();
-            for val in &values {
-                if let Some(e) = &mut evidence { e.cli_message(val); }
-                extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
-            }
-            if let Some(val) = parse_single_json_payload(stdout)
-                .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
-            {
-                let resume_token = non_empty_trimmed(val.get("conversation_id"))
-                    .or_else(|| non_empty_trimmed(val.get("session_id")));
-                let text = val
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .or_else(|| non_empty_trimmed(val.get("response")))
-                    .or_else(|| non_empty_trimmed(val.get("text")))
-                    .unwrap_or_else(|| fallback_text(&evidence));
-                return ParsedCliOutput {
-                    text,
-                    resume_token,
-                    tool_events,
-                };
-            }
-            ParsedCliOutput {
-                text: fallback_text(&evidence),
-                resume_token: None,
-                tool_events,
-            }
-        }
-        _ => ParsedCliOutput {
-            text: trimmed.to_string(),
+        Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, None),
+        Err(_) => ParsedCliOutput {
+            text: stdout.trim().to_string(),
             resume_token: None,
             tool_events: Vec::new(),
         },
     }
-}
-
-fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
-    for key in keys {
-        let Some(val) = obj.get(*key) else {
-            continue;
-        };
-        if let Some(i) = val.as_i64() {
-            return Some(i.max(0));
-        }
-        if let Some(u) = val.as_u64() {
-            return Some(i64::try_from(u).unwrap_or(i64::MAX));
-        }
-        if let Some(f) = val.as_f64()
-            && f.is_finite()
-            && f >= 0.0
-        {
-            return Some(f.round() as i64);
-        }
-    }
-    None
-}
-
-fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(f) = obj.get(*key).and_then(Value::as_f64)
-            && f.is_finite()
-        {
-            return Some(f);
-        }
-    }
-    None
 }
 
 fn parse_resets_at_value(val: Option<&Value>) -> Option<String> {
@@ -1893,7 +1219,7 @@ fn normalize_rate_limit_status(raw: Option<&str>, used_percent: Option<f64>, rea
     }
 }
 
-fn upsert_rate_limit_entry(out: &mut Vec<CliRateLimitWindow>, entry: CliRateLimitWindow) {
+pub(crate) fn upsert_rate_limit_entry(out: &mut Vec<CliRateLimitWindow>, entry: CliRateLimitWindow) {
     if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
         *existing = entry;
     } else {
@@ -1932,7 +1258,7 @@ fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>)
     );
 }
 
-fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
+pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
     if let Some(arr) = container.as_array() {
         for item in arr {
             if let Some(win_id) = non_empty_trimmed(item.get("window_id"))
@@ -2033,33 +1359,7 @@ fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow
     }
 }
 
-pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
-    // The single-bucket view is the ordinary Codex balance. Never merge other metered
-    // pools (e.g. code review) into that same account's weekly balance.
-    let mut windows = Vec::new();
-    if let Some(view) = result.pointer("/rateLimitsByLimitId/codex").or_else(|| result.get("rateLimits"))
-        .filter(|v| v.is_object() && !v["limitId"].as_str().is_some_and(|id| id != "codex"))
-    {
-        parse_generic_rate_limits(view, &mut windows);
-    }
-    windows.retain(|w| w.used_percent.is_some() || matches!(w.status.as_str(), "restricted" | "limited" | "warning"));
-    if windows.is_empty() && result["ordinaryUsageAllowed"].as_bool().is_none() {
-        return None;
-    }
-    // A missing backend decision isn't proof of recovery. Only a positive decision
-    // clears the prior ordinary-usage restriction.
-    if let Some(allowed) = result["ordinaryUsageAllowed"].as_bool()
-        && (!allowed || !windows.iter().any(|w| w.window_id == "account"))
-    {
-        upsert_rate_limit_entry(&mut windows, CliRateLimitWindow {
-            window_id: "account".into(), status: if allowed { "ok" } else { "restricted" }.into(),
-            used_percent: None, resets_at: None,
-        });
-    }
-    Some(windows)
-}
-
-fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
+pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
     if let Some(info) = val.get("rate_limit_info") {
         parse_claude_rate_limit_info(info, out);
     } else if val.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
@@ -2080,890 +1380,21 @@ fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>
     .into_iter()
     .flatten()
     {
-        if container.get("rate_limits_available") == Some(&Value::Bool(false)) {
-            continue;
-        }
-        if let Some(limits) = container
-            .get("rate_limits")
-            .or_else(|| container.get("rateLimits"))
-        {
-            if limits.get("limitId").or_else(|| limits.get("limit_id")).and_then(Value::as_str).is_none_or(|id| id == "codex") {
-                parse_generic_rate_limits(limits, out);
-            }
-        }
-    }
-}
-
-fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot) {
-    let Some(map) = model_usage.as_object() else {
-        return;
-    };
-    let mut best_model: Option<(i64, String)> = None;
-    let mut input = 0i64;
-    let mut output = 0i64;
-    let mut cache_read = 0i64;
-    let mut cache_write = 0i64;
-    let mut reasoning = 0i64;
-    let mut sum_cost = 0.0f64;
-    let mut any_cost = false;
-
-    for (model_name, entry) in map {
-        let e_in = json_i64(entry, &["inputTokens", "input_tokens"]).unwrap_or(0);
-        let e_out = json_i64(entry, &["outputTokens", "output_tokens"]).unwrap_or(0);
-        let e_cr = json_i64(
-            entry,
-            &["cacheReadInputTokens", "cache_read_input_tokens", "cacheReadTokens"],
-        )
-        .unwrap_or(0);
-        let e_cw = json_i64(
-            entry,
-            &[
-                "cacheCreationInputTokens",
-                "cache_creation_input_tokens",
-                "cacheWriteTokens",
-            ],
-        )
-        .unwrap_or(0);
-        let e_reas =
-            json_i64(entry, &["thinkingTokens", "thinking_tokens", "reasoningTokens"]).unwrap_or(0);
-        input += e_in;
-        output += e_out;
-        cache_read += e_cr;
-        cache_write += e_cw;
-        reasoning += e_reas;
-        if let Some(cost) = json_f64(entry, &["costUSD", "cost_usd", "total_cost_usd"])
-            && cost >= 0.0
-        {
-            sum_cost += cost;
-            any_cost = true;
-        }
-        let trimmed_name = model_name.trim();
-        if !trimmed_name.is_empty() {
-            let weight = e_in + e_out + e_cr + e_cw + e_reas;
-            if best_model
-                .as_ref()
-                .is_none_or(|(best_w, _)| weight > *best_w)
-            {
-                best_model = Some((weight, trimmed_name.to_string()));
-            }
-        }
-    }
-
-    if snapshot.model.is_none() {
-        snapshot.model = best_model.map(|(_, name)| name);
-    }
-    if !snapshot.has_tokens() && (input + output + cache_read + cache_write + reasoning) > 0 {
-        snapshot.input_tokens = input;
-        snapshot.output_tokens = output;
-        snapshot.cache_read_tokens = cache_read;
-        snapshot.cache_write_tokens = cache_write;
-        snapshot.reasoning_tokens = reasoning;
-    }
-    if snapshot.reported_cost_usd.is_none() && any_cost {
-        snapshot.reported_cost_usd = Some(sum_cost);
-    }
-}
-
-fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
-    snapshot.input_tokens = 0;
-    snapshot.output_tokens = 0;
-    snapshot.cache_read_tokens = 0;
-    snapshot.cache_write_tokens = 0;
-    snapshot.reasoning_tokens = 0;
-    snapshot.reported_cost_usd = None;
-
-    if let Some(m) = non_empty_trimmed(res.get("model")) {
-        snapshot.model = Some(m);
-    }
-    if let Some(cost) = json_f64(res, &["total_cost_usd", "cost_usd", "costUsd"])
-        && cost >= 0.0
-    {
-        snapshot.reported_cost_usd = Some(cost);
-    }
-    if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
-        snapshot.input_tokens = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
-        snapshot.output_tokens = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
-        snapshot.cache_read_tokens = json_i64(
-            usage,
-            &[
-                "cache_read_input_tokens",
-                "cacheReadInputTokens",
-                "cache_read_tokens",
-                "cached_input_tokens",
-            ],
-        )
-        .unwrap_or(0);
-        snapshot.cache_write_tokens = json_i64(
-            usage,
-            &[
-                "cache_creation_input_tokens",
-                "cacheCreationInputTokens",
-                "cache_write_tokens",
-            ],
-        )
-        .unwrap_or(0);
-        snapshot.reasoning_tokens = json_i64(
-            usage,
-            &[
-                "thinking_tokens",
-                "thinkingTokens",
-                "reasoning_tokens",
-                "reasoningTokens",
-            ],
-        )
-        .unwrap_or(0);
-    }
-    if let Some(model_usage) = res.get("modelUsage") {
-        apply_claude_model_usage(model_usage, snapshot);
-    }
-}
-
-fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: &mut bool) {
-    if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
-        snapshot.model = non_empty_trimmed(val.get("model"));
-    }
-    let is_result = val.get("type").and_then(Value::as_str) == Some("result");
-    let has_usage_fields = val.get("usage").is_some()
-        || val.get("modelUsage").is_some()
-        || val.get("total_cost_usd").is_some()
-        || val.get("cost_usd").is_some();
-    if is_result {
-        *saw_result = true;
-        apply_claude_result_object(val, snapshot);
-    } else if !*saw_result && has_usage_fields {
-        apply_claude_result_object(val, snapshot);
-    }
-}
-
-fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
-    let raw_input = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
-    let cached = json_i64(
-        usage,
-        &[
-            "cached_input_tokens",
-            "cachedInputTokens",
-            "cache_read_input_tokens",
-            "cache_read_tokens",
-        ],
-    )
-    .unwrap_or(0);
-    let output = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
-    let reasoning = json_i64(
-        usage,
-        &[
-            "reasoning_output_tokens",
-            "reasoningOutputTokens",
-            "reasoning_tokens",
-            "reasoningTokens",
-        ],
-    )
-    .unwrap_or(0);
-    let cache_write = json_i64(
-        usage,
-        &[
-            "cache_write_input_tokens",
-            "cacheWriteInputTokens",
-            "cache_write_tokens",
-        ],
-    )
-    .unwrap_or(0);
-    snapshot.input_tokens = raw_input.saturating_sub(cached);
-    snapshot.output_tokens = output;
-    snapshot.cache_read_tokens = cached;
-    snapshot.cache_write_tokens = cache_write;
-    snapshot.reasoning_tokens = reasoning;
-}
-
-fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
-    let is_token_count = val.get("type").and_then(Value::as_str) == Some("token_count")
-        || val.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
-        || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count");
-    if !is_token_count {
-        return None;
-    }
-    if let Some(u) = val
-        .pointer("/payload/info/total_token_usage")
-        .or_else(|| val.pointer("/info/total_token_usage"))
-        .or_else(|| val.pointer("/msg/info/total_token_usage"))
-        .filter(|u| u.is_object())
-    {
-        return Some((u, true));
-    }
-    if let Some(u) = val
-        .pointer("/payload/info/last_token_usage")
-        .or_else(|| val.pointer("/info/last_token_usage"))
-        .or_else(|| val.pointer("/msg/info/last_token_usage"))
-        .filter(|u| u.is_object())
-    {
-        return Some((u, false));
-    }
-    val.get("usage")
-        .filter(|u| u.is_object())
-        .map(|u| (u, false))
-}
-
-fn ingest_codex_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_turn_completed: &mut bool) {
-    if snapshot.codex_thread_id.is_none() {
-        snapshot.codex_thread_id = non_empty_trimmed(val.get("thread_id"))
-            .or_else(|| non_empty_trimmed(val.pointer("/payload/thread_id")));
-    }
-    if snapshot.model.is_none() {
-        snapshot.model = non_empty_trimmed(val.get("model")).or_else(|| {
-            val.get("info")
-                .and_then(|info| non_empty_trimmed(info.get("model")))
-        });
-    }
-    if val.get("type").and_then(Value::as_str) == Some("turn.completed")
-        && let Some(usage) = val.get("usage").filter(|u| u.is_object())
-    {
-        *saw_turn_completed = true;
-        if let Some(m) = non_empty_trimmed(val.get("model")) {
-            snapshot.model = Some(m);
-        }
-        if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
-            && cost >= 0.0
-        {
-            snapshot.reported_cost_usd = Some(cost);
-        }
-        apply_codex_usage_object(usage, snapshot);
-        snapshot.is_cumulative = true;
-        return;
-    }
-    if !*saw_turn_completed
-        && let Some((usage, is_cum)) = extract_codex_token_count_usage(val)
-    {
-        apply_codex_usage_object(usage, snapshot);
-        snapshot.is_cumulative = is_cum;
-    }
-}
-
-fn apply_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
-    let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
-    let raw_input = prompt_tokens
-        .or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]))
-        .unwrap_or(0);
-    let cached = json_i64(
-        meta,
-        &[
-            "cachedContentTokenCount",
-            "cached_content_token_count",
-            "cache_read_input_tokens",
-            "cacheReadInputTokens",
-            "cache_read_tokens",
-            "cached_input_tokens",
-            "cacheReadTokens",
-        ],
-    )
-    .unwrap_or(0);
-    let output = json_i64(
-        meta,
-        &[
-            "candidatesTokenCount",
-            "candidates_token_count",
-            "output_tokens",
-            "outputTokens",
-        ],
-    )
-    .unwrap_or(0);
-    let thoughts = json_i64(
-        meta,
-        &[
-            "thoughtsTokenCount",
-            "thoughts_token_count",
-            "reasoning_tokens",
-            "thinking_tokens",
-            "thinkingTokens",
-            "reasoningTokens",
-        ],
-    )
-    .unwrap_or(0);
-    let cache_write = json_i64(
-        meta,
-        &[
-            "cache_creation_input_tokens",
-            "cache_write_tokens",
-            "cacheWriteTokens",
-        ],
-    )
-    .unwrap_or(0);
-    snapshot.input_tokens = if prompt_tokens.is_some() {
-        raw_input.saturating_sub(cached)
-    } else {
-        raw_input
-    };
-    snapshot.output_tokens = output;
-    snapshot.cache_read_tokens = cached;
-    snapshot.cache_write_tokens = cache_write;
-    snapshot.reasoning_tokens = thoughts;
-}
-
-fn ingest_agy_or_gemini_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
-    if let Some(m) = non_empty_trimmed(val.get("model"))
-        .or_else(|| non_empty_trimmed(val.get("modelVersion")))
-        .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")))
-        .or_else(|| non_empty_trimmed(val.pointer("/result/model")))
-        .or_else(|| non_empty_trimmed(val.pointer("/step_update/model")))
-        .or_else(|| non_empty_trimmed(val.pointer("/stepUpdate/model")))
-    {
-        snapshot.model = Some(m);
-    }
-    if let Some(cost) = json_f64(val, &["total_cost_usd", "cost_usd", "costUsd"])
-        .or_else(|| {
-            val.get("result")
-                .and_then(|r| json_f64(r, &["total_cost_usd", "cost_usd", "costUsd"]))
-        })
-        .filter(|c| *c >= 0.0)
-    {
-        snapshot.reported_cost_usd = Some(cost);
-    }
-    let meta = val
-        .get("usageMetadata")
-        .or_else(|| val.pointer("/response/usageMetadata"))
-        .or_else(|| val.pointer("/result/usageMetadata"))
-        .or_else(|| val.pointer("/result/usage"))
-        .or_else(|| val.pointer("/step_update/usage"))
-        .or_else(|| val.pointer("/stepUpdate/usage"))
-        .or_else(|| val.get("usage"))
-        .filter(|v| v.is_object());
-    if let Some(m) = meta {
-        let mut candidate = CliUsageSnapshot::default();
-        apply_gemini_usage_object(m, &mut candidate);
-        if candidate.has_tokens() {
-            snapshot.input_tokens = candidate.input_tokens;
-            snapshot.output_tokens = candidate.output_tokens;
-            snapshot.cache_read_tokens = candidate.cache_read_tokens;
-            snapshot.cache_write_tokens = candidate.cache_write_tokens;
-            snapshot.reasoning_tokens = candidate.reasoning_tokens;
-            return;
-        }
-    }
-    if let Some(models) = val.pointer("/stats/models").and_then(Value::as_object) {
-        let mut inp = 0i64;
-        let mut outp = 0i64;
-        let mut cached = 0i64;
-        let mut thoughts = 0i64;
-        for (model_name, entry) in models {
-            if snapshot.model.is_none() && !model_name.trim().is_empty() {
-                snapshot.model = Some(model_name.trim().to_string());
-            }
-            if let Some(tokens) = entry.get("tokens") {
-                let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
-                let c = json_i64(tokens, &["cached"]).unwrap_or(0);
-                inp += p.saturating_sub(c);
-                cached += c;
-                outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
-                thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
-            }
-        }
-        if inp + outp + cached + thoughts > 0 {
-            snapshot.input_tokens = inp;
-            snapshot.output_tokens = outp;
-            snapshot.cache_read_tokens = cached;
-            snapshot.reasoning_tokens = thoughts;
-        }
-    }
-}
-
-const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
-
-pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
-pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
-
-#[derive(Default)]
-struct JsonNestingScanner {
-    depth: usize,
-    in_string: bool,
-    escaped: bool,
-}
-
-impl JsonNestingScanner {
-    fn reset(&mut self) {
-        self.depth = 0;
-        self.in_string = false;
-        self.escaped = false;
-    }
-
-    fn scan(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                } else if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'"' {
-                    self.in_string = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => self.in_string = true,
-                b'{' | b'[' => self.depth += 1,
-                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-enum StreamFrame {
-    #[default]
-    Between,
-    PlainText,
-    Json { multiline: bool, discarded: bool },
-}
-
-struct StreamingUsageTracker {
-    provider: String,
-    snapshot: CliUsageSnapshot,
-    frame: StreamFrame,
-    record: Vec<u8>,
-    nesting: JsonNestingScanner,
-    claude_saw_result: bool,
-    claude_terminal: Option<Value>,
-    codex_saw_turn_completed: bool,
-    sink: Option<UsageSnapshotSink>,
-    file_sink: Option<FileEvidenceSink>,
-}
-
-impl StreamingUsageTracker {
-    fn new(provider: &str, sink: Option<UsageSnapshotSink>) -> Self {
-        Self {
-            provider: normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string(),
-            snapshot: CliUsageSnapshot::default(),
-            frame: StreamFrame::Between,
-            record: Vec::new(),
-            nesting: JsonNestingScanner::default(),
-            claude_saw_result: false,
-            claude_terminal: None,
-            codex_saw_turn_completed: false,
-            sink,
-            file_sink: None,
-        }
-    }
-
-    fn feed_bytes(&mut self, chunk: &[u8]) {
-        for line in chunk.split_inclusive(|&byte| byte == b'\n') {
-            self.feed_line_piece(line);
-        }
-    }
-
-    fn feed_line_piece(&mut self, mut line: &[u8]) {
-        let newline = line.ends_with(b"\n");
-        let (multiline, mut discarded) = match self.frame {
-            StreamFrame::Between => {
-                line = line.trim_ascii_start();
-                let Some(first) = line.first() else { return; };
-                if !matches!(first, b'{' | b'[') {
-                    if !newline { self.frame = StreamFrame::PlainText; }
-                    return;
-                }
-                // The common JSONL record fits in this read: parse it in place.
-                if newline && line.len() - 1 <= MAX_USAGE_LINE_BYTES
-                    && let Ok(value) = serde_json::from_slice::<Value>(line)
-                {
-                    self.ingest_complete_json(value);
-                    return;
-                }
-                (false, false)
-            }
-            StreamFrame::PlainText => {
-                if newline { self.frame = StreamFrame::Between; }
-                return;
-            }
-            StreamFrame::Json { multiline, discarded } => (multiline, discarded),
-        };
-
-        let piece = line.strip_suffix(b"\n").unwrap_or(line);
-        self.nesting.scan(line);
-        let open = self.nesting.depth != 0 || self.nesting.in_string;
-        if open && !multiline && !discarded && self.impossible_opening_line(line, newline) {
-            self.record.clear();
-            self.nesting.reset();
-            self.frame = if newline { StreamFrame::Between } else { StreamFrame::PlainText };
-            return;
-        }
-        let continues = newline && open;
-        let multiline = multiline || continues;
-        let cap = if multiline { MAX_USAGE_MULTILINE_BYTES } else { MAX_USAGE_LINE_BYTES };
-        if !discarded {
-            if self.record.len().saturating_add(piece.len()).saturating_add(usize::from(continues)) > cap {
-                self.mark_file_stream_truncated();
-                self.record.clear();
-                discarded = true;
-            } else {
-                self.record.extend_from_slice(piece);
-                if continues { self.record.push(b'\n'); }
-            }
-        }
-        self.frame = StreamFrame::Json { multiline, discarded };
-        if newline && !continues {
-            self.flush_remaining();
-        }
-    }
-
-    fn impossible_opening_line(&self, line: &[u8], newline: bool) -> bool {
-        let available = MAX_USAGE_LINE_BYTES - self.record.len();
-        if !newline && line.len() <= available {
-            return false;
-        }
-        let prefix = &line[..line.len().min(available)];
-        let parsed = if self.record.is_empty() {
-            serde_json::from_slice::<serde::de::IgnoredAny>(prefix)
-        } else {
-            let parts = std::io::Read::chain(self.record.as_slice(), prefix);
-            serde_json::from_reader::<_, serde::de::IgnoredAny>(parts)
-        };
-        let full_line = newline && prefix.len() == line.len();
-        let prefix_len = self.record.len() + prefix.len();
-        parsed.is_err_and(|error| !error.is_eof() && (full_line || error.column() < prefix_len))
-    }
-
-    fn looks_like_multiline_json_start(trimmed: &[u8]) -> bool {
-        trimmed.starts_with(b"{")
-            || trimmed == b"["
-            || trimmed.starts_with(b"[{")
-            || trimmed.starts_with(b"[\"")
-            || trimmed.starts_with(b"[[")
-    }
-
-    fn ingest_complete_json(&mut self, value: Value) {
-        self.observe_file_record(&value);
-        self.ingest_parsed_json(&value);
-        if self.provider == "claude" {
-            let terminal = match value {
-                Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
-                v if is_claude_terminal_record(&v) => Some(v),
-                _ => None,
-            };
-            if let Some(result) = terminal {
-                self.claude_terminal = Some(result);
-            }
-        }
-    }
-
-    fn mark_file_stream_truncated(&self) {
-        if let Some(sink) = &self.file_sink {
-            sink.lock().expect("file evidence").mark_truncated();
-        }
-    }
-
-    // Only complete top-level provider records carry attribution. Usage recovery
-    // can replay nested JSON fragments, but those must never create file records.
-    fn observe_file_record(&self, val: &Value) {
-        if let Some(sink) = &self.file_sink {
-            let mut files = sink.lock().expect("file evidence");
-            if val.is_object() {
-                match self.provider.as_str() {
-                    "codex" => files.codex(val),
-                    "claude" | "agy" | "gemini" | "cursor" => files.cli_message(val),
-                    _ => {}
-                }
-            } else if val.as_array().is_some_and(|entries| !entries.is_empty()) {
-                // An unframed transcript array can contain previous turns.
-                files.mark_truncated();
-            }
-        }
-    }
-
-    fn try_parse_json_candidate(bytes: &[u8]) -> Option<Value> {
-        if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
-            return Some(val);
-        }
-        bytes
-            .strip_suffix(b",")
-            .map(|s| s.trim_ascii())
-            .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_slice::<Value>(s).ok())
-    }
-
-    fn line_brace_delta(bytes: &[u8]) -> isize {
-        let mut delta: isize = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-        for &b in bytes {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_string = true,
-                b'{' | b'[' => delta += 1,
-                b'}' | b']' => delta -= 1,
-                _ => {}
-            }
-        }
-        delta
-    }
-
-    fn replay_multiline_subblocks(&mut self, buf: &[u8]) {
-        let lines: Vec<&[u8]> = buf
-            .split(|&b| b == b'\n')
-            .map(|line| line.trim_ascii())
-            .collect();
-        if lines.len() <= 1 {
-            return;
-        }
-        let line_deltas: Vec<isize> = lines.iter().map(|line| Self::line_brace_delta(line)).collect();
-        let mut sub_buf: Vec<u8> = Vec::new();
-        let mut parsed_chronological: Vec<Value> = Vec::new();
-        let mut end = lines.len();
-        let mut recovery_budget = MAX_USAGE_MULTILINE_BYTES * 2;
-
-        while end > 1 {
-            let trimmed = lines[end - 1];
-            if trimmed.is_empty() {
-                end -= 1;
-                continue;
-            }
-            if let Some(val) = Self::try_parse_json_candidate(trimmed) {
-                parsed_chronological.push(val);
-                end -= 1;
-                continue;
-            }
-            if line_deltas[end - 1] < 0 && recovery_budget > 0 {
-                let mut balance = line_deltas[end - 1];
-                let mut start = end - 1;
-                let mut total_bytes = trimmed.len();
-                let mut matched_val: Option<Value> = None;
-                while start > 1 && total_bytes <= MAX_USAGE_MULTILINE_BYTES && recovery_budget > 0 {
-                    start -= 1;
-                    let candidate_line = lines[start];
-                    recovery_budget = recovery_budget.saturating_sub(candidate_line.len() + 1);
-                    if candidate_line.is_empty() {
-                        continue;
-                    }
-                    total_bytes += 1 + candidate_line.len();
-                    balance += line_deltas[start];
-                    if balance == 0 && Self::looks_like_multiline_json_start(candidate_line) {
-                        sub_buf.clear();
-                        for part in &lines[start..end] {
-                            if part.is_empty() {
-                                continue;
-                            }
-                            if !sub_buf.is_empty() {
-                                sub_buf.push(b'\n');
-                            }
-                            sub_buf.extend_from_slice(part);
-                        }
-                        if let Some(val) = Self::try_parse_json_candidate(&sub_buf) {
-                            matched_val = Some(val);
-                        }
-                        break;
-                    }
-                    if balance > 0 {
-                        break;
-                    }
-                }
-                if let Some(val) = matched_val {
-                    parsed_chronological.push(val);
-                    end = start;
-                    continue;
-                }
-            }
-            end -= 1;
-        }
-
-        for val in parsed_chronological.into_iter().rev() {
-            self.ingest_parsed_json(&val);
-        }
-    }
-
-    fn ingest_parsed_json(&mut self, val: &Value) {
-        match val {
-            Value::Object(_) => self.ingest_value(val),
-            Value::Array(items) => {
-                for item in items.iter().filter(|item| item.is_object()) {
-                    self.ingest_value(item);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn ingest_value(&mut self, val: &Value) {
-        collect_rate_limits_from_value(val, &mut self.snapshot.rate_limits);
-        match self.provider.as_str() {
-            "claude" => ingest_claude_value(val, &mut self.snapshot, &mut self.claude_saw_result),
-            "codex" => {
-                ingest_codex_value(val, &mut self.snapshot, &mut self.codex_saw_turn_completed)
-            }
-            "agy" | "gemini" => ingest_agy_or_gemini_value(val, &mut self.snapshot),
-            _ => {
-                ingest_claude_value(val, &mut self.snapshot, &mut self.claude_saw_result);
-                if !self.snapshot.has_tokens() {
-                    ingest_agy_or_gemini_value(val, &mut self.snapshot);
-                }
-            }
-        }
-        self.sync_sink();
-    }
-
-    fn flush_remaining(&mut self) {
-        let frame = std::mem::take(&mut self.frame);
-        self.nesting.reset();
-        if let StreamFrame::Json { discarded: false, .. } = frame {
-            match serde_json::from_slice::<Value>(&self.record) {
-                Ok(value) => { self.ingest_complete_json(value); }
-                Err(_) => {
-                    // Includes cancellation/EOF halfway through a record, even
-                    // when earlier file events were already observed.
-                    self.mark_file_stream_truncated();
-                    let buf = std::mem::take(&mut self.record);
-                    self.replay_multiline_subblocks(&buf);
-                    self.record = buf;
-                }
-            }
-        }
-        self.record.clear();
-    }
-
-    fn sync_sink(&self) {
-        if let Some(sink) = &self.sink
-            && (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
-            && let Ok(mut guard) = sink.lock()
-        {
-            *guard = Some(self.snapshot.clone());
-        }
-    }
-
-    fn finish(mut self) -> Option<CliUsageSnapshot> {
-        self.flush_remaining();
-        (self.snapshot.has_usage() || !self.snapshot.rate_limits.is_empty())
-            .then(|| self.snapshot.clone())
-    }
-}
-
-impl Drop for StreamingUsageTracker {
-    fn drop(&mut self) {
-        if !matches!(self.frame, StreamFrame::Between) {
-            self.mark_file_stream_truncated();
-        }
-        self.flush_remaining();
+        crate::providers::codex::collect_codex_rate_limits(container, out);
     }
 }
 
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
-    if stdout.trim().is_empty() {
-        return None;
-    }
-    let mut tracker = StreamingUsageTracker::new(provider, None);
-    tracker.feed_bytes(stdout.as_bytes());
-    tracker.finish()
-}
-
-fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && val.is_object()
-    {
-        return vec![val];
-    }
-    let mut objects = Vec::new();
-    for line in trimmed.lines().rev() {
-        let candidate = line.trim();
-        if candidate.is_empty() {
-            continue;
+    match SupportedProvider::from_id(provider) {
+        Ok(SupportedProvider::Claude) => {
+            drivers::extract_usage_for_dialect(StreamDialect::ClaudeStreamJson, stdout)
         }
-        if let Ok(val) = serde_json::from_str::<Value>(candidate)
-            && val.is_object()
-        {
-            objects.push(val);
+        Ok(SupportedProvider::Codex) => {
+            drivers::extract_usage_for_dialect(StreamDialect::CodexJsonl, stdout)
         }
+        Ok(SupportedProvider::Agy) => extract_agy_usage_snapshot(stdout),
+        Err(_) => None,
     }
-    objects
-}
-
-fn json_object_has_error_signal(val: &Value) -> bool {
-    val.get("is_error").and_then(Value::as_bool) == Some(true)
-        || matches!(
-            val.get("type").and_then(Value::as_str),
-            Some("error" | "turn.failed")
-        )
-        || (val["type"] == "result" && (
-            val["subtype"].as_str().is_some_and(|s| s.starts_with("error_"))
-            || matches!(val["status"].as_str(), Some("failed" | "error"))
-        ))
-        || val.get("error").is_some_and(|v| !v.is_null())
-        || val.get("api_error").is_some_and(|v| !v.is_null())
-        || val.get("api_error_type").is_some_and(|v| !v.is_null())
-        || val
-            .get("api_error_status")
-            .and_then(Value::as_i64)
-            .is_some_and(|s| s >= 400)
-        || val
-            .get("status")
-            .and_then(Value::as_i64)
-            .is_some_and(|s| s >= 400)
-}
-
-fn codex_object_has_assistant_message(val: &Value) -> bool {
-    if val.get("type").and_then(Value::as_str) == Some("item.completed")
-        && let Some(item) = val.get("item")
-        && matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("agent_message" | "assistant_message")
-        )
-        && extract_codex_item_text(item).is_some()
-    {
-        return true;
-    }
-    non_empty_trimmed(val.get("last_agent_message")).is_some()
-        || val
-            .get("msg")
-            .and_then(|m| non_empty_trimmed(m.get("last_agent_message")))
-            .is_some()
-        || non_empty_trimmed(val.get("result")).is_some()
-}
-
-fn is_cli_error_output(provider: &str, stdout: &str) -> bool {
-    let objects = parse_json_objects_rev(stdout);
-    if objects.is_empty() {
-        return false;
-    }
-    if objects
-        .iter()
-        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
-    {
-        return true;
-    }
-    if objects
-        .iter()
-        .any(|val| val.get("type").and_then(Value::as_str) == Some("turn.failed"))
-    {
-        return true;
-    }
-    if provider.trim().eq_ignore_ascii_case("codex") {
-        let has_message = objects.iter().any(codex_object_has_assistant_message);
-        return !has_message && objects.iter().any(json_object_has_error_signal);
-    }
-    let primary = &objects[0];
-    if matches!(primary.get("type").and_then(Value::as_str), Some("error"))
-        || primary
-            .get("api_error_status")
-            .and_then(Value::as_i64)
-            .is_some_and(|s| s >= 400)
-        || primary
-            .get("status")
-            .and_then(Value::as_i64)
-            .is_some_and(|s| s >= 400)
-    {
-        return true;
-    }
-    primary.get("error").is_some_and(|v| !v.is_null())
-        && non_empty_trimmed(primary.get("result")).is_none()
-        && non_empty_trimmed(primary.get("response")).is_none()
-        && non_empty_trimmed(primary.get("text")).is_none()
 }
 
 fn extract_direct_json_error_message(val: &Value) -> Option<String> {
@@ -3098,42 +1529,36 @@ pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
 }
 
 fn provider_display_label(provider: &str) -> &str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => "Claude",
-        "codex" => "Codex",
-        "agy" | "antigravity" => "AGY",
-        "gemini" => "Gemini",
-        "cursor" => "Cursor",
-        other if !other.is_empty() => provider.trim(),
-        _ => "CLI",
+    if let Ok(official) = SupportedProvider::from_id(provider) {
+        return official.descriptor().display_name;
+    }
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        "CLI"
+    } else {
+        trimmed
     }
 }
 
-fn provider_switch_alternatives(provider: &str) -> &'static str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => "codex, agy",
-        "codex" => "claude, agy",
-        "agy" | "antigravity" => "claude, codex",
-        _ => "claude, codex, agy",
-    }
+fn provider_switch_alternatives(provider: &str) -> String {
+    let current = SupportedProvider::from_id(provider).ok();
+    SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| Some(*p) != current)
+        .map(SupportedProvider::id)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn provider_login_hint(provider: &str) -> &'static str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => "claude login",
-        "codex" => "codex login",
-        "agy" | "antigravity" => "agy acp --login",
-        "gemini" => "gemini",
-        "cursor" => "cursor agent login",
-        _ => "CLI 로그인",
-    }
+    SupportedProvider::from_id(provider).map_or("CLI 로그인", |p| p.descriptor().setup.login_command)
 }
 
 pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
     let label = provider_display_label(provider);
     let alts = provider_switch_alternatives(provider);
     format!(
-        "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 공급자({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
+        "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 프로바이더({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
     )
 }
 
@@ -3268,7 +1693,7 @@ pub fn extract_cli_error(
     (error.code, error.message)
 }
 
-fn classify_cli_turn_error(
+pub(crate) fn classify_cli_turn_error(
     provider: &str,
     stdout: &str,
     stderr: &str,
@@ -3441,244 +1866,9 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
     millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
 }
 
-/// Returns `true` only when `pgid` can safely be targeted for `-pgid` process-group signaling.
-pub fn is_safe_child_pgid(pgid: u32) -> bool {
-    pgid > 1 && pgid <= i32::MAX as u32 && pgid != std::process::id()
-}
 
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) -> bool {
-    if !is_safe_child_pgid(pgid) {
-        return false;
-    }
-    let sig_arg = format!("-{signal}");
-    let target = format!("-{pgid}");
-    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-        match std::process::Command::new(kill_bin)
-            .args([sig_arg.as_str(), "--", target.as_str()])
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(status) => return status.success(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn is_process_group_alive(pgid: u32) -> bool {
-    if !is_safe_child_pgid(pgid) {
-        return false;
-    }
-    let target = format!("-{pgid}");
-    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-        match std::process::Command::new(kill_bin)
-            .args(["-0", "--", target.as_str()])
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return crate::lock::interpret_kill_probe(out.status.success(), &stderr);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-async fn finish_reap_process_group_async(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            let _ = signal_process_group(pgid, "KILL");
-            return;
-        }
-        tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
-    }
-}
-
-#[cfg(unix)]
-fn finish_reap_process_group_blocking(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) {
-        return;
-    }
-    let deadline = std::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let _ = signal_process_group(pgid, "KILL");
-            return;
-        }
-        std::thread::sleep(PGID_POLL_INTERVAL.min(deadline - now));
-    }
-}
-
-#[cfg(unix)]
-async fn reap_process_group_async(pgid: u32, grace: Duration) {
-    if !is_safe_child_pgid(pgid) || !is_process_group_alive(pgid) {
-        return;
-    }
-    let _ = signal_process_group(pgid, "TERM");
-    finish_reap_process_group_async(pgid, grace).await;
-}
-
-pub(crate) async fn reap_child_process_group(pgid: Option<u32>, grace: Duration) {
-    #[cfg(unix)]
-    if let Some(pgid) = pgid {
-        reap_process_group_async(pgid, grace).await;
-    }
-    #[cfg(not(unix))]
-    let _ = (pgid, grace);
-}
-
-pub(crate) struct ProcessGroupGuard {
-    pgid: Option<u32>,
-    grace: Duration,
-}
-
-impl ProcessGroupGuard {
-    pub(crate) fn new(pgid: Option<u32>, grace: Duration) -> Self {
-        Self {
-            pgid: pgid.filter(|&id| is_safe_child_pgid(id)),
-            grace,
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.pgid = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            let grace = self.grace;
-            let _ = signal_process_group(pgid, "TERM");
-            if is_process_group_alive(pgid) {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        finish_reap_process_group_async(pgid, grace).await;
-                    });
-                } else {
-                    let _ = std::thread::Builder::new()
-                        .name("af-pgid-reap".to_string())
-                        .spawn(move || finish_reap_process_group_blocking(pgid, grace));
-                }
-            }
-        }
-    }
-}
-
-fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
-    let start = bytes.len().saturating_sub(4);
-    let tail = &bytes[start..];
-    let mut idx = tail.len();
-    while idx > 0 {
-        let byte = tail[idx - 1];
-        if byte < 0x80 {
-            return bytes;
-        }
-        if (byte & 0b1100_0000) == 0b1100_0000 {
-            let expected_len = if (byte & 0b1110_0000) == 0b1100_0000 {
-                2
-            } else if (byte & 0b1111_0000) == 0b1110_0000 {
-                3
-            } else if (byte & 0b1111_1000) == 0b1111_0000 {
-                4
-            } else {
-                return bytes;
-            };
-            let actual_len = tail.len() - (idx - 1);
-            if actual_len < expected_len {
-                return &bytes[..start + idx - 1];
-            }
-            return bytes;
-        }
-        idx -= 1;
-    }
-    bytes
-}
-
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !s.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    boundary
-}
-
-/// Converts a bounded pipe buffer into valid UTF-8, appending a truncation marker when capped.
-pub fn finalize_capped_stream_bytes(
-    bytes: &[u8],
-    cap: usize,
-    truncated: bool,
-    stream_name: &str,
-) -> String {
-    if !truncated {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let marker = format!("\n[{stream_name} truncated at {cap} bytes]");
-    if cap <= marker.len() {
-        let end = floor_char_boundary(&marker, cap);
-        return marker[..end].to_string();
-    }
-    let prefix_budget = cap - marker.len();
-    let prefix_raw = &bytes[..bytes.len().min(prefix_budget)];
-    let clean_prefix = trim_incomplete_utf8_tail(prefix_raw);
-    let mut text = String::from_utf8_lossy(clean_prefix).into_owned();
-    if text.len() > prefix_budget {
-        let end = floor_char_boundary(&text, prefix_budget);
-        text.truncate(end);
-    }
-    text.push_str(&marker);
-    text
-}
-
-pub(crate) fn append_capped_chunk(kept: &mut Vec<u8>, truncated: &mut bool, cap: usize, chunk: &[u8]) {
-    if kept.len() < cap {
-        let take = (cap - kept.len()).min(chunk.len());
-        kept.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
-            *truncated = true;
-        }
-    } else if !chunk.is_empty() {
-        *truncated = true;
-    }
-}
-
-async fn read_opt_pipe<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> std::io::Result<usize>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    match pipe.as_mut() {
-        Some(reader) => reader.read(buf).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
+pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
+pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
 pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
@@ -3701,419 +1891,6 @@ impl CliProgressSignal {
     };
 }
 
-pub(crate) struct ProviderCli {
-    binary: PathBuf,
-    path: String,
-    cwd: PathBuf,
-}
-
-struct ChildCollectConfig {
-    child_pgid: Option<u32>,
-    reap_grace: Duration,
-    stdout_cap: usize,
-    stderr_cap: usize,
-    heartbeat_interval: Duration,
-    startup_timeout: Option<Duration>,
-}
-
-struct CollectedChildOutput {
-    status: std::process::ExitStatus,
-    stdout: String,
-    stdout_truncated: bool,
-    stderr: Vec<u8>,
-    usage: Option<CliUsageSnapshot>,
-    claude_terminal: Option<Value>,
-}
-
-async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
-    match cancel_rx {
-        Some(rx) => {
-            let _ = rx.await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-async fn collect_child_output_with_limits<F>(
-    mut child: tokio::process::Child,
-    cfg: ChildCollectConfig,
-    mut tracker: StreamingUsageTracker,
-    mut on_progress: F,
-) -> Result<CollectedChildOutput, std::io::Error>
-where
-    F: FnMut(CliProgressSignal),
-{
-    let ChildCollectConfig {
-        child_pgid,
-        reap_grace,
-        stdout_cap,
-        stderr_cap,
-        heartbeat_interval,
-        startup_timeout,
-    } = cfg;
-    #[cfg(not(unix))]
-    let _ = (child_pgid, reap_grace);
-
-    let mut stdout_reader = child.stdout.take();
-    let mut stderr_reader = child.stderr.take();
-    let effective_interval = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
-    let stdout_throttle = (effective_interval / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
-
-    let mut stdout_kept = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_kept = Vec::new();
-    let mut stderr_truncated = false;
-    let mut stdout_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
-    let mut stderr_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
-
-    let mut heartbeat = tokio::time::interval(effective_interval);
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat.tick().await;
-    let mut last_progress = tokio::time::Instant::now();
-    let mut saw_output = false;
-    let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
-
-    let mut wait_fut = std::pin::pin!(child.wait());
-    let mut exit_status: Option<std::process::ExitStatus> = None;
-    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
-    let mut reaped_after_exit = false;
-
-    while exit_status.is_none() || stdout_reader.is_some() || stderr_reader.is_some() {
-        tokio::select! {
-            res = &mut wait_fut, if exit_status.is_none() => {
-                exit_status = Some(res?);
-                startup_deadline = None;
-                post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-            }
-            res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
-                match res? {
-                    0 => stdout_reader = None,
-                    n => {
-                        tracker.feed_bytes(&stdout_chunk[..n]);
-                        append_capped_chunk(
-                            &mut stdout_kept,
-                            &mut stdout_truncated,
-                            stdout_cap,
-                            &stdout_chunk[..n],
-                        );
-                        saw_output = true;
-                        startup_deadline = None;
-                        if exit_status.is_some() {
-                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        } else if last_progress.elapsed() >= stdout_throttle {
-                            on_progress(CliProgressSignal {
-                                heartbeat: false,
-                                has_output: true,
-                            });
-                            last_progress = tokio::time::Instant::now();
-                        }
-                    }
-                }
-            }
-            res = read_opt_pipe(&mut stderr_reader, &mut stderr_chunk), if stderr_reader.is_some() => {
-                match res? {
-                    0 => stderr_reader = None,
-                    n => {
-                        append_capped_chunk(
-                            &mut stderr_kept,
-                            &mut stderr_truncated,
-                            stderr_cap,
-                            &stderr_chunk[..n],
-                        );
-                        if exit_status.is_some() {
-                            post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        }
-                    }
-                }
-            }
-            _ = heartbeat.tick(), if exit_status.is_none() => {
-                on_progress(CliProgressSignal {
-                    heartbeat: true,
-                    has_output: saw_output,
-                });
-                last_progress = tokio::time::Instant::now();
-            }
-            _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "cli_startup_timeout"));
-            }
-            _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
-                if !reaped_after_exit {
-                    reaped_after_exit = true;
-                    #[cfg(unix)]
-                    if let Some(pgid) = child_pgid {
-                        reap_process_group_async(pgid, reap_grace).await;
-                    }
-                    post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                } else {
-                    if stdout_reader.is_some() { tracker.mark_file_stream_truncated(); }
-                    stdout_reader = None;
-                    stderr_reader = None;
-                    post_exit_deadline = None;
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    if !reaped_after_exit
-        && let Some(pgid) = child_pgid
-    {
-        reap_process_group_async(pgid, reap_grace).await;
-    }
-
-    tracker.flush_remaining();
-    let claude_terminal = tracker.claude_terminal.take();
-    let usage = tracker.finish();
-    let stdout_text =
-        finalize_capped_stream_bytes(&stdout_kept, stdout_cap, stdout_truncated, "stdout");
-    let stderr_bytes =
-        finalize_capped_stream_bytes(&stderr_kept, stderr_cap, stderr_truncated, "stderr")
-            .into_bytes();
-    Ok(CollectedChildOutput {
-        status: exit_status.expect("child process exited before collection finished"),
-        stdout: stdout_text,
-        stdout_truncated,
-        stderr: stderr_bytes,
-        usage,
-        claude_terminal,
-    })
-}
-
-impl ProviderCli {
-    pub(crate) fn resolve(
-        state: &Batch3State,
-        provider: &str,
-        data_dir: &Path,
-        cwd: &Path,
-    ) -> Result<Self, CliTurnError> {
-        let home_dir = resolve_user_home_dir(data_dir);
-        let env_path = std::env::var("PATH").ok();
-        let binary = resolve_test_or_system_binary(state, provider, &home_dir, env_path.as_deref())
-            .ok_or_else(|| CliTurnError::new(
-                "binary_not_found",
-                format!("Provider CLI '{provider}' was not found in PATH or standard installation paths"),
-            ))?;
-        Ok(Self {
-            binary,
-            path: build_enriched_path(Some(&home_dir), env_path.as_deref()),
-            cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
-        })
-    }
-
-    fn command(&self, invocation: &CliInvocation) -> Command {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(&invocation.args).env("PATH", &self.path);
-        for key in &invocation.env_remove {
-            cmd.env_remove(key);
-        }
-        cmd.envs(&invocation.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-        if self.cwd.is_dir() {
-            cmd.current_dir(&self.cwd);
-        }
-        cmd
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn run_with_progress_and_usage_sink<F>(
-        &self,
-        provider: &str,
-        invocation: &CliInvocation,
-        heartbeat_interval: Duration,
-        external_sink: Option<UsageSnapshotSink>,
-        on_progress: F,
-    ) -> Result<ProviderCliOutput, CliTurnError>
-    where
-        F: FnMut(CliProgressSignal),
-    {
-        self.run_with_progress_and_usage_sink_with_cancel(
-            provider,
-            invocation,
-            heartbeat_interval,
-            external_sink,
-            None,
-            None,
-            on_progress,
-        )
-        .await
-    }
-
-    pub(crate) async fn run_with_progress_and_usage_sink_with_cancel<F>(
-        &self,
-        provider: &str,
-        invocation: &CliInvocation,
-        heartbeat_interval: Duration,
-        external_sink: Option<UsageSnapshotSink>,
-        file_sink: Option<FileEvidenceSink>,
-        cancel_rx: Option<oneshot::Receiver<()>>,
-        on_progress: F,
-    ) -> Result<ProviderCliOutput, CliTurnError>
-    where
-        F: FnMut(CliProgressSignal),
-    {
-        if let Some(plan) = invocation.acp_turn.as_ref() {
-            return run_agy_acp_turn(
-                self.command(invocation),
-                AcpTurnRequest {
-                    plan,
-                    cwd: &self.cwd,
-                    heartbeat_interval,
-                    usage_sink: external_sink,
-                    file_sink,
-                    cancel_rx,
-                },
-                on_progress,
-            )
-            .await;
-        }
-        if is_agy_provider(provider) {
-            return Err(CliTurnError::new(
-                "agy_acp_required",
-                "AGY는 `agy acp --stdio` 연결로만 실행할 수 있습니다.",
-            ));
-        }
-        let mut cmd = self.command(invocation);
-        let child = cmd.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start {}: {err}", self.binary.display()),
-            )
-        })?;
-        let child_pgid = child.id();
-        let reap_grace = pgid_reap_grace_duration();
-        let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
-        let timeout = turn_timeout_duration();
-        let startup_timeout = normalize_provider_id(provider)
-            .eq_ignore_ascii_case("codex")
-            .then(codex_startup_timeout_duration);
-        let usage_sink = external_sink.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
-        let mut tracker = StreamingUsageTracker::new(provider, Some(Arc::clone(&usage_sink)));
-        tracker.file_sink = file_sink.clone();
-        let collected = tokio::select! {
-            biased;
-            _ = wait_cancel_opt(cancel_rx) => {
-                reap_child_process_group(child_pgid, reap_grace).await;
-                pgid_guard.disarm();
-                let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
-                cli_err.usage = usage_sink
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .map(Box::new);
-                return Err(cli_err);
-            }
-            outcome = tokio::time::timeout(
-                timeout,
-                collect_child_output_with_limits(
-                    child,
-                    ChildCollectConfig {
-                        child_pgid,
-                        reap_grace,
-                        stdout_cap: MAX_CLI_STDOUT_BYTES,
-                        stderr_cap: MAX_CLI_STDERR_BYTES,
-                        heartbeat_interval,
-                        startup_timeout,
-                    },
-                    tracker,
-                    on_progress,
-                ),
-            ) => outcome,
-        };
-        let CollectedChildOutput {
-            status, stdout, stdout_truncated: truncated, stderr: stderr_bytes,
-            usage: streamed_usage, claude_terminal,
-        } = match collected {
-            Ok(Ok(output)) => {
-                pgid_guard.disarm();
-                output
-            }
-            Ok(Err(err)) => {
-                reap_child_process_group(child_pgid, reap_grace).await;
-                pgid_guard.disarm();
-                let mut cli_err = if err.kind() == std::io::ErrorKind::TimedOut
-                    && err.to_string() == "cli_startup_timeout"
-                {
-                    CliTurnError::new(
-                        "cli_startup_timeout",
-                        "Codex CLI startup timed out before emitting output",
-                    )
-                } else {
-                    CliTurnError::new(
-                        "cli_wait_failed",
-                        format!("Failed waiting on provider CLI: {err}"),
-                    )
-                };
-                cli_err.usage = usage_sink
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .map(Box::new);
-                return Err(cli_err);
-            }
-            Err(_) => {
-                reap_child_process_group(child_pgid, reap_grace).await;
-                pgid_guard.disarm();
-                let mut cli_err = CliTurnError::new(
-                    "turn_timeout",
-                    format!("Turn timed out after {}s", timeout.as_secs()),
-                );
-                cli_err.usage = usage_sink
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .map(Box::new);
-                return Err(cli_err);
-            }
-        };
-
-        let usage = streamed_usage.or_else(|| extract_cli_usage_snapshot(provider, &stdout));
-        if normalize_provider_id(provider).eq_ignore_ascii_case("claude") {
-            if status.success() && !claude_terminal.as_ref().is_some_and(json_object_has_error_signal) {
-                if let Some(terminal) = claude_terminal.as_ref() {
-                    let parsed = parse_claude_output(&stdout, Some(terminal));
-                    if !parsed.text.is_empty() {
-                        return Ok(ProviderCliOutput { parsed, machine_fallback: false, usage, routing_call: None });
-                    }
-                }
-                let mut err = CliTurnError::new("cli_missing_result", "Claude did not return a final answer.");
-                err.usage = usage.map(Box::new);
-                return Err(err);
-            }
-            // Never classify the raw stream: it can contain tool arguments and private output.
-            let safe_result = claude_terminal.map(|v| v.to_string()).unwrap_or_default();
-            let mut err = classify_cli_turn_error(provider, &safe_result, &String::from_utf8_lossy(&stderr_bytes), status.code());
-            err.usage = usage.map(Box::new);
-            return Err(err);
-        }
-        if status.success() && !is_cli_error_output(provider, &stdout) {
-            let streamed_files = file_sink.as_ref().map(|s| s.lock().expect("file evidence").has_records());
-            let parsed = parse_captured_cli_output(provider, &stdout, truncated, streamed_files);
-            let machine_fallback =
-                parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
-            return Ok(ProviderCliOutput {
-                parsed,
-                machine_fallback,
-                usage,
-                routing_call: None,
-            });
-        }
-        let mut err = classify_cli_turn_error(
-            provider,
-            &stdout,
-            &String::from_utf8_lossy(&stderr_bytes),
-            status.code(),
-        );
-        err.usage = usage.map(Box::new);
-        Err(err)
-    }
-}
 
 pub(crate) fn emit_turn_progress(
     realtime: &Batch4State,
@@ -4185,88 +1962,6 @@ fn finish_active_turn_handle(
     cancelled
 }
 
-fn resolve_test_or_system_binary(
-    state: &Batch3State,
-    provider: &str,
-    home_dir: &Path,
-    env_path: Option<&str>,
-) -> Option<PathBuf> {
-    if let Ok(guard) = state.test_provider_bin.lock()
-        && let Some(path) = guard.as_ref()
-    {
-        return Some(path.clone());
-    }
-    resolve_provider_binary(provider, Some(home_dir), env_path)
-}
-
-pub(crate) fn isolated_subscription_env_removals(norm_provider: &str) -> Vec<String> {
-    let vars: &[&str] = match normalize_provider_id(&norm_provider.trim().to_ascii_lowercase()) {
-        "claude" => &[
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ],
-        "codex" => &[
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "CODEX_API_KEY",
-        ],
-        "gemini" | "agy" => &[
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        ],
-        _ => &[],
-    };
-    vars.iter().map(|v| (*v).to_string()).collect()
-}
-
-pub(crate) fn resolve_isolated_profile_env(
-    data_dir: &Path,
-    provider: &str,
-    profile_dir: Option<&str>,
-) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let Some(raw) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) else {
-        return env;
-    };
-    let p = PathBuf::from(raw);
-    let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
-    let val = resolved.display().to_string();
-    match normalize_provider_id(&provider.to_ascii_lowercase()) {
-        "codex" => {
-            env.insert("CODEX_HOME".to_string(), val);
-        }
-        "claude" => {
-            env.insert("CLAUDE_CONFIG_DIR".to_string(), val);
-        }
-        "gemini" => {
-            env.insert("GEMINI_CLI_HOME".to_string(), val);
-            env.insert(
-                "XDG_CONFIG_HOME".to_string(),
-                resolved.join("config").display().to_string(),
-            );
-            env.insert(
-                "XDG_DATA_HOME".to_string(),
-                resolved.join("data").display().to_string(),
-            );
-        }
-        "cursor" => {
-            env.insert("CURSOR_CONFIG_DIR".to_string(), val);
-            env.insert(
-                "XDG_CONFIG_HOME".to_string(),
-                resolved.join("config").display().to_string(),
-            );
-        }
-        _ => {}
-    }
-    env
-}
-
 fn is_default_host_account_alias(req_id: &str) -> bool {
     let trimmed = req_id.trim();
     trimmed.is_empty() || trimmed.starts_with("default:")
@@ -4279,7 +1974,10 @@ pub(crate) async fn resolve_session_account_isolation(
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
-    let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let official = SupportedProvider::from_id(provider)
+        .map_err(|err| CliTurnError::new("unsupported_provider", err.to_string()))?;
+    let desc = official.descriptor();
+    let norm_provider = official.id().to_string();
     let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
     let (accounts, selected) = run_db(db, move |d| {
         let selected = match turn {
@@ -4308,10 +2006,7 @@ pub(crate) async fn resolve_session_account_isolation(
         .map(str::trim)
         .filter(|s| subscription_only || !is_default_host_account_alias(s));
     let matched = if let Some(req_id) = explicit_id {
-        if !subscription_only
-            && norm_provider == "agy"
-            && crate::agy_account::is_legacy_agy_alias(req_id)
-        {
+        if !subscription_only && desc.setup.matches_legacy_account_alias(req_id) {
             None
         } else {
             let Some(found) = accounts
@@ -4347,7 +2042,7 @@ pub(crate) async fn resolve_session_account_isolation(
     } else {
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
-    let env = if norm_provider == "agy" {
+    let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let home_dir = resolve_user_home_dir(data_dir);
         let env_agy_home = std::env::var("AGY_HOME").ok();
         resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), matched.as_ref()).env
@@ -4355,7 +2050,7 @@ pub(crate) async fn resolve_session_account_isolation(
         && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
     {
         let profile_dir = acc.get("profileDir").and_then(Value::as_str);
-        resolve_isolated_profile_env(data_dir, &norm_provider, profile_dir)
+        drivers::resolve_account_env_for_spec(desc.account_env, data_dir, profile_dir)
     } else {
         BTreeMap::new()
     };
@@ -4363,12 +2058,12 @@ pub(crate) async fn resolve_session_account_isolation(
         let isolated = matched
             .as_ref()
             .is_some_and(|a| a["profileIsolation"] == "isolated_dir");
-        crate::model_discovery::subscription_env_removals(&norm_provider, isolated)
+        desc.account_env.subscription_removals(isolated)
     } else if let Some(ref acc) = matched
         && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
         && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
     {
-        isolated_subscription_env_removals(&norm_provider)
+        desc.account_env.subscription_removals(true)
     } else {
         Vec::new()
     };
@@ -4388,7 +2083,7 @@ pub(crate) async fn resolve_agy_env_for_session(
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
         .unwrap_or_default();
-    let matched = select_active_account_for_provider(&accounts, "agy", account_id);
+    let matched = select_active_account_for_provider(&accounts, SupportedProvider::Agy.id(), account_id);
     let env_agy_home = std::env::var("AGY_HOME").ok();
     resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), matched.as_ref()).env
 }
@@ -4450,16 +2145,23 @@ async fn load_effective_session_autonomy(
     )
 }
 
-async fn resolve_role_prompt_for_session(
+async fn resolve_session_turn_instructions(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
     cwd: &str,
-) -> Option<String> {
-    if !session_needs_role_prompt(&session.provider, session.resume_token.as_deref())
-        && !is_agy_provider(&session.provider)
-    {
-        return None;
+) -> TurnInstructions {
+    let Ok(official) = SupportedProvider::from_id(&session.provider) else {
+        return TurnInstructions::empty();
+    };
+    let inst_policy = official.descriptor().instructions;
+    let has_resume = session
+        .resume_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !inst_policy.channel.resolves_role_context(has_resume) {
+        return TurnInstructions::empty();
     }
     let (role_prompt, project_dir) = match session.role.trim().to_ascii_lowercase().as_str() {
         "pm" => {
@@ -4504,8 +2206,21 @@ async fn resolve_role_prompt_for_session(
             (None, project_dir)
         }
     };
-    let shared_instructions = load_effective_instructions(data_dir, project_dir.as_deref());
-    combine_role_and_shared_instructions(role_prompt, shared_instructions)
+    let shared_instructions = EffectiveInstructions::load(data_dir, project_dir.as_deref());
+    TurnInstructions::compose(role_prompt, shared_instructions)
+}
+
+#[cfg(test)]
+async fn resolve_role_prompt_for_session(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+) -> Option<String> {
+    resolve_session_turn_instructions(db, data_dir, session, cwd)
+        .await
+        .as_deref()
+        .map(ToString::to_string)
 }
 
 async fn resolve_handoff_context_for_session(
@@ -4513,7 +2228,10 @@ async fn resolve_handoff_context_for_session(
     session: &SessionRecord,
     turn_id: &str,
 ) -> Result<Option<String>, DbError> {
-    if session.resume_token.is_some() && !is_agy_provider(&session.provider) {
+    let Ok(official) = SupportedProvider::from_id(&session.provider) else {
+        return Ok(None);
+    };
+    if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok(None);
     }
     load_session_handoff_context(db, &session.id, turn_id).await
@@ -4578,24 +2296,63 @@ impl SessionTurn<'_> {
 #[cfg(test)]
 pub(crate) fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
-    let mut tracker = StreamingUsageTracker::new(provider, None);
+    let mut tracker = match SupportedProvider::from_id(provider) {
+        Ok(SupportedProvider::Claude) => {
+            drivers::StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None)
+        }
+        Ok(SupportedProvider::Codex) => {
+            drivers::StreamingUsageTracker::new(StreamDialect::CodexJsonl, None)
+        }
+        Ok(SupportedProvider::Agy) => crate::providers::agy::new_agy_usage_tracker(None),
+        Err(_) => {
+            return (
+                ParsedCliOutput {
+                    text: stdout.trim().to_string(),
+                    resume_token: None,
+                    tool_events: Vec::new(),
+                },
+                None,
+            );
+        }
+    };
     tracker.file_sink = Some(sink.clone());
     for chunk in stdout.as_bytes().chunks(8192) {
         tracker.feed_bytes(chunk);
     }
     tracker.finish();
     let files = std::mem::take(&mut *sink.lock().unwrap()).finish(false);
-    (parse_captured_cli_output(provider, stdout, false, Some(files.is_some())), files)
+    let parsed = match SupportedProvider::from_id(provider) {
+        Ok(SupportedProvider::Claude) => drivers::parse_captured_output_for_dialect(
+            StreamDialect::ClaudeStreamJson,
+            stdout,
+            false,
+            Some(files.is_some()),
+        ),
+        Ok(SupportedProvider::Codex) => drivers::parse_captured_output_for_dialect(
+            StreamDialect::CodexJsonl,
+            stdout,
+            false,
+            Some(files.is_some()),
+        ),
+        Ok(SupportedProvider::Agy) => parse_agy_captured_output(stdout, false, Some(files.is_some())),
+        Err(_) => unreachable!(),
+    };
+    (parsed, files)
 }
 
 #[cfg(test)]
 mod file_stream_tests {
-    use super::{FileEvidenceSink, StreamingUsageTracker, MAX_USAGE_MULTILINE_BYTES};
+    use super::FileEvidenceSink;
+    use crate::providers::StreamDialect;
+    use crate::providers::drivers::{
+        MAX_USAGE_LINE_BYTES, MAX_USAGE_MULTILINE_BYTES, StreamingUsageTracker,
+    };
 
     #[test]
     fn turn_diff_unframed_recovery_never_attributes_a_nested_file_event() {
         let sink = FileEvidenceSink::default();
-        let mut tracker = StreamingUsageTracker::new("codex", None);
+        let mut tracker =
+            StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
         tracker.file_sink = Some(sink.clone());
         tracker.feed_bytes(b"{\"envelope\":[\n");
         let mut fragment = vec![b'x'; MAX_USAGE_MULTILINE_BYTES];
@@ -4617,17 +2374,17 @@ mod file_stream_tests {
     #[test]
     fn turn_diff_recovers_exactly_at_the_end_of_an_oversized_json_envelope() {
         for (prefix, cap) in [
-            (b"{\"padding\":\"".as_slice(), super::MAX_USAGE_LINE_BYTES),
+            (b"{\"padding\":\"".as_slice(), MAX_USAGE_LINE_BYTES),
             (b"{\n  \"padding\":\"".as_slice(), MAX_USAGE_MULTILINE_BYTES),
         ] {
             let sink = FileEvidenceSink::default();
-            let mut tracker = StreamingUsageTracker::new("codex", None);
+            let mut tracker =
+                StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
             tracker.file_sink = Some(sink.clone());
             tracker.feed_bytes(format!("{}\n", file_event("before.rs")).as_bytes());
             tracker.feed_bytes(prefix);
             let fill = [b'x'; 8192];
             for _ in 0..=cap / fill.len() { tracker.feed_bytes(&fill); }
-            // Split an escaped quote across reads; braces following it are string data.
             tracker.feed_bytes(b"\\");
             tracker.feed_bytes(b"\"}]\", \"nested\": [\n");
             tracker.feed_bytes(file_event("not-top-level.rs").as_bytes());
@@ -4647,11 +2404,12 @@ mod file_stream_tests {
     fn turn_diff_dropped_partial_record_marks_prior_evidence_incomplete() {
         for partial in [b"{\"type\":\"item.".as_slice(), b"[  {\"type\":\"item.".as_slice()] {
             let sink = FileEvidenceSink::default();
-            let mut tracker = StreamingUsageTracker::new("codex", None);
+            let mut tracker =
+                StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
             tracker.file_sink = Some(sink.clone());
             tracker.feed_bytes(format!("{}\n", file_event("applied.rs")).as_bytes());
             tracker.feed_bytes(partial);
-            drop(tracker); // cancellation drops the active pipe reader before EOF
+            drop(tracker);
             let evidence = std::mem::take(&mut *sink.lock().unwrap()).finish(false).unwrap();
             assert_eq!(evidence["truncated"], true);
             assert_eq!(evidence["files"].as_array().unwrap().len(), 1);
@@ -4667,7 +2425,10 @@ mod file_stream_tests {
         ] {
             let stream = [diagnostic.as_bytes(), b"\n", answer].concat();
             for split in 0..=stream.len() {
-                let mut tracker = StreamingUsageTracker::new("claude", None);
+                let mut tracker = StreamingUsageTracker::new(
+                    StreamDialect::ClaudeStreamJson,
+                    None,
+                );
                 tracker.feed_bytes(&stream[..split]);
                 tracker.feed_bytes(&stream[split..]);
                 tracker.flush_remaining();
@@ -4680,7 +2441,10 @@ mod file_stream_tests {
 
     #[test]
     fn claude_stream_only_accepts_a_pretty_array_result_after_its_envelope_closes() {
-        let mut tracker = StreamingUsageTracker::new("claude", None);
+        let mut tracker = StreamingUsageTracker::new(
+            StreamDialect::ClaudeStreamJson,
+            None,
+        );
         for byte in br#"[ true, 1.5e-2, null,
             {"nested": [
                 {"type":"result","result":"not top level"}
@@ -4712,13 +2476,24 @@ mod file_stream_tests {
             (r#"{"type":"result","status":"failed","response":"not an answer"}"#, "0", None),
             (r#"{"type":"result","text":"nonzero exit"}"#, "17", None),
         ] {
-            let invocation = super::CliInvocation {
+            let spawn = crate::providers::ProcessSpec {
                 args: ["-c", r#"printf '%s\n' "$1"; exit "$2""#, "fixture", record, exit]
                     .map(str::to_owned).into(),
-                env: Default::default(), env_remove: Vec::new(), acp_turn: None,
+                env: Default::default(), env_remove: Vec::new(),
             };
-            let actual = cli.run_with_progress_and_usage_sink(
-                "claude", &invocation, std::time::Duration::from_secs(1), None, |_| {},
+            let actual = crate::providers::drivers::run_one_shot(
+                &cli,
+                &spawn,
+                crate::providers::StreamDialect::ClaudeStreamJson,
+                crate::providers::StartupTimeout::Standard,
+                crate::providers::drivers::TurnHandles {
+                    provider_label: "claude",
+                    heartbeat_interval: std::time::Duration::from_secs(1),
+                    usage_sink: None,
+                    file_sink: None,
+                    cancel_rx: None,
+                },
+                |_| {},
             ).await;
             if let Some(answer) = expected {
                 assert_eq!(actual.unwrap().parsed.text, answer);
@@ -5099,10 +2874,13 @@ pub(crate) async fn persist_usage_snapshot(
         .to_string();
     let codex_is_resumed = target.codex_is_resumed;
 
+    let usage_mode = SupportedProvider::from_id(&provider)
+        .map(|p| p.descriptor().capabilities.usage_mode)
+        .unwrap_or(UsageMode::PerTurnDelta);
     if let Err(err) = run_db(db, move |d| {
         d.with_write_tx(|tx| {
-            let (reported_cost_usd, acp_cost_update) = if provider == "agy" {
-                match snapshot.reported_cost_usd {
+            let (reported_cost_usd, acp_cost_update) = match usage_mode {
+                UsageMode::DeduplicatedAcpSession => match snapshot.reported_cost_usd {
                     Some(raw_cost) => {
                         let resolved = resolve_agy_acp_cost_and_next_state_on_conn(
                             tx,
@@ -5114,9 +2892,10 @@ pub(crate) async fn persist_usage_snapshot(
                         (resolved.reported_cost_usd, resolved.next_flag)
                     }
                     None => (None, None),
+                },
+                UsageMode::PerTurnDelta | UsageMode::CumulativeThread => {
+                    (snapshot.reported_cost_usd, None)
                 }
-            } else {
-                (snapshot.reported_cost_usd, None)
             };
             let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
@@ -5138,13 +2917,13 @@ pub(crate) async fn persist_usage_snapshot(
                 reported_cost_usd,
                 ts: None,
             });
-            let codex_ctx = (provider == "codex" && !codex_thread_id.trim().is_empty()).then_some(
-                CodexCumulativeContext {
-                    codex_thread_id,
-                    is_resumed: codex_is_resumed,
-                    is_cumulative: snapshot.is_cumulative,
-                },
-            );
+            let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
+                && !codex_thread_id.trim().is_empty())
+            .then_some(CodexCumulativeContext {
+                codex_thread_id,
+                is_resumed: codex_is_resumed,
+                is_cumulative: snapshot.is_cumulative,
+            });
             let limits: Vec<RecordRateLimitWindowInput> = snapshot
                 .rate_limits
                 .into_iter()
@@ -5353,6 +3132,28 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             return;
         }
 
+        let provider = match SupportedProvider::from_id(&session.provider) {
+            Ok(p) => p,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "unsupported_provider",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
+
         let preferred_cwd = session
             .worktree_path
             .as_deref()
@@ -5361,7 +3162,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .unwrap_or(session.cwd.as_str());
         let cli = match ProviderCli::resolve(
             &state,
-            &session.provider,
+            provider,
             &data_dir,
             Path::new(preferred_cwd),
         ) {
@@ -5378,11 +3179,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let is_agy = is_agy_provider(&session.provider);
         let (account_env, account_env_remove, resolved_account_id) = match resolve_session_account_isolation(
             &db,
             &data_dir,
-            &session.provider,
+            provider.id(),
             session.account_id.as_deref(),
             Some((&session.id, &turn_id)),
         )
@@ -5402,8 +3202,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let role_prompt =
-            resolve_role_prompt_for_session(&db, &data_dir, &session, preferred_cwd).await;
+        let instructions =
+            resolve_session_turn_instructions(&db, &data_dir, &session, preferred_cwd).await;
         let handoff_context =
             match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
                 Ok(context) => context,
@@ -5429,33 +3229,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             };
 
         let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
-        let tool_profile =
-            effective_session_tool_profile_with_autonomy(&session, &effective_autonomy);
-        let permission_policy = resolve_turn_permission_policy_with_effective(
-            &session,
-            tool_profile,
-            &effective_autonomy,
-        );
-        let unattended_non_full =
-            is_unattended_session(&session) && !effective_autonomy.eq_ignore_ascii_case("full");
-        let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: &session.provider,
-            prompt: &prompt,
-            resume_token: session.resume_token.as_deref(),
-            model: session.model.as_deref(),
-            effort: session.effort.as_deref(),
-            agy_env: if is_agy { Some(&account_env) } else { None },
-            role_prompt: role_prompt.as_deref(),
-            handoff_context: handoff_context.as_deref(),
-            tool_profile,
-            permission_policy,
-        })
-        .with_trace(&trace);
-        apply_unattended_cli_guards(&session.provider, &mut invocation, unattended_non_full);
-        for (k, v) in account_env {
-            invocation.env.entry(k).or_insert(v);
-        }
-        invocation.env_remove.extend(account_env_remove);
+        let permission =
+            ResolvedPermission::for_session_with_effective(&session, &effective_autonomy);
+        let runtime_account_env = AccountRuntimeEnv {
+            env: account_env,
+            env_remove: account_env_remove,
+        };
+        let transport = provider
+            .launch(&TurnRequest {
+                prompt: &prompt,
+                resume_token: session.resume_token.as_deref(),
+                model: session.model.as_deref(),
+                effort: session.effort.as_deref(),
+                instructions: &instructions,
+                handoff_context: handoff_context.as_deref(),
+                permission,
+                isolation: IsolationScope::Session,
+                account_env: &runtime_account_env,
+                routing: None,
+            })
+            .with_trace(&trace);
 
         if cancel_rx.try_recv().is_ok() {
             return;
@@ -5476,25 +3269,24 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
         let maybe_outcome = {
-            let mut cli_fut = std::pin::pin!(cli.run_with_progress_and_usage_sink_with_cancel(
-                &session.provider,
-                &invocation,
+            let handles = TurnHandles {
+                provider_label: provider.id(),
                 heartbeat_interval,
-                Some(Arc::clone(&usage_sink)),
-                Some(Arc::clone(&file_sink)),
-                Some(acp_cancel_rx),
-                |signal| {
-                    emit_turn_progress(
-                        &realtime,
-                        &session.id,
-                        &turn_id,
-                        NORMAL_TURN_PROGRESS_LABEL,
-                        Some("running"),
-                        signal,
-                        Some(&trace),
-                    );
-                },
-            ));
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                cancel_rx: Some(acp_cancel_rx),
+            };
+            let mut cli_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |signal| {
+                emit_turn_progress(
+                    &realtime,
+                    &session.id,
+                    &turn_id,
+                    NORMAL_TURN_PROGRESS_LABEL,
+                    Some("running"),
+                    signal,
+                    Some(&trace),
+                );
+            }));
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -6391,21 +4183,44 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
-        let invocation = build_cli_invocation("codex", "ping", None, None, None, None);
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let transport = crate::providers::SupportedProvider::Codex.launch(
+            &crate::providers::TurnRequest {
+                prompt: "ping",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
         let signals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&signals);
-        let output = cli
-            .run_with_progress_and_usage_sink(
-                "codex",
-                &invocation,
-                std::time::Duration::from_millis(30),
-                None,
-                move |signal| {
-                    sink.lock().expect("signals lock").push(signal);
-                },
-            )
-            .await
-            .expect("streaming cli output");
+        let output = crate::providers::drivers::run_turn(
+            &cli,
+            &transport,
+            crate::providers::drivers::TurnHandles {
+                provider_label: "codex",
+                heartbeat_interval: std::time::Duration::from_millis(30),
+                usage_sink: None,
+                file_sink: None,
+                cancel_rx: None,
+            },
+            move |signal| {
+                sink.lock().expect("signals lock").push(signal);
+            },
+        )
+        .await
+        .expect("streaming cli output");
 
         let count_at_completion = signals.lock().expect("signals lock").len();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -6449,17 +4264,41 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
-        let invocation = build_cli_invocation("codex", "hang", None, None, None, None);
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let transport = crate::providers::SupportedProvider::Codex.launch(
+            &crate::providers::TurnRequest {
+                prompt: "hang",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
         let sink = std::sync::Arc::clone(&ticks);
 
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {}
-            _ = cli.run_with_progress_and_usage_sink(
-                "codex",
-                &invocation,
-                std::time::Duration::from_millis(25),
-                None,
+            _ = crate::providers::drivers::run_turn(
+                &cli,
+                &transport,
+                crate::providers::drivers::TurnHandles {
+                    provider_label: "codex",
+                    heartbeat_interval: std::time::Duration::from_millis(25),
+                    usage_sink: None,
+                    file_sink: None,
+                    cancel_rx: None,
+                },
                 move |_| {
                     sink.fetch_add(1, Ordering::Relaxed);
                 },
@@ -6547,33 +4386,47 @@ done
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
-        let mut agy_env = std::collections::BTreeMap::new();
-        agy_env.insert("AGY_HOME".to_string(), "/tmp/agy-acp-home".to_string());
-        let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "agy",
-            prompt: "후속 질문",
-            resume_token: Some("acp-old-1"),
-            model: Some("gemini-4-neon-high"),
-            effort: None,
-            agy_env: Some(&agy_env),
-            role_prompt: None,
-            handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
-            tool_profile: ToolProfile::WriteWorker,
-            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
-        });
+        let mut account_env = crate::providers::AccountRuntimeEnv::default();
+        account_env
+            .env
+            .insert("AGY_HOME".to_string(), "/tmp/agy-acp-home".to_string());
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let transport = crate::providers::TurnLauncher::launch(
+            &crate::providers::agy::AgyAdapter,
+            &crate::providers::TurnRequest {
+                prompt: "후속 질문",
+                resume_token: Some("acp-old-1"),
+                model: Some("gemini-4-neon-high"),
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+            },
+        );
         let signals = Arc::new(Mutex::new(Vec::new()));
         let signal_sink = Arc::clone(&signals);
         let usage_sink: super::UsageSnapshotSink = Arc::new(Mutex::new(None));
-        let output = cli
-            .run_with_progress_and_usage_sink(
-                "agy",
-                &invocation,
-                std::time::Duration::from_millis(20),
-                Some(Arc::clone(&usage_sink)),
-                move |signal| signal_sink.lock().expect("signals").push(signal),
-            )
-            .await
-            .unwrap_or_else(|err| panic!("acp turn failed: {} {}", err.code, err.message));
+        let output = crate::providers::drivers::run_turn(
+            &cli,
+            &transport,
+            crate::providers::drivers::TurnHandles {
+                provider_label: "agy",
+                heartbeat_interval: std::time::Duration::from_millis(20),
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                cancel_rx: None,
+            },
+            move |signal| signal_sink.lock().expect("signals").push(signal),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("acp turn failed: {} {}", err.code, err.message));
 
         assert_eq!(output.parsed.text, "ACP 응답");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("acp-new-1"));
@@ -6639,16 +4492,40 @@ done
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
-        let invocation = build_cli_invocation("agy", "hello", None, None, None, None);
-        let err = match cli
-            .run_with_progress_and_usage_sink(
-                "agy",
-                &invocation,
-                std::time::Duration::from_millis(50),
-                None,
-                |_| {},
-            )
-            .await
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let transport = crate::providers::TurnLauncher::launch(
+            &crate::providers::agy::AgyAdapter,
+            &crate::providers::TurnRequest {
+                prompt: "hello",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
+        let err = match crate::providers::drivers::run_turn(
+            &cli,
+            &transport,
+            crate::providers::drivers::TurnHandles {
+                provider_label: "agy",
+                heartbeat_interval: std::time::Duration::from_millis(50),
+                usage_sink: None,
+                file_sink: None,
+                cancel_rx: None,
+            },
+            |_| {},
+        )
+        .await
         {
             Ok(_) => panic!("auth failure must not succeed"),
             Err(err) => err,
@@ -6661,47 +4538,30 @@ done
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
-    #[tokio::test]
-    async fn provider_cli_fails_closed_for_agy_without_an_acp_plan() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("af-acp-closed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let marker = dir.join("spawned");
-        let script = dir.join("agy");
-        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
-            .expect("write mock");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock");
-        let cli = super::ProviderCli {
-            binary: script,
-            path: std::env::var("PATH").unwrap_or_default(),
-            cwd: dir.clone(),
-        };
-        let headless = CliInvocation {
-            args: vec!["-p".to_string(), "hello".to_string()],
-            env: std::collections::BTreeMap::new(),
-            env_remove: Vec::new(),
-            acp_turn: None,
-        };
-        for provider in ["agy", "antigravity"] {
-            let err = match cli
-                .run_with_progress_and_usage_sink(
-                    provider,
-                    &headless,
-                    std::time::Duration::from_millis(50),
-                    None,
-                    |_| {},
-                )
-                .await
-            {
-                Ok(_) => panic!("headless agy must be refused"),
-                Err(err) => err,
-            };
-            assert_eq!(err.code, "agy_acp_required");
-        }
-        assert!(!marker.exists());
-        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    #[test]
+    fn provider_cli_fails_closed_for_agy_without_an_acp_plan() {
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let transport = crate::providers::SupportedProvider::Agy.launch(
+            &crate::providers::TurnRequest {
+                prompt: "hello",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
+        assert!(transport.is_acp(), "agy launch must always construct an ACP plan");
+        assert!(!transport.spawn_spec().args.iter().any(|a| a == "-p" || a == "--print"));
     }
 
     #[test]
@@ -7302,14 +5162,38 @@ exit 0\n",
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
         };
-        let invocation = build_cli_invocation("claude", "check", None, None, None, None);
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let transport = crate::providers::SupportedProvider::Claude.launch(
+            &crate::providers::TurnRequest {
+                prompt: "check",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: crate::providers::ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::Supervised,
+                    false,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            cli.run_with_progress_and_usage_sink(
-                "claude",
-                &invocation,
-                std::time::Duration::from_millis(50),
-                None,
+            crate::providers::drivers::run_turn(
+                &cli,
+                &transport,
+                crate::providers::drivers::TurnHandles {
+                    provider_label: "claude",
+                    heartbeat_interval: std::time::Duration::from_millis(50),
+                    usage_sink: None,
+                    file_sink: None,
+                    cancel_rx: None,
+                },
                 |_| {},
             ),
         )
@@ -7351,7 +5235,10 @@ printf '%s\\n' \"$!\" > \"{}\"\n\
             .process_group(0);
         let child = cmd.spawn().expect("spawn trap leader");
         let pgid = child.id().expect("pgid");
-        let mut guard = super::ProcessGroupGuard::new(Some(pgid), std::time::Duration::from_millis(120));
+        let mut guard = crate::providers::drivers::ProcessGroupGuard::new(
+            Some(pgid),
+            std::time::Duration::from_millis(120),
+        );
 
         let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         let trapped_pid: u32 = loop {
@@ -7365,7 +5252,11 @@ printf '%s\\n' \"$!\" > \"{}\"\n\
         };
         assert!(crate::lock::is_pid_alive(trapped_pid));
         drop(child);
-        super::reap_process_group_async(pgid, std::time::Duration::from_millis(120)).await;
+        crate::providers::drivers::reap_process_group_async(
+            pgid,
+            std::time::Duration::from_millis(120),
+        )
+        .await;
         guard.disarm();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         assert!(
@@ -7382,7 +5273,7 @@ printf '%s\\n' \"$!\" > \"{}\"\n\
             serde_json::json!({"rateLimits": {"limitId":"codex", "rateLimitReachedType":"secondary"}}),
             serde_json::json!({"ordinaryUsageAllowed":false, "rateLimits":{"limitId":"code_review","primary":{"usedPercent":99}}}),
         ] {
-            let windows = super::codex_account_quota_response(&reply).unwrap();
+            let windows = crate::providers::codex::codex_account_quota_response(&reply).unwrap();
             assert_eq!(windows.len(), 1);
             assert_eq!(windows[0].window_id, "account");
             assert_eq!(windows[0].status, "restricted");
@@ -7422,13 +5313,23 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let child = cmd.spawn().expect("spawn flood");
         let pgid = child.id();
         let file_sink = super::FileEvidenceSink::default();
-        let mut tracker = super::StreamingUsageTracker::new("claude", None);
+        let mut tracker = crate::providers::drivers::StreamingUsageTracker::new(
+            crate::providers::StreamDialect::ClaudeStreamJson,
+            None,
+        );
         tracker.file_sink = Some(file_sink.clone());
-        let super::CollectedChildOutput { status, stdout, stdout_truncated: truncated, stderr, usage, claude_terminal: terminal } = tokio::time::timeout(
+        let crate::providers::drivers::CollectedChildOutput {
+            status,
+            stdout,
+            stdout_truncated: truncated,
+            stderr,
+            usage,
+            claude_terminal: terminal,
+        } = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::collect_child_output_with_limits(
+            crate::providers::drivers::collect_child_output_with_limits(
                 child,
-                super::ChildCollectConfig {
+                crate::providers::drivers::ChildCollectConfig {
                     child_pgid: pgid,
                     reap_grace: std::time::Duration::from_millis(150),
                     stdout_cap: super::MAX_CLI_STDOUT_BYTES,
@@ -7449,7 +5350,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(stdout.len() <= super::MAX_CLI_STDOUT_BYTES);
         assert!(stdout.contains("[stdout truncated at 1048576 bytes]"));
         assert!(super::parse_cli_output("claude", &stdout).text.is_empty());
-        let parsed = super::parse_claude_output(&stdout, terminal.as_ref());
+        let parsed = crate::providers::claude::parse_claude_output(&stdout, terminal.as_ref());
         assert_eq!(parsed.text, "actual final");
         assert_eq!(parsed.resume_token.as_deref(), Some("late"));
         let files = std::mem::take(&mut *file_sink.lock().unwrap()).finish(false).unwrap();
@@ -7520,53 +5421,19 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
-    fn gemini_and_cursor_preserve_role_prompt_and_readonly_flags() {
-        let role = "Identity\n\nExecution boundary: return <subagent_handback>{\"reason\":\"...\"}</subagent_handback>";
-        let gemini = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "gemini",
-            prompt: "inspect logs",
-            resume_token: None,
-            model: Some("gemini-4-neon"),
-            effort: None,
-            agy_env: None,
-            role_prompt: Some(role),
-            handoff_context: None,
-            tool_profile: ToolProfile::NoTools,
-            permission_policy: TurnPermissionPolicy::UnattendedReject,
-        });
-        assert!(gemini.args.windows(2).any(|w| w == ["--output-format", "json"]));
-        assert!(gemini.args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
-        assert!(gemini.args.iter().any(|a| a == "--sandbox"));
-        assert!(gemini.args.iter().any(|a| a.contains("<subagent_handback>") && a.contains("inspect logs")));
-
-        let cursor = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "cursor",
-            prompt: "inspect repo",
-            resume_token: None,
-            model: Some("cursor-fast"),
-            effort: None,
-            agy_env: None,
-            role_prompt: Some(role),
-            handoff_context: None,
-            tool_profile: ToolProfile::ReadOnlyExplorer,
-            permission_policy: TurnPermissionPolicy::ReadOnly,
-        });
-        assert!(cursor.args.windows(2).any(|w| w == ["--output-format", "json"]));
-        assert!(cursor.args.windows(2).any(|w| w == ["--mode", "plan"]));
-        assert!(cursor.args.iter().any(|a| a.contains("<subagent_handback>") && a.contains("inspect repo")));
-
-        let parsed_gemini = super::parse_cli_output(
-            "gemini",
-            r#"{"session_id":"gem-1","response":"Gemini ok"}"#,
-        );
-        assert_eq!(parsed_gemini.text, "Gemini ok");
-        assert_eq!(parsed_gemini.resume_token.as_deref(), Some("gem-1"));
-        assert!(super::canonical_provider_bin_name("opencode").is_none());
+    fn legacy_gemini_and_cursor_are_rejected_in_normal_sessions() {
+        for legacy in ["gemini", "cursor", "opencode"] {
+            assert!(
+                crate::providers::SupportedProvider::from_id(legacy).is_err(),
+                "{legacy} must fail fast in official session registry"
+            );
+            assert!(super::resolve_provider_binary(legacy, None, None).is_none());
+        }
     }
 
     #[test]
     fn streaming_usage_tracker_parses_large_multiline_json_and_prefers_codex_total() {
-        let mut tracker = super::StreamingUsageTracker::new("agy", None);
+        let mut tracker = crate::providers::agy::new_agy_usage_tracker(None);
         let mut big = String::from("{\n  \"model\": \"gemini-4-neon\",\n  \"items\": [\n");
         for idx in 0..4_000 {
             big.push_str(&format!("    \"item-{idx}\",\n"));
@@ -7589,8 +5456,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[test]
     fn opencode_is_not_resolved_as_provider_binary() {
-        assert!(super::canonical_provider_bin_name("opencode").is_none());
-        assert_eq!(super::canonical_provider_bin_name("cursor"), Some("cursor"));
+        assert!(crate::providers::SupportedProvider::from_id("opencode").is_err());
+        assert!(crate::providers::SupportedProvider::from_id("cursor").is_err());
+        assert!(crate::providers::SupportedProvider::from_id("gemini").is_err());
+        assert_eq!(
+            crate::providers::SupportedProvider::from_id("claude")
+                .expect("claude")
+                .descriptor()
+                .binary_name,
+            "claude"
+        );
     }
 
     #[test]
@@ -7759,7 +5634,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         }))
         .expect("codex account");
 
-        let (gem_env, gem_remove, gem_account) = super::resolve_session_account_isolation(
+        let gem_err = super::resolve_session_account_isolation(
             &db,
             &dir,
             "gemini",
@@ -7767,38 +5642,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             None,
         )
         .await
-        .expect("gemini iso");
-        assert_eq!(gem_account.as_deref(), Some("acc-gemini-iso"));
-        assert!(gem_env.contains_key("GEMINI_CLI_HOME"));
-        for var in [
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        ] {
-            assert!(gem_remove.contains(&var.to_string()), "missing {var}");
-        }
-
-        let mut gem_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: "gemini",
-            prompt: "hi",
-            resume_token: None,
-            model: None,
-            effort: None,
-            agy_env: None,
-            role_prompt: None,
-            handoff_context: None,
-            tool_profile: ToolProfile::WriteWorker,
-            permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
-        });
-        gem_inv.env_remove.extend(gem_remove);
-        assert!(gem_inv.env_remove.contains(&"GEMINI_API_KEY".to_string()));
-        assert!(
-            gem_inv
-                .env_remove
-                .contains(&"GOOGLE_APPLICATION_CREDENTIALS".to_string())
-        );
+        .expect_err("legacy gemini must fail fast in normal session isolation");
+        assert_eq!(gem_err.code, "unsupported_provider");
 
         let (claude_env, claude_remove, _) = super::resolve_session_account_isolation(
             &db,
@@ -7928,10 +5773,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         cmd.process_group(0);
         let child = cmd.spawn().expect("spawn");
         let child_pgid = child.id();
-        let tracker = super::StreamingUsageTracker::new("codex", None);
-        let err = super::collect_child_output_with_limits(
+        let tracker = crate::providers::drivers::StreamingUsageTracker::new(
+            crate::providers::StreamDialect::CodexJsonl,
+            None,
+        );
+        let err = crate::providers::drivers::collect_child_output_with_limits(
             child,
-            super::ChildCollectConfig {
+            crate::providers::drivers::ChildCollectConfig {
                 child_pgid,
                 reap_grace: std::time::Duration::from_millis(80),
                 stdout_cap: super::MAX_CLI_STDOUT_BYTES,
@@ -7948,9 +5796,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(err.to_string(), "cli_startup_timeout");
 
-        super::reap_child_process_group(child_pgid, std::time::Duration::from_millis(80)).await;
+        crate::providers::drivers::reap_child_process_group(
+            child_pgid,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
         if let Some(pgid) = child_pgid {
-            assert!(!super::is_process_group_alive(pgid));
+            assert!(!crate::providers::drivers::is_process_group_alive(pgid));
         }
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
@@ -8095,13 +5947,58 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             ToolProfile::NoTools
         );
 
-        let mut claude_inv = build_cli_invocation("claude", "check", None, None, None, None);
-        super::apply_unattended_cli_guards("claude", &mut claude_inv, true);
-        assert!(claude_inv.args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+        let unattended_perm = crate::providers::ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::UnattendedReject,
+            true,
+        );
+        let empty_instructions = crate::providers::TurnInstructions::empty();
+        let empty_env = crate::providers::AccountRuntimeEnv::default();
+        let claude_transport = crate::providers::TurnLauncher::launch(
+            &crate::providers::claude::ClaudeAdapter,
+            &crate::providers::TurnRequest {
+                prompt: "check",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: unattended_perm,
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
+        assert!(
+            claude_transport
+                .spawn_spec()
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"])
+        );
 
-        let mut codex_inv = build_cli_invocation("codex", "check", None, None, None, None);
-        super::apply_unattended_cli_guards("codex", &mut codex_inv, true);
-        assert!(codex_inv.args.iter().any(|a| a == "approval_policy=\"never\""));
+        let codex_transport = crate::providers::TurnLauncher::launch(
+            &crate::providers::codex::CodexAdapter,
+            &crate::providers::TurnRequest {
+                prompt: "check",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission: unattended_perm,
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &empty_env,
+                routing: None,
+            },
+        );
+        assert!(
+            codex_transport
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|a| a == "approval_policy=\"never\"")
+        );
 
         let rpc_log = dir.join("agy-unattended.log");
         let agy_mock = dir.join("fake-agy");
@@ -8267,7 +6164,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let wait_killed = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while super::is_process_group_alive(pid) {
+        while crate::providers::drivers::is_process_group_alive(pid) {
             assert!(
                 tokio::time::Instant::now() < wait_killed,
                 "unresponsive child process group {pid} was not killed after cancel timeout"

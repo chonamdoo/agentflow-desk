@@ -111,6 +111,16 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_config_inner(config, bound_port, resume_handler, trust_anchors, None).await
+    }
+
+    async fn from_config_inner(
+        config: Config,
+        bound_port: u16,
+        resume_handler: Option<ResumeHandler>,
+        trust_anchors: af_skills_sync::TrustAnchors,
+        isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
         {
@@ -159,7 +169,15 @@ impl ServerState {
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
         let batch4_state = Arc::new(Batch4State::default());
-        let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
+        let model_discovery = Arc::new(match isolated_discovery {
+            Some((home, bin_dir, disable_live)) => ModelDiscoveryCache::new_with_isolation(
+                data_dir.as_deref(),
+                Some(home),
+                Some(bin_dir.display().to_string()),
+                disable_live,
+            ),
+            None => ModelDiscoveryCache::new(data_dir.as_deref()),
+        });
         let tailscale_serve = Arc::new(TailscaleServeManager::with_data_dir(
             if config.legacy_upstream.is_none() {
                 data_dir.clone()
@@ -181,7 +199,7 @@ impl ServerState {
             write_server_json_atomic(dir, bound_port, &config.version)?;
             batch2_state.load_mobile_sessions(dir);
             tailscale_serve.reconcile_stale_route().await;
-            if std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("1") {
+            if !model_discovery.is_live_discovery_disabled() {
                 let cache = Arc::clone(&model_discovery);
                 let warmup_dir = dir.clone();
                 let warmup_db = db.clone();
@@ -426,6 +444,16 @@ impl RunningServer {
             .configure_for_test(env, ttl);
     }
 
+    /// Returns the number of currently active turns tracked by the server.
+    pub fn active_turn_count(&self) -> usize {
+        self.state
+            .batch3_state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     /// Subscribes to realtime events broadcast by the server.
     pub fn subscribe_realtime_events(
         &self,
@@ -484,6 +512,41 @@ pub async fn spawn_server_with_trust_anchors(
             local_addr.port(),
             resume_handler,
             trust_anchors,
+        )
+        .await?,
+    );
+    let server_state = Arc::clone(&state);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        serve_with_shutdown(listener, server_state, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    Ok(RunningServer {
+        local_addr,
+        state,
+        shutdown_tx: Some(shutdown_tx),
+        task,
+    })
+}
+
+/// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
+pub async fn spawn_server_with_isolated_discovery(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    disable_live_discovery: bool,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = bind_listener(&config.host, config.port).await?;
+    let local_addr = listener.local_addr()?;
+    let state = Arc::new(
+        ServerState::from_config_inner(
+            config,
+            local_addr.port(),
+            None,
+            af_skills_sync::TrustAnchors::compiled(),
+            Some((home, bin_dir, disable_live_discovery)),
         )
         .await?,
     );

@@ -12,14 +12,14 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::agy_account::resolve_user_home_dir;
-use crate::session_runner::build_enriched_path_with_system_dirs;
+use crate::providers::drivers::build_enriched_path_with_system_dirs;
+use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
+pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
-const AGY_INSTALL_COMMAND: &str = "curl -fsSL https://antigravity.google/install.sh | sh";
 
 /// Fix command shown for a setup check item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +45,8 @@ pub struct SetupCheck {
     pub auth_method: Option<String>,
     pub account: Option<String>,
     pub login_expires_at: Option<String>,
+    #[serde(default)]
+    pub login_deferred_to_session: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -203,10 +205,11 @@ impl SetupStatusCache {
 }
 
 pub fn login_command_spec(tool: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    if let Ok(provider) = SupportedProvider::from_id(tool) {
+        let setup = provider.descriptor().setup;
+        return Some((setup.login_command, setup.login_args.to_vec()));
+    }
     match tool {
-        "claude" => Some(("claude login", vec!["login"])),
-        "codex" => Some(("codex login", vec!["login"])),
-        "agy" => Some(("agy acp --login", vec!["acp", "--login"])),
         "gh" => Some(("gh auth login", vec!["auth", "login"])),
         _ => None,
     }
@@ -217,15 +220,17 @@ async fn run_all_checks(
     setup_completed: bool,
     previous: Option<&SetupStatus>,
 ) -> SetupStatus {
-    let (claude, codex, agy, gh, git, node) = tokio::join!(
-        check_claude(env),
-        check_codex(env),
-        check_agy(env),
+    let provider_futs = SupportedProvider::ALL
+        .into_iter()
+        .map(|provider| provider.probe_setup(env));
+    let (provider_checks, gh, git, node) = tokio::join!(
+        futures_util::future::join_all(provider_futs),
         check_gh(env),
         check_git(env),
         check_node(env),
     );
-    let checks = vec![claude, codex, agy, gh, git, node];
+    let mut checks = provider_checks;
+    checks.extend([gh, git, node]);
     let ready = is_setup_ready(&checks);
     let warnings = build_warnings(&checks, previous);
     SetupStatus {
@@ -238,10 +243,14 @@ async fn run_all_checks(
 }
 
 fn is_setup_ready(checks: &[SetupCheck]) -> bool {
-    checks.iter().any(|check| match check.id.as_str() {
-        "claude" | "codex" => check.installed && check.logged_in == Some(true),
-        "agy" => check.installed,
-        _ => false,
+    checks.iter().any(|check| {
+        let Ok(provider) = SupportedProvider::from_id(&check.id) else {
+            return false;
+        };
+        match provider.descriptor().setup.login_verification {
+            LoginVerification::CliStatusCommand => check.installed && check.logged_in == Some(true),
+            LoginVerification::DeferredToSession => check.installed,
+        }
     })
 }
 
@@ -264,6 +273,15 @@ fn build_warnings(checks: &[SetupCheck], previous: Option<&SetupStatus>) -> Vec<
         .collect()
 }
 
+pub(crate) fn base_provider_check(desc: &ProviderDescriptor) -> SetupCheck {
+    let mut check = base_check(desc.id, desc.setup.label);
+    check.login_deferred_to_session = match desc.setup.login_verification {
+        LoginVerification::CliStatusCommand => false,
+        LoginVerification::DeferredToSession => true,
+    };
+    check
+}
+
 fn base_check(id: &str, label: &str) -> SetupCheck {
     SetupCheck {
         id: id.to_string(),
@@ -276,6 +294,7 @@ fn base_check(id: &str, label: &str) -> SetupCheck {
         auth_method: None,
         account: None,
         login_expires_at: None,
+        login_deferred_to_session: false,
         message: String::new(),
         detail: None,
         fix: None,
@@ -283,7 +302,7 @@ fn base_check(id: &str, label: &str) -> SetupCheck {
     }
 }
 
-fn fix_cmd(kind: &str, command: &str, url: Option<&str>) -> SetupCommand {
+pub(crate) fn fix_cmd(kind: &str, command: &str, url: Option<&str>) -> SetupCommand {
     SetupCommand {
         kind: kind.to_string(),
         command: command.to_string(),
@@ -291,146 +310,8 @@ fn fix_cmd(kind: &str, command: &str, url: Option<&str>) -> SetupCommand {
     }
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-async fn check_claude(env: &SetupProbeEnv) -> SetupCheck {
-    let started = Instant::now();
-    let mut check = base_check("claude", "Claude Code");
-    let Some(bin) = find_executable("claude", env) else {
-        check.message = "Claude Code가 설치되지 않았습니다".to_string();
-        check.fix = Some(fix_cmd(
-            "install",
-            "npm install -g @anthropic-ai/claude-code",
-            None,
-        ));
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    };
-
-    check.installed = true;
-    check.executable_path = Some(bin.display().to_string());
-    let (ver_run, auth_run) = tokio::join!(
-        run_cli_command(&bin, &["--version"], env),
-        run_cli_command(&bin, &["auth", "status"], env),
-    );
-    if ver_run.code == Some(0) {
-        check.version = parse_version(&ver_run.stdout);
-    }
-
-    let login = fix_cmd("login", "claude login", None);
-    if auth_run.timed_out {
-        check.state = "warning".to_string();
-        check.message = "Claude Code 로그인 상태 확인 시간이 초과되었습니다".to_string();
-        check.detail = Some(format_run_detail("claude auth status", &auth_run));
-        check.fix = Some(login);
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    }
-
-    let Some(auth) = parse_claude_auth(&auth_run.stdout) else {
-        check.state = "warning".to_string();
-        check.message = "Claude Code 로그인 상태를 확인할 수 없습니다".to_string();
-        check.detail = Some(format_run_detail("claude auth status", &auth_run));
-        check.fix = Some(login);
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    };
-
-    check.logged_in = Some(auth.logged_in);
-    check.auth_method = auth.auth_method;
-    check.account = auth.account;
-    check.login_expires_at = auth.login_expires_at.clone();
-
-    if !auth.logged_in {
-        check.state = "missing".to_string();
-        check.message = "Claude Code 로그인이 필요합니다".to_string();
-        check.fix = Some(login);
-    } else if expires_within(auth.login_expires_at.as_deref(), LOGIN_EXPIRY_WARNING_DAYS) {
-        check.state = "warning".to_string();
-        check.message = "Claude Code 로그인이 곧 만료됩니다. 다시 로그인하세요".to_string();
-        check.fix = Some(login);
-    } else {
-        check.state = "ok".to_string();
-        check.message = "로그인됨".to_string();
-    }
-    check.duration_ms = elapsed_ms(started);
-    check
-}
-
-async fn check_codex(env: &SetupProbeEnv) -> SetupCheck {
-    let started = Instant::now();
-    let mut check = base_check("codex", "Codex");
-    let Some(bin) = find_executable("codex", env) else {
-        check.message = "Codex가 설치되지 않았습니다".to_string();
-        check.fix = Some(fix_cmd("install", "npm install -g @openai/codex", None));
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    };
-
-    check.installed = true;
-    check.executable_path = Some(bin.display().to_string());
-    let (ver_run, auth_run) = tokio::join!(
-        run_cli_command(&bin, &["--version"], env),
-        run_cli_command(&bin, &["login", "status"], env),
-    );
-    if ver_run.code == Some(0) {
-        check.version = parse_version(&ver_run.stdout);
-    }
-
-    let login = fix_cmd("login", "codex login", None);
-    if auth_run.timed_out {
-        check.state = "warning".to_string();
-        check.message = "Codex 로그인 상태 확인 시간이 초과되었습니다".to_string();
-        check.detail = Some(format_run_detail("codex login status", &auth_run));
-        check.fix = Some(login);
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    }
-
-    let combined = format!("{}\n{}", auth_run.stdout, auth_run.stderr);
-    let parsed = parse_codex_login(auth_run.code, &combined);
-    if !parsed.logged_in {
-        check.state = "missing".to_string();
-        check.logged_in = Some(false);
-        check.message = "Codex 로그인이 필요합니다".to_string();
-        if auth_run.code != Some(0) && !contains_ascii_ci(&combined, "not logged in") {
-            check.detail = Some(format_run_detail("codex login status", &auth_run));
-        }
-        check.fix = Some(login);
-    } else {
-        check.state = "ok".to_string();
-        check.logged_in = Some(true);
-        check.auth_method = parsed.auth_method;
-        check.message = "로그인됨".to_string();
-    }
-    check.duration_ms = elapsed_ms(started);
-    check
-}
-
-async fn check_agy(env: &SetupProbeEnv) -> SetupCheck {
-    let started = Instant::now();
-    let mut check = base_check("agy", "Antigravity (agy)");
-    let Some(bin) = find_executable("agy", env) else {
-        check.message = "Antigravity (agy)가 설치되지 않았습니다".to_string();
-        check.fix = Some(fix_cmd(
-            "install",
-            AGY_INSTALL_COMMAND,
-            Some("https://antigravity.google/docs/getting-started"),
-        ));
-        check.duration_ms = elapsed_ms(started);
-        return check;
-    };
-
-    check.installed = true;
-    check.executable_path = Some(bin.display().to_string());
-    check.state = "unknown".to_string();
-    check.logged_in = None;
-    check.message = "세션 시작 시 확인".to_string();
-    check.fix = Some(fix_cmd("login", "agy acp --login", None));
-    check.duration_ms = elapsed_ms(started);
-    check
 }
 
 async fn check_gh(env: &SetupProbeEnv) -> SetupCheck {
@@ -617,7 +498,7 @@ fn git_install_command(os: &str) -> Option<&'static str> {
     }
 }
 
-fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
+pub(crate) fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
     let search_path = env.effective_search_path();
     for dir in std::env::split_paths(&search_path) {
         if dir.as_os_str().is_empty() {
@@ -649,15 +530,15 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-struct CommandRun {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    spawn_error: Option<String>,
+pub(crate) struct CommandRun {
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
+    pub(crate) spawn_error: Option<String>,
 }
 
-async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> CommandRun {
+pub(crate) async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> CommandRun {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -705,7 +586,7 @@ async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> 
     }
 }
 
-fn format_run_detail(label: &str, run: &CommandRun) -> String {
+pub(crate) fn format_run_detail(label: &str, run: &CommandRun) -> String {
     if run.timed_out {
         return format!("`{label}` 실행 시간이 초과되었습니다.");
     }
@@ -738,7 +619,7 @@ fn clip_redacted(raw: &str) -> String {
     format!("{prefix}...")
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     haystack
         .to_ascii_lowercase()
         .contains(&needle.to_ascii_lowercase())
@@ -790,14 +671,14 @@ pub fn parse_version(output: &str) -> Option<String> {
     None
 }
 
-struct ClaudeAuth {
-    logged_in: bool,
-    auth_method: Option<String>,
-    account: Option<String>,
-    login_expires_at: Option<String>,
+pub(crate) struct ClaudeAuth {
+    pub(crate) logged_in: bool,
+    pub(crate) auth_method: Option<String>,
+    pub(crate) account: Option<String>,
+    pub(crate) login_expires_at: Option<String>,
 }
 
-fn parse_claude_auth(stdout: &str) -> Option<ClaudeAuth> {
+pub(crate) fn parse_claude_auth(stdout: &str) -> Option<ClaudeAuth> {
     let raw: Value = serde_json::from_str(stdout.trim()).ok()?;
     let logged_in = raw.get("loggedIn")?.as_bool()?;
     let auth_method = raw
@@ -825,7 +706,7 @@ fn parse_claude_auth(stdout: &str) -> Option<ClaudeAuth> {
     })
 }
 
-fn expires_within(iso: Option<&str>, days: i64) -> bool {
+pub(crate) fn expires_within(iso: Option<&str>, days: i64) -> bool {
     let Some(raw) = iso else {
         return false;
     };
@@ -836,12 +717,12 @@ fn expires_within(iso: Option<&str>, days: i64) -> bool {
     remaining < chrono::Duration::days(days)
 }
 
-struct CodexLogin {
-    logged_in: bool,
-    auth_method: Option<String>,
+pub(crate) struct CodexLogin {
+    pub(crate) logged_in: bool,
+    pub(crate) auth_method: Option<String>,
 }
 
-fn parse_codex_login(code: Option<i32>, output: &str) -> CodexLogin {
+pub(crate) fn parse_codex_login(code: Option<i32>, output: &str) -> CodexLogin {
     let trimmed = output.trim();
     let lower = trimmed.to_ascii_lowercase();
     if code == Some(0)

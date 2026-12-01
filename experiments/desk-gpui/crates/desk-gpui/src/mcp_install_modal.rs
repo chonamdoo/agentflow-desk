@@ -5,7 +5,7 @@ use std::sync::Arc;
 use desk_protocol::{
     McpCatalogEntry, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceProviderTarget, McpServerTestResult,
+    McpMarketplaceProviderTarget, McpServerTestResult, ProviderRegistry,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -63,6 +63,7 @@ pub struct McpInstallCallbacks {
 
 #[derive(Debug, Clone, Default)]
 pub struct McpInstallModalState {
+    pub registry: ProviderRegistry,
     pub entry: Option<McpCatalogEntry>,
     pub existing_install: Option<McpMarketplaceInstallView>,
     pub bot_options: Vec<(String, String)>,
@@ -83,6 +84,10 @@ pub struct McpInstallModalState {
 }
 
 impl McpInstallModalState {
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+    }
+
     pub fn open(
         &mut self,
         entry: McpCatalogEntry,
@@ -1053,7 +1058,7 @@ impl Render for McpInstallModal {
                                 }
                                 cx.notify();
                             }))
-                            .child(target.label()),
+                            .child(target.label(&self.state.registry)),
                     );
                 }
 

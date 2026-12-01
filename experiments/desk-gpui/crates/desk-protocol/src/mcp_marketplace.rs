@@ -103,17 +103,24 @@ pub enum McpMarketplaceProviderTarget {
     Claude,
     Codex,
     Agy,
+    #[serde(other)]
+    Unknown,
 }
 
 impl McpMarketplaceProviderTarget {
     pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
 
-    pub fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Agy => "AGY",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Unknown => "unknown",
         }
+    }
+
+    pub fn label(self, registry: &crate::types::ProviderRegistry) -> String {
+        registry.display_name(self.id())
     }
 }
 
@@ -512,5 +519,21 @@ mod tests {
         let decoded_install: McpMarketplaceInstallView =
             serde_json::from_str(&install_json).expect("deserialize install");
         assert_eq!(decoded_install, install);
+    }
+
+    #[test]
+    fn mcp_provider_target_deserializes_unknown_future_provider_as_unknown() {
+        let decoded: Vec<McpMarketplaceProviderTarget> =
+            serde_json::from_str(r#"["claude","acme","agy"]"#)
+                .expect("deserialize provider targets with unknown entry");
+        assert_eq!(
+            decoded,
+            vec![
+                McpMarketplaceProviderTarget::Claude,
+                McpMarketplaceProviderTarget::Unknown,
+                McpMarketplaceProviderTarget::Agy,
+            ]
+        );
+        assert_eq!(McpMarketplaceProviderTarget::Unknown.id(), "unknown");
     }
 }

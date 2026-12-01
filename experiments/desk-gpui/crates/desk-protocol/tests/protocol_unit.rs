@@ -54,6 +54,7 @@ fn sample_snapshot(seq: u64) -> Snapshot {
             last_error: None,
             responsive: Some(true),
         },
+        providers: vec![],
         runners: vec![],
         af: None,
         host_mode: None,
@@ -752,4 +753,30 @@ fn search_query_validation_and_archive_serde() {
         Some("2026-11-26T09:10:00.000Z")
     );
     assert!(archived.worktree.unpushed.is_some());
+}
+
+#[test]
+fn golden_server_snapshot_providers_deserializes_into_registry() {
+    let raw = include_str!(
+        "../../../../../server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json"
+    );
+    let snap: Snapshot = serde_json::from_str(raw).expect("golden snapshot deserializes");
+    assert_eq!(snap.providers.len(), 3);
+
+    let registry = snap.provider_registry();
+    assert_eq!(registry.ids(), vec!["claude", "codex", "agy"]);
+    assert_eq!(registry.display_name("claude-code"), "Claude");
+    assert_eq!(registry.display_name("antigravity"), "Antigravity");
+    assert_eq!(registry.display_name("custom-cli"), "custom-cli");
+    assert_eq!(registry.config_root_ids(), vec!["claude", "codex"]);
+
+    let agy = registry.resolve("antigravity").expect("agy resolves");
+    assert_eq!(agy.id, "agy");
+    assert!(agy.login_deferred_to_session);
+    assert!(agy.manual_refresh_only);
+    assert_eq!(agy.model_refresh, desk_protocol::ModelRefreshDto::Manual);
+    assert!(!agy.capabilities.auto_fallback);
+    assert!(agy.capabilities.routing_tools);
+    assert_eq!(agy.cli_sync_path.as_deref(), Some(".gemini/GEMINI.md"));
+    assert_eq!(agy.config_root, None);
 }

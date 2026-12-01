@@ -119,6 +119,7 @@ fn sample_snapshot(seq: u64, model_id: &str, with_af: bool) -> Snapshot {
                 models: Vec::new(),
             }],
         },
+        providers: Vec::new(),
         runners: Vec::new(),
         features: None,
         af,

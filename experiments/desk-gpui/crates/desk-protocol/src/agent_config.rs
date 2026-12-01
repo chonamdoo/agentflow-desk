@@ -443,16 +443,11 @@ impl AgentConfigFileDescriptor {
     }
 
     pub fn resolved_provider(&self) -> &str {
-        if let Some(p) = self.provider.as_deref().filter(|s| !s.is_empty()) {
-            return p;
-        }
-        if self.is_primary() {
-            "all"
-        } else if self.root.eq_ignore_ascii_case("codex") || self.path.eq_ignore_ascii_case("AGENTS.md") {
-            "codex"
-        } else {
-            "claude"
-        }
+        self.provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("all")
     }
 
     pub fn resolved_scope(&self) -> &str {
@@ -1246,14 +1241,16 @@ mod tests {
     fn decodes_server_rs_agent_config_files_mcp_loaded_and_minimal_endpoints() {
         let files: AgentConfigFilesResponse = serde_json::from_value(json!({
             "files": [
-                { "root": "claude", "path": "CLAUDE.md", "exists": true },
-                { "root": "codex", "path": "AGENTS.md", "exists": false }
+                { "root": "claude", "path": "CLAUDE.md", "provider": "claude", "exists": true },
+                { "root": "codex", "path": "AGENTS.md", "provider": "codex", "exists": false },
+                { "root": "custom", "path": "CUSTOM.md", "exists": false }
             ]
         }))
         .unwrap();
-        assert_eq!(files.files.len(), 2);
+        assert_eq!(files.files.len(), 3);
         assert_eq!(files.files[0].resolved_provider(), "claude");
         assert_eq!(files.files[1].resolved_provider(), "codex");
+        assert_eq!(files.files[2].resolved_provider(), "all");
         assert_eq!(files.files[0].resolved_kind(), "memory");
 
         let mcp_map: AgentConfigMcpResponse = serde_json::from_value(json!({

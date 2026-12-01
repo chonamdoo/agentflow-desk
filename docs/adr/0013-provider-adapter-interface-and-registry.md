@@ -1,0 +1,148 @@
+---
+status: accepted
+date: 2026-12-01
+scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
+---
+
+# ADR-0013: 프로바이더는 정적 레지스트리와 계약 어댑터로만 추가한다
+
+지원 AI CLI 프로바이더(`claude`, `codex`, `agy`)의 메타데이터, 권한 매핑, 턴 실행, 설치·인증 진단, 모델 탐색, 계정 쿼터 프로브, 지침 주입, CLI 동기화 및 UI 표시 규칙을 호출부 문자열 분기가 아닌 닫힌 정적 enum 레지스트리(`SupportedProvider`)와 `Default` 구현 없는 필수 메타데이터(`ProviderDescriptor`) 및 5종 행위 계약 trait(`PermissionMapping`, `TurnLauncher`, `SetupProbe`, `ModelDiscoverer`, `QuotaProbe`) 조합(`ProviderAdapter`)으로 단일 진실 공급원(SSOT)화한다.
+
+## 1. 맥락
+
+기존 서버와 GPUI 클라이언트는 프로바이더별 차이를 문자열 비교(`"claude"`, `"codex"`, `"agy"`)와 분산된 상수·헬퍼에 흩어 두어 다음 결함이 누적되었다.
+
+| 사실 | 근거 및 위험 |
+| --- | --- |
+| 문자열 분기 산재 | `session_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs`, `room_runner.rs`, `routes_batch1~4`, GPUI 뷰가 각각 독립된 `match provider.as_str()` 및 `if id == "agy"` 분기를 보유하여 누락 시 컴파일 오류 없이 침묵 오동작한다. 실제로 `routes_batch3/qa_summary_turn.rs`는 별칭 `"claude-code"`만 `true`로 처리하고 정식 ID `"claude"`를 누락했다. |
+| 표시명·명령 불일치 | 프로바이더 표시명이 경로별로 4종(`Claude Code`, `Claude`, `Antigravity (agy)`, `Antigravity`)으로 갈라지고, GPUI(`setup_view.rs`, `add_bot_modal`, `agent_config_pane.rs`)가 서버와 무관하게 ID·레이블·경로·기능 지원 여부를 하드코딩했다. |
+| 관대한 `_` 폴백 | 문자열 `match`의 와일드카드 `_` 팔이 알 수 없는 ID나 미구현 분기를 조용히 삼켜, 새 프로바이더 추가 시 일부 경로가 비어 있어도 빌드·테스트가 통과했다. |
+| 사후 인자 패치 | `apply_unattended_cli_guards`와 `bot_chat_runner.rs`의 `args.splice`/`args.extend`처럼 `build_cli_turn_invocation` 생성 후 인자를 사후 변형해 `ResolvedPermission` 정책 검증을 우회할 위험이 있었다. |
+| 공통 엔진 중복 | 일회성 CLI 실행(PGID 프로세스 그룹 격리·회수, stdout 1MiB / stderr 64KiB 상한, 타임아웃, 스트림 사용량·파일 증거 수집)과 바이너리 탐색이 개별 경로에 섞여 있었다. |
+
+## 2. 결정
+
+### 2.1 `SupportedProvider` 정적 레지스트리와 와일드카드 금지
+
+- `server-rs/crates/af-desk-server/src/providers/mod.rs`는 `supported_providers!` 매크로로 닫힌 enum `SupportedProvider::{Claude, Codex, Agy}`, 정적 슬라이스 `SupportedProvider::ALL`, 그리고 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 동시 생성한다.
+- `SupportedProvider::from_id(raw)`는 공식 ID와 명시적 별칭(`"claude-code"` → `Claude`, `"antigravity"` → `Agy`)만 허용하고 그 외 모든 입력(`"gemini"`, `"cursor"`, `"unknown"` 등)에 대해 `Err(ProviderError::Unsupported)`로 즉시 실패(Fail-Fast)한다.
+- `providers` 모듈 전체에 `#![deny(clippy::wildcard_enum_match_arm)]`를 적용해 `cargo clippy` 단계에서 enum `_ =>` 와일드카드 매칭을 차단하고, 매크로 위임이나 명시적 비-와일드카드 `match`의 누락 팔은 `rustc`(`E0004`)가 컴파일 타임에 차단한다.
+
+### 2.2 `ProviderDescriptor` (NO `Default`)
+
+- 각 어댑터는 `ProviderAdapter::DESCRIPTOR: ProviderDescriptor` 정적 상수를 제공해야 하며, `ProviderDescriptor`와 모든 하위 구조체는 `Default`를 구현하지 않는다.
+- 새 프로바이더 추가 시 아래 필수 항목을 하나라도 누락하면 `rustc` 컴파일 에러(`E0063`)가 발생한다.
+
+| 필드 | 용도 |
+| --- | --- |
+| `id`, `aliases`, `binary_name`, `display_name` | 정규 ID, 허용 별칭, 실행 파일명, 사용자 표시명 |
+| `setup: SetupSpec` | 온보딩 라벨·부제목, 설치 안내, 로그인 명령(`login_command`, `login_args`), `LoginVerification::{CliStatusCommand, DeferredToSession}`, 레거시 계정 별칭(`legacy_account_aliases`) |
+| `instructions: InstructionPolicy` | `InstructionChannel::{SystemPromptEveryTurn, FirstTurnPrompt, FirstTurnPromptWithResumeFallback}`, `handoff_on_resume` |
+| `models: ModelPolicy` | `ModelRefreshPolicy::{BackgroundStale, ManualOnly}`, `reasoning_effort` |
+| `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` |
+| `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
+| `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`) 또는 `None` |
+| `account_env: AccountEnvSpec` | 격리 프로필 디렉터리 환경 변수(`ProfileDirEnv`), 구독 실행 시 제거할 호스트 키(`subscription_env_removals`, `isolated_only_subscription_removals`), API 키 바인딩(`ApiKeyEnv`), 격리 구독 프로필 지원 여부 |
+| `turn: TurnSpec` | 기동 타임아웃 정책(`StartupTimeout::{Standard, CodexAppServer}`) |
+| `capabilities: Capabilities` | `BotRouting::{ResponseTags, DeskMcpTools}`, `auto_fallback`, `auto_fallback_priority`, `af_coding_delegation`, `text_only_one_shot`, `usage_mode: UsageMode` |
+
+### 2.3 행위 계약 5종과 6대 계약 대응
+
+하나의 비대한 인터페이스로 인터페이스 분리 원칙(ISP)을 깨지 않기 위해 5개의 작은 trait을 조합한다.
+
+```rust
+pub trait PermissionMapping {
+    type Plan;
+    fn permission_plan(&self, permission: ResolvedPermission) -> Self::Plan;
+}
+pub trait TurnLauncher {
+    fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport;
+}
+pub trait SetupProbe {
+    fn probe(&self, env: &SetupProbeEnv) -> impl Future<Output = SetupCheck> + Send;
+}
+pub trait ModelDiscoverer {
+    fn discover(&self, ctx: &DiscoveryContext<'_>) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+}
+pub trait QuotaProbe {
+    fn probe_quota(
+        &self,
+        data_dir: &Path,
+        home: &Path,
+        env_path: Option<&str>,
+        account: Option<&Value>,
+    ) -> impl Future<Output = Option<Vec<CliRateLimitWindow>>> + Send;
+}
+pub trait ProviderAdapter:
+    PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
+{
+    const DESCRIPTOR: ProviderDescriptor;
+}
+```
+
+6대 불변 계약의 컴파일·타입 강제 매핑은 다음과 같다.
+
+1. **지침 주입(`EffectiveInstructions` · `TurnInstructions`)**: 호출부가 `EffectiveInstructions::load` → `TurnInstructions::compose`로만 `TurnRequest.instructions`를 구성하며 DB 원문을 변형하지 않는다. `InstructionChannel`이 매 턴(`--append-system-prompt`)·첫 턴(`FirstTurnPrompt`)·재개 폴백(`fallback_prompt`) 전달 방식을 결정한다.
+2. **권한 정책(`ResolvedPermission`)**: `ResolvedPermission::for_session_with_effective` 및 `ResolvedPermission::for_bot`(최대 `NoTools`/`ReadOnlyExplorer`, `ReadOnly`로 클램핑)만 생성자로 허용하고, 각 어댑터의 `PermissionMapping::permission_plan`이 `TurnPermissionPolicy` 5종을 전부 매치해 사후 인자 패치를 제거한다.
+3. **무인 비-`full` 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(`sandbox = true` 및 비대화식 ACP 거절)로 원천 인코딩한다.
+4. **턴 수명·PGID 회수**: `drivers::run_turn`이 `TurnTransport`에 따라 `drivers::run_one_shot`(PGID 격리·회수 `ProcessGroupGuard`, 1MiB/64KiB 상한, 기동 타임아웃) 또는 `run_agy_acp_turn`으로 라우팅한다.
+5. **수동 CLI 동기화**: `agent_instructions.rs`가 `SupportedProvider::from_id` + `descriptor().cli_sync`만 조회하여 전역 전용 동기화·심볼릭 링크 차단·`.bak-<ts>` 백업을 수행한다.
+6. **메타·진단 일관성**: `all_provider_dtos`(`/api/snapshot`), `setup_status::run_all_checks`(`/api/setup/status`), `model_discovery.rs`, `routes_batch*`가 모두 `SupportedProvider::ALL`과 `DESCRIPTOR`를 단일 출처로 읽는다.
+
+### 2.4 `TurnTransport`와 공통 `drivers` 엔진
+
+- `TurnLauncher::launch`는 `TurnTransport::OneShotCli { spawn, dialect, startup_timeout }` 또는 `TurnTransport::AcpSession { spawn, plan }`만 반환한다.
+- 공통 바이너리 탐색(`ProviderCli::resolve`), 프롬프트 프레이밍(`frame_prompt`), 계정 환경 바인딩(`resolve_account_env_for_spec`, `bind_api_key_env_for_spec`), 스트림 사용량·파일 증거 수집(`StreamingUsageTracker`), PGID 회수(`reap_child_process_group`, `ProcessGroupGuard`)는 `providers/drivers.rs`에 모은다.
+
+### 2.5 `/api/snapshot` `providers[]`와 `SetupCheck` 확장 (하위 호환)
+
+- `/api/snapshot`은 최상위에 `providers: Vec<ProviderDescriptorDto>`를 `SupportedProvider::ALL` 순서로 무조건 방출하며, 기존 `runner.providers` 필드도 하위 호환을 위해 유지한다.
+- 각 `ProviderDescriptorDto`는 camelCase로 `id`, `displayName`, `aliases`, `enabled`, `setupLabel`, `setupSubtitle`, `loginCommand`, `loginDeferredToSession`, `manualRefreshOnly`, `modelRefresh`(`"background"` | `"manual"`), `capabilities`(`reasoningEffort`, `routingTools`, `autoFallback`, `afCodingDelegation`), `cliSyncSupported`, `cliSyncPath`, `configRoot`를 포함한다.
+- `SetupCheck`는 `login_deferred_to_session: bool`(`#[serde(default)]`)을 추가해 온보딩 UI가 `"세션 시작 시 확인"` 상태를 문자열 비교 없이 판별하도록 한다.
+
+### 2.6 GPUI 렌더링 원칙
+
+- GPUI 클라이언트는 `experiments/desk-gpui/crates/desk-protocol`의 `Snapshot.providers`와 `SetupCheck.login_deferred_to_session`을 단일 진실 공급원으로 소비한다(`theme.rs`·`ui_components.rs`의 디자인 시스템 SSOT 준수, ADR-0008).
+- GPUI 측에 프로바이더 ID, 표시명, 설정 루트, 동기화 경로, 로그인 지연 여부를 별도 하드코딩하지 않는다.
+
+### 2.7 레거시 ID(`gemini`, `cursor`) 처리 경계
+
+Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한다.
+
+- **공식 런타임 Fail-Fast**: `SupportedProvider`와 `SupportedProvider::from_id()`는 공식 3종(`Claude`, `Codex`, `Agy`)과 별칭만 허용한다. 일반 세션(`session_runner.rs`), 셋업 진단(`setup_status.rs`), 모델 탐색(`model_discovery.rs`), CLI 동기화(`agent_instructions.rs`), 설정 루트 탐색(`network_mobile_config.rs`), 스냅샷 `providers[]`, `qa_summary_turn.rs`는 모두 `SupportedProvider`로 즉시 실패한다.
+- **명시적 격리 호환 경계**: 기존 DB 설정 마이그레이션·이력 조회(`af-desk-db/src/settings.rs`의 `KNOWN_PROVIDER_IDS`, `read.rs`), `/api/providers*` GET/PATCH의 비활성화 토글(`is_known_provider_id`), `desk-protocol/src/mcp_marketplace.rs`의 `McpMarketplaceProviderTarget`(`#[serde(other)] Unknown` 안전 역직렬화 폴백), 그리고 `bot_chat_runner.rs` 내부의 `LegacySubagentHarness::{Gemini, Cursor}` 및 `legacy_readonly_subagent_invocation` 헬퍼(읽기 전용 `--approval-mode plan --sandbox` / `--mode plan` 전용)만 최소 격리 경계로 유지해 기존 회귀 테스트를 단언 약화 없이 보존한다. 레거시 코드는 `providers/` 모듈 내부로 섞지 않는다.
+
+### 계약·불변식
+
+- 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
+- ADR-0012의 기본 내장 지침(10+8), 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 옵션 1 5단계 권한 우선순위 체인, `read_only` 강제, 무인 비-`full` 보호 불변식을 100% 유지한다.
+- `af start --provider` 코딩 세션 위임 가능 여부는 `POST /api/af/start`의 `build_af_op_argv`가 `SupportedProvider::from_id` 및 `capabilities.af_coding_delegation`으로 `400` Fail-Fast 검증한다(기본 `false`, `Claude`/`Codex`만 `true`, `CONTRACTS.md` 기준). 반면 다중 프로바이더 워크플로 스텝(`resolve_workflow_step_invocation`)은 각 스텝에서 `agy`를 포함한 전체 `SupportedProvider`를 계속 사용할 수 있다.
+- ADR-0001에 따라 일반 `//`·`/* */` 주석을 추가하지 않고 `///` rustdoc과 자기 서술적 타입으로 의도를 표현한다.
+
+## 3. 결과
+
+- **장점**: 신규 프로바이더 추가 시 누락 가능한 분기는 `rustc`의 구조체 필드·trait 구현·exhaustive `match` 검사(`E0063`, `E0277`, `E0004`)와 `clippy`의 `#![deny(clippy::wildcard_enum_match_arm)]`로 빌드/린트 단계에서 즉시 차단된다. 공통 CLI 실행·PGID 회수·스트림 상한이 `drivers.rs`로 통합되어 중복과 버그 편차가 사라진다.
+- **남는 위험**: 컴파일러와 Clippy는 필드·trait 메서드·enum 팔의 **존재**를 강제하지만, 생성된 CLI 플래그가 ADR-0012 정책 표와 일치하는지, 무인 요청이 즉시 거절되는지, 취소 시 PGID와 손자 프로세스 및 `active_turns`가 실제로 해제되는지 같은 **행위 정확성**은 강제하지 못한다. 이는 `tests/provider_conformance.rs`의 `SupportedProvider::ALL` 전수 적합성 테스트로 보완한다.
+
+## 4. 검토한 대안
+
+1. **`Box<dyn ProviderAdapter>` 런타임 동적 디스패치**: 연관 타입(`PermissionMapping::Plan`)을 직접 반환하기 어렵고, `ProviderAdapter::DESCRIPTOR`를 정적 상수로 컴파일 타임 검증하거나 `SupportedProvider::ALL`을 제로 코스트 배열로 순회하는 이점을 잃는다.
+2. **무작위 JS 플러그인 / 동적 매니페스트 로드**: 런타임에 임의 JS 모듈이나 JSON 플러그인을 읽어 프로바이더를 등록하면, 미검증 인자 조합·권한 승격(`--full-auto` 혼입)·PGID 회수 누락·ADR-0012 비대화식 거절 불변식을 컴파일러나 정적 적합성 테스트로 검증할 수 없어 보안·안정성 경계를 훼손한다. 따라서 서버 측 정적 레지스트리만 허용한다.
+3. **문자열 ID 유지 + 린트만 추가**: 오타와 누락을 빌드 타임에 막지 못하고, 호출부마다 정규화·표시명·기능 플래그 변환을 반복해야 한다.
+4. **`strum` 등 외부 파생 매크로 추가**: 약 67줄의 `supported_providers!` 매크로(`providers/mod.rs:29-95`)로 `SupportedProvider`, `ALL`, `ordinal`과 5종 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 0 의존성으로 생성하고(`from_id`, `auto_fallback_ids`, `by_config_root`는 매크로 밖 `impl SupportedProvider`에 배치), 불필요한 외부 크레이트 의존성을 늘리지 않는다.
+5. **`SupportedProvider`를 `desk-protocol` 공용 크레이트로 이동**: GPUI가 서버 내부 enum을 직접 의존하면 서버가 소유한 드라이버/실행 정책과 와이어 계약이 결합된다. GPUI는 `/api/snapshot`의 `ProviderDescriptorDto`만 소비하는 편이 결합도가 낮다.
+
+## 부록 A. 4번째 프로바이더 추가 체크리스트
+
+| 단계 | 작업 | 컴파일러/테스트 피드백 |
+| --- | --- | --- |
+| 1 | `server-rs/crates/af-desk-server/src/providers/mod.rs`의 `supported_providers!`에 `Foo => FooAdapter` 추가 | 매크로 위임 `match`와 `rustc`(`E0004`, `E0412`) 검증 |
+| 2 | `providers/foo.rs` 생성 및 `FooAdapter` + `ProviderAdapter::DESCRIPTOR` 정의 | 필수 필드 누락 시 `rustc` `E0063` (no `Default`), 상수 누락 시 `E0046` |
+| 3 | `PermissionMapping`, `TurnLauncher`, `SetupProbe`, `ModelDiscoverer`, `QuotaProbe` 구현 | trait 미구현(`rustc` `E0277`), `TurnPermissionPolicy`/`ToolProfile` 누락(`rustc` `E0004`), `_ =>` 사용(`clippy::wildcard_enum_match_arm`) |
+| 4 | 새 전송 방식이 필요하면 `TurnTransport` 변형 추가 및 `drivers::run_turn` 분기 연결 | `drivers::run_turn` 누락(`rustc` `E0004`) |
+| 5 | `server-rs/crates/af-desk-server/tests/provider_conformance.rs` 기대값 표 함수에 `SupportedProvider::Foo` 팔 추가 | 테스트 컴파일 실패(`rustc` `E0004`) |
+| 6 | `server-rs/crates/af-desk-db/src/settings.rs`의 `KNOWN_PROVIDER_IDS` 및 `normalize_provider_id`에 canonical ID·별칭 추가 | 적합성 테스트 ⑥(`KNOWN_PROVIDER_IDS ⊇ ALL`) 및 DB 정규화 실패 |
+| 7 | `server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json` 갱신 | 적합성 테스트 ⑥ 및 `desk-protocol` 스냅샷 역직렬화 실패 |
+| 8 | GPUI 확인(`experiments/desk-gpui`: `setup_view.rs`, `add_bot_modal`, `agent_config_pane.rs`, `mcp_marketplace.rs`, `bots_pane.rs`) | 별도 프로바이더 하드코딩 추가 **0건 목표** — `/api/snapshot` `providers[]` 소비 확인(아이콘이 필요할 때만 `icons.rs` 보완, UI 실측 검증 수행) |
+| 9 | `af start` 위임 여부 검토 | 기본 `af_coding_delegation: false`(`POST /api/af/start`는 `false` 시 `400` 거부, 워크플로 스텝과는 분리). 활성화하려면 먼저 `design/SPEC/CONTRACTS.md` 개정 및 합의 필요 |
+| 10 | 통과 기준 확인 | `cargo test -p af-desk-db`, `-p af-desk-server --lib`, `provider_conformance` ①~⑥, 기존 회귀 테스트, `cargo clippy -- -D warnings`, `sh tools/lint-diff.sh --staged` 전부 통과 |

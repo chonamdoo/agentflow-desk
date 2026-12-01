@@ -1186,6 +1186,168 @@ fn measure_manual_refresh_account_card(
     }
 }
 
+fn audit_provider_accounts_registry(count: usize) -> desk_protocol::ProviderRegistry {
+    let make = |id: &str, name: &str, manual: bool| desk_protocol::ProviderDescriptorDto {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        aliases: Vec::new(),
+        enabled: true,
+        setup_label: name.to_string(),
+        setup_subtitle: String::new(),
+        login_command: Some(format!("{id} login")),
+        login_deferred_to_session: manual,
+        manual_refresh_only: manual,
+        model_refresh: if manual {
+            desk_protocol::ModelRefreshDto::Manual
+        } else {
+            desk_protocol::ModelRefreshDto::Background
+        },
+        capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+        cli_sync_supported: false,
+        cli_sync_path: None,
+        config_root: None,
+    };
+    let mut items = Vec::new();
+    if count >= 3 {
+        items.push(make("claude", "Claude", false));
+        items.push(make("codex", "Codex", false));
+        items.push(make("agy", "Antigravity", true));
+    }
+    if count >= 4 {
+        items.push(make("acme", "Acme CLI", false));
+    }
+    desk_protocol::ProviderRegistry::new(items)
+}
+
+fn measure_provider_accounts_registry_variants(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let mk_acct = |id: &str, kind: &str, label: &str, priority: u32| ProviderAccountWithStatus {
+        account: ProviderAccount {
+            id: id.to_string(),
+            provider_kind: kind.to_string(),
+            label: label.to_string(),
+            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+            profile_isolation: ProfileIsolation::HostDefault,
+            profile_dir: None,
+            vault_secret_ref: None,
+            endpoint_url: None,
+            enabled: true,
+            priority,
+            default_model: None,
+            default_effort: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            archived_at: None,
+        },
+        status: ProviderAccountStatus {
+            account_id: id.to_string(),
+            auth_state: AccountAuthState::Ready,
+            account_email: Some(format!("{kind}@example.com")),
+            login_expires_at: None,
+            quota_snapshot: AccountQuotaSnapshot::default(),
+            cooldown_until: None,
+            last_checked_at: None,
+            host_compatibility: HostCompatibility::LocalOnly,
+            error_message: None,
+        },
+    };
+    for (reg_tag, count) in [("0p", 0usize), ("3p", 3), ("4p", 4)] {
+        let registry = audit_provider_accounts_registry(count);
+        let accounts = if count == 0 {
+            Vec::new()
+        } else {
+            registry
+                .descriptors()
+                .iter()
+                .enumerate()
+                .map(|(ix, d)| {
+                    mk_acct(
+                        &format!("default:{}", d.id),
+                        &d.id,
+                        &format!("{} (기본)", d.display_name),
+                        ix as u32,
+                    )
+                })
+                .collect()
+        };
+        let state = ProviderAccountsViewState {
+            registry,
+            accounts,
+            host_kind: HostDeploymentKind::LocalMac,
+            ..Default::default()
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for width in [380.0_f32, 760.0] {
+                let probe = Arc::new(Mutex::new(BTreeMap::new()));
+                let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let card_bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>> =
+                    Rc::new(RefCell::new(None));
+                let children_cap = Rc::clone(&children_slot);
+                let card_cap = Rc::clone(&card_bounds_slot);
+                let el = render_provider_accounts_settings_observed(
+                    &state,
+                    palette,
+                    |_| {},
+                    Some(Arc::clone(&probe)),
+                )
+                .on_children_prepainted(move |kids, _, _| {
+                    if let Some(accounts_card) = kids.get(1).copied() {
+                        *card_cap.borrow_mut() = Some(accounts_card);
+                    }
+                    *children_cap.borrow_mut() = kids;
+                })
+                .into_any_element();
+                let outer = prepaint_measured(el, outer_slot, width, 1200.0, window, cx);
+                let children = children_slot.borrow().clone();
+                let tag = format!("accounts_reg[{reg_tag}]/{mode:?}@{width:.0}");
+                let (top_p, bot_p, delta) = check_symmetric_padding(&tag, outer, &children, failures);
+                let map = probe.lock().expect("probe").clone();
+                if count > 0 {
+                    let info = map.get("acct-row-0-info").copied().unwrap_or_default();
+                    let acts = map.get("acct-row-0-actions").copied().unwrap_or_default();
+                    check_vertical_crush(&format!("{tag}:info"), info, failures);
+                    check_vertical_crush(&format!("{tag}:actions"), acts, failures);
+                    if px_f(acts.right()) > px_f(outer.right()) + EPS {
+                        failures.push(format!(
+                            "{tag}: actions right {:.1} > outer right {:.1}",
+                            px_f(acts.right()),
+                            px_f(outer.right())
+                        ));
+                    }
+                }
+                if let Some(card_b) = *card_bounds_slot.borrow() {
+                    let kids_for_card: Vec<Bounds<Pixels>> = [
+                        map.get("accounts-card-first").copied(),
+                        map.get("accounts-card-last").copied(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    if !kids_for_card.is_empty() {
+                        let _ = check_symmetric_padding(
+                            &format!("{tag}:accounts_card"),
+                            card_b,
+                            &kids_for_card,
+                            failures,
+                        );
+                    }
+                }
+                println!(
+                    "MEASURED|accounts_reg|{reg_tag}|{mode:?}|{width:.0}|{:.1}x{:.1}|{top_p:.2}|{bot_p:.2}|{delta:.2}",
+                    px_f(outer.size.width),
+                    px_f(outer.size.height)
+                );
+            }
+        }
+    }
+}
+
 struct AuditRoot;
 
 impl Render for AuditRoot {
@@ -1200,6 +1362,7 @@ impl Render for AuditRoot {
                     measure_fixed_height_scroll_containers(window, cx, &mut failures);
                     measure_streaming_markdown(window, cx, &mut failures);
                     measure_manual_refresh_account_card(window, cx, &mut failures);
+                    measure_provider_accounts_registry_variants(window, cx, &mut failures);
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during ux_reliability_layout measurement");

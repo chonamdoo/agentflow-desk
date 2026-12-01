@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use desk_protocol::{
-    KNOWN_PROVIDER_IDS, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
+    ProviderRegistry, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
     ServerTranscriptSearchResponse, highlight_snippet_parts,
 };
 use gpui::{
@@ -22,7 +22,8 @@ use crate::theme::{
     kbd_chip, neutral_chip, primary_action_style, radius, status_pill, type_scale,
 };
 use crate::ui_components::{
-    render_block_scroll_viewport, truncate_utf8_chars, truncate_utf8_preview,
+    format_provider_display_name, render_block_scroll_viewport, render_provider_label,
+    truncate_utf8_chars, truncate_utf8_preview,
 };
 
 actions!(desk_global_search, [GlobalSearchPaste]);
@@ -97,16 +98,13 @@ pub fn role_label_ko(role: &str) -> &'static str {
     }
 }
 
-/// Maps a provider identifier to its canonical display name.
-pub fn provider_display_name(provider: &str) -> &'static str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "gemini" => "Gemini",
-        "cursor" => "Cursor",
-        "agy" => "Antigravity",
-        _ => "기타",
+/// Maps a provider identifier to its canonical display name from the registry.
+pub fn provider_display_name(registry: &ProviderRegistry, provider: &str) -> String {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
+    format_provider_display_name(registry, trimmed)
 }
 
 /// Formats a search hit timestamp into a short readable date/time string.
@@ -236,6 +234,7 @@ pub struct GlobalSearchModal {
     input_bounds: Option<Bounds<Pixels>>,
     caret_x: Option<Pixels>,
     theme_mode: ThemeMode,
+    registry: ProviderRegistry,
     projects: Vec<SearchProjectOption>,
     sessions: HashMap<String, SearchSessionMeta>,
     project_filter: Option<String>,
@@ -264,6 +263,7 @@ impl GlobalSearchModal {
             input_bounds: None,
             caret_x: None,
             theme_mode: ThemeMode::Dark,
+            registry: ProviderRegistry::default(),
             projects: Vec::new(),
             sessions: HashMap::new(),
             project_filter: None,
@@ -553,17 +553,21 @@ impl GlobalSearchModal {
         }
     }
 
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+    }
+
     fn available_providers(&self) -> Vec<String> {
         let mut set: Vec<String> = Vec::new();
         for s in self.sessions.values() {
-            let p = s.provider.trim();
-            if !p.is_empty() && !set.iter().any(|x| x.eq_ignore_ascii_case(p)) {
-                set.push(p.to_string());
+            let p = self.registry.normalize_or_raw(&s.provider);
+            if !p.is_empty() && !set.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                set.push(p);
             }
         }
         if set.is_empty() {
-            for p in KNOWN_PROVIDER_IDS {
-                set.push((*p).to_string());
+            for p in self.registry.ids() {
+                set.push(p.to_string());
             }
         }
         set.sort();
@@ -895,6 +899,7 @@ fn render_filter_pill(
 
 /// Snapshot input shared between live [`GlobalSearchModal`] rendering and layout probes.
 pub struct GlobalSearchRenderSnapshot<'a> {
+    pub registry: &'a ProviderRegistry,
     pub query: &'a str,
     pub executed_query: &'a str,
     pub projects: &'a [SearchProjectOption],
@@ -1130,7 +1135,7 @@ pub fn render_global_search_surface(
         let prov_owned = prov.clone();
         let mut pill = render_filter_pill(
             ("global-search-prov", ix),
-            provider_display_name(prov),
+            provider_display_name(snap.registry, prov),
             snap.provider_filter
                 .is_some_and(|p| p.eq_ignore_ascii_case(&prov_owned)),
             palette,
@@ -1303,6 +1308,7 @@ pub fn render_global_search_surface(
                 hit,
                 snap.sessions.get(&hit.session_id),
                 snap.projects,
+                snap.registry,
                 snap.executed_query,
                 ix == clamped_selected,
                 palette,
@@ -1399,11 +1405,13 @@ pub fn render_global_search_surface(
     build_global_search_card_shell(palette, header_input_row, filter_rows, viewport, footer)
 }
 
+#[expect(clippy::too_many_arguments, reason = "Render search hit card with registry provider label")]
 fn render_hit_card(
     ix: usize,
     hit: &ServerTranscriptSearchHit,
     session: Option<&SearchSessionMeta>,
     projects: &[SearchProjectOption],
+    registry: &ProviderRegistry,
     query: &str,
     selected: bool,
     palette: &'static ThemePalette,
@@ -1419,7 +1427,9 @@ fn render_hit_card(
     let role_label = session
         .map(|s| role_label_ko(&s.role))
         .unwrap_or("에이전트");
-    let provider_label = session.map(|s| provider_display_name(&s.provider));
+    let provider_id = session
+        .map(|s| s.provider.trim())
+        .filter(|s| !s.is_empty());
     let kind_label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
     let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
     let ts_label = format_hit_timestamp(&hit.created_at);
@@ -1458,18 +1468,8 @@ fn render_hit_card(
                 .child(pname.to_string()),
         );
     }
-    if let Some(prov) = provider_label {
-        header = header.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(radius::XS))
-                .bg(rgb(palette.s2))
-                .text_size(px(10.0))
-                .text_color(rgb(palette.fg3))
-                .whitespace_nowrap()
-                .child(prov),
-        );
+    if let Some(prov_id) = provider_id {
+        header = header.child(render_provider_label(registry, prov_id, palette));
     }
     header = header.child(
         div()
@@ -1577,6 +1577,7 @@ impl Render for GlobalSearchModal {
         };
 
         let snap = GlobalSearchRenderSnapshot {
+            registry: &self.registry,
             query: &query_text,
             executed_query: &self.executed_query,
             projects: &self.projects,
@@ -1727,6 +1728,7 @@ mod tests {
 
     #[test]
     fn search_card_shell_and_input_enforce_overflow_hidden_and_no_raw_hex() {
+        let empty_registry = ProviderRegistry::default();
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             let hits = sample_hits();
@@ -1736,6 +1738,7 @@ mod tests {
                 name: "Alpha".to_string(),
             }];
             let snap = GlobalSearchRenderSnapshot {
+                registry: &empty_registry,
                 query: "매우 긴 한국어 검색어 입력이 모달 너비를 넘지 않아야 합니다",
                 executed_query: "test",
                 projects: &projects,

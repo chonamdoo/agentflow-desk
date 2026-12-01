@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    CreateProviderAccountRequest, HostDeploymentKind, ProviderAccountAuthMode,
+    CreateProviderAccountRequest, HostDeploymentKind, ProviderAccountAuthMode, ProviderRegistry,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -13,21 +13,10 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::provider_accounts_view::display_provider_name;
+use crate::provider_accounts_view::{ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name};
 use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_add_account, [AddAccountPaste]);
-
-const PROVIDER_KINDS: [&str; 8] = [
-    "claude",
-    "codex",
-    "agy",
-    "cursor",
-    "gemini",
-    "ollama",
-    "lmstudio",
-    "openai_compat",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AddAccountField {
@@ -39,6 +28,7 @@ pub enum AddAccountField {
 
 #[derive(Debug, Clone)]
 pub struct AddAccountModalState {
+    pub registry: ProviderRegistry,
     pub provider_idx: usize,
     pub host_kind: HostDeploymentKind,
     pub auth_mode: ProviderAccountAuthMode,
@@ -53,6 +43,7 @@ pub struct AddAccountModalState {
 impl Default for AddAccountModalState {
     fn default() -> Self {
         Self {
+            registry: ProviderRegistry::default(),
             provider_idx: 0,
             host_kind: HostDeploymentKind::LocalOther,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
@@ -67,14 +58,35 @@ impl Default for AddAccountModalState {
 }
 
 impl AddAccountModalState {
+    pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        self.registry = registry;
+        let count = self.available_provider_kinds().len();
+        if count == 0 {
+            self.provider_idx = 0;
+        } else {
+            self.provider_idx %= count;
+        }
+    }
+
+    pub fn available_provider_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = self
+            .registry
+            .ids()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        for kind in ACCOUNT_ENDPOINT_PROVIDER_KINDS {
+            if !kinds.iter().any(|existing| existing.eq_ignore_ascii_case(kind)) {
+                kinds.push(kind.to_string());
+            }
+        }
+        kinds
+    }
+
     pub fn reset(&mut self, host_kind: HostDeploymentKind) {
         self.provider_idx = 0;
         self.host_kind = host_kind;
-        self.auth_mode = if host_kind == HostDeploymentKind::CloudVm {
-            ProviderAccountAuthMode::ApiKey
-        } else {
-            ProviderAccountAuthMode::SubscriptionCli
-        };
+        self.sync_auth_mode_for_selected_provider();
         self.label_composer.clear();
         self.api_key_composer.clear();
         self.endpoint_composer.clear();
@@ -83,12 +95,26 @@ impl AddAccountModalState {
         self.error_message = None;
     }
 
-    pub fn provider_kind(&self) -> &'static str {
-        PROVIDER_KINDS[self.provider_idx % PROVIDER_KINDS.len()]
+    fn sync_auth_mode_for_selected_provider(&mut self) {
+        if self.is_local_http() {
+            self.auth_mode = ProviderAccountAuthMode::LocalNone;
+        } else if self.provider_kind() == "openai_compat" || self.host_kind == HostDeploymentKind::CloudVm {
+            self.auth_mode = ProviderAccountAuthMode::ApiKey;
+        } else {
+            self.auth_mode = ProviderAccountAuthMode::SubscriptionCli;
+        }
+    }
+
+    pub fn provider_kind(&self) -> String {
+        let kinds = self.available_provider_kinds();
+        kinds
+            .get(self.provider_idx % kinds.len())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn is_local_http(&self) -> bool {
-        matches!(self.provider_kind(), "ollama" | "lmstudio")
+        matches!(self.provider_kind().as_str(), "ollama" | "lmstudio")
     }
 
     pub fn needs_endpoint(&self) -> bool {
@@ -96,7 +122,8 @@ impl AddAccountModalState {
     }
 
     pub fn cycle_provider(&mut self) {
-        self.provider_idx = (self.provider_idx + 1) % PROVIDER_KINDS.len();
+        let kinds = self.available_provider_kinds();
+        self.provider_idx = (self.provider_idx + 1) % kinds.len();
         if self.is_local_http() {
             self.auth_mode = ProviderAccountAuthMode::LocalNone;
         } else if self.provider_kind() == "openai_compat" {
@@ -726,7 +753,8 @@ impl Render for AddAccountModal {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
-        let provider_label = display_provider_name(self.state.provider_kind()).to_string();
+        let provider_label =
+            display_provider_name(&self.state.registry, &self.state.provider_kind());
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
         let card = div()
@@ -1128,6 +1156,13 @@ mod tests {
     #[test]
     fn cloud_vm_defaults_to_api_key_and_wipes_secret_after_build() {
         let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+        ]));
         state.reset(HostDeploymentKind::CloudVm);
         assert_eq!(state.auth_mode, ProviderAccountAuthMode::ApiKey);
         state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);

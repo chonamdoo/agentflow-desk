@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use desk_protocol::{UpdateSessionRequest, realtime::ProviderLimitReachedNotice};
+use desk_protocol::{ProviderRegistry, UpdateSessionRequest, realtime::ProviderLimitReachedNotice};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
@@ -24,6 +24,7 @@ use crate::{
 const HANDOFF_NOTICE: &str = "전환 시 최근 대화 맥락이 새 모델에 자동으로 전달됩니다.";
 
 struct LimitSwitchModalState {
+    registry: ProviderRegistry,
     notice: ProviderLimitReachedNotice,
     limited_provider_name: String,
     session_title: Option<String>,
@@ -58,12 +59,17 @@ impl LimitSwitchChoice {
     }
 }
 
-fn same_provider(first: &str, second: &str) -> bool {
-    normalize_session_provider_id(first).eq_ignore_ascii_case(normalize_session_provider_id(second))
+fn same_provider(registry: &ProviderRegistry, first: &str, second: &str) -> bool {
+    normalize_session_provider_id(registry, first)
+        .eq_ignore_ascii_case(&normalize_session_provider_id(registry, second))
 }
 
-fn is_live_alternative(provider: &PickerProvider, limited: &str) -> bool {
-    !same_provider(&provider.id, limited)
+fn is_live_alternative(
+    registry: &ProviderRegistry,
+    provider: &PickerProvider,
+    limited: &str,
+) -> bool {
+    !same_provider(registry, &provider.id, limited)
         && provider.discovery_status.as_deref() == Some("live")
         && !provider.models.is_empty()
 }
@@ -82,12 +88,13 @@ fn selection_for_model(
 
 impl LimitSwitchModalState {
     fn new(
+        registry: ProviderRegistry,
         notice: ProviderLimitReachedNotice,
         enabled_providers: &[PickerProvider],
     ) -> Option<Self> {
         let alternatives: Vec<_> = enabled_providers
             .iter()
-            .filter(|provider| is_live_alternative(provider, &notice.provider))
+            .filter(|provider| is_live_alternative(&registry, provider, &notice.provider))
             .cloned()
             .collect();
         let provider = alternatives.first()?;
@@ -95,10 +102,11 @@ impl LimitSwitchModalState {
         let selection = selection_for_model(provider, model, None);
         let limited_provider_name = enabled_providers
             .iter()
-            .find(|provider| same_provider(&provider.id, &notice.provider))
+            .find(|provider| same_provider(&registry, &provider.id, &notice.provider))
             .map(|provider| provider.display_name.clone())
             .unwrap_or_else(|| notice.provider.clone());
         Some(Self {
+            registry,
             notice,
             limited_provider_name,
             session_title: None,
@@ -161,7 +169,7 @@ impl LimitSwitchModalState {
     fn selection_is_available(&self, providers: &[PickerProvider]) -> bool {
         providers.iter().any(|provider| {
             provider.id == self.selection.provider
-                && is_live_alternative(provider, &self.notice.provider)
+                && is_live_alternative(&self.registry, provider, &self.notice.provider)
                 && provider
                     .models
                     .iter()
@@ -249,7 +257,7 @@ impl LimitSwitchInbox {
             return LimitSwitchReply::Ignored;
         };
         if !matched
-            || !same_provider(patch.provider, &state.selection.provider)
+            || !same_provider(&state.registry, patch.provider, &state.selection.provider)
             || patch.model != state.selection.model
             || patch.effort != state.selection.effort
         {
@@ -317,12 +325,17 @@ impl DeskApp {
         if self
             .sessions_meta
             .get(&notice.session_id)
-            .is_some_and(|session| !same_provider(&session.provider, &notice.provider))
+            .is_some_and(|session| {
+                !same_provider(&self.provider_registry, &session.provider, &notice.provider)
+            })
         {
             return;
         }
-        let Some(mut state) = LimitSwitchModalState::new(notice, &self.enabled_picker_providers())
-        else {
+        let Some(mut state) = LimitSwitchModalState::new(
+            self.provider_registry.clone(),
+            notice,
+            &self.enabled_picker_providers(),
+        ) else {
             return;
         };
         state.session_title = self
@@ -366,8 +379,9 @@ impl DeskApp {
             .sessions_meta
             .get(session_id)
             .map(|session| session.provider.as_str());
-        if current_provider.is_some_and(|provider| !same_provider(provider, &state.notice.provider))
-        {
+        if current_provider.is_some_and(|provider| {
+            !same_provider(&self.provider_registry, provider, &state.notice.provider)
+        }) {
             state.error = Some("이미 이 대화의 프로바이더가 변경됐습니다.".into());
             cx.notify();
             return;
@@ -393,6 +407,7 @@ impl DeskApp {
         drop(pending);
 
         let (provider, account_id) = resolve_session_model_patch(
+            &self.provider_registry,
             Some(&state.notice.provider),
             &state.selection,
             &self
@@ -413,6 +428,7 @@ impl DeskApp {
                 account_id,
             },
             Some(state.notice.provider.clone()),
+            self.provider_registry.clone(),
         );
         cx.notify();
     }
@@ -849,7 +865,14 @@ mod tests {
     }
 
     fn present(inbox: &mut LimitSwitchInbox, notice: ProviderLimitReachedNotice) {
-        inbox.present(LimitSwitchModalState::new(notice, &[provider("alternative", "live")]).unwrap());
+        inbox.present(
+            LimitSwitchModalState::new(
+                ProviderRegistry::default(),
+                notice,
+                &[provider("alternative", "live")],
+            )
+            .unwrap(),
+        );
     }
 
     fn patch(patch_gen: u64) -> crate::ConfirmedSessionModelPatch<'static> {
@@ -958,7 +981,7 @@ mod tests {
             provider("alternative", "live"),
             provider("another", "live"),
         ];
-        let state = LimitSwitchModalState::new(notice(), &providers).unwrap();
+        let state = LimitSwitchModalState::new(ProviderRegistry::default(), notice(), &providers).unwrap();
         assert_eq!(state.limited_provider_name, "Provider primary");
         assert_eq!(state.alternatives, providers[3..]);
         assert_eq!(
@@ -971,7 +994,10 @@ mod tests {
         );
         assert!(state.selection_is_available(&providers));
         assert!(!state.selection_is_available(&providers[..3]));
-        assert!(LimitSwitchModalState::new(notice(), &providers[..3]).is_none());
+        assert!(
+            LimitSwitchModalState::new(ProviderRegistry::default(), notice(), &providers[..3])
+                .is_none()
+        );
     }
 
     #[test]
@@ -982,6 +1008,7 @@ mod tests {
         without_default.models[1].is_default = false;
         without_default.supports_effort = false;
         let mut state = LimitSwitchModalState::new(
+            ProviderRegistry::default(),
             notice(),
             &[
                 provider("alternative", "live"),
@@ -1009,7 +1036,12 @@ mod tests {
         let mut alternative = provider("alternative", "live");
         alternative.models[0].efforts = vec!["low".into(), "medium".into()];
         alternative.models[0].default_effort = Some("medium".into());
-        let mut state = LimitSwitchModalState::new(notice(), &[alternative]).unwrap();
+        let mut state = LimitSwitchModalState::new(
+            ProviderRegistry::default(),
+            notice(),
+            &[alternative],
+        )
+        .unwrap();
 
         assert!(state.select(&LimitSwitchChoice::Model("first".into())));
         assert_eq!(state.selection.model.as_deref(), Some("first"));
@@ -1032,6 +1064,7 @@ mod tests {
     #[test]
     fn inline_choices_stay_disabled_until_the_patch_finishes() {
         let mut state = LimitSwitchModalState::new(
+            ProviderRegistry::default(),
             notice(),
             &[provider("alternative", "live"), provider("another", "live")],
         )
@@ -1052,8 +1085,12 @@ mod tests {
 
     #[test]
     fn correlates_retry_with_confirmed_session_and_patch_generation() {
-        let mut state =
-            LimitSwitchModalState::new(notice(), &[provider("alternative", "live")]).unwrap();
+        let mut state = LimitSwitchModalState::new(
+            ProviderRegistry::default(),
+            notice(),
+            &[provider("alternative", "live")],
+        )
+        .unwrap();
         assert!(!state.matches_patch("session-1", 1));
         state.patch_gen = Some(2);
         assert!(!state.matches_patch("session-1", 1));

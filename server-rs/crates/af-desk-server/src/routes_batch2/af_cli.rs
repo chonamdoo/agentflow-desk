@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -727,9 +728,19 @@ fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
                 out.push(title.to_string());
             }
             if let Some(provider) = non_empty_body_str(body, &["provider"]) {
-                let norm = af_desk_db::normalize_provider_id(provider);
+                let official = SupportedProvider::from_id(provider)
+                    .map_err(|err| ("invalid_provider", err.to_string()))?;
+                if !official.descriptor().capabilities.af_coding_delegation {
+                    return Err((
+                        "unsupported_af_coding_provider",
+                        format!(
+                            "프로바이더 '{}'는 `af start --provider` 코딩 위임을 지원하지 않습니다.",
+                            official.id()
+                        ),
+                    ));
+                }
                 out.push("--provider".to_string());
-                out.push(norm.to_string());
+                out.push(official.id().to_string());
             }
             if let Some(comp) = non_empty_body_str(body, &["composition"]) {
                 out.push("--composition".to_string());
@@ -1536,5 +1547,51 @@ mod tests {
                 "Fix the login flow",
             ]
         );
+    }
+
+    #[test]
+    fn build_af_op_argv_start_rejects_providers_without_af_coding_delegation_or_unknown() {
+        let agy_err = build_af_op_argv(
+            "start",
+            &json!({
+                "provider": "agy",
+                "task": "delegate work"
+            }),
+        )
+        .expect_err("agy does not support af coding delegation");
+        assert_eq!(agy_err.0, "unsupported_af_coding_provider");
+
+        let antigravity_err = build_af_op_argv(
+            "start",
+            &json!({
+                "provider": "antigravity",
+                "task": "delegate work"
+            }),
+        )
+        .expect_err("antigravity alias must also fail af coding delegation");
+        assert_eq!(antigravity_err.0, "unsupported_af_coding_provider");
+
+        for unsupported in ["gemini", "cursor", "unknown-provider"] {
+            let err = build_af_op_argv(
+                "start",
+                &json!({
+                    "provider": unsupported,
+                    "task": "delegate work"
+                }),
+            )
+            .expect_err("legacy/unknown provider must fail fast");
+            assert_eq!(err.0, "invalid_provider");
+        }
+
+        let (codex_argv, _) = build_af_op_argv(
+            "start",
+            &json!({
+                "provider": "codex",
+                "task": "delegate work"
+            }),
+        )
+        .expect("codex argv")
+        .expect("some argv");
+        assert!(codex_argv.windows(2).any(|w| w == ["--provider", "codex"]));
     }
 }

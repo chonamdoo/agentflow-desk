@@ -297,10 +297,12 @@ struct ProbeRefreshBody<'a> {
     refresh: &'a str,
 }
 
-pub fn is_manual_refresh_only_provider(provider_kind: &str, account_id: &str) -> bool {
-    let kind = provider_kind.trim().to_ascii_lowercase();
-    let id = account_id.trim().to_ascii_lowercase();
-    matches!(kind.as_str(), "agy" | "antigravity") || id == "default:agy"
+pub fn is_manual_refresh_only_provider(
+    registry: &crate::types::ProviderRegistry,
+    provider_kind: &str,
+    account_id: &str,
+) -> bool {
+    registry.is_manual_refresh_only(provider_kind, account_id)
 }
 
 pub fn parse_provider_failover_event(raw: &RawEventEnvelope) -> Option<ProviderFailoverEvent> {

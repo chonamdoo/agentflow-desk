@@ -56,7 +56,7 @@ use tokio::runtime::Runtime;
 use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
 };
-use crate::af_workflow_codec::build_workflow_default_settings_patch;
+use crate::af_workflow_codec::build_workflow_default_settings_patch_with_registry;
 use crate::af_workflow_modal::AfWorkflowSave;
 use crate::bot_import_views::BotImportPreviewOutcome;
 
@@ -1726,6 +1726,7 @@ impl BackendController {
         patch_gen: u64,
         request: UpdateSessionRequest,
         expected_idle_provider: Option<String>,
+        registry: desk_protocol::ProviderRegistry,
     ) {
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionModelPatchFailed {
@@ -1740,7 +1741,15 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            let updated = match patch_session_model(&client, &session_id, &request, expected_idle_provider.as_deref()).await {
+            let updated = match patch_session_model(
+                &client,
+                &session_id,
+                &request,
+                expected_idle_provider.as_deref(),
+                &registry,
+            )
+            .await
+            {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = tx
@@ -1867,11 +1876,15 @@ impl BackendController {
         });
     }
 
-    pub fn refresh_all_provider_usage(&self, generation: u64) -> bool {
+    pub fn refresh_all_provider_usage(
+        &self,
+        generation: u64,
+        registry: desk_protocol::ProviderRegistry,
+    ) -> bool {
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.refresh) else { return false; };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client.probe_all_provider_accounts().await.map(|_| ()).map_err(|e| e.to_string());
+            let result = client.probe_all_provider_accounts(&registry).await.map(|_| ()).map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::UsageRefreshFinished(generation, request, result)).await;
         });
         true
@@ -4326,7 +4339,12 @@ impl BackendController {
         });
     }
 
-    pub fn save_af_composition(&self, save: AfWorkflowSave, req: AfSaveCompositionRequest) {
+    pub fn save_af_composition(
+        &self,
+        save: AfWorkflowSave,
+        req: AfSaveCompositionRequest,
+        registry: desk_protocol::ProviderRegistry,
+    ) {
         let origin = if save.model_default.is_some() {
             self.ordered_settings_client(save.connection, None)
                 .map(|(client, _, turn)| (client, Some(turn)))
@@ -4360,7 +4378,11 @@ impl BackendController {
                 && matches!(result.as_deref(), Ok(AfSaveCompositionOutcome::Saved(_)))
                 && active_connection.load(Ordering::Acquire) == save.connection
             {
-                let patch = build_workflow_default_settings_patch(&save.id, Some(default));
+                let patch = build_workflow_default_settings_patch_with_registry(
+                    &registry,
+                    &save.id,
+                    Some(default),
+                );
                 client.patch_settings(&patch).await.err().map(|error| error.to_string())
             } else {
                 None
@@ -5981,6 +6003,7 @@ async fn patch_session_model(
     session_id: &str,
     request: &UpdateSessionRequest,
     expected_idle_provider: Option<&str>,
+    registry: &desk_protocol::ProviderRegistry,
 ) -> Result<desk_protocol::Session, String> {
     if let Some(expected) = expected_idle_provider {
         let current = client
@@ -5991,8 +6014,8 @@ async fn patch_session_model(
         if current.status != SessionStatus::Idle || current.archived_at.is_some() {
             return Err("이 대화가 모델을 전환할 수 있는 상태가 아닙니다.".into());
         }
-        if !crate::normalize_session_provider_id(&current.provider)
-            .eq_ignore_ascii_case(crate::normalize_session_provider_id(expected))
+        if !crate::normalize_session_provider_id(registry, &current.provider)
+            .eq_ignore_ascii_case(&crate::normalize_session_provider_id(registry, expected))
         {
             return Err("이미 이 대화의 프로바이더가 변경됐습니다.".into());
         }
@@ -7296,7 +7319,7 @@ mod tests {
         assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
         backend.probe_provider_account(a, "default:agy".into());
         assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
-        assert!(!backend.refresh_all_provider_usage(a));
+        assert!(!backend.refresh_all_provider_usage(a, desk_protocol::ProviderRegistry::default()));
         assert!(backend.client_for_view(a).is_none());
         assert!(backend.client_for_view(b).is_some());
         for stream in [&backend.quota_requests.accounts, &backend.quota_requests.limits, &backend.quota_requests.report, &backend.quota_requests.refresh, &backend.quota_requests.login] {
@@ -7496,7 +7519,7 @@ mod tests {
                     modal.clone_builtin_template("core-stage1");
                     modal.select_default_provider(Some(provider));
                     let (save, req) = modal.begin_save().unwrap();
-                    backend.save_af_composition(save, req);
+                    backend.save_af_composition(save, req, modal.registry.clone());
                     modal
                 };
 

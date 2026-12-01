@@ -15,22 +15,26 @@ use af_redact::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::agent_instructions::load_effective_instructions;
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoomRoute, RoomRouteAction, RoomRouteSpec, RoutingCall, RoutingToolset};
 use crate::bot_chat_runner::{
-    bot_progress_label, build_bot_identity_prompt, build_bot_pass_invocation,
+    bot_progress_label, build_bot_identity_prompt,
     build_deep_drill_pass1_role_prompt, collect_pinned_skill_events_from_db,
     extract_rewritten_prompt, is_deep_drill_bot, resolve_bot_provider, resolve_mentioned_bot,
     strip_mention_boundary, strip_rewritten_prompt_tags, tool_profile_for_bot,
+};
+use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+use crate::providers::{
+    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, ProfileDirEnv,
+    ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, ProviderCli, ToolProfile,
-    UsagePersistenceTarget, UsageSnapshotSink, combine_role_and_shared_instructions,
-    is_agy_provider, merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, ToolProfile, UsagePersistenceTarget,
+    UsageSnapshotSink, merge_activity_events, persist_usage_snapshot,
+    resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
@@ -408,26 +412,6 @@ fn sanitize_room_cli_failure(message: &str) -> String {
     redacted
 }
 
-fn build_room_cli_invocation(
-    provider: &str,
-    prompt: &str,
-    model: Option<&str>,
-    agy_env: Option<&BTreeMap<String, String>>,
-    role_prompt: &str,
-    transcript_context: Option<&str>,
-    tool_profile: ToolProfile,
-) -> CliInvocation {
-    build_bot_pass_invocation(
-        provider,
-        prompt,
-        model,
-        agy_env,
-        role_prompt,
-        transcript_context,
-        tool_profile,
-    )
-}
-
 fn format_shared_room_transcript(
     messages: &[Value],
     bots_by_id: &HashMap<String, Value>,
@@ -682,14 +666,14 @@ struct RoomCliRunParams<'a> {
     snapshot: &'a RoomExecutionSnapshot,
     run_id: &'a str,
     cli: &'a ProviderCli,
-    provider: &'a str,
+    provider: SupportedProvider,
     account_id: Option<&'a str>,
     model: Option<&'a str>,
     agy_env: Option<&'a BTreeMap<String, String>>,
     bot_id: &'a str,
     display_name: &'a str,
     prompt: &'a str,
-    role_prompt: &'a str,
+    instructions: &'a TurnInstructions,
     transcript_context: Option<&'a str>,
     tool_profile: ToolProfile,
     routing: Option<&'a RoutingToolset>,
@@ -725,7 +709,7 @@ async fn persist_room_pass_usage(
             turn_id,
             thread_id: chain_key.to_string(),
             project_id: None,
-            provider: params.provider.to_string(),
+            provider: params.provider.id().to_string(),
             account_id: params.account_id.map(ToString::to_string),
             model: params.model.map(ToString::to_string),
             role: format!("bot:{}", params.bot_id),
@@ -743,18 +727,24 @@ async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let mut invocation = build_room_cli_invocation(
-        params.provider,
-        params.prompt,
-        params.model,
-        params.agy_env,
-        params.role_prompt,
-        params.transcript_context,
-        params.tool_profile,
-    );
-    if let Some(plan) = invocation.acp_turn.as_mut() {
-        plan.routing = params.routing.cloned();
-    }
+    let account_env = AccountRuntimeEnv {
+        env: params.agy_env.cloned().unwrap_or_default(),
+        env_remove: Vec::new(),
+    };
+    let transport = params.provider.launch(&TurnRequest {
+        prompt: params.prompt,
+        resume_token: None,
+        model: params.model,
+        effort: None,
+        instructions: params.instructions,
+        handoff_context: params.transcript_context,
+        permission: ResolvedPermission::for_bot(params.tool_profile),
+        isolation: IsolationScope::Bot,
+        account_env: &account_env,
+        routing: params.routing.cloned(),
+    });
+    let is_acp = transport.is_acp();
+    let provider_id = params.provider.id();
 
     emit_room_progress(
         params.runtime,
@@ -762,7 +752,7 @@ async fn run_room_cli_pass(
         params.snapshot.active_chain_id.as_deref(),
         params.bot_id,
         params.display_name,
-        params.provider,
+        provider_id,
         params.model,
         params.hop_number,
         params.effective_max_hops,
@@ -782,13 +772,16 @@ async fn run_room_cli_pass(
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
-        let mut cli_fut = std::pin::pin!(params.cli.run_with_progress_and_usage_sink_with_cancel(
-            params.provider,
-            &invocation,
-            heartbeat_interval,
-            Some(Arc::clone(&usage_sink)),
-            None,
-            Some(acp_cancel_rx),
+        let mut cli_fut = std::pin::pin!(run_turn(
+            params.cli,
+            &transport,
+            TurnHandles {
+                provider_label: provider_id,
+                heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                cancel_rx: Some(acp_cancel_rx),
+            },
             |signal| {
                 emit_room_progress(
                     params.runtime,
@@ -796,7 +789,7 @@ async fn run_room_cli_pass(
                     params.snapshot.active_chain_id.as_deref(),
                     params.bot_id,
                     params.display_name,
-                    params.provider,
+                    provider_id,
                     params.model,
                     params.hop_number,
                     params.effective_max_hops,
@@ -812,7 +805,7 @@ async fn run_room_cli_pass(
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                if invocation.acp_turn.is_some() {
+                if is_acp {
                     let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
                 }
                 RoomPassOutcome::Cancelled
@@ -827,7 +820,7 @@ async fn run_room_cli_pass(
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                if invocation.acp_turn.is_some() {
+                if is_acp {
                     let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
                 }
                 RoomPassOutcome::Stopped(trigger)
@@ -857,13 +850,13 @@ async fn run_room_cli_pass(
                                 "empty_cli_response",
                                 "모델이 답변을 반환하지 않았습니다.",
                             ),
-                            provider: Some(params.provider.to_string()),
+                            provider: Some(provider_id.to_string()),
                             model: params.model.map(ToString::to_string),
                         })
                     } else {
                         TurnExecutionResult::Succeeded(BotTurnOutput {
                             raw_text: out.parsed.text,
-                            provider: params.provider.to_string(),
+                            provider: provider_id.to_string(),
                             model: params.model.map(ToString::to_string),
                             tool_events: out.parsed.tool_events,
                             routing_call: out.routing_call.map(|call| *call),
@@ -879,7 +872,7 @@ async fn run_room_cli_pass(
                     persist_room_pass_usage(params, fallback.as_ref()).await;
                     TurnExecutionResult::Failed(BotTurnFailure {
                         error: err,
-                        provider: Some(params.provider.to_string()),
+                        provider: Some(provider_id.to_string()),
                         model: params.model.map(ToString::to_string),
                     })
                 }
@@ -926,7 +919,7 @@ async fn execute_single_room_bot_cli(
     })
     .await;
 
-    let (provider, model, account_id, instructions, skill_events) = match resolved {
+    let (raw_provider, model, account_id, instructions, skill_events) = match resolved {
         Ok(tuple) => tuple,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -937,9 +930,20 @@ async fn execute_single_room_bot_cli(
         }
     };
 
+    let provider = match SupportedProvider::from_id(&raw_provider) {
+        Ok(provider) => provider,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: CliTurnError::new("unsupported_provider", err.to_string()),
+                provider: Some(raw_provider),
+                model,
+            });
+        }
+    };
+
     let cli = match ProviderCli::resolve(
         &runtime.state,
-        &provider,
+        provider,
         &runtime.data_dir,
         &runtime.data_dir,
     ) {
@@ -947,13 +951,13 @@ async fn execute_single_room_bot_cli(
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
                 error: err,
-                provider: Some(provider),
+                provider: Some(provider.id().to_string()),
                 model,
             });
         }
     };
 
-    let agy_env = if provider == "agy" {
+    let agy_env = if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
         let home = resolve_user_home_dir(&runtime.data_dir);
         Some(
             resolve_agy_env_for_session(
@@ -973,25 +977,27 @@ async fn execute_single_room_bot_cli(
     let tool_profile = tool_profile_for_bot(bot);
     let transcript_context =
         format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
-    let routing = if is_agy_provider(&provider) {
-        room_routing_toolset(&snapshot.mode, targeted_single, active_members, &bot_id)
-    } else {
-        None
+    let routing = match provider.descriptor().capabilities.bot_routing {
+        BotRouting::DeskMcpTools => {
+            room_routing_toolset(&snapshot.mode, targeted_single, active_members, &bot_id)
+        }
+        BotRouting::ResponseTags => None,
     };
     let mode_contract = room_mode_contract(&snapshot.mode, targeted_single, routing.is_some());
-    let shared_instructions = load_effective_instructions(&runtime.data_dir, None);
+    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
 
     if !is_deep_drill_bot(bot) {
         let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
             bot,
             instructions: instructions.as_deref(),
-            shared_instructions: shared_instructions.as_deref(),
+            shared_instructions: None,
             snapshot,
             active_members,
             bots_by_id,
             mode_contract,
             remaining_hops,
         });
+        let turn_instructions = TurnInstructions::compose(Some(role_prompt), shared_instructions);
         let label = format!("{display_name} 응답 생성 중…");
         return match run_room_cli_pass(
             &RoomCliRunParams {
@@ -999,14 +1005,14 @@ async fn execute_single_room_bot_cli(
                 snapshot,
                 run_id,
                 cli: &cli,
-                provider: &provider,
+                provider,
                 account_id: account_id.as_deref(),
                 model: model.as_deref(),
                 agy_env: agy_env.as_ref(),
                 bot_id: &bot_id,
                 display_name: &display_name,
                 prompt: turn_prompt,
-                role_prompt: &role_prompt,
+                instructions: &turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile,
                 routing: routing.as_ref(),
@@ -1036,11 +1042,13 @@ async fn execute_single_room_bot_cli(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let pass1_role_prompt = combine_role_and_shared_instructions(
-        Some(build_deep_drill_pass1_role_prompt(&identity, pass1_instructions)),
+    let pass1_turn_instructions = TurnInstructions::compose(
+        Some(build_deep_drill_pass1_role_prompt(
+            &identity,
+            pass1_instructions,
+        )),
         shared_instructions.clone(),
-    )
-    .unwrap_or_default();
+    );
     let pass1_label = bot_progress_label(&display_name, "pass1");
     let pass1_output = match run_room_cli_pass(
         &RoomCliRunParams {
@@ -1048,14 +1056,14 @@ async fn execute_single_room_bot_cli(
             snapshot,
             run_id,
             cli: &cli,
-            provider: &provider,
+            provider,
             account_id: account_id.as_deref(),
             model: model.as_deref(),
             agy_env: agy_env.as_ref(),
             bot_id: &bot_id,
             display_name: &display_name,
             prompt: turn_prompt,
-            role_prompt: &pass1_role_prompt,
+            instructions: &pass1_turn_instructions,
             transcript_context: transcript_context.as_deref(),
             tool_profile: ToolProfile::NoTools,
             routing: None,
@@ -1097,13 +1105,15 @@ async fn execute_single_room_bot_cli(
     let pass2_role_prompt = build_room_role_prompt(&RoomRolePromptParams {
         bot,
         instructions: None,
-        shared_instructions: shared_instructions.as_deref(),
+        shared_instructions: None,
         snapshot,
         active_members,
         bots_by_id,
         mode_contract,
         remaining_hops,
     });
+    let pass2_turn_instructions =
+        TurnInstructions::compose(Some(pass2_role_prompt), shared_instructions);
     let pass2_label = bot_progress_label(&display_name, "pass2");
     match run_room_cli_pass(
         &RoomCliRunParams {
@@ -1111,14 +1121,14 @@ async fn execute_single_room_bot_cli(
             snapshot,
             run_id,
             cli: &cli,
-            provider: &provider,
+            provider,
             account_id: account_id.as_deref(),
             model: model.as_deref(),
             agy_env: agy_env.as_ref(),
             bot_id: &bot_id,
             display_name: &display_name,
             prompt: &pass2_prompt,
-            role_prompt: &pass2_role_prompt,
+            instructions: &pass2_turn_instructions,
             transcript_context: transcript_context.as_deref(),
             tool_profile,
             routing: routing.as_ref(),
@@ -1137,7 +1147,9 @@ async fn execute_single_room_bot_cli(
             merge_activity_events(&mut combined_events, &pass1_output.tool_events);
             merge_activity_events(&mut combined_events, &out.tool_events);
             out.tool_events = combined_events;
-            if !is_agy_provider(&out.provider) {
+            if SupportedProvider::from_id(&out.provider)
+                .is_ok_and(|p| p.descriptor().capabilities.bot_routing != BotRouting::DeskMcpTools)
+            {
                 out.raw_text = strip_rewritten_prompt_tags(&out.raw_text);
             }
             TurnExecutionResult::Succeeded(out)
@@ -1417,7 +1429,9 @@ async fn execute_room_chain(
                 tool_events,
                 routing_call,
             }) => {
-                let parsed = redact_parsed_room_response(if is_agy_provider(&provider) {
+                let uses_mcp_routing = SupportedProvider::from_id(&provider)
+                    .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
+                let parsed = redact_parsed_room_response(if uses_mcp_routing {
                     parse_routed_room_response(&raw_text, routing_call)
                 } else {
                     parse_room_response(&strip_rewritten_prompt_tags(&raw_text))
@@ -1764,7 +1778,7 @@ mod tests {
         )
         .expect("write global instructions");
 
-        let shared = load_effective_instructions(&dir, None);
+        let shared = crate::providers::EffectiveInstructions::load(&dir, None);
         let bot = json!({ "botId": "bot-a", "displayName": "Alpha", "role": "reviewer" });
         let mut bots_by_id = HashMap::new();
         bots_by_id.insert("bot-a".to_string(), bot.clone());

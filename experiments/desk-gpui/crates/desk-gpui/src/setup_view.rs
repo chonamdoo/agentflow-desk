@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::process::Command;
 
 use desk_protocol::{
-    SetupCheck, SetupCheckState, SetupCommand, SetupStatusResponse,
+    ProviderRegistry, SetupCheck, SetupCheckState, SetupCommand, SetupStatusResponse,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, div,
@@ -17,34 +17,14 @@ use crate::theme::{
 };
 use crate::ui_components::render_centered_block_scroll_viewport;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrimarySetupToolSpec {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub default_login_command: &'static str,
-    pub subtitle: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupToolSpec {
+    pub id: String,
+    pub display_name: String,
+    pub default_login_command: String,
+    pub subtitle: String,
+    pub login_deferred_to_session: bool,
 }
-
-pub const PRIMARY_SETUP_TOOLS: [PrimarySetupToolSpec; 3] = [
-    PrimarySetupToolSpec {
-        id: "claude",
-        display_name: "Claude Code",
-        default_login_command: "claude login",
-        subtitle: "Anthropic 구독 CLI",
-    },
-    PrimarySetupToolSpec {
-        id: "codex",
-        display_name: "Codex",
-        default_login_command: "codex login",
-        subtitle: "OpenAI 구독 CLI",
-    },
-    PrimarySetupToolSpec {
-        id: "agy",
-        display_name: "Antigravity (agy)",
-        default_login_command: "agy acp --login",
-        subtitle: "Antigravity 구독 CLI",
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupAction {
@@ -65,6 +45,7 @@ pub enum SetupAction {
 
 #[derive(Debug, Clone, Default)]
 pub struct SetupViewState {
+    pub registry: ProviderRegistry,
     pub status: Option<SetupStatusResponse>,
     pub loading: bool,
     pub completing: bool,
@@ -78,6 +59,7 @@ pub struct SetupViewState {
 
 impl SetupViewState {
     pub fn reset_for_new_connection(&mut self) {
+        self.registry = ProviderRegistry::default();
         self.status = None;
         self.loading = false;
         self.completing = false;
@@ -98,20 +80,46 @@ impl SetupViewState {
     pub fn ready_provider_count(&self) -> usize {
         self.status
             .as_ref()
-            .map(SetupStatusResponse::ready_primary_provider_count)
+            .map(|s| s.ready_primary_provider_count(&self.registry))
             .unwrap_or(0)
     }
 
-    pub fn has_installed_neutral_agy(&self) -> bool {
-        self.status
-            .as_ref()
-            .and_then(|s| s.check_by_id("agy"))
-            .is_some_and(SetupCheck::is_neutral_unverified)
+    pub fn installed_neutral_deferred_label(&self) -> Option<String> {
+        let status = self.status.as_ref()?;
+        let check = status.checks.iter().find(|c| c.is_neutral_unverified())?;
+        let label = if !check.label.trim().is_empty() {
+            check.label.trim().to_string()
+        } else {
+            self.registry.setup_label(&check.id)
+        };
+        Some(label)
+    }
+
+    pub fn setup_tool_specs(&self) -> Vec<SetupToolSpec> {
+        self.registry
+            .descriptors()
+            .iter()
+            .map(|desc| {
+                let display_name = if !desc.setup_label.trim().is_empty() {
+                    desc.setup_label.clone()
+                } else {
+                    self.registry.display_name(&desc.id)
+                };
+                SetupToolSpec {
+                    id: desc.id.clone(),
+                    display_name,
+                    default_login_command: desc.login_command.clone().unwrap_or_default(),
+                    subtitle: desc.setup_subtitle.clone(),
+                    login_deferred_to_session: desc.login_deferred_to_session,
+                }
+            })
+            .collect()
     }
 }
 
 pub fn should_auto_enter_setup(
     status: &SetupStatusResponse,
+    registry: &ProviderRegistry,
     settings_setup_completed: bool,
     already_evaluated: bool,
     user_navigated_away: bool,
@@ -124,11 +132,11 @@ pub fn should_auto_enter_setup(
     {
         return false;
     }
-    status.ready_primary_provider_count() == 0
+    status.ready_primary_provider_count(registry) == 0
 }
 
 pub fn setup_row_badge(
-    tool_id: &str,
+    login_deferred_to_session: bool,
     check: Option<&SetupCheck>,
     loading: bool,
 ) -> (&'static str, &'static str, StatusTone) {
@@ -136,12 +144,12 @@ pub fn setup_row_badge(
         return ("◌", "확인 중", StatusTone::Idle);
     }
     let Some(c) = check else {
-        if tool_id == "agy" {
+        if login_deferred_to_session {
             return ("◌", "세션 시작 시 확인", StatusTone::Idle);
         }
         return ("○", "미확인", StatusTone::Idle);
     };
-    if tool_id == "agy" {
+    if c.login_deferred_to_session || login_deferred_to_session {
         if !c.installed {
             return ("○", "미설치", StatusTone::Idle);
         }
@@ -190,7 +198,7 @@ pub fn format_setup_command(fix: &SetupCommand) -> String {
     parts.join(" ")
 }
 
-pub fn resolve_tool_command(spec: &PrimarySetupToolSpec, check: Option<&SetupCheck>) -> (String, bool) {
+pub fn resolve_tool_command(spec: &SetupToolSpec, check: Option<&SetupCheck>) -> (String, bool) {
     if let Some(c) = check
         && let Some(fix) = &c.fix
     {
@@ -201,19 +209,21 @@ pub fn resolve_tool_command(spec: &PrimarySetupToolSpec, check: Option<&SetupChe
         }
     }
     let use_login_api = check.map(|c| c.installed).unwrap_or(true);
-    (spec.default_login_command.to_string(), use_login_api)
+    (spec.default_login_command.clone(), use_login_api)
 }
 
-fn resolve_tool_message(spec: &PrimarySetupToolSpec, check: Option<&SetupCheck>, loading: bool) -> String {
+fn resolve_tool_message(spec: &SetupToolSpec, check: Option<&SetupCheck>, loading: bool) -> String {
     if loading && check.is_none() {
         return "설치 및 로그인 상태를 확인하고 있습니다.".to_string();
     }
+    let deferred = spec.login_deferred_to_session
+        || check.is_some_and(|c| c.login_deferred_to_session);
     if let Some(c) = check {
         let trimmed = c.message.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        if spec.id == "agy" && c.installed && c.logged_in.is_none() {
+        if deferred && c.installed && c.logged_in.is_none() {
             return "세션 시작 시 로그인 상태를 확인합니다.".to_string();
         }
         if !c.installed {
@@ -223,7 +233,7 @@ fn resolve_tool_message(spec: &PrimarySetupToolSpec, check: Option<&SetupCheck>,
             return "바로 사용할 수 있습니다.".to_string();
         }
     }
-    if spec.id == "agy" {
+    if deferred {
         return "세션 시작 시 로그인 상태를 확인합니다.".to_string();
     }
     "터미널에서 로그인 명령을 실행한 뒤 다시 확인을 눌러 주세요.".to_string()
@@ -374,21 +384,72 @@ fn secondary_btn(
         .child(label.into())
 }
 
+struct SetupRowProbeKeys {
+    meta_chip: &'static str,
+    message: &'static str,
+    details: &'static str,
+    details_first: &'static str,
+    details_last: &'static str,
+    title: &'static str,
+    badge: &'static str,
+    cmd: &'static str,
+    actions: &'static str,
+}
+
+macro_rules! setup_row_probe_entry {
+    ($idx:expr) => {
+        SetupRowProbeKeys {
+            meta_chip: concat!("setup-row-", $idx, "-meta-chip"),
+            message: concat!("setup-row-", $idx, "-message"),
+            details: concat!("setup-row-", $idx, "-details"),
+            details_first: concat!("setup-row-", $idx, "-details-first"),
+            details_last: concat!("setup-row-", $idx, "-details-last"),
+            title: concat!("setup-row-", $idx, "-title"),
+            badge: concat!("setup-row-", $idx, "-badge"),
+            cmd: concat!("setup-row-", $idx, "-cmd"),
+            actions: concat!("setup-row-", $idx, "-actions"),
+        }
+    };
+}
+
+const SETUP_ROW_PROBE_KEYS: [SetupRowProbeKeys; 16] = [
+    setup_row_probe_entry!(0),
+    setup_row_probe_entry!(1),
+    setup_row_probe_entry!(2),
+    setup_row_probe_entry!(3),
+    setup_row_probe_entry!(4),
+    setup_row_probe_entry!(5),
+    setup_row_probe_entry!(6),
+    setup_row_probe_entry!(7),
+    setup_row_probe_entry!(8),
+    setup_row_probe_entry!(9),
+    setup_row_probe_entry!(10),
+    setup_row_probe_entry!(11),
+    setup_row_probe_entry!(12),
+    setup_row_probe_entry!(13),
+    setup_row_probe_entry!(14),
+    setup_row_probe_entry!(15),
+];
+
 fn render_setup_tool_row(
     idx: usize,
-    spec: &PrimarySetupToolSpec,
+    spec: &SetupToolSpec,
     check: Option<&SetupCheck>,
     state: &SetupViewState,
     palette: &'static ThemePalette,
     on_action: impl Fn(SetupAction) + Clone + 'static,
     probe: Option<LayoutProbe>,
 ) -> Div {
-    let (badge_glyph, badge_label, badge_tone) = setup_row_badge(spec.id, check, state.loading);
+    let (badge_glyph, badge_label, badge_tone) = setup_row_badge(
+        spec.login_deferred_to_session,
+        check,
+        state.loading,
+    );
     let message = resolve_tool_message(spec, check, state.loading);
     let (command, use_login_api) = resolve_tool_command(spec, check);
-    let is_opening = state.opening_terminal_tool.as_deref() == Some(spec.id);
+    let is_opening = state.opening_terminal_tool.as_deref() == Some(spec.id.as_str());
     let has_details = check.is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
-    let details_open = state.expanded_details.contains(spec.id);
+    let details_open = state.expanded_details.contains(spec.id.as_str());
 
     let meta_chip = check.and_then(|c| {
         let mut parts: Vec<String> = Vec::new();
@@ -405,51 +466,16 @@ fn render_setup_tool_row(
         }
     });
 
-    let meta_chip_key: &'static str = match idx {
-        0 => "setup-row-0-meta-chip",
-        1 => "setup-row-1-meta-chip",
-        _ => "setup-row-2-meta-chip",
-    };
-    let message_key: &'static str = match idx {
-        0 => "setup-row-0-message",
-        1 => "setup-row-1-message",
-        _ => "setup-row-2-message",
-    };
-    let details_key: &'static str = match idx {
-        0 => "setup-row-0-details",
-        1 => "setup-row-1-details",
-        _ => "setup-row-2-details",
-    };
-    let details_first_key: &'static str = match idx {
-        0 => "setup-row-0-details-first",
-        1 => "setup-row-1-details-first",
-        _ => "setup-row-2-details-first",
-    };
-    let details_last_key: &'static str = match idx {
-        0 => "setup-row-0-details-last",
-        1 => "setup-row-1-details-last",
-        _ => "setup-row-2-details-last",
-    };
-    let title_key: &'static str = match idx {
-        0 => "setup-row-0-title",
-        1 => "setup-row-1-title",
-        _ => "setup-row-2-title",
-    };
-    let badge_key: &'static str = match idx {
-        0 => "setup-row-0-badge",
-        1 => "setup-row-1-badge",
-        _ => "setup-row-2-badge",
-    };
-    let cmd_key: &'static str = match idx {
-        0 => "setup-row-0-cmd",
-        1 => "setup-row-1-cmd",
-        _ => "setup-row-2-cmd",
-    };
-    let actions_key: &'static str = match idx {
-        0 => "setup-row-0-actions",
-        1 => "setup-row-1-actions",
-        _ => "setup-row-2-actions",
-    };
+    let keys = &SETUP_ROW_PROBE_KEYS[idx.min(SETUP_ROW_PROBE_KEYS.len() - 1)];
+    let meta_chip_key = keys.meta_chip;
+    let message_key = keys.message;
+    let details_key = keys.details;
+    let details_first_key = keys.details_first;
+    let details_last_key = keys.details_last;
+    let title_key = keys.title;
+    let badge_key = keys.badge;
+    let cmd_key = keys.cmd;
+    let actions_key = keys.actions;
 
     let header_row = div()
         .w_full()
@@ -488,17 +514,19 @@ fn render_setup_tool_row(
                         .line_height(px(19.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child(spec.display_name),
+                        .child(spec.display_name.clone()),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(spec.subtitle),
-                ),
+                .when(!spec.subtitle.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.text_tertiary))
+                            .child(spec.subtitle.clone()),
+                    )
+                }),
         )
         .child(status_pill(palette, badge_glyph, badge_label, badge_tone));
 
@@ -577,7 +605,7 @@ fn render_setup_tool_row(
                 .text_size(px(11.5))
                 .line_height(px(16.0))
                 .text_color(rgb(palette.fg))
-                .child(command),
+                .child(command.clone()),
         )
         .child(
             div()
@@ -629,12 +657,14 @@ fn render_setup_tool_row(
         .flex_col()
         .gap(px(8.0))
         .when_some(probe.clone(), |el, p| {
+            let has_cmd = !command.trim().is_empty();
+            let details_child_idx = if has_cmd { 4 } else { 3 };
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
                     if let Some(msg) = children.get(1).copied() {
                         map.insert(message_key, msg);
                     }
-                    if show_details && let Some(details) = children.get(4).copied() {
+                    if show_details && let Some(details) = children.get(details_child_idx).copied() {
                         map.insert(details_key, details);
                     }
                 }
@@ -649,8 +679,10 @@ fn render_setup_tool_row(
                 .line_height(px(type_scale::LH_UI))
                 .text_color(rgb(palette.text_secondary))
                 .child(message),
-        )
-        .child(cmd_well);
+        );
+    if !command.trim().is_empty() {
+        row = row.child(cmd_well);
+    }
 
     if has_details && let Some(c) = check {
         let toggle_cb = on_action.clone();
@@ -753,7 +785,7 @@ pub fn render_setup_body_observed(
     let (primary_bg, primary_fg) = primary_action_style(palette, !state.completing);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let ready_count = state.ready_provider_count();
-    let agy_neutral = state.has_installed_neutral_agy();
+    let deferred_label = state.installed_neutral_deferred_label();
 
     let footer_summary = if state.loading && state.status.is_none() {
         "설치된 CLI 상태를 확인하고 있습니다. 지금 건너뛰고 나중에 설정해도 됩니다.".to_string()
@@ -761,9 +793,8 @@ pub fn render_setup_body_observed(
         format!(
             "준비된 프로바이더 {ready_count}개 · 바로 시작하거나 추가 CLI에 로그인할 수 있습니다."
         )
-    } else if agy_neutral {
-        "Antigravity (agy)가 감지되었습니다. 로그인 상태는 첫 세션 시작 시 확인합니다."
-            .to_string()
+    } else if let Some(label) = deferred_label {
+        format!("{label} CLI가 감지되었습니다. 로그인 상태는 첫 세션 시작 시 확인합니다.")
     } else {
         "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다."
             .to_string()
@@ -938,21 +969,43 @@ pub fn render_setup_body_observed(
         );
     }
 
+    let specs = state.setup_tool_specs();
     let mut list = div().w_full().flex().flex_col().gap(px(10.0));
-    for (idx, spec) in PRIMARY_SETUP_TOOLS.iter().enumerate() {
-        let check = state
-            .status
-            .as_ref()
-            .and_then(|s| s.check_by_id(spec.id));
-        list = list.child(render_setup_tool_row(
-            idx,
-            spec,
-            check,
-            state,
-            palette,
-            on_action.clone(),
-            probe.clone(),
-        ));
+    if specs.is_empty() {
+        let empty_copy = if state.loading {
+            "프로바이더 목록과 설치 상태를 불러오고 있습니다."
+        } else {
+            "등록된 프로바이더가 없습니다. 서버 연결 후 다시 확인해 주세요."
+        };
+        list = list.child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.text_tertiary))
+                .child(empty_copy),
+        );
+    } else {
+        for (idx, spec) in specs.iter().enumerate() {
+            let check = state
+                .status
+                .as_ref()
+                .and_then(|s| s.check_by_id(&spec.id));
+            list = list.child(render_setup_tool_row(
+                idx,
+                spec,
+                check,
+                state,
+                palette,
+                on_action.clone(),
+                probe.clone(),
+            ));
+        }
     }
     card = card.child(list);
 
@@ -1080,6 +1133,7 @@ mod tests {
         state: SetupCheckState,
         installed: bool,
         logged_in: Option<bool>,
+        login_deferred_to_session: bool,
         message: &str,
     ) -> SetupCheck {
         SetupCheck {
@@ -1097,56 +1151,94 @@ mod tests {
             detail: None,
             broken: Vec::new(),
             fix: None,
+            login_deferred_to_session,
             duration_ms: 10,
         }
     }
 
+    fn sample_registry() -> ProviderRegistry {
+        ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                setup_label: "Claude Code".to_string(),
+                setup_subtitle: "Anthropic 구독 CLI".to_string(),
+                login_command: Some("claude login".to_string()),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                setup_label: "Codex".to_string(),
+                setup_subtitle: "OpenAI 구독 CLI".to_string(),
+                login_command: Some("codex login".to_string()),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                setup_label: "Antigravity (agy)".to_string(),
+                setup_subtitle: "Antigravity 구독 CLI".to_string(),
+                login_command: Some("agy acp --login".to_string()),
+                login_deferred_to_session: true,
+                ..Default::default()
+            },
+        ])
+    }
+
     #[test]
     fn auto_entry_triggers_only_when_incomplete_and_zero_providers_ready() {
+        let registry = sample_registry();
         let none_ready = SetupStatusResponse {
             checked_at: None,
             setup_completed: false,
             setup: None,
             ready: false,
             checks: vec![
-                make_check("claude", SetupCheckState::Missing, true, Some(false), "로그인 필요"),
-                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
-                make_check("agy", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("claude", SetupCheckState::Missing, true, Some(false), false, "로그인 필요"),
+                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
             ],
             warnings: Vec::new(),
         };
-        assert!(should_auto_enter_setup(&none_ready, false, false, false));
-        assert!(!should_auto_enter_setup(&none_ready, true, false, false));
-        assert!(!should_auto_enter_setup(&none_ready, false, true, false));
-        assert!(!should_auto_enter_setup(&none_ready, false, false, true));
+        assert!(should_auto_enter_setup(&none_ready, &registry, false, false, false));
+        assert!(!should_auto_enter_setup(&none_ready, &registry, true, false, false));
+        assert!(!should_auto_enter_setup(&none_ready, &registry, false, true, false));
+        assert!(!should_auto_enter_setup(&none_ready, &registry, false, false, true));
 
         let completed = SetupStatusResponse {
             setup_completed: true,
             ..none_ready.clone()
         };
-        assert!(!should_auto_enter_setup(&completed, false, false, false));
+        assert!(!should_auto_enter_setup(&completed, &registry, false, false, false));
 
         let claude_ready = SetupStatusResponse {
             ready: true,
             checks: vec![
-                make_check("claude", SetupCheckState::Ok, true, Some(true), "준비됨"),
-                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
-                make_check("agy", SetupCheckState::Missing, false, None, "미설치"),
+                make_check("claude", SetupCheckState::Ok, true, Some(true), false, "준비됨"),
+                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
             ],
             ..none_ready.clone()
         };
-        assert!(!should_auto_enter_setup(&claude_ready, false, false, false));
+        assert!(!should_auto_enter_setup(&claude_ready, &registry, false, false, false));
 
         let agy_installed_neutral = SetupStatusResponse {
             ready: true,
             checks: vec![
-                make_check("claude", SetupCheckState::Missing, false, None, "미설치"),
-                make_check("codex", SetupCheckState::Missing, false, None, "미설치"),
-                make_check("agy", SetupCheckState::Unknown, true, None, "세션 시작 시 확인"),
+                make_check("claude", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check("agy", SetupCheckState::Unknown, true, None, true, "세션 시작 시 확인"),
             ],
             ..none_ready
         };
-        assert!(!should_auto_enter_setup(&agy_installed_neutral, false, false, false));
+        assert!(!should_auto_enter_setup(
+            &agy_installed_neutral,
+            &registry,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -1156,26 +1248,27 @@ mod tests {
             SetupCheckState::Unknown,
             true,
             None,
+            true,
             "세션 시작 시 확인",
         );
-        let (_, label, tone) = setup_row_badge("agy", Some(&agy_unknown), false);
+        let (_, label, tone) = setup_row_badge(true, Some(&agy_unknown), false);
         assert_eq!(label, "세션 시작 시 확인");
         assert_eq!(tone, StatusTone::Idle);
 
-        let claude_ok = make_check("claude", SetupCheckState::Ok, true, Some(true), "준비됨");
+        let claude_ok = make_check("claude", SetupCheckState::Ok, true, Some(true), false, "준비됨");
         assert_eq!(
-            setup_row_badge("claude", Some(&claude_ok), false).2,
+            setup_row_badge(false, Some(&claude_ok), false).2,
             StatusTone::Done
         );
 
         let codex_login =
-            make_check("codex", SetupCheckState::Missing, true, Some(false), "로그인 필요");
-        let (_, label, tone) = setup_row_badge("codex", Some(&codex_login), false);
+            make_check("codex", SetupCheckState::Missing, true, Some(false), false, "로그인 필요");
+        let (_, label, tone) = setup_row_badge(false, Some(&codex_login), false);
         assert_eq!(label, "로그인 필요");
         assert_eq!(tone, StatusTone::Needs);
 
-        let missing = make_check("claude", SetupCheckState::Missing, false, None, "미설치");
-        let (_, label, tone) = setup_row_badge("claude", Some(&missing), false);
+        let missing = make_check("claude", SetupCheckState::Missing, false, None, false, "미설치");
+        let (_, label, tone) = setup_row_badge(false, Some(&missing), false);
         assert_eq!(label, "미설치");
         assert_eq!(tone, StatusTone::Idle);
     }

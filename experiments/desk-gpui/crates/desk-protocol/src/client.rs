@@ -76,9 +76,7 @@ struct StartFreshRoleBody<'a> {
     session_id: &'a str,
 }
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "cursor", "gemini", "agy"];
-
-fn validate_known_provider_id(provider_id: &str) -> Result<&str, DeskError> {
+fn validate_provider_path_segment(provider_id: &str) -> Result<&str, DeskError> {
     let clean_id = provider_id.trim();
     if clean_id.is_empty()
         || clean_id.contains('\0')
@@ -87,10 +85,9 @@ fn validate_known_provider_id(provider_id: &str) -> Result<&str, DeskError> {
         || clean_id.contains('?')
         || clean_id.contains('#')
         || matches!(clean_id, "." | "..")
-        || !KNOWN_PROVIDER_IDS.contains(&clean_id)
     {
         return Err(DeskError::InvalidConfig(format!(
-            "provider_id must be one of the known provider IDs: {clean_id}"
+            "provider_id must be a single non-empty path segment: {clean_id}"
         )));
     }
     Ok(clean_id)
@@ -283,7 +280,7 @@ impl DeskClient {
         provider_id: &str,
         enabled: bool,
     ) -> Result<serde_json::Value, DeskError> {
-        let clean_id = validate_known_provider_id(provider_id)?;
+        let clean_id = validate_provider_path_segment(provider_id)?;
         let mut url = self.config.http_url("api/providers")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
@@ -963,6 +960,7 @@ impl DeskClient {
 
     pub async fn probe_all_provider_accounts(
         &self,
+        registry: &crate::types::ProviderRegistry,
     ) -> Result<ProviderAccountsListResponse, DeskError> {
         let url = self.config.http_url("api/provider-accounts/probe-all")?;
         let response = self
@@ -982,6 +980,7 @@ impl DeskClient {
                     if item.account.enabled
                         && item.account.archived_at.is_none()
                         && !crate::provider_accounts::is_manual_refresh_only_provider(
+                            registry,
                             &item.account.provider_kind,
                             &item.account.id,
                         )
@@ -1615,10 +1614,17 @@ mod tests {
         let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
         let client = DeskClient::new(cfg).unwrap();
 
-        let direct = client.probe_all_provider_accounts().await.unwrap();
+        let empty_registry = crate::types::ProviderRegistry::default();
+        let direct = client
+            .probe_all_provider_accounts(&empty_registry)
+            .await
+            .unwrap();
         assert!(direct.accounts.is_empty());
 
-        let fallback = client.probe_all_provider_accounts().await.unwrap();
+        let fallback = client
+            .probe_all_provider_accounts(&empty_registry)
+            .await
+            .unwrap();
         assert!(fallback.accounts.is_empty());
 
         server.await.unwrap();
@@ -1745,7 +1751,21 @@ mod tests {
 
         let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
         let client = DeskClient::new(cfg).unwrap();
-        let res = client.probe_all_provider_accounts().await.unwrap();
+        let registry = crate::types::ProviderRegistry::new(vec![
+            crate::types::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                manual_refresh_only: true,
+                ..Default::default()
+            },
+            crate::types::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                manual_refresh_only: false,
+                ..Default::default()
+            },
+        ]);
+        let res = client.probe_all_provider_accounts(&registry).await.unwrap();
         assert_eq!(res.accounts.len(), 2);
 
         server.await.unwrap();
@@ -1865,10 +1885,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            for (expected_path, expected_enabled) in [
+            for (idx, (expected_path, expected_enabled)) in [
+                ("/api/providers/unknown", false),
                 ("/api/providers/codex", false),
                 ("/api/providers/codex", true),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
@@ -1881,19 +1905,33 @@ mod tests {
                 let body_json: serde_json::Value =
                     serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
                 assert_eq!(body_json, json!({ "enabled": expected_enabled }));
-                let disabled_list = if expected_enabled {
-                    json!([])
+                let (status_line, resp_body) = if idx == 0 {
+                    (
+                        "400 Bad Request",
+                        json!({
+                            "error": "unknown_provider",
+                            "message": "Unknown provider: unknown"
+                        })
+                        .to_string(),
+                    )
                 } else {
-                    json!(["codex"])
+                    let disabled_list = if expected_enabled {
+                        json!([])
+                    } else {
+                        json!(["codex"])
+                    };
+                    (
+                        "200 OK",
+                        json!({
+                            "id": "codex",
+                            "enabled": expected_enabled,
+                            "disabled": disabled_list,
+                        })
+                        .to_string(),
+                    )
                 };
-                let resp_body = json!({
-                    "id": "codex",
-                    "enabled": expected_enabled,
-                    "disabled": disabled_list,
-                })
-                .to_string();
                 let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     resp_body.len(),
                     resp_body
                 );
@@ -1907,10 +1945,12 @@ mod tests {
         for bad_id in [
             "",
             "   ",
+            ".",
+            "..",
             "../claude",
             "claude/sub",
             "claude?x=1",
-            "unknown",
+            "claude#x",
         ] {
             assert!(
                 matches!(
@@ -1920,6 +1960,11 @@ mod tests {
                 "expected InvalidConfig for '{bad_id}'"
             );
         }
+
+        assert!(matches!(
+            client.set_provider_enabled("unknown", false).await,
+            Err(DeskError::HttpStatus { status: 400, .. })
+        ));
 
         let disabled_resp = client.set_provider_enabled("codex", false).await.unwrap();
         assert_eq!(disabled_resp["id"], "codex");

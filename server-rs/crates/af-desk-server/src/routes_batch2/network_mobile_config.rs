@@ -20,6 +20,7 @@ use crate::agent_instructions::{
     sync_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
 };
@@ -462,8 +463,24 @@ async fn handle_agent_config(
     if path == "/agent-config/file" {
         return match *method {
             Method::GET => {
-                let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
-                let rel = q.get("path").map(String::as_str).unwrap_or("CLAUDE.md");
+                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty()) else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Missing root parameter",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                let Some(rel) = q.get("path").map(String::as_str).filter(|s| !s.is_empty()) else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Missing path parameter",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
                 let query_pid = q
                     .get("projectId")
                     .map(String::as_str)
@@ -511,11 +528,32 @@ async fn handle_agent_config(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let root_name = body.get("root").and_then(Value::as_str).unwrap_or("claude");
-                let rel = body
+                let Some(root_name) = body
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Missing root field",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                let Some(rel) = body
                     .get("path")
                     .and_then(Value::as_str)
-                    .unwrap_or("CLAUDE.md");
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Missing path field",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
                 let content = match body.get("content") {
                     None => "",
                     Some(Value::String(s)) => s.as_str(),
@@ -641,7 +679,15 @@ async fn handle_agent_config(
                 ))
             }
             Method::DELETE => {
-                let root_name = q.get("root").map(String::as_str).unwrap_or("claude");
+                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty()) else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Missing root parameter",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
                 let rel = q.get("path").map(String::as_str).unwrap_or("");
                 let query_pid = q
                     .get("projectId")
@@ -792,11 +838,32 @@ async fn handle_agent_config(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let root_name = body.get("root").and_then(Value::as_str).unwrap_or("claude");
-            let rel = body
+            let Some(root_name) = body
+                .get("root")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Missing root field",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let Some(rel) = body
                 .get("path")
                 .and_then(Value::as_str)
-                .unwrap_or("CLAUDE.md");
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Missing path field",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
             let content = match body.get("content") {
                 None => "",
                 Some(Value::String(s)) => s.as_str(),
@@ -1229,22 +1296,8 @@ async fn resolve_agent_config_file_target(
         });
     }
 
-    let base = match root_name {
-        "claude" => PathBuf::from(home).join(".claude"),
-        "codex" => PathBuf::from(home).join(".codex"),
-        "project" => {
-            let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
-                return Err(json_error_opts(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Invalid root",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            };
-            proj_dir
-        }
-        _ => {
+    let base = if root_name == "project" {
+        let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -1252,7 +1305,18 @@ async fn resolve_agent_config_file_target(
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
+        };
+        proj_dir
+    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
+        PathBuf::from(home).join(cr.dir)
+    } else {
+        return Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid root",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     };
 
     if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, home) {
@@ -1313,7 +1377,7 @@ async fn resolve_agent_config_file_target(
             ));
         }
         base.join(&normalized_rel)
-    } else if matches!(root_name, "claude" | "codex") {
+    } else if SupportedProvider::by_config_root(root_name).is_some() {
         base.join(&normalized_rel)
     } else {
         return Err(json_error_opts(

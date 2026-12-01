@@ -13,7 +13,8 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-use crate::agy_account::{is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::providers::SupportedProvider;
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch4::{Batch4State, EVENT_DRAIN_PAGE_SIZE};
 
@@ -325,10 +326,16 @@ async fn resolve_pty_ready_payload(
     data_dir: Option<&PathBuf>,
 ) -> Value {
     let q = parse_query_map(raw_query);
-    let requested_provider = q
+    let requested_provider_enum = q
         .get("provider")
-        .map(|s| normalize_provider_id(s).to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(|s| SupportedProvider::from_id(s).ok());
+    let requested_provider = requested_provider_enum
+        .map(|p| p.id().to_string())
+        .or_else(|| {
+            q.get("provider")
+                .map(|s| normalize_provider_id(s).to_string())
+                .filter(|s| !s.is_empty())
+        });
     let requested_account_id = q
         .get("accountId")
         .map(|s| s.trim().to_string())
@@ -349,25 +356,28 @@ async fn resolve_pty_ready_payload(
             .copied()
     });
 
-    let is_agy_requested = requested_provider.as_deref() == Some("agy")
+    let agy_provider = SupportedProvider::Agy;
+    let is_agy_provider_str = |raw: &str| SupportedProvider::from_id(raw) == Ok(agy_provider);
+
+    let is_agy_requested = requested_provider_enum == Some(agy_provider)
         || requested_account_id
             .as_deref()
-            .is_some_and(is_legacy_agy_alias)
+            .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
         || requested_exact
             .and_then(|acc| acc.get("providerKind").and_then(Value::as_str))
-            .is_some_and(|pk| normalize_provider_id(pk) == "agy");
+            .is_some_and(is_agy_provider_str);
 
     let active_agy = enabled_accounts
         .iter()
         .find(|acc| {
             acc.get("providerKind")
                 .and_then(Value::as_str)
-                .is_some_and(|pk| normalize_provider_id(pk) == "agy")
+                .is_some_and(is_agy_provider_str)
         })
         .copied();
 
-    let use_agy = if let Some(ref prov) = requested_provider {
-        prov == "agy"
+    let use_agy = if requested_provider_enum.is_some() || requested_provider.is_some() {
+        requested_provider_enum == Some(agy_provider)
     } else {
         is_agy_requested || (requested_account_id.is_none() && active_agy.is_some())
     };
@@ -375,14 +385,14 @@ async fn resolve_pty_ready_payload(
     let matched_account: Option<&Value> = if use_agy {
         if requested_account_id
             .as_deref()
-            .is_some_and(is_legacy_agy_alias)
+            .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
         {
             None
         } else if let Some(acc) = requested_exact
             && acc
                 .get("providerKind")
                 .and_then(Value::as_str)
-                .is_some_and(|pk| normalize_provider_id(pk) == "agy")
+                .is_some_and(is_agy_provider_str)
         {
             Some(acc)
         } else {
@@ -422,7 +432,7 @@ async fn resolve_pty_ready_payload(
             if use_agy
                 && requested_account_id
                     .as_deref()
-                    .is_some_and(is_legacy_agy_alias)
+                    .is_some_and(|aid| agy_provider.descriptor().setup.matches_legacy_account_alias(aid))
             {
                 requested_account_id.clone()
             } else {
