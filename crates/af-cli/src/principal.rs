@@ -775,6 +775,28 @@ fn check_apply_principal_with(
     Err((msg, 2))
 }
 
+pub(crate) fn check_user_skill_principal(layer: &str) -> Result<Principal, (String, u8)> {
+    check_user_skill_principal_with(layer, derive(), || classify_scope(None, None))
+}
+
+fn check_user_skill_principal_with(
+    layer: &str,
+    principal: Principal,
+    scope_class: impl FnOnce() -> ScopeClass,
+) -> Result<Principal, (String, u8)> {
+    if principal != Principal::Worker {
+        return Ok(principal);
+    }
+    let message = if matches!(scope_class(), ScopeClass::RoleScope) {
+        format!("forbidden_role: {layer}: refused inside a role scope; nothing was written")
+    } else {
+        format!(
+            "forbidden_in_leaf: {layer}: refused for a worker scope (a person or a CI call installs user skills); nothing was written"
+        )
+    };
+    Err((message, 2))
+}
+
 /// Scope-aware principal of a call on a specific run (CONTRACTS.md §5.3(1)).
 pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record]) -> Principal {
     of_run_scoped_or(common, run, records, derive_outside_scope)
@@ -877,6 +899,36 @@ pub fn recorded_by_scoped(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_skill_verbs_refuse_a_worker_and_pass_a_person_and_ci() {
+        for principal in [Principal::Human, Principal::Ci, Principal::Harness] {
+            assert_eq!(
+                check_user_skill_principal_with("skill user put", principal, || {
+                    ScopeClass::Outside
+                }),
+                Ok(principal)
+            );
+        }
+        for class in [
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
+            ScopeClass::Error,
+        ] {
+            let (message, rc) =
+                check_user_skill_principal_with("skill user put", Principal::Worker, || class)
+                    .unwrap_err();
+            assert_eq!(rc, 2);
+            assert!(message.starts_with("forbidden_in_leaf:"), "{message}");
+        }
+        let (message, _) =
+            check_user_skill_principal_with("skill user remove", Principal::Worker, || {
+                ScopeClass::RoleScope
+            })
+            .unwrap_err();
+        assert!(message.starts_with("forbidden_role:"), "{message}");
+    }
+
     use super::*;
 
     #[test]

@@ -860,6 +860,8 @@ pub(crate) struct Decls {
     /// `None` with the reason when it cannot be determined.
     pub(crate) user_root: Option<PathBuf>,
     pub(crate) user_unavailable: Option<String>,
+    pub(crate) user_view: Option<af_install::user_skills::View>,
+    pub(crate) user_lock: Option<af_install::user_skills::Lock>,
     /// Team skill trees to resolve in place of the materialized copies
     /// (`af skill sync|update|add` check the copies they are about to
     /// write, §32.x 1b-skill-sources); empty = read the copies.
@@ -880,8 +882,25 @@ fn load(cx: &mut Cx, root: &Path, rel: &str) -> Result<Option<(yaml::Node, Vec<u
     Ok(Some((node, source.bytes)))
 }
 
-fn declarations(ctx: &Ctx) -> Result<Decls, DeclError> {
-    declarations_at(&ctx.leader, &ctx.common)
+pub(crate) const USER_SKILLS_BUSY: &str = "user skills are being updated — retry";
+
+pub(crate) fn lock_user_skills() -> Result<Option<af_install::user_skills::Lock>, String> {
+    let Ok(root) = af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+    else {
+        return Ok(None);
+    };
+    af_install::user_skills::lock_shared_if_present(&root, af_install::user_skills::READ_WAIT)
+        .map_err(|failure| match failure {
+            af_install::user_skills::Failure::Busy => USER_SKILLS_BUSY.to_owned(),
+            other => format!("user skills lock: {other}"),
+        })
+}
+
+fn locked_declarations(leader: &Path, common: &Path) -> R<Decls> {
+    let lock = lock_user_skills().map_err(|message| refuse("user_skills_busy", message))?;
+    let mut decls = declarations_at(leader, common).map_err(decl_refusal)?;
+    decls.user_lock = lock;
+    Ok(decls)
 }
 
 /// The declarations of the leader `leader` and the staging of `common`.
@@ -972,6 +991,9 @@ pub(crate) fn declarations_with(
             Ok(root) => (Some(root), None),
             Err(e) => (None, Some(e)),
         };
+    let user_view = user_root
+        .as_deref()
+        .map(af_install::user_skills::View::load);
     Ok(Decls {
         team,
         team_bytes: team_file.map(|(_, b)| b),
@@ -982,6 +1004,8 @@ pub(crate) fn declarations_with(
         skills_staging,
         user_root,
         user_unavailable,
+        user_view,
+        user_lock: None,
         team_trees: over.map(|o| o.team_trees.clone()).unwrap_or_default(),
         ignore_env: false,
         cx,
@@ -2518,6 +2542,7 @@ pub(crate) fn hook_warning(
     Some(crate::skillset::Finding {
         code: "W-HOOK",
         refusal: None,
+        reason: None,
         message: format!(
             "hook size: node {node} render floor ≈{} B (skills {skill_bytes} B) + the measured estimate gap {gap} B > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
             floor.bytes()
@@ -3915,7 +3940,7 @@ fn plan(
     scope_delegated: bool,
 ) -> R<Plan> {
     verify_opened_checkout(ctx)?;
-    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let decls = locked_declarations(&ctx.leader, &ctx.common)?;
     let route = start_route(opts, ctx)?;
     let comp = plan_inputs(opts, ctx, &decls, route.as_ref())?;
     if let Some(min) = decls
@@ -5263,7 +5288,7 @@ fn validate_prestart_with_catalog(
     if k7_mode {
         validate_spec_arg(cwd, leader, opts)?;
     }
-    let decls = declarations_at(leader, common).map_err(decl_refusal)?;
+    let decls = locked_declarations(leader, common)?;
     let route_and_composition = (|| -> R<Option<Value>> {
         let embedded;
         let ids = match catalog {
@@ -5616,9 +5641,7 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
         return Err(refuse_secret(field).into());
     }
     let redact_on_error = |error| delayed_secret.map_or(error, refuse_secret);
-    let decls = declarations(ctx)
-        .map_err(decl_refusal)
-        .map_err(redact_on_error)?;
+    let decls = locked_declarations(&ctx.leader, &ctx.common).map_err(redact_on_error)?;
     let route = start_route(opts, ctx)
         .map_err(|error| delayed_secret.map_or(error, |field| refuse_secret(field).into()))?;
     let secret_field = delayed_secret.or_else(|| {
@@ -9580,6 +9603,8 @@ mod tests {
             skills_staging: Vec::new(),
             user_root: None,
             user_unavailable: None,
+            user_view: None,
+            user_lock: None,
             team_trees: BTreeMap::new(),
             ignore_env: false,
             cx: Cx::new(),

@@ -529,13 +529,17 @@ fn write_trust(root: &Root, trust: &Trust) -> io::Result<()> {
     root.write(Path::new(TRUST_FILE), &trust.to_bytes(), 0o600)
 }
 
-fn set_aside(state: &Path, file: &str) -> io::Result<()> {
+fn set_aside(state: &Path, file: &str, keep_in_place: bool) -> io::Result<()> {
     let root = Root::open(state)?;
     let mut k = 1u32;
     while root.entry_exists(Path::new(&format!("{file}.corrupt-{k}")))? {
         k += 1;
     }
-    root.rename(Path::new(file), Path::new(&format!("{file}.corrupt-{k}")))
+    let target = format!("{file}.corrupt-{k}");
+    if keep_in_place && let Ok(Some(bytes)) = root.read(Path::new(file)) {
+        return root.write(Path::new(&target), &bytes, 0o600);
+    }
+    root.rename(Path::new(file), Path::new(&target))
 }
 
 fn entry_names(dir: &Path) -> io::Result<Vec<String>> {
@@ -579,7 +583,7 @@ fn normalized(state: &Path, record: Loaded<Record>) -> io::Result<(Record, bool)
         Loaded::Ok(record) => record,
         Loaded::Absent => Record::default(),
         Loaded::Unreadable(_) => {
-            set_aside(state, RECORD_FILE)?;
+            set_aside(state, RECORD_FILE, true)?;
             changed = true;
             Record {
                 lost: entry_names(&state.join(SKILLS_DIR))?.into_iter().collect(),
@@ -699,33 +703,52 @@ pub fn hand_placed_message(name: &str) -> String {
     )
 }
 
-fn adoptable(
-    session: &Session,
+fn adoptable_in(
+    view: &View,
+    state: &Path,
     name: &str,
-    incoming: &Release,
+    incoming_digest: &str,
 ) -> Result<Option<Previous>, Failure> {
-    let dir = session.state.join(SKILLS_DIR).join(name);
-    if !exists(&dir)? {
+    if !exists(&state.join(SKILLS_DIR).join(name))? {
         return Ok(None);
     }
-    let Ok(Some(tree)) = read_tree(&session.state, name) else {
+    let Ok(Some(tree)) = read_tree(state, name) else {
         return Err(Failure::Refused(hand_placed_message(name)));
     };
-    if let Some(r) = session.view().pristine(name, &tree) {
+    if let Some(r) = view.pristine(name, &tree) {
         return Ok(Some(Previous {
             release: Some(r.release),
             digest: r.digest,
             origin: "managed",
         }));
     }
-    if skill_source::tree_digest(&tree) == incoming.digest {
+    if skill_source::tree_digest(&tree) == incoming_digest {
         return Ok(Some(Previous {
             release: None,
-            digest: incoming.digest.clone(),
+            digest: incoming_digest.to_owned(),
             origin: "placement",
         }));
     }
     Err(Failure::Refused(hand_placed_message(name)))
+}
+
+/// The lock-free ⑩ check of `put`: the target is absent, a pristine managed
+/// copy, or already the incoming bytes.
+pub fn precheck_target(
+    view: &View,
+    state: &Path,
+    name: &str,
+    incoming_digest: &str,
+) -> Result<(), Failure> {
+    adoptable_in(view, state, name, incoming_digest).map(drop)
+}
+
+fn adoptable(
+    session: &Session,
+    name: &str,
+    incoming: &Release,
+) -> Result<Option<Previous>, Failure> {
+    adoptable_in(&session.view(), &session.state, name, &incoming.digest)
 }
 
 struct Stage {
@@ -746,6 +769,7 @@ fn stage(
     for _ in 0..8 {
         let relative = Path::new(TMP_DIR).join(format!("{name}.{}", fresh_nonce()));
         let path = state.join(&relative);
+        crate::fsutil::mutation_point()?;
         {
             use std::os::unix::fs::DirBuilderExt;
             fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -807,6 +831,7 @@ fn swap(
     let tmp_fd = open_dir(&tmp)?;
     let staged_name = staged.relative.file_name().unwrap_or_default().to_owned();
     if !exists(&skills.join(name))? {
+        crate::fsutil::mutation_point()?;
         rustix::fs::renameat_with(
             &tmp_fd,
             &staged_name,
@@ -818,6 +843,7 @@ fn swap(
         rustix::fs::fsync(&tmp_fd)?;
         return Ok(None);
     }
+    crate::fsutil::mutation_point()?;
     match exchange(&tmp_fd, &staged_name, &skills_fd, name) {
         Ok(()) => {
             rustix::fs::fsync(&skills_fd)?;
@@ -828,6 +854,7 @@ fn swap(
             let old_name = format!("{name}.old.{}", fresh_nonce());
             rustix::fs::renameat(&skills_fd, name, &tmp_fd, old_name.as_str())?;
             hook("put.old_moved")?;
+            crate::fsutil::mutation_point()?;
             rustix::fs::renameat(&tmp_fd, &staged_name, &skills_fd, name)?;
             rustix::fs::fsync(&skills_fd)?;
             rustix::fs::fsync(&tmp_fd)?;
@@ -1007,7 +1034,7 @@ fn open_trust(state: &Path, wait: Duration, hook: Hook<'_>) -> Result<(Session, 
         Loaded::Ok(trust) => trust,
         Loaded::Absent => Trust::default(),
         Loaded::Unreadable(_) => {
-            set_aside(state, TRUST_FILE)?;
+            set_aside(state, TRUST_FILE, false)?;
             Trust::default()
         }
     };
@@ -1516,6 +1543,56 @@ mod tests {
             Class::Managed(_)
         ));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_durable_mutation_of_put_and_remove_can_fail_and_the_rerun_converges() {
+        let _serial = faults::serial();
+        for corrupted in [false, true] {
+            for removal in [false, true] {
+                let mut crashed = 0;
+                for n in 1..80 {
+                    let dir = state(&format!("sweep-{corrupted}-{removal}-{n}"));
+                    trusted(&dir, 1);
+                    put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
+                    if corrupted {
+                        fs::write(dir.join(RECORD_FILE), b"{broken").unwrap();
+                    }
+                    faults::arm(Some(n));
+                    let attempt = if removal {
+                        remove(&dir, NAME, true, WRITE_WAIT, &no_hook).map(drop)
+                    } else {
+                        put_version(&dir, NAME, "1.0.0", &no_hook).map(drop)
+                    };
+                    faults::arm(None);
+                    if attempt.is_ok() {
+                        fs::remove_dir_all(&dir).unwrap();
+                        break;
+                    }
+                    crashed += 1;
+                    assert!(dir.join(RECORD_FILE).exists(), "n={n}: the record vanished");
+                    if !corrupted && dir.join(SKILLS_DIR).join(NAME).exists() {
+                        assert_convergent(&dir, NAME);
+                    }
+                    if removal {
+                        let done = remove(&dir, NAME, true, WRITE_WAIT, &no_hook).unwrap();
+                        assert!(matches!(
+                            done,
+                            RemoveStatus::Removed { .. } | RemoveStatus::Absent
+                        ));
+                        assert_eq!(tree_digest_of(&dir, NAME), None);
+                    } else {
+                        put_version(&dir, NAME, "1.0.0", &no_hook).unwrap();
+                        assert_settled(&dir, NAME, "1.0.0");
+                    }
+                    fs::remove_dir_all(&dir).unwrap();
+                }
+                assert!(
+                    crashed >= 3,
+                    "{corrupted} {removal}: {crashed} crash points"
+                );
+            }
+        }
     }
 
     #[test]

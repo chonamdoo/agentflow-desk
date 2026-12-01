@@ -61,6 +61,7 @@ fn finding(code: &'static str, message: impl Into<String>) -> Finding {
         code,
         message: message.into(),
         refusal: None,
+        reason: None,
     }
 }
 

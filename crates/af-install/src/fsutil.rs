@@ -194,6 +194,12 @@ fn mutation() -> io::Result<()> {
     Ok(())
 }
 
+/// A durable-mutation point for the crash-injection counter (test builds
+/// only; a no-op otherwise).
+pub fn mutation_point() -> io::Result<()> {
+    mutation()
+}
+
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)

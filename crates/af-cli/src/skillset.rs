@@ -43,6 +43,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use af_install::user_skills::{Class, Managed};
+
 use crate::start::Decls;
 
 pub const PER_SKILL_DEFAULT: u64 = 32 * 1024;
@@ -81,6 +83,7 @@ pub struct Finding {
     pub code: &'static str,
     pub message: String,
     pub refusal: Option<&'static str>,
+    pub reason: Option<&'static str>,
 }
 
 impl Finding {
@@ -93,10 +96,16 @@ impl Finding {
         })
     }
     pub fn value(&self) -> Value {
-        json!({"code": self.code, "message": self.message})
+        match self.reason {
+            Some(reason) => json!({"code": self.code, "message": self.message, "reason": reason}),
+            None => json!({"code": self.code, "message": self.message}),
+        }
     }
     pub fn banner(&self) -> Value {
-        json!({"code": self.code, "text": self.message})
+        match self.reason {
+            Some(reason) => json!({"code": self.code, "text": self.message, "reason": reason}),
+            None => json!({"code": self.code, "text": self.message}),
+        }
     }
 }
 
@@ -105,6 +114,7 @@ fn finding(code: &'static str, message: impl Into<String>) -> Finding {
         code,
         message: message.into(),
         refusal: None,
+        reason: None,
     }
 }
 
@@ -230,7 +240,24 @@ pub struct Skill {
     pub shadows: Vec<String>,
 }
 
+pub(crate) const REPLACES_KIT: &str = "managed user copy replaces kit skill";
+
 impl Skill {
+    pub(crate) fn is_managed(&self) -> bool {
+        self.source["origin"] == "managed"
+    }
+
+    pub(crate) fn managed_facts(&self, row: &mut Value) {
+        row["origin"] = self.source["origin"].clone();
+        if self.is_managed() {
+            row["release"] = self.source["release"].clone();
+            row["signer"] = self.source["signer"].clone();
+            if self.shadows.iter().any(|s| s == "kit") {
+                row["replaces"] = json!(REPLACES_KIT);
+            }
+        }
+    }
+
     /// The bytes the render injects (SKILL.md + every inject file, V24).
     pub fn injected_bytes(&self) -> u64 {
         (self.bytes.len() + self.inject.iter().map(|(_, b)| b.len()).sum::<usize>()) as u64
@@ -395,12 +422,16 @@ impl Set {
                 .iter()
                 .map(|(n, cause)| {
                     let s = self.skills.get(n);
-                    json!({
+                    let mut row = json!({
                         "name": n, "cause": cause,
                         "tier": s.map(|s| s.tier),
                         "sha256": s.map(|s| s.sha256.clone()),
                         "bytes": s.map(Skill::injected_bytes),
-                    })
+                    });
+                    if let Some(s) = s {
+                        s.managed_facts(&mut row);
+                    }
+                    row
                 })
                 .collect();
             out.insert(node.clone(), Value::Array(rows));
@@ -537,9 +568,104 @@ fn staged_add<'a>(staging: &'a [Value], name: &str) -> Option<(&'a str, &'a str)
 }
 
 /// A directory-based candidate: `(tier, rel dir, origin, expected digest)`.
-type Candidate = (&'static str, String, &'static str, Option<String>);
+type Candidate = (
+    &'static str,
+    String,
+    &'static str,
+    Option<String>,
+    Option<Managed>,
+);
 
-fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str) -> Vec<Candidate> {
+fn w_s10(reason: &'static str, message: String) -> Finding {
+    Finding {
+        reason: Some(reason),
+        ..finding("W-S10", message)
+    }
+}
+
+fn exits(candidate: &Candidate, shadowable_exit: bool) -> String {
+    let name = candidate.1.rsplit('/').next().unwrap_or_default();
+    match (candidate.0, shadowable_exit) {
+        ("user", true) => format!(
+            "edit/remove `<state root>/{USER_DIR}/{name}`, or write `shadowable: true` in the team declaration"
+        ),
+        ("user", false) => format!("edit/remove `<state root>/{USER_DIR}/{name}`"),
+        (_, true) => {
+            "write `shadowable: true` in the team declaration or remove the local copy".to_owned()
+        }
+        (_, false) => "remove the local copy".to_owned(),
+    }
+}
+
+fn user_candidate(
+    decls: &Decls,
+    name: &str,
+    team_bound: bool,
+    warnings: &mut Vec<Finding>,
+) -> Option<Candidate> {
+    let rel = format!("{USER_DIR}/{name}");
+    let placement = || ("user", rel.clone(), "placement", None, None);
+    let class = decls
+        .user_view
+        .as_ref()
+        .map_or(Class::Placement, |view| view.classify(name));
+    match class {
+        Class::Placement => Some(placement()),
+        Class::Managed(m) if team_bound => {
+            warnings.push(finding(
+                "W-S9",
+                format!(
+                    "skill {name:?}: managed user copy {} ignored — declared by the team",
+                    m.release
+                ),
+            ));
+            None
+        }
+        Class::Managed(m) => Some(("user", rel.clone(), "managed", None, Some(m))),
+        Class::Unlisted(m) => {
+            warnings.push(w_s10(
+                "untrusted_signer",
+                format!(
+                    "skill {name:?}: managed copy {} excluded — signer {} is not a trusted key or its signature does not verify (the directory is left as it is)",
+                    m.release, m.signer
+                ),
+            ));
+            None
+        }
+        Class::TreeMismatch => {
+            warnings.push(w_s10(
+                "tree_mismatch",
+                format!(
+                    "skill {name:?}: managed record does not match the directory — treated as hand-placed"
+                ),
+            ));
+            Some(placement())
+        }
+        Class::RecordUnreadable => {
+            let outcome = if team_bound {
+                "excluded"
+            } else {
+                "treated as hand-placed"
+            };
+            warnings.push(w_s10(
+                "record_unreadable",
+                format!(
+                    "skill {name:?}: the managed record is unreadable or lists this name as lost — origin unknown, {outcome}"
+                ),
+            ));
+            (!team_bound).then(placement)
+        }
+    }
+}
+
+fn local_candidates(
+    leader: &Path,
+    decls: &Decls,
+    staging: &[Value],
+    name: &str,
+    team_bound: bool,
+    warnings: &mut Vec<Finding>,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     if let Some(entry) = decls.skills_local.as_ref().and_then(|l| {
         l["skills"]
@@ -547,7 +673,7 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
             .and_then(|a| a.iter().find(|s| s["name"] == name))
     }) && let Some(path) = entry["path"].as_str()
     {
-        out.push(("local", path.to_owned(), "skills.local.yaml", None));
+        out.push(("local", path.to_owned(), "skills.local.yaml", None, None));
     }
     if let Some((path, digest)) = staged_add(staging, name)
         && let Some(same) = out.iter_mut().find(|c| c.1 == path)
@@ -561,19 +687,24 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
         } else {
             "local"
         };
-        out.push((tier, path.to_owned(), "staging", Some(digest.to_owned())));
+        out.push((
+            tier,
+            path.to_owned(),
+            "staging",
+            Some(digest.to_owned()),
+            None,
+        ));
     }
     let placed = format!("{LOCAL_DIR}/{name}");
     if leader.join(&placed).join("SKILL.md").is_file() && !out.iter().any(|c| c.1 == placed) {
-        out.push(("local", placed, "placement", None));
+        out.push(("local", placed, "placement", None, None));
     }
     // The user tier (§32.x 1b-skill-apply): any entry there is a candidate,
     // so a symlink or a non-regular SKILL.md is V22, never "absent".
-    if let Some(user) = &decls.user_root {
-        let rel = format!("{USER_DIR}/{name}");
-        if std::fs::symlink_metadata(user.join(&rel)).is_ok() {
-            out.push(("user", rel, "placement", None));
-        }
+    if let Some(user) = &decls.user_root
+        && std::fs::symlink_metadata(user.join(format!("{USER_DIR}/{name}"))).is_ok()
+    {
+        out.extend(user_candidate(decls, name, team_bound, warnings));
     }
     out
 }
@@ -868,9 +999,15 @@ pub fn resolve(
     locked: bool,
     warnings: &mut Vec<Finding>,
 ) -> Result<Skill, Finding> {
-    let locals = local_candidates(leader, decls, staging, name);
+    let team_bound = locked || team_decl(decls, name).is_some();
+    let locals = local_candidates(leader, decls, staging, name, team_bound, warnings);
     let candidate = |c: &Candidate| -> Result<Skill, Finding> {
-        let source = json!({"kind": c.0, "path": c.1, "origin": c.2});
+        let mut source = json!({"kind": c.0, "path": c.1, "origin": c.2});
+        if let Some(m) = &c.4 {
+            source["release"] = json!(m.release);
+            source["digest"] = json!(m.digest);
+            source["signer"] = json!(m.signer);
+        }
         from_dir(
             base(leader, decls, c.0),
             name,
@@ -932,8 +1069,10 @@ pub fn resolve(
                 return Err(finding(
                     "V23",
                     format!(
-                        "skill {name:?} is locked by the team (`lock`, or a dependency of a locked skill); {} ({}) may not shadow it — remove the local copy",
-                        c.1, c.2
+                        "skill {name:?} is locked by the team (`lock`, or a dependency of a locked skill); {} ({}) may not shadow it — {}",
+                        c.1,
+                        c.2,
+                        exits(c, false)
                     ),
                 ));
             }
@@ -941,8 +1080,10 @@ pub fn resolve(
                 return Err(finding(
                     "V23",
                     format!(
-                        "skill {name:?} is declared in .agent-flow/team.yaml; {} ({}) shadows it — write `shadowable: true` in the team declaration or remove the local copy",
-                        c.1, c.2
+                        "skill {name:?} is declared in .agent-flow/team.yaml; {} ({}) shadows it — {}",
+                        c.1,
+                        c.2,
+                        exits(c, true)
                     ),
                 ));
             }
@@ -976,7 +1117,7 @@ pub fn resolve(
     let project = format!("{PROJECT_DIR}/{name}");
     let mut all: Vec<Candidate> = locals;
     if leader.join(&project).join("SKILL.md").is_file() && !all.iter().any(|c| c.1 == project) {
-        all.push(("project", project, "placement", None));
+        all.push(("project", project, "placement", None, None));
     }
     let kit_has = kit_has(name);
     if locked && all.len() + usize::from(kit_has) > 1 {
@@ -985,10 +1126,11 @@ pub fn resolve(
         return Err(finding(
             "V23",
             format!(
-                "skill {name:?} is locked by the team (a dependency of a locked skill); {} ({}) may not shadow {} — remove the local copy",
+                "skill {name:?} is locked by the team (a dependency of a locked skill); {} ({}) may not shadow {} — {}",
                 all[0].1,
                 all[0].2,
-                all.get(1).map_or("kit", |c| c.1.as_str())
+                all.get(1).map_or("kit", |c| c.1.as_str()),
+                exits(&all[0], false)
             ),
         ));
     }
@@ -1438,6 +1580,46 @@ pub fn overlay_with_context(
     set
 }
 
+pub(crate) const REMOVING: &str = "제거 중(중단됨)";
+
+pub(crate) fn user_tier_summary(decls: &Decls) -> Value {
+    if let Some(why) = &decls.user_unavailable {
+        return json!({"unavailable": why});
+    }
+    let (Some(root), Some(view)) = (&decls.user_root, &decls.user_view) else {
+        return json!({"available": true, "managed": 0, "excluded": [], "removing": []});
+    };
+    let mut managed = 0usize;
+    let mut excluded: Vec<Value> = Vec::new();
+    let mut names: Vec<String> = std::fs::read_dir(root.join(USER_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| af_decl::schema::is_name(n))
+        .collect();
+    af_core::sort::ord(&mut names);
+    for name in names {
+        let reason = match view.classify(&name) {
+            Class::Placement => continue,
+            Class::Managed(_) => {
+                managed += 1;
+                continue;
+            }
+            Class::Unlisted(_) => "untrusted_signer",
+            Class::TreeMismatch => "tree_mismatch",
+            Class::RecordUnreadable => "record_unreadable",
+        };
+        excluded.push(json!({"name": name, "reason": reason}));
+    }
+    let removing: Vec<Value> = view
+        .removing()
+        .into_iter()
+        .map(|name| json!({"name": name, "state": REMOVING}))
+        .collect();
+    json!({"available": true, "managed": managed, "excluded": excluded, "removing": removing})
+}
+
 /// Every registered skill directory and declaration name (for `list`):
 /// `(name, tier, path|None)` — placement, `skills.local.yaml`, staged
 /// `add`s and the team's declarations.
@@ -1505,6 +1687,76 @@ pub fn registered(
         }
     }
     out
+}
+
+pub(crate) enum ReleaseProblem {
+    Format(String),
+    Budget(String),
+}
+
+pub(crate) fn release_problem(
+    name: &str,
+    tree: &af_install::skill_source::Tree,
+) -> Result<(), ReleaseProblem> {
+    let format = |f: Finding| ReleaseProblem::Format(f.message);
+    let body = tree
+        .get("SKILL.md")
+        .ok_or_else(|| ReleaseProblem::Format("no SKILL.md".to_owned()))?;
+    plain_text(name, "SKILL.md", body).map_err(format)?;
+    let parsed = match tree.get("manifest.yaml") {
+        Some(m) => manifest_bytes(name, "manifest.yaml", m).map_err(format)?,
+        None => ParsedManifest::default(),
+    };
+    let mut injected = body.len();
+    for file in &parsed.inject {
+        let part = tree.get(file).ok_or_else(|| {
+            ReleaseProblem::Format(format!(
+                "manifest.yaml inject file {file} is not in the release"
+            ))
+        })?;
+        plain_text(name, &format!("{file} (inject)"), part).map_err(format)?;
+        injected += part.len();
+    }
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Ok(Some(front)) = af_install::frontmatter::parse_frontmatter(text)
+        && let Some(declared) = front.get("name")
+        && declared != name
+    {
+        return Err(ReleaseProblem::Format(format!(
+            "SKILL.md frontmatter name {declared:?} is not {name:?}"
+        )));
+    }
+    if injected as u64 > PER_SKILL_DEFAULT {
+        return Err(ReleaseProblem::Budget(format!(
+            "V24: the injected bytes ({injected}) are over the {PER_SKILL_DEFAULT}-byte per-skill budget"
+        )));
+    }
+    let mut count = 0usize;
+    let mut total = 0usize;
+    for (path, bytes) in tree {
+        if path == "SKILL.md" || path == "manifest.yaml" || parsed.inject.contains(path) {
+            continue;
+        }
+        count += 1;
+        total += bytes.len();
+        let why = if bytes.len() > COMPANION_MAX_FILE {
+            Some("is over the 256 KiB companion file limit")
+        } else if text_problem(bytes).is_some() {
+            Some("is not plain UTF-8 text")
+        } else if count > COMPANION_MAX_COUNT {
+            Some("is past the 64 companion file limit")
+        } else if total > COMPANION_MAX_TOTAL {
+            Some("is past the 1 MiB companion total limit")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(ReleaseProblem::Budget(format!(
+                "companion file {path} {why} — `start` would skip it"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Companion-file limits of an index-form skill (§32.x `feat/1b-skill-index`).
