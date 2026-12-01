@@ -59,6 +59,7 @@ mod integrate;
 mod interp;
 mod journal;
 mod judge_rules;
+mod lint_gate;
 mod kit;
 mod leader_ff;
 mod lifecycle;
