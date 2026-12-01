@@ -1,13 +1,13 @@
 use std::env;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::beta_sep2640::{BETA_PROTOCOL_VERSION, PROTOCOL_VERSION_META_KEY};
+use crate::beta_sep2640::{BETA_PROTOCOL_VERSION, requested_protocol_version};
 use crate::wire::{ProtocolMode, SkillsWireState};
 
 pub const TOKEN_ENV: &str = "DESK_SKILLS_TOKEN";
@@ -26,7 +26,9 @@ pub const ALLOWED_METHODS: &[&str] = &[
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HEAD_DEADLINE: Duration = Duration::from_secs(3);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 const HEADER_MISMATCH: i64 = -32020;
@@ -130,7 +132,7 @@ impl LocalServer {
                 };
                 if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     active.fetch_sub(1, Ordering::SeqCst);
-                    respond_and_close(stream, &Response::status_only(503));
+                    reject_busy(stream);
                     continue;
                 }
                 let active = &active;
@@ -239,6 +241,7 @@ fn reason_phrase(status: u16) -> &'static str {
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
         _ => "Internal Server Error",
     }
 }
@@ -268,16 +271,29 @@ impl Head {
 }
 
 fn handle_connection(wire: &SkillsWireState, token: &[u8], mut stream: TcpStream) {
-    let deadline = Instant::now() + REQUEST_DEADLINE;
-    if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-    {
+    let started = Instant::now();
+    let deadlines = Deadlines {
+        head: started + HEAD_DEADLINE,
+        request: started + REQUEST_DEADLINE,
+    };
+    if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
         return;
     }
-    let response = match serve_one(wire, token, &mut stream, deadline) {
+    let response = match serve_one(wire, token, &mut stream, deadlines) {
         Ok(response) | Err(response) => response,
     };
     respond_and_close(stream, &response);
+}
+
+#[derive(Clone, Copy)]
+struct Deadlines {
+    head: Instant,
+    request: Instant,
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
+    let _ = stream.write_all(&Response::status_only(503).encode());
 }
 
 fn respond_and_close(mut stream: TcpStream, response: &Response) {
@@ -302,11 +318,11 @@ fn serve_one(
     wire: &SkillsWireState,
     token: &[u8],
     stream: &mut TcpStream,
-    deadline: Instant,
+    deadlines: Deadlines,
 ) -> Result<Response, Response> {
-    let (head, leftover) = read_head(stream, deadline)?;
+    let (head, leftover) = read_head(stream, deadlines.head)?;
     authorize_and_route(&head, token)?;
-    let body = read_body(stream, &head, leftover, deadline)?;
+    let body = read_body(stream, &head, leftover, deadlines.request)?;
     let message: Value = serde_json::from_slice(&body).map_err(|_| {
         Response::rpc_error(
             400,
@@ -325,6 +341,7 @@ fn authorize_and_route(head: &Head, token: &[u8]) -> Result<(), Response> {
     if head.method != "POST" {
         return Err(Response::status_only(405).with_header("Allow", "POST"));
     }
+    check_host(head)?;
     if !head.values("Origin").is_empty() {
         return Err(Response::rpc_error(
             403,
@@ -335,6 +352,49 @@ fn authorize_and_route(head: &Head, token: &[u8]) -> Result<(), Response> {
     }
     check_bearer(head, token)?;
     check_media_types(head)
+}
+
+fn check_host(head: &Head) -> Result<(), Response> {
+    let host = match head.unique("Host") {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(()) => return Err(Response::status_only(400)),
+    };
+    if is_loopback_host(host) {
+        Ok(())
+    } else {
+        Err(Response::rpc_error(
+            403,
+            None,
+            INVALID_REQUEST,
+            "Host header must name a loopback address",
+        ))
+    }
+}
+
+fn is_loopback_host(value: &str) -> bool {
+    let (host, port) = match value.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, tail)) => (host, tail),
+            None => return false,
+        },
+        None => match value.find(':') {
+            Some(colon) => (&value[..colon], &value[colon..]),
+            None => (value, ""),
+        },
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        });
+    let bracketed = value.starts_with('[');
+    let host_ok = if bracketed {
+        host.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    } else {
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    };
+    port_ok && host_ok
 }
 
 fn check_bearer(head: &Head, token: &[u8]) -> Result<(), Response> {
@@ -424,8 +484,11 @@ fn parse_head(raw: &[u8]) -> Result<Head, Response> {
     else {
         return Err(bad());
     };
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
         return Err(bad());
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(Response::status_only(505));
     }
     let mut headers = Vec::new();
     for line in lines {
@@ -488,6 +551,13 @@ fn read_some(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Resul
     if Instant::now() >= deadline {
         return Err(Response::status_only(408));
     }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if stream
+        .set_read_timeout(Some(remaining.min(IO_TIMEOUT)))
+        .is_err()
+    {
+        return Err(Response::status_only(400));
+    }
     match stream.read(buf) {
         Ok(n) => Ok(n),
         Err(err)
@@ -549,74 +619,68 @@ fn process_message(
     Ok(Response::json(200, &reply))
 }
 
+fn header_mismatch(id: &Value, reason: &str) -> Response {
+    Response::rpc_error(
+        400,
+        Some(id),
+        HEADER_MISMATCH,
+        &format!("Header mismatch: {reason}"),
+    )
+}
+
+fn unique_header<'a>(head: &'a Head, id: &Value, name: &str) -> Result<&'a str, Response> {
+    match head.unique(name) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(header_mismatch(id, &format!("{name} header is missing"))),
+        Err(()) => Err(header_mismatch(id, &format!("duplicate {name} header"))),
+    }
+}
+
 fn validate_protocol_headers(
     head: &Head,
     id: &Value,
     method: &str,
     params: &Value,
 ) -> Result<(), Response> {
-    let mismatch = |reason: String| {
-        Response::rpc_error(
-            400,
-            Some(id),
-            HEADER_MISMATCH,
-            &format!("Header mismatch: {reason}"),
-        )
-    };
-    let header_version = head
-        .unique("MCP-Protocol-Version")
-        .map_err(|()| mismatch("duplicate MCP-Protocol-Version header".to_string()))?
-        .ok_or_else(|| mismatch("MCP-Protocol-Version header is missing".to_string()))?;
-    let meta_version = params
-        .get("_meta")
-        .and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY))
-        .and_then(Value::as_str)
-        .ok_or_else(|| mismatch("params._meta protocolVersion is missing".to_string()))?;
-    if header_version != meta_version {
-        return Err(mismatch(format!(
-            "MCP-Protocol-Version header '{header_version}' does not match body '{meta_version}'"
-        )));
-    }
-    if meta_version != BETA_PROTOCOL_VERSION {
+    let header_version = unique_header(head, id, "MCP-Protocol-Version")?;
+    if header_version != BETA_PROTOCOL_VERSION {
         return Err(Response::rpc_error_with_data(
             400,
             Some(id),
             UNSUPPORTED_PROTOCOL_VERSION,
             "Unsupported protocol version",
-            Some(json!({ "supported": [BETA_PROTOCOL_VERSION], "requested": meta_version })),
+            Some(json!({ "supported": [BETA_PROTOCOL_VERSION], "requested": header_version })),
         ));
     }
-    let header_method = head
-        .unique("Mcp-Method")
-        .map_err(|()| mismatch("duplicate Mcp-Method header".to_string()))?
-        .ok_or_else(|| mismatch("Mcp-Method header is missing".to_string()))?;
+    let meta_version = requested_protocol_version(params)
+        .ok_or_else(|| header_mismatch(id, "params._meta protocolVersion is missing"))?;
+    if header_version != meta_version {
+        return Err(header_mismatch(
+            id,
+            &format!(
+                "MCP-Protocol-Version header '{header_version}' does not match body '{meta_version}'"
+            ),
+        ));
+    }
+    let header_method = unique_header(head, id, "Mcp-Method")?;
     if header_method != method {
-        return Err(mismatch(format!(
-            "Mcp-Method header '{header_method}' does not match body '{method}'"
-        )));
+        return Err(header_mismatch(
+            id,
+            &format!("Mcp-Method header '{header_method}' does not match body '{method}'"),
+        ));
     }
     Ok(())
 }
 
 fn validate_name_header(head: &Head, id: &Value, params: &Value) -> Result<(), Response> {
-    let mismatch = |reason: String| {
-        Response::rpc_error(
-            400,
-            Some(id),
-            HEADER_MISMATCH,
-            &format!("Header mismatch: {reason}"),
-        )
-    };
-    let raw = head
-        .unique("Mcp-Name")
-        .map_err(|()| mismatch("duplicate Mcp-Name header".to_string()))?
-        .ok_or_else(|| mismatch("Mcp-Name header is missing".to_string()))?;
+    let raw = unique_header(head, id, "Mcp-Name")?;
     let decoded = decode_header_value(raw)
-        .ok_or_else(|| mismatch("Mcp-Name header is malformed".to_string()))?;
+        .ok_or_else(|| header_mismatch(id, "Mcp-Name header is malformed"))?;
     let body_uri = params.get("uri").and_then(Value::as_str);
     if body_uri != Some(decoded.as_str()) {
-        return Err(mismatch(
-            "Mcp-Name header does not match params.uri".to_string(),
+        return Err(header_mismatch(
+            id,
+            "Mcp-Name header does not match params.uri",
         ));
     }
     Ok(())
@@ -628,7 +692,10 @@ fn decode_header_value(raw: &str) -> Option<String> {
         .and_then(|rest| rest.strip_suffix("?="))
     {
         Some(encoded) => String::from_utf8(base64_decode(encoded)?).ok(),
-        None => Some(raw.to_string()),
+        None => raw
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b))
+            .then(|| raw.to_string()),
     }
 }
 

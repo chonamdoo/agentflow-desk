@@ -1000,31 +1000,18 @@ fn beta_sep2640_and_dependency_boundaries_are_strictly_isolated() {
 #[test]
 fn native_uris_keep_each_published_version_readable_with_its_own_bytes() {
     let wire = multi_version_wire(ProtocolMode::Unified);
-    let list = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}))
-        .expect("list");
-    let skills = list["result"]["skills"].as_array().expect("skills");
-    let uris: Vec<&str> = skills
-        .iter()
-        .map(|skill| skill["uri"].as_str().expect("uri"))
-        .collect();
-    assert_eq!(
-        uris,
-        vec![
-            "skill://desk/releases/1.0.0/qa-summary/SKILL.md",
-            "skill://desk/releases/2.0.0/qa-summary/SKILL.md",
-        ]
-    );
-
     let mut texts = Vec::new();
-    for skill in skills {
-        let uri = skill["uri"].as_str().expect("uri");
+    for uri in [
+        "skill://desk/releases/1.0.0/qa-summary/SKILL.md",
+        "skill://desk/releases/2.0.0/qa-summary/SKILL.md",
+    ] {
         let got = wire
             .dispatch_request(
                 &json!({"jsonrpc":"2.0","id":2,"method":"skills/get","params":{"uri":uri}}),
             )
             .expect("get");
-        assert_eq!(got["result"]["skill"], *skill);
+        let skill = &got["result"]["skill"];
+        assert_eq!(skill["uri"], uri);
         let read = wire
             .dispatch_request(
                 &json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":uri}}),

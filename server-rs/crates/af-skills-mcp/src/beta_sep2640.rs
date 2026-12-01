@@ -1,6 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{PublishedSkillEntry, RpcErr, SkillCatalog, parse_optional_cursor};
+use crate::mcp_standard::resources_list_with;
 
 pub const BETA_PROTOCOL_VERSION: &str = "2026-07-28";
 pub const SKILLS_EXTENSION_KEY: &str = "io.modelcontextprotocol/skills";
@@ -45,13 +46,17 @@ pub fn discover_payload(
     })
 }
 
-/// Returns true when the request params declare protocol `2026-07-28` in `_meta`.
-pub fn declares_native_protocol(params: &Value) -> bool {
+/// Returns the protocol version a request declares in `params._meta`, if any.
+pub fn requested_protocol_version(params: &Value) -> Option<&str> {
     params
         .get("_meta")
         .and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY))
         .and_then(Value::as_str)
-        == Some(BETA_PROTOCOL_VERSION)
+}
+
+/// Returns true when the request params declare protocol `2026-07-28` in `_meta`.
+pub fn declares_native_protocol(params: &Value) -> bool {
+    requested_protocol_version(params) == Some(BETA_PROTOCOL_VERSION)
 }
 
 /// Adds `resultType`, `ttlMs`, and `cacheScope` to a result object.
@@ -67,7 +72,7 @@ pub fn mark_cacheable(mut result: Value) -> Value {
 /// Upgrades a standard-method result to the `2026-07-28` result shape.
 pub fn finalize_native_result(method: &str, mut result: Value) -> Value {
     match method {
-        "resources/list" | "resources/read" => mark_cacheable(result),
+        "resources/read" => mark_cacheable(result),
         "ping" => {
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("resultType".to_string(), json!("complete"));
@@ -76,6 +81,16 @@ pub fn finalize_native_result(method: &str, mut result: Value) -> Value {
         }
         _ => result,
     }
+}
+
+/// Serves `resources/list` with native URIs when the request declares protocol `2026-07-28`.
+pub fn try_resources_list(catalog: &SkillCatalog, params: &Value) -> Option<Result<Value, RpcErr>> {
+    if !declares_native_protocol(params) {
+        return None;
+    }
+    Some(
+        resources_list_with(catalog, params, |entry| entry.native_uri.as_str()).map(mark_cacheable),
+    )
 }
 
 /// Serves `resources/read` for native SEP-2640 URIs, returning `None` for any other URI.

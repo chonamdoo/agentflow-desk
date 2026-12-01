@@ -5,7 +5,7 @@ mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, ChildStderr, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_skills_mcp::beta_sep2640::{BETA_PROTOCOL_VERSION, CACHE_TTL_MS, SKILLS_EXTENSION_KEY};
 use common::{
@@ -80,6 +80,7 @@ impl Drop for Server {
 struct Request {
     method: String,
     path: String,
+    version: String,
     headers: Vec<(String, String)>,
     body: String,
 }
@@ -92,10 +93,12 @@ impl Request {
         let mut request = Self {
             method: "POST".to_string(),
             path: "/mcp".to_string(),
+            version: "HTTP/1.1".to_string(),
             headers: Vec::new(),
             body,
         };
         request
+            .set("Host", "127.0.0.1")
             .set("Authorization", &format!("Bearer {TOKEN}"))
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
@@ -115,6 +118,16 @@ impl Request {
 
     fn with_method(mut self, method: &str) -> Self {
         self.method = method.to_string();
+        self
+    }
+
+    fn with_version(mut self, version: &str) -> Self {
+        self.version = version.to_string();
+        self
+    }
+
+    fn adding(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
         self
     }
 
@@ -145,10 +158,7 @@ impl Request {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\n",
-            self.method, self.path
-        );
+        let mut out = format!("{} {} {}\r\n", self.method, self.path, self.version);
         for (name, value) in &self.headers {
             out.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -321,6 +331,7 @@ fn happy_path_discover_list_get_read_with_matching_digest_and_size() {
     assert_eq!(ping, json!({"resultType": "complete"}));
     let resources = server.rpc("resources/list", json!({})).result();
     validate_cacheable(&resources, CACHE_TTL_MS).expect("resources/list cacheable");
+    assert_eq!(resources["resources"][0]["uri"], QA_NATIVE_URI);
 }
 
 #[test]
@@ -399,7 +410,31 @@ fn protocol_version_header_and_meta_must_agree_and_be_supported() {
     let mismatch = server
         .send(&Request::rpc("skills/list", json!({})).with("MCP-Protocol-Version", "2025-11-25"));
     assert_eq!(mismatch.status, 400);
-    assert_eq!(mismatch.error_code(), -32020);
+    assert_eq!(mismatch.error_code(), -32022);
+    assert_eq!(mismatch.json()["error"]["data"]["requested"], "2025-11-25");
+
+    let header_only_unsupported =
+        json!({"jsonrpc":"2.0","id":7,"method":"skills/list","params":{}});
+    let unsupported_without_meta = server.send(
+        &Request::rpc("skills/list", json!({}))
+            .raw_body(&header_only_unsupported.to_string())
+            .with("MCP-Protocol-Version", "2025-06-18"),
+    );
+    assert_eq!(unsupported_without_meta.status, 400);
+    assert_eq!(unsupported_without_meta.error_code(), -32022);
+    assert_eq!(
+        unsupported_without_meta.json()["error"]["data"],
+        json!({"supported": [BETA_PROTOCOL_VERSION], "requested": "2025-06-18"})
+    );
+
+    let stale_meta = json!({
+        "jsonrpc":"2.0","id":7,"method":"skills/list",
+        "params":{"_meta":{PROTOCOL_META_KEY:"2025-11-25"}}
+    });
+    let meta_disagrees =
+        server.send(&Request::rpc("skills/list", json!({})).raw_body(&stale_meta.to_string()));
+    assert_eq!(meta_disagrees.status, 400);
+    assert_eq!(meta_disagrees.error_code(), -32020);
 
     let missing_header =
         server.send(&Request::rpc("skills/list", json!({})).without("MCP-Protocol-Version"));
@@ -495,7 +530,7 @@ fn only_post_to_the_single_endpoint_is_served() {
         assert_eq!(response.status, 405, "{method}");
         assert_eq!(response.header("Allow"), Some("POST"));
     }
-    let bare_get = exchange(server.port, b"GET /mcp HTTP/1.1\r\nHost: x\r\n\r\n");
+    let bare_get = exchange(server.port, b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert_eq!(bare_get.status, 405);
     for path in ["/", "/mcp/", "/mcp?x=1", "/MCP", "/skills", "/../mcp"] {
         let response = server.send(&Request::rpc("ping", json!({})).with_path(path));
@@ -569,7 +604,7 @@ fn content_type_accept_and_body_rules_are_enforced() {
     let no_length = exchange(
         server.port,
         format!(
-            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\r\n"
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -623,7 +658,13 @@ fn a_stalled_connection_does_not_block_other_clients() {
     stalled
         .write_all(b"POST /mcp HTTP/1.1\r\nAuthorization: Bearer ")
         .expect("partial write");
+    let started = Instant::now();
     assert_eq!(server.rpc("ping", json!({})).status, 200);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "ping waited {:?} behind a stalled connection",
+        started.elapsed()
+    );
     drop(stalled);
 }
 
@@ -674,4 +715,201 @@ fn startup_refuses_incompatible_flag_combinations() {
         assert!(!status.success(), "{args:?}");
         assert!(!stderr.contains("listening"), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn a_dripping_head_is_cut_off_by_the_head_deadline() {
+    let server = Server::start();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .expect("timeout");
+    stream
+        .write_all(b"POST /mcp HTTP/1.1\r\nX-Drip: ")
+        .expect("partial head");
+    let mut dripper = stream.try_clone().expect("clone");
+    let drip = std::thread::spawn(move || {
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(250));
+            if dripper.write_all(b"a").is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let elapsed = started.elapsed();
+    assert_eq!(parse_response(&bytes).status, 408);
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "head deadline took {elapsed:?}"
+    );
+    drip.join().expect("dripper");
+}
+
+#[test]
+fn the_connection_cap_answers_503_immediately_and_recovers() {
+    let server = Server::start();
+    let held: Vec<TcpStream> = (0..32)
+        .map(|_| TcpStream::connect(("127.0.0.1", server.port)).expect("connect"))
+        .collect();
+    let started = Instant::now();
+    let busy = server.rpc("ping", json!({}));
+    assert_eq!(busy.status, 503);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let recovered = loop {
+        let status = server.rpc("ping", json!({})).status;
+        if status == 200 || Instant::now() > deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(recovered, 200);
+}
+
+#[test]
+fn ambiguous_framing_and_duplicate_security_headers_are_rejected() {
+    let server = Server::start();
+    let base = Request::rpc("ping", json!({}));
+    let length = base.body.len().to_string();
+    assert_eq!(server.send(&base).status, 200);
+
+    let chunked = server.send(&base.clone().adding("Transfer-Encoding", "chunked"));
+    assert_eq!(chunked.status, 411);
+
+    let twin_lengths = server.send(
+        &base
+            .clone()
+            .adding("Content-Length", &length)
+            .adding("Content-Length", &length),
+    );
+    assert_eq!(twin_lengths.status, 400);
+
+    let twin_auth = server.send(
+        &base
+            .clone()
+            .adding("Authorization", &format!("Bearer {TOKEN}")),
+    );
+    assert_eq!(twin_auth.status, 400);
+
+    let twin_host = server.send(&base.clone().adding("Host", "127.0.0.1"));
+    assert_eq!(twin_host.status, 400);
+
+    let twin_content_type = server.send(&base.clone().adding("Content-Type", "application/json"));
+    assert_eq!(twin_content_type.status, 400);
+
+    let mut many = base.clone();
+    for index in 0..70 {
+        many = many.adding(&format!("X-Pad-{index}"), "1");
+    }
+    assert_eq!(server.send(&many).status, 431);
+}
+
+#[test]
+fn only_http_1_0_and_1_1_request_lines_are_accepted() {
+    let server = Server::start();
+    let base = Request::rpc("ping", json!({}));
+    assert_eq!(
+        server.send(&base.clone().with_version("HTTP/1.0")).status,
+        200
+    );
+    for version in ["HTTP/1.2", "HTTP/2.0", "HTTP/1.1x", "HTTP/1."] {
+        let response = server.send(&base.clone().with_version(version));
+        assert_eq!(response.status, 505, "{version}");
+    }
+    assert_eq!(server.send(&base.with_version("FOO/1.1")).status, 400);
+}
+
+#[test]
+fn host_header_must_name_a_loopback_host() {
+    let server = Server::start();
+    let base = Request::rpc("ping", json!({}));
+    for host in [
+        "127.0.0.1",
+        "127.0.0.1:8080",
+        "127.5.5.5",
+        "localhost",
+        "LOCALHOST:65535",
+        "[::1]",
+        "[::1]:80",
+    ] {
+        assert_eq!(
+            server.send(&base.clone().with("Host", host)).status,
+            200,
+            "{host}"
+        );
+    }
+    for host in [
+        "evil.example",
+        "evil.example:80",
+        "127.0.0.1.evil.example",
+        "localhost.evil.example",
+        "localhost:abc",
+        "localhost:",
+        "localhost:123456",
+        "[::2]",
+        "[::1",
+        "::1",
+        "0.0.0.0",
+        "192.168.0.1",
+        "",
+    ] {
+        let response = server.send(&base.clone().with("Host", host));
+        assert_eq!(response.status, 403, "{host:?}");
+        assert_eq!(response.error_code(), -32600);
+    }
+    let rebinding_without_token = server.send(
+        &base
+            .clone()
+            .with("Host", "attacker.example")
+            .without("Authorization"),
+    );
+    assert_eq!(rebinding_without_token.status, 403);
+    assert_eq!(server.send(&base.without("Host")).status, 400);
+}
+
+#[test]
+fn mcp_name_without_base64_sentinel_must_be_printable_ascii() {
+    let server = Server::start();
+    for uri in [
+        "skill://desk/releases/1.0.0/qa-sumé/SKILL.md",
+        "skill://desk/releases/1.0.0/qa\tsummary/SKILL.md",
+    ] {
+        let response = server.rpc("resources/read", json!({"uri": uri}));
+        assert_eq!(response.status, 400, "{uri:?}");
+        assert_eq!(response.error_code(), -32020, "{uri:?}");
+    }
+    let encoded = server.send(
+        &Request::rpc(
+            "resources/read",
+            json!({"uri": "skill://desk/releases/1.0.0/qa-sumé/SKILL.md"}),
+        )
+        .with(
+            "Mcp-Name",
+            "=?base64?c2tpbGw6Ly9kZXNrL3JlbGVhc2VzLzEuMC4wL3FhLXN1bcOpL1NLSUxMLm1k?=",
+        ),
+    );
+    assert_eq!(encoded.status, 200);
+    assert_eq!(encoded.error_code(), -32602);
+}
+
+#[test]
+fn a_silent_connection_is_cut_off_by_the_head_deadline() {
+    let server = Server::start();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .expect("timeout");
+    let started = Instant::now();
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let elapsed = started.elapsed();
+    assert_eq!(parse_response(&bytes).status, 408);
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "head deadline took {elapsed:?}"
+    );
 }

@@ -1,7 +1,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
-    RpcErr, SkillCatalog, parse_optional_cursor, skill_inline_payload_json, skill_summary_json,
+    PublishedSkillEntry, RpcErr, SkillCatalog, parse_optional_cursor, skill_inline_payload_json,
+    skill_summary_json,
 };
 
 pub const STANDARD_PROTOCOL_VERSIONS: &[&str] =
@@ -76,13 +77,22 @@ pub fn initialize_payload(
 
 /// Handles standard MCP `resources/list`.
 pub fn handle_resources_list(catalog: &SkillCatalog, params: &Value) -> Result<Value, RpcErr> {
+    resources_list_with(catalog, params, |entry| entry.uri.as_str())
+}
+
+/// Lists resources using the caller-selected URI for each published skill.
+pub fn resources_list_with(
+    catalog: &SkillCatalog,
+    params: &Value,
+    uri_of: fn(&PublishedSkillEntry) -> &str,
+) -> Result<Value, RpcErr> {
     let cursor = parse_optional_cursor(params)?;
     let (entries, next_cursor) = catalog.paginate(cursor)?;
     let resources: Vec<Value> = entries
         .into_iter()
         .map(|entry| {
             json!({
-                "uri": entry.uri,
+                "uri": uri_of(entry),
                 "name": format!("{}/SKILL.md", entry.name),
                 "description": entry.description,
                 "mimeType": "text/markdown",

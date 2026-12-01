@@ -159,6 +159,8 @@ fn generic_uris_stay_legacy_unless_request_declares_native_protocol() {
     );
     let native_list = call(&wire, "resources/list", native_params(json!({})));
     validate_cacheable(&native_list["result"], CACHE_TTL_MS).expect("list cacheable");
+    assert_eq!(native_list["result"]["resources"][0]["uri"], QA_NATIVE_URI);
+    assert_eq!(legacy_list["result"]["resources"][0]["uri"], QA_LEGACY_URI);
     let ping = call(&wire, "ping", native_params(json!({})));
     assert_eq!(ping["result"], json!({"resultType": "complete"}));
 }

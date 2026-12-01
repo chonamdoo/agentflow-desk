@@ -190,6 +190,16 @@ impl SkillsWireState {
         self.mode != ProtocolMode::StandardOnly
     }
 
+    fn resources_list(&self, params: &Value) -> Result<Value, RpcErr> {
+        #[cfg(feature = "sep2640-beta")]
+        if self.native_enabled()
+            && let Some(native) = beta_sep2640::try_resources_list(&self.catalog, params)
+        {
+            return native;
+        }
+        mcp_standard::handle_resources_list(&self.catalog, params)
+    }
+
     fn resources_read(&self, params: &Value) -> Result<Value, RpcErr> {
         #[cfg(feature = "sep2640-beta")]
         if self.native_enabled()
@@ -206,7 +216,7 @@ impl SkillsWireState {
         match method {
             "ping" => Ok(json!({})),
             "initialize" => Ok(self.build_initialize_payload(params, expose_tools_and_prompts)),
-            "resources/list" => mcp_standard::handle_resources_list(&self.catalog, params),
+            "resources/list" => self.resources_list(params),
             "resources/templates/list" => Ok(mcp_standard::handle_resources_templates_list()),
             "resources/read" => self.resources_read(params),
             "tools/list" if expose_tools_and_prompts => Ok(mcp_standard::handle_tools_list()),
