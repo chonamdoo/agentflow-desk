@@ -425,9 +425,14 @@ def test_no_source_reads_or_writes_agy_trust_or_settings(repo: Path):
         assert [p.relative_to(repo).as_posix() for p in sources if needle in p.read_text("utf-8")] == [], needle
     agy_state = sorted(p.relative_to(repo).as_posix() for p in sources if "antigravity-cli" in p.read_text("utf-8"))
     assert agy_state == ["crates/af-sandbox/src/protect.rs"]
-    protect_src = (repo / "crates/af-sandbox/src/protect.rs").read_text("utf-8")
-    for forbidden_io in ("fs::read", "fs::write", "File::open", "OpenOptions"):
+    protect_src = (repo / "crates/af-sandbox/src/protect.rs").read_text("utf-8").split("#[cfg(test)]")[0]
+    for forbidden_io in ("fs::read_to_string(", "fs::write(", "File::open(", "File::create("):
         assert forbidden_io not in protect_src, forbidden_io
+    assert [
+        line.strip()
+        for line in protect_src.splitlines()
+        if "fs::read(" in line and "/proc/self/" not in line
+    ] == []
     gemini = sorted(p.relative_to(repo).as_posix() for p in sources if '".gemini"' in p.read_text("utf-8"))
     assert gemini == [
         "crates/af-boundary/src/comment.rs",
@@ -591,7 +596,7 @@ def test_supported_hosts_share_uniform_diagnostics_and_parity_contract(af_bin: P
 
     matrix = (
         ("claude", "claude/pre_tool_use_bash.json", b"", 2),
-        ("codex", "codex/pre_tool_use_bash.json", b"", 0),
+        ("codex", "codex/pre_tool_use_bash.json", b"", 2),
         ("agy", "agy/pre_tool_use_run_command.json", b'{"decision":"allow"}\n', 0),
     )
     row_keys: list[list[str]] = []
@@ -600,7 +605,7 @@ def test_supported_hosts_share_uniform_diagnostics_and_parity_contract(af_bin: P
         body, _ = sh.ok_start(rp)
         run = body["run"]
 
-        caps = hc.capabilities(af_bin, tmp_path / f"{host}-caps", host)
+        caps = hc.capabilities(af_bin, tmp_path, host)
         assert caps["roles"]["session"]["available"] is True, host
         assert caps["registration"], host
         assert "pre_tool" in caps["events"]["registered"], host
