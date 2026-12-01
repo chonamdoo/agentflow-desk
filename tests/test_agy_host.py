@@ -418,13 +418,22 @@ def test_install_never_writes_agy_trust_or_home(af_bin: Path, tmp_path: Path):
 
 
 def test_no_source_reads_or_writes_agy_trust_or_settings(repo: Path):
-    """원장 #44·#62 — 유지(af는 agy의 trust·설정 파일을 읽지도 쓰지도 않는다) — 설계 §8.2 agy 칸·§13: 어떤 크레이트 소스도 agy의 `trustedWorkspaces`·`antigravity-cli` 설정 경로·전역 `~/.gemini/config/hooks.json`을 이름으로 다루지 않는다(보호 deny 이름 `.gemini`는 af-sandbox의 쓰기 거부 목록뿐)."""
+    """원장 #44·#62 — 유지(af는 agy의 trust·설정 파일을 읽지도 쓰지도 않는다) — 설계 §8.1·§8.2 agy 칸·§13: 어떤 크레이트 소스도 agy의 `trustedWorkspaces`·전역 `~/.gemini/config/hooks.json`을 다루지 않고, `antigravity-cli`와 `.gemini` 문자열은 오직 sandbox 쓰기 거부·보호 설정 상수 선언 파일(`af-sandbox/src/protect.rs`·`af-host/src/launcher.rs`·`af-boundary/src/comment.rs`)에만 있으며 파일 읽기·쓰기 호출이 없다."""
     sources = [p for p in (repo / "crates").rglob("*.rs") if "/target/" not in p.as_posix()]
     assert sources
-    for needle in ("trustedWorkspaces", "trusted_workspaces", "antigravity-cli", "gemini/config"):
+    for needle in ("trustedWorkspaces", "trusted_workspaces", "gemini/config"):
         assert [p.relative_to(repo).as_posix() for p in sources if needle in p.read_text("utf-8")] == [], needle
+    agy_state = sorted(p.relative_to(repo).as_posix() for p in sources if "antigravity-cli" in p.read_text("utf-8"))
+    assert agy_state == ["crates/af-sandbox/src/protect.rs"]
+    protect_src = (repo / "crates/af-sandbox/src/protect.rs").read_text("utf-8")
+    for forbidden_io in ("fs::read", "fs::write", "File::open", "OpenOptions"):
+        assert forbidden_io not in protect_src, forbidden_io
     gemini = sorted(p.relative_to(repo).as_posix() for p in sources if '".gemini"' in p.read_text("utf-8"))
-    assert gemini == ["crates/af-boundary/src/comment.rs", "crates/af-sandbox/src/protect.rs"]
+    assert gemini == [
+        "crates/af-boundary/src/comment.rs",
+        "crates/af-host/src/launcher.rs",
+        "crates/af-sandbox/src/protect.rs",
+    ]
 
 
 def test_agy_registration_tampering_is_an_integrity_violation(af_bin: Path, tmp_path: Path):
@@ -574,3 +583,102 @@ def test_agy_completion_path_is_host_independent(af_bin: Path, tmp_path: Path):
                        sorted(report)))
     assert shapes[0][1] == shapes[1][1]
     assert shapes[1][0] in (None, "ok")
+
+
+def test_supported_hosts_share_uniform_diagnostics_and_parity_contract(af_bin: Path, tmp_path: Path):
+    """원장 #181·#203·#295 — 유지(단일 루프 호스트 동등성 계약: Claude·Codex·agy는 공통 진단·사전 차단·capability·conformance 표면을 공유한다) — 설계 §8.2 호스트 동등성·온보딩 계약(v2.10.36)·§37.4: 지원 기준선 세 호스트(`claude`, `codex`, `agy`) 전부를 한 루프로 순회해 (1) 잘못된 JSON hook 입력의 fail-open 및 §37 `hook_error/invalid_payload_json` 기록과 `runtime.host_kind == host`, (2) PreToolUse 파괴 명령 차단(`guard_host_worktree_blocked`, `outcome: Block`, `exit_code`, `runtime.host_kind == host`)과 `host_session_id` 비노출, (3) `af status` run 행 `hook_diagnostics` 스키마 동일성 및 `af status --diagnostics` 읽기 전용성, (4) `af host capabilities`·`assets/conformance.json` C01–C24 일관성을 동등 검증한다."""
+    import time
+
+    matrix = (
+        ("claude", "claude/pre_tool_use_bash.json", b"", 2),
+        ("codex", "codex/pre_tool_use_bash.json", b"", 0),
+        ("agy", "agy/pre_tool_use_run_command.json", b'{"decision":"allow"}\n', 0),
+    )
+    row_keys: list[list[str]] = []
+    for host, fixture, expected_fallback, expected_block_rc in matrix:
+        rp = sh.setup(af_bin, tmp_path / host, install_args=("--hosts", host))
+        body, _ = sh.ok_start(rp)
+        run = body["run"]
+
+        caps = hc.capabilities(af_bin, tmp_path / f"{host}-caps", host)
+        assert caps["roles"]["session"]["available"] is True, host
+        assert caps["registration"], host
+        assert "pre_tool" in caps["events"]["registered"], host
+        assert set(cl.asset()["hosts"][host]["checks"]) == {f"C{i:02d}" for i in range(1, 25)}, host
+
+        bad = subprocess.run(
+            [str(rp.binary), "hook", "guard-host-worktree", "--host", host],
+            cwd=rp.leader,
+            env=ih.env(rp.home),
+            input=b"{not json",
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert (bad.returncode, bad.stdout) == (0, expected_fallback), (host, bad.stderr)
+
+        payload = cl.payload(
+            fixture,
+            {
+                "SESSION": SESSION,
+                "HOME": str(rp.home),
+                "CWD": str(rp.leader),
+                "COMMAND": f"rm -rf {rp.leader}",
+                "PATH": f"{rp.leader}/README.md",
+            },
+        )
+        blocked = subprocess.run(
+            [str(rp.binary), "hook", "guard-host-worktree", "--host", host],
+            cwd=rp.leader,
+            env=ih.env(rp.home),
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert blocked.returncode == expected_block_rc, (host, blocked.stdout, blocked.stderr)
+
+        deadline = time.monotonic() + 20
+        err_events = []
+        block_events = []
+        shown = None
+        while time.monotonic() < deadline and (not err_events or not block_events):
+            diag_res = sh.af(rp, "status", "--diagnostics", "--run", run)
+            assert diag_res.returncode == 0, diag_res.stderr
+            shown = json.loads(diag_res.stdout)["diagnostics"]
+            listed = [e for s in shown["streams"] for e in s["listed"]]
+            err_events = [
+                e
+                for e in listed
+                if e["verdict_category"] == "hook_error" and e["reason_code"] == "invalid_payload_json"
+            ]
+            block_events = [e for e in listed if e["reason_code"] == "guard_host_worktree_blocked"]
+            if not err_events or not block_events:
+                time.sleep(0.15)
+        assert err_events and block_events, (host, shown)
+        assert err_events[-1]["outcome"] == "Allow" and err_events[-1]["exit_code"] == 0, (host, err_events[-1])
+        assert (
+            block_events[-1]["outcome"] == "Block" and block_events[-1]["exit_code"] == expected_block_rc
+        ), (host, block_events[-1])
+        assert SESSION not in json.dumps(shown), host
+
+        diag_root = rp.common / "agent-flow" / "diagnostics"
+        raw_events = [
+            json.loads(line)
+            for path in diag_root.rglob("*.jsonl")
+            for line in path.read_text("utf-8").splitlines()
+            if line.strip()
+        ]
+        for reason in ("invalid_payload_json", "guard_host_worktree_blocked"):
+            matched = [e for e in raw_events if e.get("reason_code") == reason]
+            assert matched and matched[-1]["runtime"]["host_kind"] == host, (host, reason, matched)
+
+        before_store = ih.tree_state(diag_root)
+        status_res = sh.af(rp, "status", "--run", run)
+        assert status_res.returncode == 0, status_res.stderr
+        run_row = {r["run"]: r for r in sh.report(status_res)["runs"]}[run]
+        row_keys.append(sorted(run_row["hook_diagnostics"]))
+        assert sh.af(rp, "status", "--diagnostics", "--run", run).returncode == 0
+        assert ih.tree_state(diag_root) == before_store, host
+
+    assert row_keys[0] == row_keys[1] == row_keys[2]
