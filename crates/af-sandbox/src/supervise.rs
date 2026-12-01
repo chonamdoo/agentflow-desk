@@ -1671,16 +1671,40 @@ where
 }
 
 pub struct SpawnedPgrp {
-    pub child: std::process::Child,
+    child: std::process::Child,
     pub pid: u32,
     pub pgid: u32,
     pub start_time: u64,
     reaped: bool,
 }
 
+impl SpawnedPgrp {
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
 impl Drop for SpawnedPgrp {
     fn drop(&mut self) {
         if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.reaped = true;
             return;
         }
         let pgid = self.pgid as libc::pid_t;

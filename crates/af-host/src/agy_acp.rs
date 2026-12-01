@@ -294,30 +294,36 @@ pub fn fixed_tool_rejection(tool_name: &str, args: &Map<String, Value>) -> Optio
         "schedule" => Some("launcher_reject_schedule"),
         "manage_task" => Some("launcher_reject_manage_task"),
         "run_command" => {
-            let bypass_val = args
-                .get("BypassSandbox")
-                .or_else(|| args.get("bypassSandbox"));
-            let bypass_denied =
-                bypass_val.is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null));
+            let bypass_denied = ["BypassSandbox", "bypassSandbox"].into_iter().any(|key| {
+                args.get(key)
+                    .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null))
+            });
             bypass_denied.then_some("launcher_reject_bypass_sandbox")
         }
         "invoke_subagent" => {
-            let subagents_val = args.get("Subagents").or_else(|| args.get("subagents"))?;
-            if subagents_val.is_null() {
-                return None;
-            }
-            let Some(items) = subagents_val.as_array() else {
-                return Some("launcher_reject_subagent_workspace");
-            };
-            let has_workspace_or_malformed = items.iter().any(|item| {
-                let Some(m) = item.as_object() else {
-                    return true;
+            for key in ["Subagents", "subagents"] {
+                let Some(subagents_val) = args.get(key) else {
+                    continue;
                 };
-                m.get("Workspace")
-                    .or_else(|| m.get("workspace"))
-                    .is_some_and(|v| !v.is_null())
-            });
-            has_workspace_or_malformed.then_some("launcher_reject_subagent_workspace")
+                if subagents_val.is_null() {
+                    continue;
+                }
+                let Some(items) = subagents_val.as_array() else {
+                    return Some("launcher_reject_subagent_workspace");
+                };
+                let has_workspace_or_malformed = items.iter().any(|item| {
+                    let Some(m) = item.as_object() else {
+                        return true;
+                    };
+                    ["Workspace", "workspace"]
+                        .into_iter()
+                        .any(|wkey| m.get(wkey).is_some_and(|v| !v.is_null()))
+                });
+                if has_workspace_or_malformed {
+                    return Some("launcher_reject_subagent_workspace");
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -830,6 +836,40 @@ mod tests {
                     reason: "launcher_reject_subagent_workspace",
                 },
                 "Subagents={bad_subagents}"
+            );
+        }
+
+        let dup_bypass = parse_permission_request(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "rawInput": {"CommandLine": "echo ok", "BypassSandbox": false, "bypassSandbox": true}
+            },
+            "options": opts
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_permission(&dup_bypass, |_, _| false),
+            PermissionDecision::RejectOnce {
+                option_id: "reject".into(),
+                reason: "launcher_reject_bypass_sandbox",
+            }
+        );
+
+        for raw in [
+            json!({"Subagents": null, "subagents": [{"Workspace": "/other"}]}),
+            json!({"Subagents": [{"Workspace": null, "workspace": "/other"}]}),
+        ] {
+            let req = parse_permission_request(&json!({
+                "toolCall": {"name": "invoke_subagent", "rawInput": raw},
+                "options": opts
+            }))
+            .unwrap();
+            assert_eq!(
+                evaluate_permission(&req, |_, _| false),
+                PermissionDecision::RejectOnce {
+                    option_id: "reject".into(),
+                    reason: "launcher_reject_subagent_workspace",
+                }
             );
         }
     }

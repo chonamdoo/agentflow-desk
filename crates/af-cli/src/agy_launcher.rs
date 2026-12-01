@@ -378,10 +378,17 @@ impl<'a> SessionDriver<'a> {
     }
 
     fn validate_session_id(&self, incoming: Option<&str>, kind: &str) -> Result<(), AcpExitKind> {
-        let Some(sid) = incoming else {
-            return Ok(());
+        let Some(active) = self.state.session_id.as_deref() else {
+            return Err(AcpExitKind::ProtocolError {
+                detail: format!("{kind} received before session/new completed"),
+            });
         };
-        if self.state.session_id.as_deref() != Some(sid) {
+        let Some(sid) = incoming else {
+            return Err(AcpExitKind::ProtocolError {
+                detail: format!("{kind} missing required sessionId"),
+            });
+        };
+        if active != sid {
             return Err(AcpExitKind::ProtocolError {
                 detail: format!("{kind} sessionId does not match active session"),
             });
@@ -516,16 +523,12 @@ pub fn run_confined_session(
 
 fn wrap_peer(mut spawned: SpawnedPgrp) -> Result<PeerIo, String> {
     let stdin = spawned
-        .child
-        .stdin
-        .take()
+        .take_stdin()
         .ok_or_else(|| "ACP peer missing stdin pipe".to_owned())?;
     let stdout = spawned
-        .child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| "ACP peer missing stdout pipe".to_owned())?;
-    let stderr = spawned.child.stderr.take();
+    let stderr = spawned.take_stderr();
     let (stdin_tx, stdin_rx) = mpsc::sync_channel::<WriteRequest>(1);
     let stdin_thread = Some(thread::spawn(move || write_stdin_loop(stdin, stdin_rx)));
     let (tx, stdout_rx) = mpsc::channel();
@@ -648,15 +651,25 @@ fn drain_stderr_to_eof(mut stderr: ChildStderr) {
 
 pub fn boundary_blocks(ctx: &Ctx<'_>, tool_name: &str, args: &Map<String, Value>) -> bool {
     if tool_name == "run_command" {
-        let Some(command) = args
-            .get("CommandLine")
-            .or_else(|| args.get("command"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
+        let mut commands: Vec<&str> = Vec::new();
+        for key in ["CommandLine", "command"] {
+            let Some(val) = args.get(key) else {
+                continue;
+            };
+            let Some(cmd) = val.as_str().filter(|s| !s.trim().is_empty()) else {
+                return true;
+            };
+            commands.push(cmd);
+        }
+        if commands.is_empty() {
             return true;
-        };
-        return judge_command(ctx, command).is_some();
+        }
+        if commands.len() > 1 && commands[0] != commands[1] {
+            return true;
+        }
+        return commands
+            .into_iter()
+            .any(|cmd| judge_command(ctx, cmd).is_some());
     }
     if !PATH_TOOLS.contains(&tool_name) {
         return true;
@@ -744,10 +757,17 @@ mod tests {
     }
 
     fn make_temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "af-agy-acp-test-{label}-{}-{}",
+            "af-agy-acp-test-{label}-{}-{n}-{ts}",
             std::process::id(),
-            crate::diag::monotonic_ns()
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
@@ -970,6 +990,7 @@ ask_perm 18 '{{"name":"run_command","rawInput":{{"CommandLine":"echo safe"}}}}' 
 ask_perm 21 '{{"title":"Run command","rawInput":{{"CommandLine":"echo sneaky"}}}}' "$OPTS" reject
 ask_perm 22 '{{"name":"unknown_tool","rawInput":{{}}}}' "$OPTS" reject
 ask_perm 23 '{{"name":"run_command","rawInput":{{"CommandLine":"echo ok","BypassSandbox":"true"}}}}' "$OPTS" reject
+ask_perm 24 '{{"name":"run_command","rawInput":{{"CommandLine":"echo ok","command":"rm -rf {leader}"}}}}' "$OPTS" reject
 
 printf '%s\n' '{{"jsonrpc":"2.0","id":19,"method":"terminal/create","params":{{}}}}'
 read -r term_ans
@@ -997,7 +1018,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","mode
         assert!(outcome.quiescent);
         assert!(outcome.may_record_worker_exited());
         assert_eq!(outcome.exit_code(), 0);
-        assert_eq!(outcome.permissions.len(), 12);
+        assert_eq!(outcome.permissions.len(), 13);
         assert_eq!(outcome.evidence.len(), 1);
         assert_eq!(outcome.evidence[0].command, "cargo test --locked");
         assert_eq!(outcome.evidence[0].exit_code, Some(0));
@@ -1089,6 +1110,27 @@ case "$ans" in *'"outcome":"cancelled"'*) ;; *) exit 33 ;; esac
             AcpExitKind::ProtocolError { .. }
         ));
         assert_eq!(mismatch_outcome.exit_code(), 2);
+
+        let missing_sid_peer = write_sh_peer(
+            &root,
+            "missing_sid_peer.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-real"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":89,"method":"session/request_permission","params":{"toolCall":{"name":"run_command","rawInput":{"CommandLine":"ls"}},"options":[{"optionId":"once","kind":"allow_once"}]}}'
+read -r ans
+case "$ans" in *'"outcome":"cancelled"'*) ;; *) exit 34 ;; esac
+"#,
+        );
+        let missing_sid_outcome =
+            run_unconfined_for_test(&base_params(&missing_sid_peer, &ws, &home), &ctx)
+                .expect("missing sid");
+        assert!(matches!(
+            missing_sid_outcome.exit_kind,
+            AcpExitKind::ProtocolError { ref detail } if detail.contains("missing required sessionId")
+        ));
+        assert_eq!(missing_sid_outcome.exit_code(), 2);
 
         let secret_err_peer = write_sh_peer(
             &root,
@@ -1217,13 +1259,22 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         assert_eq!(noisy_outcome.exit_kind, AcpExitKind::Completed);
         assert!(noisy_outcome.quiescent);
 
-        let stalled_peer = write_sh_peer(&root, "stalled_stdin.sh", "/bin/sleep 30\n");
+        let stalled_peer = write_sh_peer(
+            &root,
+            "stalled_stdin.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-stall"}}'
+/bin/sleep 30
+"#,
+        );
         let mut stall_cfg = base_params(&stalled_peer, &ws, &home);
         stall_cfg.render_text = "X".repeat(256 * 1024);
-        stall_cfg.timeout = Duration::from_millis(250);
+        stall_cfg.timeout = Duration::from_millis(800);
         stall_cfg.cancel_grace = Duration::from_secs(3);
         let started = Instant::now();
         let stall_outcome = run_unconfined_for_test(&stall_cfg, &ctx).expect("stalled");
+        assert_eq!(stall_outcome.session_id.as_deref(), Some("s-stall"));
         assert_eq!(stall_outcome.exit_kind, AcpExitKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(4));
         let _ = fs::remove_dir_all(&root);
@@ -1247,6 +1298,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         }
         let settings = state_base.join(af_sandbox::protect::AGY_SETTINGS_FILE);
         fs::write(&settings, "{}\n").unwrap();
+        let expected_tmpdir = root.join("scratch");
         let script = write_sh_peer(
             &ws,
             "fake_agy_sbpl.sh",
@@ -1257,6 +1309,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 [ -z "${{CODEX_THREAD_ID:-}}" ] || exit 53
 [ -z "${{AF_HOST_SESSION:-}}" ] || exit 54
 [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] || exit 55
+[ "${{TMPDIR:-}}" = "{expected_tmpdir}" ] || exit 56
 read -r _init
 printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
 read -r _new
@@ -1267,6 +1320,7 @@ if (echo bad > '{settings_file}') 2>/dev/null; then exit 42; fi
 echo ok > '{ws_file}' || exit 43
 printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":7,"outputTokens":3}}}}}}'
 "#,
+                expected_tmpdir = expected_tmpdir.display(),
                 cfg_file = config_dir.join("evil.json").display(),
                 settings_file = settings.display(),
                 ws_file = ws.join("allowed.txt").display(),
@@ -1282,6 +1336,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usag
             caller_home: caller_home.clone(),
             path_env: "/usr/bin:/bin".into(),
             caller_env: vec![
+                ("TMPDIR".into(), "/tmp/evil-override".into()),
                 ("CLAUDECODE".into(), "1".into()),
                 ("CODEX_THREAD_ID".into(), "t1".into()),
                 ("AF_HOST_SESSION".into(), "s1".into()),

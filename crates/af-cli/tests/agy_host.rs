@@ -1046,13 +1046,21 @@ fn test_agy_non_pre_tool_hooks_answer_empty_json_and_bind_nothing() {
     let (_, run) = rp.ok_start(&[]);
     let cwd_str = run.path.to_string_lossy().into_owned();
     let cmd = format!("af continue --worktree {}", run.ws);
-    let mut bind_data = agy_payload("post_tool_use", &[("CWD", &cwd_str), ("COMMAND", &cmd)]);
-    let synthetic_receipt = format!(
-        "next_command: af continue --worktree {}\ncontinue_receipt: {{\"schema\":1,\"verb\":\"continue\",\"run\":\"{}\",\"exit\":0}}\n",
-        run.ws, run.run
+    let live_status = rp.af(&["status", "--worktree", &run.ws]);
+    assert_eq!(live_status.code, 0, "{}", live_status.stderr);
+    assert!(
+        live_status.stdout.contains("status_json: ")
+            && live_status.stdout.contains("next_command: "),
+        "{}",
+        live_status.stdout
     );
-    bind_data["toolCall"]["args"]["Output"] = json!(synthetic_receipt);
-    bind_data["toolOutput"] = json!(synthetic_receipt);
+    let lifecycle_stdout = format!(
+        "{}continue_receipt: {{\"schema\":1,\"verb\":\"continue\",\"run\":\"{}\",\"exit\":0}}\n",
+        live_status.stdout, run.run
+    );
+    let mut bind_data = agy_payload("post_tool_use", &[("CWD", &cwd_str), ("COMMAND", &cmd)]);
+    bind_data["toolCall"]["args"]["Output"] = json!(lifecycle_stdout);
+    bind_data["toolOutput"] = json!(lifecycle_stdout);
     for name in [
         "bind-host-worktree",
         "spool-command-run",
@@ -1084,15 +1092,87 @@ fn test_agy_non_pre_tool_hooks_answer_empty_json_and_bind_nothing() {
 #[test]
 fn test_agy_stop_is_notice_only_and_never_blocks() {
     let (rp, _) = setup_repo("stop-notice", &["--hosts", "agy"], &[]);
-    let (_, run) = rp.ok_start(&[]);
-    let cwd_str = run.path.to_string_lossy().into_owned();
+    let spec_file = rp.root.join("spec.md");
+    fs::write(
+        &spec_file,
+        "# Spec\n\n- S1: criterion one (verify: manual)\n",
+    )
+    .unwrap();
+    let start_res = rp.af(&[
+        "start",
+        "--composition",
+        "core-stage1@1",
+        "--spec",
+        spec_file.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        start_res.code, 0,
+        "core-stage1 start failed: {}\n{}",
+        start_res.stdout, start_res.stderr
+    );
+    let body: Value = serde_json::from_str(start_res.stdout.lines().next().unwrap()).unwrap();
+    let run_id = body["run"].as_str().unwrap().to_owned();
+    let ws_path = PathBuf::from(body["ws"]["path"].as_str().unwrap());
+
+    assert_eq!(rp.af(&["continue", "--run", &run_id]).code, 0);
+    let plan_file = rp.root.join("plan.json");
+    fs::write(
+        &plan_file,
+        serde_json::to_string(&json!({
+            "schema": 1,
+            "spec_rev": 1,
+            "tasks": [{
+                "task_id": "t1",
+                "title": "the work",
+                "criteria": ["S1"],
+                "write_scope": ["**"]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let submitted = rp.af(&[
+        "plan",
+        "submit",
+        plan_file.to_str().unwrap(),
+        "--run",
+        &run_id,
+    ]);
+    assert_eq!(
+        submitted.code, 0,
+        "{}\n{}",
+        submitted.stdout, submitted.stderr
+    );
+    let to_work = rp.af(&["continue", "--run", &run_id]);
+    assert_eq!(to_work.code, 0, "{}\n{}", to_work.stdout, to_work.stderr);
+
+    fs::write(ws_path.join("a.txt"), "done\n").unwrap();
+    assert_eq!(run_git(&ws_path, &["add", "a.txt"]).code, 0);
+    assert_eq!(run_git(&ws_path, &["commit", "-m", "work commit"]).code, 0);
+
+    let status_body = rp.status(&["--run", &run_id]);
+    let row = status_body["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run"] == run_id)
+        .expect("active run row");
+    assert!(
+        row["next_command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("continue"),
+        "expected pending controller step (continue -> verify), got {row}"
+    );
+
+    let cwd_str = ws_path.to_string_lossy().into_owned();
     for fixture in ["stop", "stop_busy", "stop_continuing"] {
         let data = agy_payload(fixture, &[("CWD", &cwd_str)]);
         let res = rp.hook(
             "stop-gate",
             "agy",
             &serde_json::to_vec(&data).unwrap(),
-            &run.path,
+            &ws_path,
         );
         assert_eq!(
             (res.code, res.stdout.as_str()),
@@ -1101,7 +1181,7 @@ fn test_agy_stop_is_notice_only_and_never_blocks() {
         );
         assert!(!res.stdout.contains("block") && !res.stdout.contains("continue"));
     }
-    assert_eq!(rp.live_binding_count(&run.run), 0);
+    assert_eq!(rp.live_binding_count(&run_id), 0);
 }
 
 #[test]
@@ -1486,9 +1566,9 @@ fn test_install_never_writes_agy_trust_or_home() {
 #[test]
 fn test_no_source_reads_or_writes_agy_trust_or_settings() {
     let root = repo_root();
+    let self_test = root.join("crates/af-cli/tests/agy_host.rs");
     let sources = walk_files(&root.join("crates"), &|p| {
-        p.extension().and_then(|e| e.to_str()) == Some("rs")
-            && !p.to_string_lossy().contains("/tests/")
+        p.extension().and_then(|e| e.to_str()) == Some("rs") && p != self_test
     });
     assert!(!sources.is_empty());
     for needle in ["trustedWorkspaces", "trusted_workspaces", "gemini/config"] {

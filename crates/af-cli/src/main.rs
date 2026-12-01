@@ -28,7 +28,6 @@
 #![forbid(unsafe_code)]
 
 mod abort_request;
-mod agy_launcher;
 mod attach;
 mod board;
 mod capacity;

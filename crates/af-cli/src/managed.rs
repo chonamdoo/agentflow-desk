@@ -869,100 +869,6 @@ impl<'a> PendingAllocation<'a> {
     }
 }
 
-fn launch_acp_managed(cx: &Context) -> Outcome {
-    let backend = af_sandbox::probe();
-    let backend_supported = matches!(
-        backend,
-        af_sandbox::Backend::Seatbelt | af_sandbox::Backend::Landlock { abi: 6.. }
-    );
-    if !backend_supported {
-        return Err(fail(
-            "managed agy ACP worker unavailable: macOS Seatbelt or Linux Landlock ABI >=6 required; no unconfined fallback",
-        ));
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| fail("managed agy ACP worker requires absolute HOME"))?;
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
-    let run_root = cx.w.common.join("agent-flow").join("runs").join(&cx.run);
-    let paths = af_sandbox::ManagedWorkerPaths {
-        checkout: cx.w.leader.clone(),
-        provider_home: run_root.join("home"),
-        scratch: run_root.join("scratch"),
-        toolchain_dirs: Vec::new(),
-        input_files: Vec::new(),
-        protection: af_sandbox::ManagedProtection {
-            controller_common: cx.w.common.clone(),
-            controller_runtime: cx.w.common.join("agent-flow"),
-            controller_kit: cx.w.common.join("agent-flow"),
-            leader: cx.w.leader.clone(),
-            integration: cx.w.leader.clone(),
-            allocation_journal: run_root.join("journal"),
-            peer_provider_homes: Vec::new(),
-        },
-    };
-    let exception = af_sandbox::AgyHomeException {
-        caller_home: home.clone(),
-        writable_state_dirs: Vec::new(),
-    };
-    let profile =
-        af_sandbox::agy_managed_worker_profile(&paths, &exception, &af_sandbox::system_view())
-            .map_err(fail)?;
-    let no_launcher = |_: &str, _: Option<&Path>| false;
-    let boundary = af_boundary::judge::Ctx {
-        mode: af_boundary::judge::Mode::Bound {
-            run: cx.run.clone(),
-            ws_name: format!("int-{}", cx.run),
-            ws: cx.w.leader.clone(),
-        },
-        own: Some(cx.w.leader.clone()),
-        own_runtime: Some(run_root.join("render")),
-        controller: vec![cx.w.common.join("agent-flow")],
-        protected: vec![af_boundary::judge::Protected {
-            root: cx.w.leader.clone(),
-            what: "the leader checkout".to_owned(),
-        }],
-        active: vec![],
-        cwd: Some(cx.w.leader.clone()),
-        home: Some(home.clone()),
-        cdpath: false,
-        launcher: &no_launcher,
-    };
-    let config = crate::agy_launcher::AcpSessionConfig {
-        argv: Vec::new(),
-        cwd: cx.w.leader.clone(),
-        caller_home: home,
-        path_env,
-        caller_env: std::env::vars().collect(),
-        kit_version: VERSION.to_owned(),
-        render_text: String::new(),
-        timeout: Duration::from_secs(600),
-        cancel_grace: Duration::from_secs(5),
-        sandbox: crate::agy_launcher::AcpSandboxConfig {
-            backend,
-            profile,
-            protected_parents: vec![cx.w.leader.clone()],
-        },
-    };
-    let outcome = crate::agy_launcher::launch_managed(&config, &boundary).map_err(fail)?;
-    if !outcome.may_record_worker_exited() || outcome.exit_code() != 0 {
-        return Err(fail(format!(
-            "managed agy ACP session did not finish cleanly (quiescent={}, exit={:?})",
-            outcome.quiescent, outcome.exit_kind
-        )));
-    }
-    Ok((
-        json!({
-            "session_id": outcome.session_id,
-            "quiescent": outcome.quiescent,
-            "dropped_secret_count": outcome.dropped_secret_count,
-            "evidence_count": outcome.evidence.len(),
-        })
-        .to_string(),
-        outcome.exit_code(),
-    ))
-}
-
 fn launch(
     cx: &Context,
     provider: &str,
@@ -974,11 +880,13 @@ fn launch(
     let spec = managed_host.descriptor();
     if !spec.spawn_enabled {
         return Err(fail(format!(
-            "managed worker provider {provider} is disabled"
+            "managed worker provider {provider} is disabled (AGY_SPAWN_ENABLED=false)"
         )));
     }
     if spec.transport == af_host::launcher::ManagedTransport::AcpStdio {
-        return launch_acp_managed(cx);
+        return Err(fail(
+            "managed ACP worker dispatch is not yet wired to run allocation",
+        ));
     }
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {

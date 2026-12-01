@@ -363,13 +363,6 @@ pub fn execute_admitted_with_guard<G>(
     )
 }
 
-/// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
-/// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
-/// applies profile confinement (and optional §5.4 cgroup2 write-blocking +
-/// `clone3 -> ENOSYS` seccomp filter), verifies exact child membership in
-/// `leaf.members()`, runs `admit` -> transmits byte `1` -> optional
-/// `after_admit_byte`, and performs post-admission cleanup strictly through
-/// `leaf_opts.post_cleanup` (`Direct` or §4.5 `Verified` hook).
 fn prepare_checked_command(
     backend: Backend,
     profile: &Profile,
@@ -393,15 +386,22 @@ fn prepare_checked_command(
     if !profile.inherit_env {
         command.env_clear();
     }
-    for (key, value) in &profile.env {
+    for (key, value) in env_overrides {
         command.env(key, value);
     }
-    for (key, value) in env_overrides {
+    for (key, value) in &profile.env {
         command.env(key, value);
     }
     Ok((prepared, command))
 }
 
+/// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
+/// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
+/// applies profile confinement (and optional §5.4 cgroup2 write-blocking +
+/// `clone3 -> ENOSYS` seccomp filter), verifies exact child membership in
+/// `leaf.members()`, runs `admit` -> transmits byte `1` -> optional
+/// `after_admit_byte`, and performs post-admission cleanup strictly through
+/// `leaf_opts.post_cleanup` (`Direct` or §4.5 `Verified` hook).
 pub fn execute_admitted_in_leaf(
     backend: Backend,
     profile: &Profile,
@@ -1155,7 +1155,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            let status = spawned.child.wait().unwrap();
+            let status = spawned.wait().unwrap();
             status.code()
         };
         assert_eq!(
