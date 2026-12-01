@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -182,6 +182,18 @@ fn pairing(channel: &str, state: &ChannelState, bytes: &[u8]) -> ChannelSignatur
         )
     };
     ChannelSignature::Mismatch(reason)
+}
+
+fn with_prune_hint(channel: &str, err: SkillBundleError) -> SkillBundleError {
+    if err.code() != "envelope_too_large" {
+        return err;
+    }
+    SkillBundleError::rejected(
+        "envelope_too_large",
+        format!(
+            "The signed state of channel '{channel}' would exceed the 64 KiB envelope limit; nothing was written. Run `desk-skills channel prune --channel {channel} --keep-latest <K>` to drop old retained releases first ({err})"
+        ),
+    )
 }
 
 fn already_revoked(name: &str, version: &str, channel: &str) -> SkillBundleError {
@@ -374,6 +386,41 @@ impl SkillStore {
         })
     }
 
+    /// Drops the oldest retained releases of every skill beyond the newest `keep_latest`, if the channel is still at `expect_revision`.
+    ///
+    /// The active release of a skill is always kept, and so is every revoked release, which does not count
+    /// toward `keep_latest`. A dropped release stops being served by URI until `channel set` activates it again.
+    pub fn prune_channel(
+        &self,
+        channel: &str,
+        keep_latest: usize,
+        expect_revision: u64,
+        signer: Option<&SigningKey>,
+    ) -> Result<ChannelState, SkillBundleError> {
+        validate_channel_name(channel)?;
+        if keep_latest == 0 {
+            return Err(SkillBundleError::rejected(
+                "invalid_keep",
+                "--keep-latest must be at least 1",
+            ));
+        }
+        self.commit_channel(channel, expect_revision, signer, |next| {
+            let before = next.retained.len();
+            let doomed = prunable(next, keep_latest);
+            next.retained
+                .retain(|entry| !doomed.contains(entry.release.as_str()));
+            if next.retained.len() == before {
+                return Err(SkillBundleError::rejected(
+                    "nothing_to_prune",
+                    format!(
+                        "Channel '{channel}' has nothing to prune with --keep-latest {keep_latest}"
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn load_intact(&self, release: &ReleaseRef) -> Result<LoadedManifest, SkillBundleError> {
         validate_skill_name(&release.name)?;
         validate_version(&release.version)?;
@@ -415,7 +462,11 @@ impl SkillStore {
         })?;
         validate_state(channel, &next)?;
         let signature = signer
-            .map(|key| ChannelEnvelope::sign(key, channel, &next)?.to_bytes())
+            .map(|key| {
+                ChannelEnvelope::sign(key, channel, &next)
+                    .and_then(|envelope| envelope.to_bytes())
+                    .map_err(|err| with_prune_hint(channel, err))
+            })
             .transpose()?;
         if let Some(bytes) = signature {
             atomic_write(&self.channel_signature_file(channel), &bytes)?;
@@ -424,6 +475,33 @@ impl SkillStore {
         atomic_write(&self.channel_file(channel), &encoded)?;
         Ok(next)
     }
+}
+
+fn prunable(state: &ChannelState, keep_latest: usize) -> BTreeSet<String> {
+    let mut by_skill: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for entry in &state.retained {
+        let Some((name, version)) = entry.release.split_once('@') else {
+            continue;
+        };
+        if state.is_revoked(name, version) {
+            continue;
+        }
+        by_skill.entry(name).or_default().push(&entry.release);
+    }
+    let mut doomed = BTreeSet::new();
+    for (name, releases) in by_skill {
+        let active = state
+            .active
+            .get(name)
+            .map(|version| retained_key(name, version));
+        let excess = releases.len().saturating_sub(keep_latest);
+        for release in releases.into_iter().take(excess) {
+            if active.as_deref() != Some(release) {
+                doomed.insert(release.to_string());
+            }
+        }
+    }
+    doomed
 }
 
 fn activate(

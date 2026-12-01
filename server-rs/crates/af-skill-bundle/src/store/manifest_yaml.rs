@@ -73,10 +73,16 @@ fn string_items<'a>(value: &'a Value, key: &str) -> Result<Vec<&'a str>, SkillBu
 }
 
 fn names_list(value: &Value, key: &str) -> Result<(), SkillBundleError> {
+    let mut seen = BTreeSet::new();
     for item in string_items(value, key)? {
         if !is_name(item) {
             return Err(invalid(format!(
                 "manifest.yaml '{key}' entry '{item}' must match [a-z0-9-]{{1,64}}"
+            )));
+        }
+        if !seen.insert(item) {
+            return Err(invalid(format!(
+                "manifest.yaml '{key}' lists '{item}' more than once"
             )));
         }
     }

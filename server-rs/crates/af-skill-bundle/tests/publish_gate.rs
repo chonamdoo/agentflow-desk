@@ -121,6 +121,29 @@ fn every_core_kit_manifest_shape_is_accepted() {
 }
 
 #[test]
+fn simple_flow_sequences_are_accepted_wherever_a_list_is() {
+    let fixture = Fixture::new("flow-ok");
+    fixture.skill_md_of_len(200);
+    fixture.write("references/a.md", "a");
+    fixture.write(
+        "manifest.yaml",
+        "name: gated\ninject: [references/a.md]\nrequires_skills: [code-review, tdd] # trailing\nskip_when:\n  mode: [doc, general]\n  architecture: [none, cli]\n  stacks_any: [rust]\n  stacks_none: []\nrequired_read: true\n",
+    );
+    fixture.add().expect("flow sequences of plain scalars");
+}
+
+#[test]
+fn repeated_mode_and_architecture_entries_are_tolerated_like_core_does() {
+    let fixture = Fixture::new("dedup-ok");
+    fixture.skill_md_of_len(200);
+    fixture.write(
+        "manifest.yaml",
+        "skip_when:\n  mode:\n  - doc\n  - doc\n  architecture: [cli, cli]\n",
+    );
+    fixture.add().expect("core deduplicates these silently");
+}
+
+#[test]
 fn an_inject_file_that_exists_is_accepted_and_counts_toward_the_injected_budget() {
     let fixture = Fixture::new("inject-ok");
     fixture.skill_md_of_len(200);
@@ -173,7 +196,31 @@ fn an_invalid_manifest_yaml_is_rejected_and_creates_no_release() {
         ("required_read string", "required_read: \"yes\"\n".into()),
         ("required_read int", "required_read: 1\n".into()),
         ("duplicate key", "name: gated\nname: gated\n".into()),
-        ("flow list", "inject: [references/a.md]\n".into()),
+        ("flow nested", "requires_skills: [[a]]\n".into()),
+        ("flow quoted", "skip_when:\n  mode: [\"doc\"]\n".into()),
+        ("flow trailing comma", "skip_when:\n  mode: [doc,]\n".into()),
+        ("flow empty entry", "skip_when:\n  mode: [,]\n".into()),
+        ("flow unterminated", "skip_when:\n  mode: [doc\n".into()),
+        ("flow mapping entry", "requires_skills: [a: b]\n".into()),
+        ("flow object", "skip_when: {mode: doc}\n".into()),
+        ("flow anchor entry", "requires_skills: [&a]\n".into()),
+        (
+            "requires duplicate",
+            "requires_skills:\n- code-review\n- code-review\n".into(),
+        ),
+        (
+            "requires flow duplicate",
+            "requires_skills: [a, b, a]\n".into(),
+        ),
+        (
+            "stacks_any duplicate",
+            "skip_when:\n  stacks_any:\n  - rust\n  - rust\n".into(),
+        ),
+        (
+            "stacks_none duplicate",
+            "skip_when:\n  stacks_none: [go, go]\n".into(),
+        ),
+        ("flow mode value", "skip_when:\n  mode: [review]\n".into()),
         ("tab", "name:\tgated\n".into()),
         ("empty file", String::new()),
         ("only comments", "# nothing\n".into()),

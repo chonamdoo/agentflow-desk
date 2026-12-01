@@ -1215,3 +1215,306 @@ fn a_channel_file_that_activates_a_revoked_release_is_invalid() {
     fs::write(&path, serde_json::to_vec(&value).expect("bytes")).expect("write");
     assert_eq!(code_of(store.read_channel("stable")), "invalid_channel");
 }
+
+fn release_envelope_text() -> String {
+    let envelope = ReleaseEnvelope::sign(&key(1), "qa-summary", "1.0.0", &files()).expect("sign");
+    String::from_utf8(envelope.to_bytes().expect("bytes")).expect("utf8")
+}
+
+fn channel_envelope_text() -> String {
+    let envelope = ChannelEnvelope::sign(&key(1), "stable", &sample_state()).expect("sign");
+    String::from_utf8(envelope.to_bytes().expect("bytes")).expect("utf8")
+}
+
+#[test]
+fn release_envelopes_with_escapes_non_ascii_or_duplicate_keys_are_refused() {
+    let good = release_envelope_text();
+    ReleaseEnvelope::parse(good.as_bytes()).expect("control");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "unicode escape",
+            good.replace("\"qa-summary\"", "\"qa\\u002dsummary\"")
+                .into_bytes(),
+        ),
+        (
+            "slash escape",
+            good.replace("references/a.md", "references\\/a.md")
+                .into_bytes(),
+        ),
+        (
+            "non-ascii path",
+            good.replace("references/a.md", "references/\u{e9}.md")
+                .into_bytes(),
+        ),
+        (
+            "non-ascii outside strings",
+            good.replace("{\"schema\"", "\u{a0}{\"schema\"")
+                .into_bytes(),
+        ),
+        (
+            "duplicate top key",
+            good.replacen("\"schema\":1", "\"schema\":1,\"schema\":1", 1)
+                .into_bytes(),
+        ),
+        (
+            "duplicate manifest key",
+            good.replacen(
+                "\"version\":\"1.0.0\"",
+                "\"version\":\"1.0.0\",\"version\":\"1.0.0\"",
+                1,
+            )
+            .into_bytes(),
+        ),
+        (
+            "duplicate file key",
+            good.replacen("\"size\":6", "\"size\":6,\"size\":6", 1)
+                .into_bytes(),
+        ),
+    ];
+    for (label, bytes) in cases {
+        assert_eq!(
+            code_of(ReleaseEnvelope::parse(&bytes)),
+            "invalid_envelope",
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn channel_envelopes_with_escapes_non_ascii_or_duplicate_keys_are_refused() {
+    let good = channel_envelope_text();
+    ChannelEnvelope::parse(good.as_bytes()).expect("control");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "duplicate key in the active map",
+            good.replace(
+                "\"active\":{\"qa-summary\":\"1.0.0\"}",
+                "\"active\":{\"qa-summary\":\"1.0.0\",\"qa-summary\":\"1.0.0\"}",
+            )
+            .into_bytes(),
+        ),
+        (
+            "duplicate key with another value",
+            good.replace(
+                "\"active\":{\"qa-summary\":\"1.0.0\"}",
+                "\"active\":{\"qa-summary\":\"1.0.0\",\"qa-summary\":\"9.9.9\"}",
+            )
+            .into_bytes(),
+        ),
+        (
+            "unicode escape in the channel name",
+            good.replace("\"stable\"", "\"st\\u0061ble\"").into_bytes(),
+        ),
+        (
+            "non-ascii reason",
+            good.replace("key-compromise_1", "key-compromise_\u{e9}")
+                .into_bytes(),
+        ),
+        (
+            "duplicate key in a retained entry",
+            good.replacen("\"release\":", "\"release\":\"x\",\"release\":", 1)
+                .into_bytes(),
+        ),
+    ];
+    for (label, bytes) in cases {
+        assert_eq!(
+            code_of(ChannelEnvelope::parse(&bytes)),
+            "invalid_envelope",
+            "{label}"
+        );
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PreRevocationChannel {
+    schema: u32,
+    revision: u64,
+    active: std::collections::BTreeMap<String, String>,
+    retained: Vec<RetainedRelease>,
+}
+
+#[test]
+fn a_channel_without_revocations_is_stored_byte_identical_to_the_previous_format() {
+    let dir = TestDir::new("p0b-bytes");
+    let store = publish(&dir, "alpha", "1.0.0");
+    let state = store
+        .set_channel("stable", "alpha", "1.0.0", 0)
+        .expect("set");
+    let previous = PreRevocationChannel {
+        schema: state.schema,
+        revision: state.revision,
+        active: state.active.clone(),
+        retained: state.retained.clone(),
+    };
+    let on_disk = fs::read(dir.path().join("store/channels/stable.json")).expect("channel");
+    assert_eq!(
+        on_disk,
+        serde_json::to_vec_pretty(&previous).expect("bytes")
+    );
+    assert!(
+        !String::from_utf8(on_disk.clone())
+            .expect("utf8")
+            .contains("revoked")
+    );
+    assert_eq!(store.read_channel("stable").expect("read"), state);
+
+    let revocation = Revocation {
+        release: release_ref("alpha", "1.0.0"),
+        reason: "leak".into(),
+        replace_with: None,
+    };
+    store
+        .revoke_release("stable", &revocation, 1, None)
+        .expect("revoke");
+    let revoked =
+        fs::read_to_string(dir.path().join("store/channels/stable.json")).expect("channel");
+    assert!(revoked.contains("\"revoked\""));
+    assert_eq!(store.read_channel("stable").expect("read").revoked.len(), 1);
+}
+
+fn forge_crowded_channel(dir: &TestDir, versions: usize, active_version: usize) {
+    let retained: Vec<Value> = (0..versions)
+        .map(|index| {
+            json!({
+                "release": format!("alpha@1.0.{index}"),
+                "manifestSha256": sha256_lower_hex(format!("{index}").as_bytes()),
+            })
+        })
+        .collect();
+    let state = json!({
+        "schema": 2,
+        "revision": 7,
+        "active": { "alpha": format!("1.0.{active_version}") },
+        "retained": retained,
+    });
+    let channels = dir.path().join("store/channels");
+    fs::create_dir_all(&channels).expect("channels dir");
+    fs::write(
+        channels.join("stable.json"),
+        serde_json::to_vec_pretty(&state).expect("bytes"),
+    )
+    .expect("write");
+}
+
+#[test]
+fn a_signed_update_that_outgrows_the_envelope_fails_clearly_and_prune_recovers() {
+    let dir = TestDir::new("prune-limit");
+    let store = publish(&dir, "beta", "2.0.0");
+    forge_crowded_channel(&dir, 700, 699);
+    let signing = key(1);
+
+    let err = store
+        .set_channel_releases("stable", &[release_ref("beta", "2.0.0")], 7, Some(&signing))
+        .expect_err("the retained list is too long to sign");
+    assert_eq!(err.code(), "envelope_too_large");
+    assert!(err.to_string().contains("channel prune"), "{err}");
+    assert_eq!(
+        store.read_channel("stable").expect("read").revision,
+        7,
+        "nothing was written"
+    );
+    assert!(!dir.path().join("store/channels/stable.sig.json").exists());
+
+    let pruned = store
+        .prune_channel("stable", 5, 7, Some(&signing))
+        .expect("prune");
+    assert_eq!(pruned.revision, 8);
+    assert_eq!(pruned.retained.len(), 5);
+    assert_eq!(pruned.active["alpha"], "1.0.699");
+    store
+        .verify_channel_signature("stable", &[signing.verifying_key()])
+        .expect("the pruned state is signed");
+
+    let after = store
+        .set_channel_releases("stable", &[release_ref("beta", "2.0.0")], 8, Some(&signing))
+        .expect("signing works again");
+    assert_eq!(after.revision, 9);
+}
+
+#[test]
+fn prune_keeps_the_newest_per_skill_the_active_release_and_every_revoked_one() {
+    let dir = TestDir::new("prune-rules");
+    let store = dir.store();
+    forge_crowded_channel(&dir, 10, 2);
+    let path = dir.path().join("store/channels/stable.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+    state["revoked"] = json!([{ "release": "alpha@1.0.0", "reason": "leak" }]);
+    state["retained"]
+        .as_array_mut()
+        .expect("retained")
+        .push(json!({ "release": "beta@1.0.0", "manifestSha256": sha256_lower_hex(b"beta") }));
+    fs::write(&path, serde_json::to_vec_pretty(&state).expect("bytes")).expect("write");
+
+    assert_eq!(
+        code_of(store.prune_channel("stable", 0, 7, None)),
+        "invalid_keep"
+    );
+    assert_eq!(
+        code_of(store.prune_channel("stable", 3, 6, None)),
+        "stale_revision"
+    );
+
+    let pruned = store.prune_channel("stable", 3, 7, None).expect("prune");
+    let kept: Vec<&str> = pruned.retained.iter().map(|r| r.release.as_str()).collect();
+    assert_eq!(
+        kept,
+        [
+            "alpha@1.0.0",
+            "alpha@1.0.2",
+            "alpha@1.0.7",
+            "alpha@1.0.8",
+            "alpha@1.0.9",
+            "beta@1.0.0"
+        ],
+        "revoked 1.0.0 and active 1.0.2 survive besides the newest three; beta is untouched"
+    );
+    assert!(pruned.is_revoked("alpha", "1.0.0"));
+    assert_eq!(pruned.active["alpha"], "1.0.2");
+    assert_eq!(store.read_channel("stable").expect("read"), pruned);
+    assert_eq!(
+        code_of(store.prune_channel("stable", 3, 8, None)),
+        "nothing_to_prune"
+    );
+    assert_eq!(store.read_channel("stable").expect("read").revision, 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signing_key_must_be_a_regular_file_owned_by_the_current_user_and_checked_on_the_opened_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = TestDir::new("keyowner");
+    let (private, public) = (dir.path().join("k.key"), dir.path().join("k.pub"));
+    write_key_pair(&key(7), &private, &public).expect("write");
+
+    let loose = dir.path().join("loose.key");
+    fs::copy(&private, &loose).expect("copy");
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let link = dir.path().join("link.key");
+    symlink(&loose, &link).expect("symlink");
+    assert_eq!(
+        code_of(SigningKey::read(&link)),
+        "invalid_key",
+        "a link to a loose file is judged by the target"
+    );
+    let good_link = dir.path().join("good-link.key");
+    symlink(&private, &good_link).expect("symlink");
+    SigningKey::read(&good_link).expect("a link to a private file is fine");
+
+    assert_eq!(
+        code_of(SigningKey::read(dir.path())),
+        "invalid_key",
+        "a directory is not a key"
+    );
+
+    let current_user = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        current_user, 0,
+        "the ownership check needs a root test run to chown"
+    );
+    std::os::unix::fs::chown(&private, Some(current_user + 4242), None).expect("chown");
+    let err = SigningKey::read(&private).expect_err("owned by someone else");
+    assert!(
+        err.to_string().contains("not owned by the current user"),
+        "{err}"
+    );
+}

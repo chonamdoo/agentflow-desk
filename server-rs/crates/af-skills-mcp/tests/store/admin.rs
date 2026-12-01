@@ -561,7 +561,7 @@ fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
     };
     assert_eq!(
         show(CHANNEL),
-        json!({"schema": 2, "revision": 0, "active": {}, "retained": [], "revoked": []})
+        json!({"schema": 2, "revision": 0, "active": {}, "retained": [], "signature": "unsigned"})
     );
     activate_one(&dir);
     let release_json =
@@ -576,7 +576,7 @@ fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
                 "release": "demo@1.0.0",
                 "manifestSha256": af_skill_bundle::tree::sha256_lower_hex(&release_json)
             }],
-            "revoked": []
+            "signature": "unsigned"
         })
     );
 }

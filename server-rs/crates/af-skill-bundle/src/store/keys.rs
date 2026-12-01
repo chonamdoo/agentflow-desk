@@ -72,8 +72,7 @@ impl VerifyingKey {
 
     /// Reads and parses a public key file.
     pub fn read(path: &Path) -> Result<Self, SkillBundleError> {
-        let raw = read_key_file(path)?;
-        Self::parse(&raw)
+        Self::parse(&read_key_text(fs::File::open(path)?)?)
     }
 
     /// Returns the raw public key bytes.
@@ -134,11 +133,11 @@ impl SigningKey {
         Self::from_seed(seed)
     }
 
-    /// Reads a signing key file, refusing one that group or others can access.
+    /// Reads a signing key file, refusing one that is not a regular file owned by the current user or that group or others can access.
     pub fn read(path: &Path) -> Result<Self, SkillBundleError> {
-        refuse_shared_access(path)?;
-        let raw = read_key_file(path)?;
-        Self::parse(&raw)
+        let file = fs::File::open(path)?;
+        refuse_shared_access(&file, path)?;
+        Self::parse(&read_key_text(file)?)
     }
 
     /// Returns the matching public key.
@@ -159,9 +158,22 @@ impl SigningKey {
 }
 
 #[cfg(unix)]
-fn refuse_shared_access(path: &Path) -> Result<(), SkillBundleError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(path)?.permissions().mode();
+fn refuse_shared_access(file: &fs::File, path: &Path) -> Result<(), SkillBundleError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid_key(format!(
+            "signing key {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(invalid_key(format!(
+            "signing key file {} is not owned by the current user",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         return Err(invalid_key(format!(
             "signing key file {} is accessible by group or others (mode {:o}); chmod 600 it",
@@ -173,12 +185,11 @@ fn refuse_shared_access(path: &Path) -> Result<(), SkillBundleError> {
 }
 
 #[cfg(not(unix))]
-fn refuse_shared_access(_path: &Path) -> Result<(), SkillBundleError> {
+fn refuse_shared_access(_file: &fs::File, _path: &Path) -> Result<(), SkillBundleError> {
     Ok(())
 }
 
-fn read_key_file(path: &Path) -> Result<String, SkillBundleError> {
-    let file = fs::File::open(path)?;
+fn read_key_text(file: fs::File) -> Result<String, SkillBundleError> {
     let mut raw = Vec::new();
     file.take(KEY_FILE_MAX_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > KEY_FILE_MAX_BYTES {

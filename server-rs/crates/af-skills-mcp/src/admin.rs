@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use af_skill_bundle::store::SkillStore;
-use af_skill_bundle::store::channel::{ReleaseRef, Revocation};
+use af_skill_bundle::store::channel::{ChannelSignature, ReleaseRef, Revocation};
 use af_skill_bundle::store::keys::{SigningKey, VerifyingKey, write_key_pair};
 use af_skill_bundle::store::release_sig::SignOutcome;
 use serde_json::json;
@@ -15,8 +15,13 @@ const USAGE: &str = "Usage:
   desk-skills release verify --store <dir> --skill <name> --version <MAJOR.MINOR.PATCH> --public <file>
   desk-skills channel set --store <dir> --channel <name> (--skill <name> --version <MAJOR.MINOR.PATCH> | --set <name@version>...) --expect-revision <n> [--key <signing-key-file>]
   desk-skills channel revoke --store <dir> --channel <name> --release <name@version> --reason <code> --expect-revision <n> [--replace-with <name@version>] [--key <signing-key-file>]
+  desk-skills channel prune --store <dir> --channel <name> --keep-latest <k> --expect-revision <n> [--key <signing-key-file>]
   desk-skills channel show --store <dir> --channel <name>
-  desk-skills channel verify --store <dir> --channel <name> --public <file>";
+  desk-skills channel verify --store <dir> --channel <name> --public <file>
+
+channel prune keeps the newest <k> retained releases of every skill plus the active and revoked ones and drops the rest;
+a dropped release is no longer served by URI. A signed update fails with envelope_too_large when the retained list outgrows
+64 KiB; prune first. channel show reports the signature as signed, unsigned or mismatch (pairing only; use channel verify).";
 
 /// Failure of an administration command, separating usage mistakes from runtime refusals.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +52,7 @@ pub fn run_admin(args: &[String]) -> Result<String, AdminError> {
         (Some("release"), Some("verify")) => release_verify(rest),
         (Some("channel"), Some("set")) => channel_set(rest),
         (Some("channel"), Some("revoke")) => channel_revoke(rest),
+        (Some("channel"), Some("prune")) => channel_prune(rest),
         (Some("channel"), Some("show")) => channel_show(rest),
         (Some("channel"), Some("verify")) => channel_verify(rest),
         _ => Err(AdminError::Usage(USAGE.to_string())),
@@ -312,13 +318,44 @@ fn channel_verify(args: &[String]) -> Result<String, AdminError> {
     }))
 }
 
+fn channel_prune(args: &[String]) -> Result<String, AdminError> {
+    let flags = parse_flags(
+        args,
+        &["store", "channel", "keep-latest", "expect-revision", "key"],
+        &[],
+    )?;
+    let expected = parse_expected_revision(&flags)?;
+    let keep = required(&flags, "keep-latest")?;
+    let keep = keep.parse::<usize>().map_err(|_| {
+        AdminError::Usage(format!(
+            "--keep-latest must be a positive integer, got '{keep}'\n{USAGE}"
+        ))
+    })?;
+    let signer = optional_signing_key(&flags)?;
+    let store = SkillStore::open(PathBuf::from(required(&flags, "store")?)).map_err(failed)?;
+    let state = store
+        .prune_channel(
+            required(&flags, "channel")?,
+            keep,
+            expected,
+            signer.as_ref(),
+        )
+        .map_err(failed)?;
+    render(&state)
+}
+
 fn channel_show(args: &[String]) -> Result<String, AdminError> {
     let flags = parse_flags(args, &["store", "channel"], &[])?;
     let store = SkillStore::open(PathBuf::from(required(&flags, "store")?)).map_err(failed)?;
-    let state = store
-        .read_channel(required(&flags, "channel")?)
+    let view = store
+        .read_channel_view(required(&flags, "channel")?)
         .map_err(failed)?;
-    render(&state)
+    let mut shown = serde_json::to_value(&view.state).map_err(failed)?;
+    shown["signature"] = json!(view.signature.status());
+    if let ChannelSignature::Mismatch(reason) = &view.signature {
+        shown["signatureProblem"] = json!(reason);
+    }
+    render(&shown)
 }
 
 fn render(value: &impl serde::Serialize) -> Result<String, AdminError> {

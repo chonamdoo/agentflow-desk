@@ -570,3 +570,92 @@ fn revoking_the_active_release_either_deactivates_the_skill_or_swaps_in_the_repl
     assert!(stderr_text(&wrong_skill).contains("invalid_replacement"));
     assert_eq!(channel_json(&dir)["revision"], 3);
 }
+
+#[test]
+fn channel_show_reports_the_signature_state() {
+    let dir = TestDir::new("show-signature");
+    publish(&dir, "alpha", "1.0.0", "a", &[]);
+    publish(&dir, "alpha", "1.1.0", "b", &[]);
+    let key = generate_key(&dir, "dev");
+    assert_eq!(channel_json(&dir)["signature"], "unsigned");
+    assert!(signed_set(&dir, &key, &["alpha@1.0.0"], 0).status.success());
+    let signed = channel_json(&dir);
+    assert_eq!(signed["signature"], "signed");
+    assert!(signed.get("signatureProblem").is_none());
+    activate(&dir, "alpha", "1.1.0", 1);
+    let stale = channel_json(&dir);
+    assert_eq!(stale["signature"], "mismatch");
+    assert!(
+        stale["signatureProblem"]
+            .as_str()
+            .expect("problem")
+            .contains("revision 1")
+    );
+}
+
+#[test]
+fn channel_prune_drops_old_retained_releases_with_a_compare_and_swap() {
+    let dir = TestDir::new("prune-cli");
+    let key = generate_key(&dir, "dev");
+    for (index, version) in ["1.0.0", "1.1.0", "1.2.0", "1.3.0"].into_iter().enumerate() {
+        publish(&dir, "alpha", version, version, &[]);
+        activate(&dir, "alpha", version, index as u64);
+    }
+    let store = dir.store();
+    let prune = |keep: &str, expect: &str, extra: &[&str]| {
+        let mut args = vec![
+            "channel",
+            "prune",
+            "--store",
+            path_str(&store),
+            "--channel",
+            CHANNEL,
+            "--keep-latest",
+            keep,
+            "--expect-revision",
+            expect,
+        ];
+        args.extend(extra);
+        cli(&args)
+    };
+    let stale = prune("2", "3", &[]);
+    assert_eq!(failure_code(&stale), Some(1));
+    assert!(stderr_text(&stale).contains("stale_revision"));
+    assert_eq!(failure_code(&prune("0", "4", &[])), Some(1));
+    assert_eq!(failure_code(&prune("many", "4", &[])), Some(2));
+
+    let state = stdout_json(&prune("2", "4", &["--key", path_str(&key.private)]));
+    assert_eq!(state["revision"], 5);
+    let kept: Vec<&str> = state["retained"]
+        .as_array()
+        .expect("retained")
+        .iter()
+        .map(|r| r["release"].as_str().expect("release"))
+        .collect();
+    assert_eq!(kept, ["alpha@1.2.0", "alpha@1.3.0"]);
+    assert_eq!(state["active"]["alpha"], "1.3.0");
+    let verified = cli(&[
+        "channel",
+        "verify",
+        "--store",
+        path_str(&store),
+        "--channel",
+        CHANNEL,
+        "--public",
+        path_str(&key.public),
+    ]);
+    assert_eq!(stdout_json(&verified)["revision"], 5);
+    let nothing = prune("2", "5", &[]);
+    assert_eq!(failure_code(&nothing), Some(1));
+    assert!(stderr_text(&nothing).contains("nothing_to_prune"));
+}
+
+#[test]
+fn the_usage_text_documents_prune_and_what_it_does_to_served_releases() {
+    let out = cli(&["channel"]);
+    assert_eq!(failure_code(&out), Some(2));
+    let usage = stderr_text(&out);
+    assert!(usage.contains("channel prune"));
+    assert!(usage.contains("no longer served by URI"));
+    assert!(usage.contains("envelope_too_large"));
+}

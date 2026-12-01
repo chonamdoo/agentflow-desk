@@ -178,6 +178,70 @@ fn find_signer<'a>(
     })
 }
 
+struct DistinctKeys;
+
+impl<'de> Deserialize<'de> for DistinctKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DistinctKeys;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<DistinctKeys, E> {
+                Ok(DistinctKeys)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<DistinctKeys, A::Error> {
+                while seq.next_element::<DistinctKeys>()?.is_some() {}
+                Ok(DistinctKeys)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<DistinctKeys, A::Error> {
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                    map.next_value::<DistinctKeys>()?;
+                }
+                Ok(DistinctKeys)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 fn parse_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, SkillBundleError> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(reject(
@@ -185,6 +249,14 @@ fn parse_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Ski
             format!("envelope exceeds {MAX_ENVELOPE_BYTES} bytes"),
         ));
     }
+    if bytes.iter().any(|b| *b == b'\\' || !b.is_ascii()) {
+        return Err(reject(
+            "invalid_envelope",
+            "envelopes are ASCII without escape sequences",
+        ));
+    }
+    serde_json::from_slice::<DistinctKeys>(bytes)
+        .map_err(|err| reject("invalid_envelope", err.to_string()))?;
     serde_json::from_slice(bytes).map_err(|err| reject("invalid_envelope", err.to_string()))
 }
 

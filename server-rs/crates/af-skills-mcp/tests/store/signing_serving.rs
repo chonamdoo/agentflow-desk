@@ -524,3 +524,37 @@ fn a_skill_with_manifest_yaml_is_served_with_the_manifest_as_a_resource() {
             .starts_with("name: alpha")
     );
 }
+
+#[test]
+fn a_pruned_release_is_no_longer_served_by_uri() {
+    let dir = TestDir::new("pruned-serving");
+    for (index, version) in ["1.0.0", "1.1.0", "1.2.0"].into_iter().enumerate() {
+        publish(&dir, "alpha", version, version, &[]);
+        activate(&dir, "alpha", version, index as u64);
+    }
+    let old = native_uri("1.0.0", "alpha", "SKILL.md");
+    let mut server = StdioServer::start(&dir, &[]);
+    assert_eq!(server.read(&old)["mimeType"], "text/markdown");
+    let out = cli(&[
+        "channel",
+        "prune",
+        "--store",
+        path_str(&dir.store()),
+        "--channel",
+        CHANNEL,
+        "--keep-latest",
+        "2",
+        "--expect-revision",
+        "3",
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(
+        server.error_code("resources/read", json!({"uri": old})),
+        -32602
+    );
+    assert_eq!(server.error_code("skills/get", json!({"uri": old})), -32602);
+    assert_eq!(
+        server.read(&native_uri("1.1.0", "alpha", "SKILL.md"))["mimeType"],
+        "text/markdown"
+    );
+}

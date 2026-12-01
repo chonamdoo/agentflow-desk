@@ -92,7 +92,7 @@ pub struct ChannelState {
     pub revision: u64,
     pub active: BTreeMap<String, String>,
     pub retained: Vec<RetainedRelease>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked: Vec<RevokedRelease>,
 }
 
