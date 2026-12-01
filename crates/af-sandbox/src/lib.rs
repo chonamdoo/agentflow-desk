@@ -34,15 +34,17 @@ use std::process::Command;
 pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
 pub use network::{ISOLATION_FAILED_ERRNO, Network};
 pub use profile::{
-    ManagedProtection, ManagedWorkerPaths, Profile, ProfileKind, ReviewerPaths, SystemView,
-    VerifyPaths, managed_worker_profile, reviewer_profile, verify_profile,
+    AgyHomeException, ManagedProtection, ManagedWorkerPaths, Profile, ProfileKind, ReviewerPaths,
+    SystemView, VerifyPaths, agy_managed_worker_profile, managed_worker_profile, reviewer_profile,
+    verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
     KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
-    PostCleanupReason, StdioMode, current_user_login_shell, flock_exclusive_slice,
+    PostCleanupReason, SpawnedPgrp, StdioMode, current_user_login_shell, flock_exclusive_slice,
     ignore_sigpipe_and_sighup, interrupt_handlers, interrupted, run_admitted_in_leaf,
-    spawn_detached, spawn_detached_with_input, spawn_with_pdeathsig, still_running,
+    spawn_detached, spawn_detached_with_input, spawn_pgrp_piped, spawn_with_pdeathsig,
+    still_running, terminate_pgrp_quiescent,
 };
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
@@ -361,6 +363,38 @@ pub fn execute_admitted_with_guard<G>(
     )
 }
 
+fn prepare_checked_command(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    env_overrides: &[(String, String)],
+) -> Result<(backend::Prepared, Command), ExecError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    protect::check_optional_roots(&profile.optional_deny_writes, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in env_overrides {
+        command.env(key, value);
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    Ok((prepared, command))
+}
+
 /// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
 /// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
 /// applies profile confinement (and optional §5.4 cgroup2 write-blocking +
@@ -388,23 +422,8 @@ pub fn execute_admitted_in_leaf(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
@@ -440,23 +459,8 @@ pub fn execute_admitted_in_group(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     supervise::run_admitted_in_group_confined(
         command,
         limits,
@@ -495,25 +499,8 @@ fn execute_started<G>(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ExecError::Io(std::io::Error::other("empty argv")));
-    };
-    let mut prepared =
-        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
-    // Checked against the descriptors the rules are built from (§9 (e)).
-    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
-    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
-        .map_err(ExecError::Protected)?;
-    // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
-    let (program, args) = prepared.command_line(program, args);
-    let mut command = Command::new(program);
-    command.args(args).current_dir(&profile.cwd);
-    if !profile.inherit_env {
-        command.env_clear();
-    }
-    for (key, value) in &profile.env {
-        command.env(key, value);
-    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, &[])?;
     before_spawn().map_err(ExecError::Io)?;
     match start {
         Start::Observed(on_start) => supervise::run_observed(
@@ -534,6 +521,41 @@ fn execute_started<G>(
             move || prepared.confine_in_child(),
             admit,
         ),
+    }
+    .map_err(ExecError::Io)
+}
+
+pub fn spawn_confined_pgrp_piped(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    env_overrides: &[(String, String)],
+) -> Result<SpawnedPgrp, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker {
+        if profile.protected_roots.is_empty() || profile.inherit_env {
+            return Err(ExecError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "managed worker requires external protection and explicit environment",
+            )));
+        }
+        let supported = match backend {
+            Backend::Seatbelt => true,
+            Backend::Landlock { abi } => abi >= SCOPE_ABI,
+            Backend::Unavailable { .. } => false,
+        };
+        if !supported {
+            return Err(ExecError::Unavailable(backend));
+        }
+    } else if !backend.is_available() {
+        return Err(ExecError::Unavailable(backend));
+    }
+    let (mut prepared, command) =
+        prepare_checked_command(backend, profile, protected_parents, argv, env_overrides)?;
+    // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
+    // invokes async-signal-safe syscalls with zero heap allocation on success.
+    unsafe {
+        supervise::spawn_pgrp_piped_with_confinement(command, move || prepared.confine_in_child())
     }
     .map_err(ExecError::Io)
 }
@@ -940,5 +962,269 @@ mod tests {
                 assert!(isolated.stdout.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn agy_managed_profile_rejects_config_settings_and_unlisted_home_writes() {
+        let base = std::env::temp_dir().join(format!("af-agy-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let caller_home = base.join("caller-home");
+        let gemini = caller_home.join(protect::AGY_ROOT_DIR);
+        let state_base = gemini.join(protect::AGY_STATE_SUBDIR);
+        let brain = state_base.join("brain");
+        let config = gemini.join(protect::AGY_CONFIG_SUBDIR);
+        let checkout = base.join("ws");
+        let scratch = base.join("scratch");
+        let provider_home = base.join("prov");
+        for d in [&brain, &config, &checkout, &scratch, &provider_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let paths = ManagedWorkerPaths {
+            checkout: checkout.clone(),
+            provider_home: provider_home.clone(),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+            protection: ManagedProtection {
+                controller_common: base.join("common"),
+                controller_runtime: base.join("runtime"),
+                controller_kit: base.join("kit"),
+                leader: base.join("leader"),
+                integration: base.join("integration"),
+                allocation_journal: base.join("journal"),
+                peer_provider_homes: vec![base.join("peer")],
+            },
+        };
+        let default_deny = agy_managed_worker_profile(
+            &paths,
+            &AgyHomeException {
+                caller_home: caller_home.clone(),
+                writable_state_dirs: Vec::new(),
+            },
+            &system_view(),
+        )
+        .unwrap();
+        assert!(!default_deny.inherit_env);
+        assert!(
+            default_deny
+                .env
+                .iter()
+                .all(|(k, _)| k != "DBUS_SESSION_BUS_ADDRESS")
+        );
+        assert!(
+            default_deny
+                .env
+                .iter()
+                .any(|(k, v)| k == "HOME" && v == &caller_home.display().to_string())
+        );
+        assert!(!default_deny.rules.iter().any(|r| r.path == caller_home));
+        assert!(
+            default_deny
+                .rules
+                .iter()
+                .any(|r| r.path == gemini && r.access == profile::Access::Read)
+        );
+        assert!(
+            !default_deny
+                .writable_roots()
+                .iter()
+                .any(|p| p.starts_with(&gemini))
+        );
+        assert!(default_deny.optional_deny_writes.contains(&config));
+        assert!(
+            default_deny
+                .optional_deny_writes
+                .contains(&state_base.join(protect::AGY_SETTINGS_FILE))
+        );
+        for bad in [
+            caller_home.clone(),
+            gemini.clone(),
+            state_base.clone(),
+            config.clone(),
+            config.join("hooks.json"),
+            state_base.join(protect::AGY_SETTINGS_FILE),
+            state_base.join("brain/../settings.json"),
+            caller_home.join(".ssh"),
+        ] {
+            let res = agy_managed_worker_profile(
+                &paths,
+                &AgyHomeException {
+                    caller_home: caller_home.clone(),
+                    writable_state_dirs: vec![bad.clone()],
+                },
+                &system_view(),
+            );
+            assert!(res.is_err(), "{bad:?}");
+        }
+        let with_brain = agy_managed_worker_profile(
+            &paths,
+            &AgyHomeException {
+                caller_home: caller_home.clone(),
+                writable_state_dirs: vec![brain.clone()],
+            },
+            &system_view(),
+        )
+        .unwrap();
+        let canonical_brain = std::fs::canonicalize(&brain).unwrap();
+        assert!(with_brain.writable_roots().contains(&canonical_brain));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_enforces_agy_home_exception_rules() {
+        let backend = backend::probe();
+        assert_eq!(backend, Backend::Seatbelt);
+        let base = std::env::temp_dir().join(format!("af-agy-sbpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let caller_home = base.join("caller-home");
+        let gemini = caller_home.join(protect::AGY_ROOT_DIR);
+        let state_base = gemini.join(protect::AGY_STATE_SUBDIR);
+        let brain = state_base.join("brain");
+        let config = gemini.join(protect::AGY_CONFIG_SUBDIR);
+        let ssh = caller_home.join(".ssh");
+        let claude = caller_home.join(".claude");
+        let checkout = base.join("ws");
+        let scratch = base.join("scratch");
+        let provider_home = base.join("prov");
+        let leader = base.join("leader");
+        let common = base.join("common");
+        let runtime = base.join("runtime");
+        let kit = base.join("kit");
+        let integration = base.join("integration");
+        let journal = base.join("journal");
+        let peer = base.join("peer");
+        for d in [
+            &brain,
+            &config,
+            &ssh,
+            &claude,
+            &checkout,
+            &scratch,
+            &provider_home,
+            &leader,
+            &common,
+            &runtime,
+            &kit,
+            &integration,
+            &journal,
+            &peer,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(config.join("hooks.json"), "{}\n").unwrap();
+        std::fs::write(state_base.join(protect::AGY_SETTINGS_FILE), "{}\n").unwrap();
+        std::fs::write(ssh.join("id_test"), "SECRET-SSH\n").unwrap();
+        std::fs::write(claude.join("settings.json"), "{}\n").unwrap();
+        let paths = ManagedWorkerPaths {
+            checkout: checkout.clone(),
+            provider_home: provider_home.clone(),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+            protection: ManagedProtection {
+                controller_common: common,
+                controller_runtime: runtime,
+                controller_kit: kit,
+                leader: leader.clone(),
+                integration,
+                allocation_journal: journal,
+                peer_provider_homes: vec![peer],
+            },
+        };
+        let profile = agy_managed_worker_profile(
+            &paths,
+            &AgyHomeException {
+                caller_home: caller_home.clone(),
+                writable_state_dirs: vec![brain.clone()],
+            },
+            &system_view(),
+        )
+        .unwrap();
+        let run_sh = |script: String| {
+            let argv = [
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                script.into(),
+            ];
+            let mut spawned = spawn_confined_pgrp_piped(
+                backend,
+                &profile,
+                &[leader.clone(), checkout.clone()],
+                &argv,
+                &[],
+            )
+            .unwrap();
+            let status = spawned.wait().unwrap();
+            status.code()
+        };
+        assert_eq!(
+            run_sh(format!("cat '{}'", config.join("hooks.json").display())),
+            Some(0)
+        );
+        assert_eq!(
+            run_sh(format!(
+                "printf ok > '{}'",
+                brain.join("state.txt").display()
+            )),
+            Some(0)
+        );
+        assert_ne!(
+            run_sh(format!(
+                "printf bad > '{}'",
+                config.join("hooks.json").display()
+            )),
+            Some(0)
+        );
+        assert_ne!(
+            run_sh(format!(
+                "printf bad > '{}'",
+                state_base.join(protect::AGY_SETTINGS_FILE).display()
+            )),
+            Some(0)
+        );
+        assert_ne!(
+            run_sh(format!("cat '{}'", ssh.join("id_test").display())),
+            Some(0)
+        );
+        assert_ne!(
+            run_sh(format!(
+                "printf bad > '{}'",
+                claude.join("settings.json").display()
+            )),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminate_pgrp_quiescent_reaps_child_and_background_grandchild() {
+        let marker = std::env::temp_dir().join(format!("af-pgrp-gc-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!("/bin/sleep 30 & echo $! > '{}' && wait", marker.display()),
+        ]);
+        let mut spawned = spawn_pgrp_piped(cmd).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let gc_pid: u32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gc_start = supervise::start_time_of(gc_pid).unwrap();
+        let quiescent = terminate_pgrp_quiescent(
+            &mut spawned,
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(6),
+        )
+        .unwrap();
+        assert!(quiescent);
+        assert!(!still_running(gc_pid, gc_start));
+        let _ = std::fs::remove_file(&marker);
     }
 }

@@ -30,13 +30,16 @@ LD = {"pass", "not_applicable", "deferred", "no_adapter"}
 LH = {"pass", "fail", "inconclusive", "unmeasured", "not_applicable"}
 EXPECT = {"full", "degraded", "none"}
 CHECK_IDS = [f"C{i:02d}" for i in range(1, 25)]
-NODE = re.compile(r"^tests/[a-z0-9_/]+\.py::test_[a-z0-9_]+$")
+NODE = re.compile(r"^(?:tests/[a-z0-9_/]+\.py::test_[a-z0-9_]+|crates/[a-z0-9_/-]+\.rs::[a-z0-9_]+)$")
 
 
 def _defined(node: str) -> bool:
     file, name = node.split("::")
     path = cl.REPO / file
-    return path.is_file() and re.search(rf"^def {name}\(", path.read_text(encoding="utf-8"), re.M) is not None
+    if not path.is_file():
+        return False
+    pattern = rf"^fn {name}\(" if file.endswith(".rs") else rf"^def {name}\("
+    return re.search(pattern, path.read_text(encoding="utf-8"), re.M) is not None
 
 
 # --- the catalog -----------------------------------------------------------------------

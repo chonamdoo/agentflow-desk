@@ -60,11 +60,11 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_install_registers_one_named_group_untracked",
-      "tests/test_agy_host.py::test_agy_group_merge_keeps_other_groups",
-      "tests/test_agy_host.py::test_tracked_or_symlinked_agents_leaves_agy_unregistered",
-      "tests/test_agy_host.py::test_install_never_writes_agy_trust_or_home",
-      "tests/test_agy_host.py::test_uninstall_removes_only_the_agent_flow_group"
+      "crates/af-cli/tests/agy_host.rs::test_install_registers_one_named_group_untracked",
+      "crates/af-cli/tests/agy_host.rs::test_agy_group_merge_keeps_other_groups",
+      "crates/af-cli/tests/agy_host.rs::test_tracked_or_symlinked_agents_leaves_agy_unregistered",
+      "crates/af-cli/tests/agy_host.rs::test_install_never_writes_agy_trust_or_home",
+      "crates/af-cli/tests/agy_host.rs::test_uninstall_removes_only_the_agent_flow_group"
      ],
      "note": "workspace hooks load only after the folder is trusted in agy; whether an excluded `.agents/hooks.json` is discovered is unmeasured (M-2·M-3); the group shape is a documented example"
     },
@@ -120,7 +120,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_start_records_agy_as_a_degraded_session_host"
+      "crates/af-cli/tests/agy_host.rs::test_start_records_agy_as_a_degraded_session_host"
      ],
      "note": "session only: worker and reviewer are unavailable for agy"
     },
@@ -182,7 +182,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_pre_tool_guard_answers_decision_json",
+      "crates/af-cli/tests/agy_host.rs::test_agy_pre_tool_guard_answers_decision_json",
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
      ],
      "note": "the session is never bound, so the unbound-session rule applies while a run is active; payload is a documented example (M-4 unmeasured)"
@@ -243,7 +243,7 @@
      "lh": "unmeasured",
      "guards": [
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
-      "tests/test_agy_host.py::test_agy_pre_tool_guard_answers_decision_json"
+      "crates/af-cli/tests/agy_host.rs::test_agy_pre_tool_guard_answers_decision_json"
      ],
      "note": "payload is a documented example (M-4 unmeasured)"
     },
@@ -308,8 +308,8 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_adapter_normalizes_documented_payloads",
-      "tests/test_agy_host.py::test_agy_non_pre_tool_hooks_answer_empty_json_and_bind_nothing"
+      "crates/af-cli/tests/agy_host.rs::test_agy_adapter_normalizes_documented_payloads",
+      "crates/af-cli/tests/agy_host.rs::test_agy_non_pre_tool_hooks_answer_empty_json_and_bind_nothing"
      ],
      "note": "normalization only: PostToolUse is not registered in stage 1 and the spool stage needs a binding, so no exit code is ever spooled; the `exit status N` form is a documented example (M-5 unmeasured)"
     },
@@ -541,7 +541,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_adapter_declaration_is_unmeasured_and_degraded",
+      "crates/af-cli/tests/agy_host.rs::test_agy_adapter_declaration_is_unmeasured_and_degraded",
       "tests/test_review.py::test_reviewer_pool_excludes_hosts_without_isolation_flags"
      ],
      "note": "outside the reviewer pool: agy has no flag that turns off hooks, rules, skills, MCP and AGENTS.md"
@@ -718,7 +718,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_session_has_no_binding_and_usage_is_unobserved",
+      "crates/af-cli/tests/agy_host.rs::test_agy_session_has_no_binding_and_usage_is_unobserved",
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
      ],
      "note": "session id from `conversationId`; no binding is possible (no tool output in PostToolUse)"
@@ -782,7 +782,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_session_has_no_binding_and_usage_is_unobserved"
+      "crates/af-cli/tests/agy_host.rs::test_agy_session_has_no_binding_and_usage_is_unobserved"
      ],
      "note": "subscription host: `usd` is null, never 0; host-session usage is unobserved until M-18"
     },
@@ -841,7 +841,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_agy_registration_tampering_is_an_integrity_violation"
+      "crates/af-cli/tests/agy_host.rs::test_agy_registration_tampering_is_an_integrity_violation"
      ]
     },
     "generic": {
@@ -1169,7 +1169,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_registered_agy_command_blocks_a_leader_write_as_the_host_runs_it"
+      "crates/af-cli/tests/agy_host.rs::test_registered_agy_command_blocks_a_leader_write_as_the_host_runs_it"
      ],
      "note": "the spool stage needs a binding and does not exist for agy; discovery is the `/hooks` probe (M-2) and firing is a PreToolUse block (M-9)"
     },
@@ -1270,7 +1270,7 @@
      "ld": "pass",
      "lh": "unmeasured",
      "guards": [
-      "tests/test_agy_host.py::test_doctor_says_agy_trust_is_not_read_and_warns_about_codex_skill_copies"
+      "crates/af-cli/tests/agy_host.rs::test_doctor_says_agy_trust_is_not_read_and_warns_about_codex_skill_copies"
      ],
      "note": "without trust no agy hook loads; agent-flow does not read trust, so an untrusted folder and a hook that did not fire look the same (`registered: true, observed: false`)"
     },

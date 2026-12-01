@@ -1670,6 +1670,199 @@ where
     ))
 }
 
+pub struct SpawnedPgrp {
+    child: std::process::Child,
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_time: u64,
+    reaped: bool,
+}
+
+impl SpawnedPgrp {
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for SpawnedPgrp {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.reaped = true;
+            return;
+        }
+        let pgid = self.pgid as libc::pid_t;
+        if pgid > 1 {
+            // SAFETY: signaling the dedicated process group created by setpgid(0, 0).
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.try_wait();
+    }
+}
+
+pub(crate) unsafe fn spawn_pgrp_piped_with_confinement<F>(
+    mut command: Command,
+    mut confine: F,
+) -> io::Result<SpawnedPgrp>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    use std::os::unix::process::CommandExt as _;
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and the caller upholds the
+    // pre-exec async-signal-safety contract on `confine`.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            confine()
+        });
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let Some(start_time) = start_time_of(pid).filter(|t| *t != 0) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(
+            "cannot read spawned child start_time for process-identity verification",
+        ));
+    };
+    Ok(SpawnedPgrp {
+        child,
+        pid,
+        pgid: pid,
+        start_time,
+        reaped: false,
+    })
+}
+
+pub fn spawn_pgrp_piped(command: Command) -> io::Result<SpawnedPgrp> {
+    // SAFETY: `|| Ok(())` performs no syscalls, locks, or allocations.
+    unsafe { spawn_pgrp_piped_with_confinement(command, || Ok(())) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn terminate_pgrp_quiescent(
+    spawned: &mut SpawnedPgrp,
+    worktree: Option<&std::path::Path>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let pid = spawned.pid as libc::pid_t;
+    let unique_id = crate::groups::child_unique_id(pid, spawned.start_time);
+    let group = crate::groups::WorkerGroup {
+        pgid: spawned.pgid as libc::pid_t,
+        child: pid,
+        child_start: spawned.start_time,
+        group_start: Some(spawned.start_time),
+        child_unique_id: unique_id,
+        worktree,
+    };
+    let mut term = crate::groups::Termination::worker(group);
+    let cleared = term.wait(deadline)?;
+    let reaped = wait_reap_until(&mut spawned.child, deadline)?;
+    if reaped {
+        spawned.reaped = true;
+    }
+    Ok(cleared && reaped)
+}
+
+#[cfg(target_os = "linux")]
+pub fn terminate_pgrp_quiescent(
+    spawned: &mut SpawnedPgrp,
+    _worktree: Option<&std::path::Path>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let pgid = spawned.pgid as libc::pid_t;
+    // SAFETY: signaling the dedicated process group we created via setpgid(0, 0).
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let grace = Instant::now() + remaining.min(Duration::from_secs(2)) / 2;
+    let mut killed = false;
+    let mut reaped = spawned.child.try_wait()?.is_some();
+    loop {
+        if !reaped {
+            reaped = spawned.child.try_wait()?.is_some();
+        }
+        if reaped {
+            spawned.reaped = true;
+        }
+        let group_live = {
+            // SAFETY: signal 0 probes whether any member of the process group exists.
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        };
+        if reaped && !group_live {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if !killed && (now >= grace || now >= deadline) {
+            // SAFETY: escalating to SIGKILL on our dedicated process group after grace/deadline.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+            killed = true;
+        }
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn terminate_pgrp_quiescent(
+    spawned: &mut SpawnedPgrp,
+    _worktree: Option<&std::path::Path>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let _ = spawned.child.kill();
+    let reaped = wait_reap_until(&mut spawned.child, deadline)?;
+    if reaped {
+        spawned.reaped = true;
+    }
+    Ok(reaped)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_reap_until(child: &mut std::process::Child, deadline: Instant) -> io::Result<bool> {
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+    }
+}
+
 /// Run `command` admitted inside a Grade A cgroup v2 leaf (CONTRACTS.md §4.5,
 /// §5.1 steps 5–7, §5.4).
 ///

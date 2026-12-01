@@ -204,6 +204,36 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
     }
 }
 
+pub fn fallback_output(host: Host, hook_name: &str) -> Option<String> {
+    match host {
+        Host::Agy => Some(crate::agy::fallback_output(hook_name)),
+        Host::Claude | Host::Codex | Host::Omp | Host::Pi | Host::Generic => None,
+    }
+}
+
+pub fn stop_output(host: Host, raw_payload: Option<&[u8]>, verdict: &Verdict) -> HookOutput {
+    match host {
+        Host::Agy => {
+            let state = raw_payload
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .and_then(|value| value.as_object().map(crate::agy::stop_state))
+                .unwrap_or_default();
+            let notice = match verdict {
+                Verdict::StopNote(text) => Some(text.as_str()),
+                _ => None,
+            };
+            HookOutput {
+                exit_code: 0,
+                stdout: crate::agy::stop_output(notice, state),
+                stderr: String::new(),
+            }
+        }
+        Host::Claude | Host::Codex | Host::Omp | Host::Pi | Host::Generic => {
+            decision_out(host, EventKind::Stop, verdict)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

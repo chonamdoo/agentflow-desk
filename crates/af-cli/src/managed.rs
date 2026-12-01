@@ -87,7 +87,7 @@ pub fn parse_run(args: &[&str]) -> Option<Options> {
     let provider = get("--provider")?;
     let task = get("--task");
     (runsel::is_uuidv7(run)
-        && matches!(provider, "claude" | "codex")
+        && af_host::launcher::is_enabled_managed_provider(provider)
         && task.is_none_or(is_task_id))
     .then(|| Options::Launch {
         run: run.into(),
@@ -875,6 +875,19 @@ fn launch(
     branch: Option<&str>,
     resolved: Option<&crate::scope::ResolvedScope>,
 ) -> Outcome {
+    let managed_host = af_host::launcher::ManagedHost::from_name(provider)
+        .map_err(|_| fail(format!("unsupported managed worker provider: {provider}")))?;
+    let spec = managed_host.descriptor();
+    if !spec.spawn_enabled {
+        return Err(fail(format!(
+            "managed worker provider {provider} is disabled (AGY_SPAWN_ENABLED=false)"
+        )));
+    }
+    if spec.transport == af_host::launcher::ManagedTransport::AcpStdio {
+        return Err(fail(
+            "managed ACP worker dispatch is not yet wired to run allocation",
+        ));
+    }
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
         return Err(fail(

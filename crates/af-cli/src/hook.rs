@@ -45,7 +45,7 @@ use af_boundary::{LIFECYCLE_EXEMPT, OWN_ABORT, PROTECTED_BRANCHES, repo, spool};
 use af_core::ledger::Record;
 use af_core::record::Payload;
 use af_host::Host;
-use af_host::decision::{HookOutput, Verdict, decision_out};
+use af_host::decision::{Verdict, decision_out};
 use af_host::event::{EventKind, HostEvent, ToolClass};
 use af_install::kitjson::{Installed, KitRecord, Layout};
 use serde_json::{Map, Value, json};
@@ -3915,28 +3915,15 @@ fn note(name: &str, why: &str) {
 /// other.
 pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     let (stdout, code) = run_judged(name, host_flag);
-    if host_flag == Some(Host::Agy.name()) && stdout.is_empty() && code == 0 {
-        return (af_host::agy::fallback_output(name), 0);
+    if stdout.is_empty()
+        && code == 0
+        && let Some(fallback) = host_flag
+            .and_then(Host::parse)
+            .and_then(|h| af_host::decision::fallback_output(h, name))
+    {
+        return (fallback, 0);
     }
     (stdout, code)
-}
-
-fn agy_stop_output(raw: &Result<Vec<u8>, String>, verdict: &Verdict) -> HookOutput {
-    let state = raw
-        .as_ref()
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-        .and_then(|value| value.as_object().map(af_host::agy::stop_state))
-        .unwrap_or_default();
-    let notice = match verdict {
-        Verdict::StopNote(text) => Some(text.as_str()),
-        _ => None,
-    };
-    HookOutput {
-        exit_code: 0,
-        stdout: af_host::agy::stop_output(notice, state),
-        stderr: String::new(),
-    }
 }
 
 fn run_judged(name: &str, host_flag: Option<&str>) -> (String, u8) {
@@ -4179,8 +4166,8 @@ fn run_judged(name: &str, host_flag: Option<&str>) -> (String, u8) {
     if verdict == Verdict::JudgeError {
         note(name, "the boundary inputs could not be read");
     }
-    let out = if host == Host::Agy && event.event == EventKind::Stop {
-        agy_stop_output(&raw, &verdict)
+    let out = if event.event == EventKind::Stop {
+        af_host::decision::stop_output(host, raw.as_deref().ok(), &verdict)
     } else {
         decision_out(host, event.event, &verdict)
     };

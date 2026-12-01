@@ -1440,9 +1440,9 @@ fn run(
 
 fn hook_no_judgement(args: &[String]) -> String {
     match args {
-        [_, name, flag, host] if flag == "--host" && host == af_host::Host::Agy.name() => {
-            af_host::agy::fallback_output(name)
-        }
+        [_, name, flag, host] if flag == "--host" => af_host::Host::parse(host)
+            .and_then(|h| af_host::decision::fallback_output(h, name))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
