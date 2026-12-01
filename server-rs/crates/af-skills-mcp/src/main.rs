@@ -5,12 +5,33 @@ use std::io;
 use std::process::ExitCode;
 
 use af_skills_mcp::admin::{AdminError, is_admin_command, run_admin};
+use af_skills_mcp::overlap::{OverlapCliError, is_overlap_command, run_overlap_cli};
 use af_skills_mcp::publish::{parse_cli_args, render_client_config};
 use af_skills_mcp::transport::serve_stdio;
 use af_skills_mcp::wire::SkillsWireState;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_overlap_command(&args) {
+        return match run_overlap_cli(&args) {
+            Ok(outcome) => {
+                println!("{}", outcome.output);
+                if outcome.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(OverlapCliError::Usage(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+            Err(OverlapCliError::Failed(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if is_admin_command(&args) {
         return match run_admin(&args) {
             Ok(output) => {

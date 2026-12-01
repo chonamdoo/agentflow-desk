@@ -1,0 +1,73 @@
+name: Skills & MCP Overlap CI
+
+on:
+  pull_request:
+    paths:
+      - "skills/**"
+      - "server-rs/crates/af-skill-bundle/**"
+      - "server-rs/crates/af-skills-mcp/**"
+      - "server-rs/crates/af-desk-server/src/routes_batch4/mcp_endpoint.rs"
+      - "server-rs/crates/af-desk-server/src/agy_routing.rs"
+      - "tools/check-skills-ci.sh"
+      - ".github/workflows/skills-overlap-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "skills/**"
+      - "server-rs/crates/af-skill-bundle/**"
+      - "server-rs/crates/af-skills-mcp/**"
+      - "server-rs/crates/af-desk-server/src/routes_batch4/mcp_endpoint.rs"
+      - "server-rs/crates/af-desk-server/src/agy_routing.rs"
+      - "tools/check-skills-ci.sh"
+      - ".github/workflows/skills-overlap-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  skills-mcp-overlap-gate:
+    name: Skills & MCP Catalog Overlap Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server-rs -> target
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Gitleaks for SkillEvaluator Tier 1 secrets scan
+        run: |
+          GITLEAKS_VERSION="8.30.1"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks.tar.gz /tmp/gitleaks
+
+      - name: Install NVIDIA SkillEvaluator CLI
+        run: |
+          uv tool install --python 3.13 skillevaluator
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Run Clippy on af-skills-mcp
+        run: cargo clippy --manifest-path server-rs/Cargo.toml -p af-skills-mcp --tests -- -D warnings
+
+      - name: Run Skills & MCP Overlap CI Gate
+        run: bash tools/check-skills-ci.sh --require-skillevaluator
