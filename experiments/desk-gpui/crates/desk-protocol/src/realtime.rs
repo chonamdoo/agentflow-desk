@@ -695,6 +695,7 @@ impl RealtimeLoop {
             if state.connection == next {
                 return false;
             }
+            self.client.gate().advance_connection_cycle();
             state.connection = next;
             if next == ConnectionState::Open {
                 state.last_error = None;

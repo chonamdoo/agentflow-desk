@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use url::Url;
 
 use crate::error::DeskError;
@@ -35,27 +35,41 @@ impl fmt::Debug for AuthCredential {
     }
 }
 
+#[derive(Debug, Default)]
+struct GateState {
+    revoked: AtomicBool,
+    connection_cycle: AtomicU64,
+}
+
 /// Immediate kill-switch gating all outgoing HTTP and WebSocket requests for a client.
 ///
 /// When the SSH forward child exits, `revoke()` flips the atomic flag with `SeqCst`
 /// ordering so no subsequent request or cookie can ever reach another process reusing the port.
 #[derive(Clone, Debug)]
-pub struct SessionGate(Arc<AtomicBool>);
+pub struct SessionGate(Arc<GateState>);
 
 impl SessionGate {
     /// Creates an open gate that permits outgoing requests.
     pub fn open() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::default())
     }
 
     /// Permanently revokes the gate, immediately rejecting all subsequent requests.
     pub fn revoke(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.revoked.store(true, Ordering::SeqCst);
     }
 
     /// Returns `true` after `revoke()` has been called.
     pub fn is_revoked(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.revoked.load(Ordering::SeqCst)
+    }
+
+    pub fn connection_cycle(&self) -> u64 {
+        self.0.connection_cycle.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_connection_cycle(&self) {
+        self.0.connection_cycle.fetch_add(1, Ordering::AcqRel);
     }
 }
 

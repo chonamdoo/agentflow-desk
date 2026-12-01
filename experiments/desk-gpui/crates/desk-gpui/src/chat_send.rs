@@ -1,0 +1,143 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use desk_protocol::StartSessionRequest;
+
+use crate::composer::{ComposerAttachment, ComposerBuffer};
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Chat {
+    Existing(Arc<str>),
+    New(u64),
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Origin {
+    pub server: Arc<str>,
+    pub chat: Chat,
+}
+
+#[derive(Debug)]
+pub struct SendContent {
+    pub text: gpui::SharedString,
+    pub files: Vec<ComposerAttachment>,
+    pub start: Option<StartSessionRequest>,
+}
+
+#[derive(Debug)]
+pub struct SendIntent {
+    pub id: u64,
+    pub generation: u64,
+    pub origin: Origin,
+    pub content: Arc<SendContent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SendFailure {
+    ConnectionChanged,
+    Files(String),
+    Rejected(String),
+    Unknown,
+}
+
+impl SendFailure {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::ConnectionChanged => "서버 연결이 바뀌어 보내지 않았어요.",
+            Self::Files(reason) | Self::Rejected(reason) => reason,
+            Self::Unknown => "전송 여부를 확인할 수 없어요. 다시 보내기 전에 원래 대화 기록을 확인하세요.",
+        }
+    }
+}
+
+pub struct Entry {
+    pub intent: Arc<SendIntent>,
+    pub failure: Option<SendFailure>,
+}
+
+#[derive(Default)]
+pub struct SendOutbox {
+    next_request: u64,
+    next_draft: u64,
+    pub generation: u64,
+    pub active: Option<Origin>,
+    pub entries: BTreeMap<u64, Entry>,
+}
+
+impl SendOutbox {
+    pub fn fresh_chat(&mut self) -> Chat {
+        self.next_draft += 1;
+        Chat::New(self.next_draft)
+    }
+
+    pub fn visible(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values().filter(|entry| self.active.as_ref() == Some(&entry.intent.origin))
+    }
+
+    pub fn sending(&self) -> bool {
+        self.visible().any(|entry| entry.failure.is_none())
+    }
+
+    pub fn capture_composer(&mut self, composer: &mut ComposerBuffer, files: &mut Vec<ComposerAttachment>, start: impl FnOnce() -> StartSessionRequest) -> Option<Arc<SendIntent>> {
+        if self.sending() { return None; }
+        let origin = self.active.as_ref()?;
+        let text = match composer.take_for_send() {
+            Some(text) => gpui::SharedString::from(text),
+            None if files.is_empty() => return None,
+            None => { composer.clear(); gpui::SharedString::default() }
+        };
+        let start = matches!(origin.chat, Chat::New(_)).then(start);
+        let content = Arc::new(SendContent { text, files: std::mem::take(files), start });
+        Some(self.enqueue(origin.clone(), content))
+    }
+
+    pub fn capture(&mut self, content: Arc<SendContent>) -> Option<Arc<SendIntent>> {
+        if self.sending() || (content.text.trim().is_empty() && content.files.is_empty()) {
+            return None;
+        }
+        let origin = self.active.clone()?;
+        if matches!(origin.chat, Chat::New(_)) != content.start.is_some() {
+            return None;
+        }
+        Some(self.enqueue(origin, content))
+    }
+
+    fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>) -> Arc<SendIntent> {
+        self.next_request += 1;
+        let intent = Arc::new(SendIntent {
+            id: self.next_request, generation: self.generation, origin, content,
+        });
+        self.entries.insert(intent.id, Entry { intent: Arc::clone(&intent), failure: None });
+        intent
+    }
+
+    pub fn finish(&mut self, id: u64, failure: Option<SendFailure>) -> Option<Arc<SendIntent>> {
+        let entry = self.entries.get_mut(&id)?;
+        if entry.failure.is_some() { return None; }
+        let intent = if failure.is_none() {
+            self.entries.remove(&id)?.intent
+        } else {
+            entry.failure = failure;
+            Arc::clone(&entry.intent)
+        };
+        (self.active.as_ref() == Some(&intent.origin) && self.generation == intent.generation).then_some(intent)
+    }
+
+    pub fn retry(&mut self, id: u64, files: Option<Vec<ComposerAttachment>>) -> Option<Arc<SendIntent>> {
+        let entry = self.entries.get(&id)?;
+        if self.active.as_ref() != Some(&entry.intent.origin) || self.sending() { return None; }
+        match (&entry.failure, &files) {
+            (Some(SendFailure::Files(_)), Some(files)) if !files.is_empty() => (),
+            (Some(SendFailure::ConnectionChanged | SendFailure::Rejected(_)), None) => (),
+            _ => return None,
+        }
+        let mut content = self.entries.remove(&id)?.intent.content.clone();
+        if let Some(files) = files {
+            let old = Arc::try_unwrap(content).unwrap_or_else(|old| SendContent {
+                text: old.text.clone(), files: Vec::new(), start: old.start.clone(),
+            });
+            content = Arc::new(SendContent { files, ..old });
+        }
+        self.capture(content)
+    }
+}

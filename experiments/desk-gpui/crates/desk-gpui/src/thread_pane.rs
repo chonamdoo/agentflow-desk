@@ -1,5 +1,10 @@
 #[path = "turn_diff.rs"]
 mod turn_diff;
+#[path = "chat_send.rs"]
+pub mod chat_send;
+#[path = "send_recovery.rs"]
+mod send_recovery;
+use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -9,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, McpPreviewServer,
-    MessageAttachment, ResumableSessionEntry,
+    ResumableSessionEntry, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
@@ -23,8 +28,8 @@ use gpui::{
 
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
-    add_composer_attachments, build_composer_text_runs, build_protocol_attachments,
-    clamp_composer_scroll, compose_prompt_with_attachments, compute_wrapped_caret,
+    add_composer_attachments, build_composer_text_runs,
+    clamp_composer_scroll, compute_wrapped_caret,
     estimate_wrapped_rows, paint_wrapped_selection, remove_composer_attachment,
     render_attach_button, render_attachment_chips,
 };
@@ -288,9 +293,7 @@ pub fn can_stop_session(status: &str) -> bool {
     !is_session_halted(status)
 }
 
-pub type SendMessageHandler = Arc<dyn Fn(String) + Send + Sync>;
-pub type SendMessageWithAttachmentsHandler =
-    Arc<dyn Fn(String, Vec<MessageAttachment>) + Send + Sync>;
+pub type SendMessageHandler = Arc<dyn Fn(Arc<SendIntent>) + Send + Sync>;
 pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
@@ -436,6 +439,12 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+struct SavedComposer {
+    composer: ComposerBuffer,
+    files: Vec<ComposerAttachment>,
+    project: Option<String>,
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -452,7 +461,6 @@ pub struct ThreadPane {
     pub composer: ComposerBuffer,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
-    pub sending: bool,
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
@@ -465,7 +473,12 @@ pub struct ThreadPane {
     composer_scroll_y: Pixels,
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
-    last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
+    outbox: SendOutbox,
+    send_server: Option<Arc<str>>,
+    send_ready: bool,
+    expanded_send_files: Option<u64>,
+    draft_project: Option<String>,
+    saved_inputs: std::collections::BTreeMap<Origin, SavedComposer>,
     text_selection: SharedChatTextSelection,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
@@ -477,7 +490,7 @@ pub struct ThreadPane {
     context_menu: Option<ContextMenuTarget>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
-    on_send_with_attachments: Option<SendMessageWithAttachmentsHandler>,
+    capture_start: Box<dyn Fn() -> StartSessionRequest>,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
@@ -492,7 +505,7 @@ pub struct ThreadPane {
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
-    working_last_prompt: Option<String>,
+    working_last_prompt: Option<gpui::SharedString>,
     working_progress: ThreadTurnProgressTracker,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
@@ -514,6 +527,17 @@ pub struct ThreadPane {
 }
 
 impl ThreadPane {
+    pub(crate) fn reopen_draft(&mut self, id: u64) -> bool {
+        let Some(server) = self.send_server.as_ref() else { return false };
+        let origin = Origin { server: server.clone(), chat: Chat::New(id) };
+        if !self.new_task_draft || !self.send_ready || !self.saved_inputs.get(&origin).is_some_and(|saved| saved.project == self.draft_project) {
+            return false;
+        }
+        self.select_chat(origin.chat);
+        self.reset_working_tracking();
+        true
+    }
+
     pub fn new(
         cx: &mut Context<Self>,
         on_send: SendMessageHandler,
@@ -549,7 +573,6 @@ impl ThreadPane {
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
             loading: false,
-            sending: false,
             error_message: None,
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
@@ -562,7 +585,12 @@ impl ThreadPane {
             composer_scroll_y: px(0.0),
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
-            last_submitted_draft: None,
+            outbox: SendOutbox::default(),
+            send_server: None,
+            send_ready: false,
+            expanded_send_files: None,
+            draft_project: None,
+            saved_inputs: Default::default(),
             text_selection: ChatTextSelection::shared(),
             copied_item_id: None,
             copy_feedback_gen: 0,
@@ -574,7 +602,7 @@ impl ThreadPane {
             context_menu: None,
             on_decide_approval: None,
             on_send,
-            on_send_with_attachments: None,
+            capture_start: Box::new(StartSessionRequest::default),
             on_interrupt,
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
@@ -666,8 +694,63 @@ impl ThreadPane {
         self.on_decide_approval = Some(handler);
     }
 
-    pub fn set_on_send_with_attachments(&mut self, handler: SendMessageWithAttachmentsHandler) {
-        self.on_send_with_attachments = Some(handler);
+    pub fn set_start_options(&mut self, capture: impl Fn() -> StartSessionRequest + 'static) {
+        self.capture_start = Box::new(capture);
+    }
+
+    pub fn send_connection(&self) -> Option<u64> {
+        self.send_ready.then_some(self.outbox.generation)
+    }
+
+    pub fn suspend_send(&mut self) {
+        self.send_ready = false;
+        self.displayed_session_id = None;
+        self.items.clear();
+        self.list_state.reset(0);
+        self.reset_working_tracking();
+    }
+
+    pub fn set_send_connection(&mut self, generation: u64, server: Arc<str>) {
+        if self.send_ready && self.send_server.as_ref().is_some_and(|previous| previous != &server) {
+            self.suspend_send();
+        }
+        self.send_ready = true;
+        self.outbox.generation = generation;
+        if self.send_server.as_ref() == Some(&server) { return; }
+        self.send_server = Some(server);
+        let chat = if let Some(sid) = &self.session_id {
+            Chat::Existing(Arc::from(sid.as_str()))
+        } else {
+            self.outbox.fresh_chat()
+        };
+        self.select_chat(chat);
+    }
+
+    fn select_chat(&mut self, chat: Chat) {
+        let next = self.send_server.as_ref().map(|server| Origin { server: server.clone(), chat });
+        if next == self.outbox.active { return; }
+        self.expanded_send_files = None;
+        if self.outbox.active.is_none() {
+            self.outbox.active = next;
+            return;
+        }
+        let composer = std::mem::take(&mut self.composer);
+        let files = std::mem::take(&mut self.pending_attachments);
+        let old = self.outbox.active.take().expect("previous origin");
+        let keep_request = matches!(old.chat, Chat::New(_)) && self.outbox.entries.values().any(|entry| entry.intent.origin == old);
+        if keep_request || !composer.text().is_empty() || !files.is_empty() {
+            self.saved_inputs.insert(old, SavedComposer { composer, files, project: self.draft_project.clone() });
+        }
+        if let Some(saved) = next.as_ref().and_then(|key| self.saved_inputs.remove(key)) {
+            self.composer = saved.composer;
+            self.pending_attachments = saved.files;
+            self.draft_project = saved.project;
+        }
+        self.outbox.active = next;
+    }
+
+    pub fn sending(&self) -> bool {
+        self.outbox.sending()
     }
 
     pub fn set_on_change_model(&mut self, handler: ModelChangeHandler) {
@@ -703,7 +786,7 @@ impl ThreadPane {
     }
 
     fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
-        if self.sending || self.composer.is_composing() || (self.search_open && self.search_focused)
+        if self.sending() || self.composer.is_composing() || (self.search_open && self.search_focused)
         {
             return None;
         }
@@ -821,7 +904,7 @@ impl ThreadPane {
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if self.sending || paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
         let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
@@ -840,9 +923,7 @@ impl ThreadPane {
     }
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
-        if self.sending {
-            return;
-        }
+        let origin = self.outbox.active.clone();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -857,7 +938,9 @@ impl ThreadPane {
                 return;
             }
             let _ = this.update(cx, |pane, cx| {
-                pane.add_attachment_paths(&paths, cx);
+                if pane.outbox.active == origin {
+                    pane.add_attachment_paths(&paths, cx);
+                }
             });
         })
         .detach();
@@ -924,6 +1007,9 @@ impl ThreadPane {
     }
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
+        let chat = self.outbox.fresh_chat();
+        self.select_chat(chat);
+        self.draft_project = (self.capture_start)().project_id;
         self.new_task_draft = true;
         self.unread_message_id = None;
         self.new_task_project_name = project_name;
@@ -941,10 +1027,7 @@ impl ThreadPane {
         self.session_title = "새 작업".to_string();
         self.session_status = "draft".to_string();
         self.loading = false;
-        self.sending = false;
         self.error_message = None;
-        self.pending_attachments.clear();
-        self.last_submitted_draft = None;
         self.composer_scroll_y = px(0.0);
         self.submitted_a2ui_labels.clear();
         self.last_a2ui_submit = None;
@@ -956,30 +1039,13 @@ impl ThreadPane {
         if self.is_turn_active() || !self.can_send() || text.trim().is_empty() {
             return;
         }
-        let now = Instant::now();
-        self.sending = true;
-        self.error_message = None;
-        self.working_started_at = Some(now);
-        self.working_last_activity_at = Some(now);
-        self.working_final_elapsed_ms = None;
-        self.working_stopped_by_user = false;
-        self.working_details_expanded = false;
-        self.working_last_prompt = Some(text.clone());
-        self.working_progress.begin_turn();
-        self.sync_working_timer(cx);
-        self.snap_to_bottom();
-        if let Some(handler) = &self.on_send_with_attachments {
-            handler(text, Vec::new());
-        } else {
-            (self.on_send)(text);
-        }
-        cx.notify();
+        self.submit_content(text, Vec::new(), cx);
     }
 
     fn handle_a2ui_action(&mut self, action: A2UiThreadAction, cx: &mut Context<Self>) {
         match action {
             A2UiThreadAction::SelectChoice { block_id, label } => {
-                if self.sending || !self.can_send() {
+                if self.is_turn_active() || !self.can_send() {
                     return;
                 }
                 self.submitted_a2ui_labels
@@ -1047,11 +1113,11 @@ impl ThreadPane {
     }
 
     fn is_turn_active(&self) -> bool {
-        self.sending || can_interrupt_session(&self.session_status)
+        self.sending() || can_interrupt_session(&self.session_status)
     }
 
     fn can_stop_composer_turn(&self) -> bool {
-        is_composer_turn_stoppable(self.controls_ready(), &self.session_status, self.sending)
+        is_composer_turn_stoppable(self.controls_ready(), &self.session_status, self.sending())
     }
 
     pub fn sync_working_timer(&mut self, cx: &mut Context<Self>) {
@@ -1110,7 +1176,7 @@ impl ThreadPane {
         let mut card = build_thread_working_card_data(
             self.session_id.as_deref().unwrap_or("draft"),
             &self.session_status,
-            self.sending,
+            self.sending(),
             &self.items,
             self.error_message.as_deref(),
             self.working_started_at,
@@ -1133,7 +1199,6 @@ impl ThreadPane {
             let elapsed = Instant::now().saturating_duration_since(started).as_millis();
             self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
         }
-        self.sending = false;
         self.working_stopped_by_user = true;
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
@@ -1162,24 +1227,13 @@ impl ThreadPane {
                     .iter()
                     .rev()
                     .find(|item| item.role_kind == ThreadRoleKind::User)
-                    .map(|item| item.body.trim().to_string())
+                    .map(|item| gpui::SharedString::new(item.body.trim()))
                     .filter(|s| !s.is_empty())
             });
         let Some(text) = prompt else {
             return;
         };
-        let now = Instant::now();
-        self.sending = true;
-        self.error_message = None;
-        self.working_started_at = Some(now);
-        self.working_last_activity_at = Some(now);
-        self.working_final_elapsed_ms = None;
-        self.working_stopped_by_user = false;
-        self.working_details_expanded = false;
-        self.working_progress.begin_turn();
-        self.sync_working_timer(cx);
-        (self.on_send)(text);
-        cx.notify();
+        self.submit_content(text, Vec::new(), cx);
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1196,6 +1250,9 @@ impl ThreadPane {
         self.new_task_draft = false;
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
+        if changed {
+            self.select_chat(Chat::Existing(Arc::from(sid)));
+        }
         self.session_id = Some(sid.to_string());
         if changed {
             self.displayed_session_id = None;
@@ -1211,8 +1268,6 @@ impl ThreadPane {
             self.text_selection.borrow_mut().clear();
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
-            self.pending_attachments.clear();
-            self.last_submitted_draft = None;
             self.composer_scroll_y = px(0.0);
             self.submitted_a2ui_labels.clear();
             self.last_a2ui_submit = None;
@@ -1228,24 +1283,40 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        self.controls_ready() || self.new_task_draft
+        self.send_ready && (self.controls_ready() || self.new_task_draft)
     }
 
-    pub fn restore_failed_draft(&mut self, text: &str) {
-        if let Some((block_id, sent_text)) = self.last_a2ui_submit.take()
-            && sent_text == text
+    pub fn finish_send(&mut self, id: u64, result: Result<(), SendFailure>, cx: &mut Context<Self>) -> Option<Arc<SendIntent>> {
+        let failed = result.is_err();
+        let offscreen_draft = (!failed).then(|| self.outbox.entries.get(&id)).flatten()
+            .filter(|entry| matches!(entry.intent.origin.chat, Chat::New(_)) && self.outbox.active.as_ref() != Some(&entry.intent.origin))
+            .map(|entry| entry.intent.origin.clone());
+        let active = self.outbox.finish(id, result.err());
+        if let Some(origin) = offscreen_draft
+            && !self.outbox.entries.values().any(|entry| entry.intent.origin == origin)
+            && self.saved_inputs.get(&origin).is_some_and(|saved| saved.composer.text().is_empty() && saved.files.is_empty())
         {
-            self.submitted_a2ui_labels.remove(&block_id);
-            return;
+            self.saved_inputs.remove(&origin);
         }
-        if let Some((orig_text, orig_attachments)) = self.last_submitted_draft.take() {
-            self.composer.restore_if_empty(&orig_text);
-            if self.pending_attachments.is_empty() && !orig_attachments.is_empty() {
-                self.pending_attachments = orig_attachments;
+        if let Some(intent) = &active {
+            if failed {
+                self.reset_working_tracking();
+                if self.last_a2ui_submit.as_ref().is_some_and(|(_, text)| text == &intent.content.text)
+                    && let Some((block, _)) = self.last_a2ui_submit.take()
+                {
+                    self.submitted_a2ui_labels.remove(&block);
+                }
             }
-        } else {
-            self.composer.restore_if_empty(text);
+            self.sync_working_timer(cx);
         }
+        cx.notify();
+        active
+    }
+
+    pub fn unchanged_start(&self, intent: &SendIntent) -> bool {
+        self.new_task_draft && self.outbox.active.as_ref() == Some(&intent.origin)
+            && self.composer.text().is_empty() && self.pending_attachments.is_empty()
+            && !self.sending() && intent.content.start.as_ref() == Some(&(self.capture_start)())
     }
 
     fn is_following_latest(&self) -> bool {
@@ -1340,8 +1411,8 @@ impl ThreadPane {
             .find(|it| it.role_kind == ThreadRoleKind::User)
         {
             let trimmed = last_user.body.trim();
-            if !trimmed.is_empty() {
-                self.working_last_prompt = Some(trimmed.to_string());
+            if !trimmed.is_empty() && self.working_last_prompt.as_ref().is_none_or(|prompt| prompt.as_str() != trimmed) {
+                self.working_last_prompt = Some(gpui::SharedString::new(trimmed));
             }
         }
         let now = Instant::now();
@@ -1368,7 +1439,6 @@ impl ThreadPane {
             self.selected_item_id = None;
         }
         self.loading = false;
-        self.last_submitted_draft = None;
         if !was_same_session {
             self.list_state.reset(self.visible_item_count());
         }
@@ -1577,75 +1647,73 @@ impl ThreadPane {
             cx.emit(InspectWorkflow(self.session_id.clone()));
             return;
         }
-        if self.is_turn_active() || !self.can_send() {
-            return;
+        if can_interrupt_session(&self.session_status) || !self.can_send() { return; }
+        if let Some(intent) = self.outbox.capture_composer(&mut self.composer, &mut self.pending_attachments, &self.capture_start) {
+            self.composer_scroll_y = px(0.0);
+            self.dispatch_send(intent, cx);
         }
-        let raw_text = self.composer.take_for_send().unwrap_or_default();
-        let has_text = !raw_text.trim().is_empty();
-        let has_attachments = !self.pending_attachments.is_empty();
-        if !has_text && !has_attachments {
-            return;
+    }
+
+    fn submit_content(&mut self, text: impl Into<gpui::SharedString>, files: Vec<ComposerAttachment>, cx: &mut Context<Self>) {
+        if !self.can_send() { return; }
+        let start = self.new_task_draft.then(|| (self.capture_start)());
+        let content = Arc::new(SendContent { text: text.into(), files, start });
+        if let Some(intent) = self.outbox.capture(content) {
+            self.dispatch_send(intent, cx);
         }
+    }
 
-        let attachments = std::mem::take(&mut self.pending_attachments);
-        self.last_submitted_draft = Some((raw_text.clone(), attachments.clone()));
-        self.composer_scroll_y = px(0.0);
-
-        let prompt_preview = compose_prompt_with_attachments(&raw_text, &attachments)
-            .unwrap_or_else(|| raw_text.clone());
+    fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
         let now = Instant::now();
-        self.sending = true;
         self.error_message = None;
         self.working_started_at = Some(now);
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
         self.working_details_expanded = false;
-        self.working_last_prompt = Some(prompt_preview.clone());
+        self.working_last_prompt = (!intent.content.text.is_empty()).then(|| intent.content.text.clone());
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
-
-        if attachments.is_empty() {
-            if let Some(handler) = &self.on_send_with_attachments {
-                handler(raw_text, Vec::new());
-            } else {
-                (self.on_send)(raw_text);
-            }
-            cx.notify();
-            return;
-        }
-
-        if let Some(handler) = self.on_send_with_attachments.clone() {
-            let attachments_for_bg = attachments.clone();
-            let text_for_send = raw_text;
-            cx.spawn(async move |this, cx| {
-                let encoded = cx
-                    .background_executor()
-                    .spawn(async move { build_protocol_attachments(&attachments_for_bg) })
-                    .await;
-                match encoded {
-                    Ok(wire_attachments) => {
-                        handler(text_for_send, wire_attachments);
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |pane, cx| {
-                            pane.sending = false;
-                            pane.error_message = Some(err);
-                            pane.restore_failed_draft(&text_for_send);
-                            pane.sync_working_timer(cx);
-                            cx.notify();
-                        });
-                    }
-                }
-            })
-            .detach();
-            cx.notify();
-            return;
-        }
-
-        (self.on_send)(prompt_preview);
+        (self.on_send)(intent);
         cx.notify();
+    }
+
+    fn recover_send(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.sending() || !self.can_send() { return; }
+        let Some(entry) = self.outbox.visible().find(|entry| entry.intent.id == id) else { return };
+        match &entry.failure {
+            Some(SendFailure::Unknown) => {
+                self.outbox.entries.remove(&id);
+                cx.notify();
+            }
+            Some(SendFailure::Files(_)) => {
+                let generation = self.outbox.generation;
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true, directories: false, multiple: true, prompt: Some("보낼 파일 다시 선택".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                    let mut files = Vec::new();
+                    let (_, errors) = add_composer_attachments(&mut files, &paths);
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.send_connection() != Some(generation) { return; }
+                        if !errors.is_empty() {
+                            if let Some(entry) = pane.outbox.entries.get_mut(&id) {
+                                entry.failure = Some(SendFailure::Files(errors.join(" · ")));
+                                cx.notify();
+                            }
+                        } else if pane.can_send() && let Some(intent) = pane.outbox.retry(id, Some(files)) {
+                            pane.dispatch_send(intent, cx);
+                        }
+                    });
+                }).detach();
+            }
+            Some(_) => {
+                if let Some(intent) = self.outbox.retry(id, None) { self.dispatch_send(intent, cx); }
+            }
+            None => (),
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3055,6 +3123,10 @@ impl Render for ThreadPane {
                 this.add_attachment_paths(paths.paths(), cx);
             }));
 
+        if let Some(recoveries) = self.render_send_recoveries(palette, cx) {
+            composer_card = composer_card.child(recoveries);
+        }
+
         if self.items.is_empty()
             && let Some(mcp_tray) = render_mcp_preview_tray(
                 "thread-mcp-preview",
@@ -3069,7 +3141,7 @@ impl Render for ThreadPane {
             "thread-attach",
             &self.pending_attachments,
             palette,
-            self.sending,
+            false,
             move |path, _, cx| {
                 pane_for_remove.update(cx, |this, cx| {
                     this.remove_attachment(&path, cx);
@@ -3160,7 +3232,7 @@ impl Render for ThreadPane {
                             .child(render_attach_button(
                                 "thread-attach-btn",
                                 palette,
-                                self.sending,
+                                false,
                                 move |_, cx| {
                                     pane_for_attach.update(cx, |this, cx| {
                                         this.open_attachment_picker(cx);
@@ -3270,7 +3342,7 @@ impl Render for ThreadPane {
                                     .child(icon_svg(
                                         if lookup {
                                             IconName::Search
-                                        } else if self.sending {
+                                        } else if self.sending() {
                                             IconName::ArrowUp
                                         } else {
                                             IconName::ChevronRight
@@ -5520,11 +5592,11 @@ mod tests {
         assert_eq!(added, 2);
         assert!(errs.is_empty());
 
-        let outgoing = compose_prompt_with_attachments("", &pending).unwrap();
+        let outgoing = crate::composer::compose_prompt_with_attachments("", &pending).unwrap();
         assert!(outgoing.contains("capture.webp"));
         assert!(outgoing.contains("spec.md"));
 
-        let wire = build_protocol_attachments(&pending).unwrap();
+        let wire = crate::composer::build_protocol_attachments(&pending).unwrap();
         assert_eq!(wire.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,6 +4,7 @@ use crate::workflow_progress::{FactoryObservation, ObservedItem, WorkflowRecords
 use serde_json::json;
 
 pub(super) fn run(window: &mut Window, cx: &mut App) {
+    new_draft_completion_preserves_next_composer(cx);
     let snapshot: desk_protocol::Snapshot = serde_json::from_value(json!({
         "seq": 1, "runner": {"state": "connected"},
         "projects": [{"id":"p", "name":"프로젝트", "path":"/p"}],
@@ -16,10 +17,10 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
     let records = WorkflowRecords::from(snapshot);
     let progress = records.for_conversation("s", Some("p")).expect("scoped fixture");
     let thread = cx.new(|cx| {
-        let mut pane = ThreadPane::new(cx, Arc::new(|_| panic!("unexpected main message")),
+        let mut pane = ThreadPane::new(cx, Arc::new(|intent| assert_eq!(intent.content.text, "첫 메시지")),
             Arc::new(|| panic!("unexpected interrupt")), Arc::new(|| panic!("unexpected stop")));
-        pane.set_on_send_with_attachments(Arc::new(|_, _| panic!("unexpected attachment submission")));
-        pane.session_id = Some("s".to_owned());
+        pane.set_send_connection(1, Arc::from("workflow-fixture"));
+        pane.begin_session_load("s");
         pane.displayed_session_id = pane.session_id.clone();
         pane.session_title = "진행 중인 대화".to_owned();
         pane.session_status = "running".to_owned();
@@ -73,6 +74,68 @@ pub(super) fn run(window: &mut Window, cx: &mut App) {
     workflow_progress_btw_never_executes_main_message(thread, cx);
 }
 
+fn new_draft_completion_preserves_next_composer(cx: &mut App) {
+    let (sent, requests) = std::sync::mpsc::channel();
+    let picker = std::rc::Rc::new(std::cell::Cell::new("A"));
+    let captured_picker = picker.clone();
+    let thread = cx.new(|cx| {
+        let mut pane = ThreadPane::new(cx, Arc::new(move |intent| sent.send(intent).unwrap()),
+            Arc::new(|| panic!("unexpected interrupt")), Arc::new(|| panic!("unexpected stop")));
+        pane.set_start_options(move || desk_protocol::StartSessionRequest {
+            project_id: Some(captured_picker.get().into()),
+            model: Some(format!("model-{}", captured_picker.get())),
+            account_id: Some(format!("account-{}", captured_picker.get())),
+            ..Default::default()
+        });
+        pane.set_send_connection(3, Arc::from("desktop"));
+        pane.begin_new_task_draft(Some("A".into()));
+        pane
+    });
+    thread.update(cx, |pane, cx| {
+        pane.composer.replace_text_in_range(None, "first");
+        pane.trigger_send(cx);
+        pane.trigger_send(cx);
+        let a = requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+        assert!(pane.sending());
+        pane.composer.replace_text_in_range(None, "newer A");
+        assert!(!pane.unchanged_start(&a));
+        picker.set("B");
+        pane.begin_new_task_draft(Some("B".into()));
+        assert!(pane.composer.text().is_empty());
+        let options = a.content.start.as_ref().unwrap();
+        assert_eq!(options.project_id.as_deref(), Some("A"));
+        assert_eq!(options.model.as_deref(), Some("model-A"));
+        assert_eq!(options.account_id.as_deref(), Some("account-A"));
+        pane.composer.replace_text_in_range(None, "second");
+        pane.trigger_send(cx);
+        let b = requests.try_recv().unwrap();
+        assert_ne!(a.origin.chat, b.origin.chat);
+        assert_eq!(b.content.start.as_ref().unwrap().project_id.as_deref(), Some("B"));
+        pane.composer.replace_text_in_range(None, "keep typing");
+        assert!(pane.finish_send(a.id, Ok(()), cx).is_none());
+        assert!(pane.sending());
+        assert!(!pane.unchanged_start(&a));
+        assert_eq!(pane.composer.text(), "keep typing");
+        assert!(pane.finish_send(b.id, Err(thread_pane::chat_send::SendFailure::Rejected("거절".into())), cx).is_some());
+        assert!(!pane.sending());
+        assert_eq!(pane.composer.text(), "keep typing");
+        let (thread_pane::chat_send::Chat::New(first), thread_pane::chat_send::Chat::New(second)) = (&a.origin.chat, &b.origin.chat) else {
+            panic!("expected distinct new-chat identities");
+        };
+        assert!(!pane.reopen_draft(*first));
+        picker.set("A");
+        pane.begin_new_task_draft(Some("A".into()));
+        assert!(pane.reopen_draft(*first));
+        assert_eq!(pane.composer.text(), "newer A");
+        assert!(!pane.reopen_draft(*second));
+        picker.set("B");
+        pane.begin_new_task_draft(Some("B".into()));
+        assert!(pane.reopen_draft(*second));
+        assert_eq!(pane.composer.text(), "keep typing");
+    });
+}
+
 fn workflow_progress_btw_never_executes_main_message(thread: Entity<ThreadPane>, cx: &mut App) {
     let observer = cx.new(|cx: &mut Context<Vec<Option<String>>>| {
         cx.subscribe(&thread, |seen, _, event: &thread_pane::InspectWorkflow, _| seen.push(event.0.clone())).detach();
@@ -82,14 +145,17 @@ fn workflow_progress_btw_never_executes_main_message(thread: Entity<ThreadPane>,
         let result = catch_unwind(AssertUnwindSafe(|| thread.update(cx, |pane, cx| {
             let attachment = ComposerAttachment { path: "draft.txt".into(), name: "draft.txt".into(), size_bytes: 4,
                 kind: ComposerAttachmentKind::File, media_type: "text/plain".into() };
+            pane.session_status = "idle".into();
+            pane.composer.replace_text_in_range(None, "첫 메시지");
+            pane.trigger_send(cx);
             pane.pending_attachments.push(attachment.clone());
             for (busy, draft) in [(true, "/btw 검토는 어디까지 됐어?"), (false, "/btw")] {
-                pane.sending = busy;
+                if !busy { assert!(pane.finish_send(1, Ok(()), cx).is_some()); }
                 pane.composer.clear();
                 pane.composer.replace_text_in_range(None, draft);
                 pane.trigger_send(cx);
                 assert_eq!(pane.composer.text(), draft);
-                assert_eq!(pane.sending, busy);
+                assert_eq!(pane.sending(), busy);
                 assert_eq!(&pane.pending_attachments[..], std::slice::from_ref(&attachment));
                 assert!(pane.items.is_empty());
             }

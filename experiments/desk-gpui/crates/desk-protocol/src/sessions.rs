@@ -121,8 +121,8 @@ struct StartSessionWire<'a> {
     workspace: StartSessionWorkspace,
 }
 
-impl Serialize for StartSessionRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl StartSessionRequest {
+    pub(crate) fn wire<'a>(&'a self, text: Option<&'a str>, attachments: &'a [MessageAttachment]) -> impl Serialize + 'a {
         let project_id = self
             .project_id
             .as_deref()
@@ -158,11 +158,11 @@ impl Serialize for StartSessionRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let trimmed_text = self.text.as_deref().filter(|s| !s.trim().is_empty());
-        let input = if trimmed_text.is_some() || !self.attachments.is_empty() {
+        let trimmed_text = text.filter(|s| !s.trim().is_empty());
+        let input = if trimmed_text.is_some() || !attachments.is_empty() {
             Some(StartSessionInput {
                 text: trimmed_text.unwrap_or(""),
-                attachments: &self.attachments,
+                attachments,
             })
         } else {
             None
@@ -175,7 +175,7 @@ impl Serialize for StartSessionRequest {
             }
         });
 
-        let wire = StartSessionWire {
+        StartSessionWire {
             project_id,
             provider,
             model,
@@ -185,8 +185,13 @@ impl Serialize for StartSessionRequest {
             title,
             input,
             workspace: StartSessionWorkspace { mode },
-        };
-        wire.serialize(serializer)
+        }
+    }
+}
+
+impl Serialize for StartSessionRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.wire(self.text.as_deref(), &self.attachments).serialize(serializer)
     }
 }
 

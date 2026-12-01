@@ -565,10 +565,16 @@ impl DeskClient {
         &self,
         req: &StartSessionRequest,
     ) -> Result<StartSessionOutcome, DeskError> {
+        self.start_session_with_input(req, req.text.as_deref(), &req.attachments).await
+    }
+
+    pub async fn start_session_with_input(
+        &self, options: &StartSessionRequest, text: Option<&str>, attachments: &[MessageAttachment],
+    ) -> Result<StartSessionOutcome, DeskError> {
         let url = self.config.http_url("api/sessions")?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(req)
+            .json(&options.wire(text, attachments))
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;

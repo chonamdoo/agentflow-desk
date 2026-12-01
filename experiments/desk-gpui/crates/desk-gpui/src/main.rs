@@ -1573,7 +1573,6 @@ struct DeskApp {
     starting_fresh_home: bool,
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
-    draft_text_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
@@ -1670,7 +1669,7 @@ impl DeskApp {
         let initial_is_standalone = matches!(
             initial_connection_mode,
             ConnectionMode::Local {
-                is_standalone: true
+                is_standalone: true, ..
             }
         );
         let initial_diff_scope = match args.diff_scope {
@@ -1683,7 +1682,6 @@ impl DeskApp {
         let workflow_target_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let schedule_default_bot_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let draft_text_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1827,15 +1825,10 @@ impl DeskApp {
 
         let quota_connection_generation = Arc::new(AtomicU64::new(0));
         let settings_document_connection = Arc::new(AtomicU64::new(u64::MAX));
-        let send_connection = quota_connection_generation.clone();
-        let attachments_connection = quota_connection_generation.clone();
         let model_connection = quota_connection_generation.clone();
         let backend_for_send = backend.clone();
-        let sid_for_send = session_slot.clone();
         let draft_project_for_send = draft_project_slot.clone();
-        let draft_text_for_send = draft_text_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
-        let pending_start_for_send = pending_start_submit.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
@@ -1857,34 +1850,7 @@ impl DeskApp {
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
-                Arc::new(move |text| {
-                    if let Some(sid) = sid_for_send.lock().expect("sid").clone() {
-                        backend_for_send.send_message(send_connection.load(Ordering::Acquire), sid, text);
-                    } else {
-                        let project_id = draft_project_for_send
-                            .lock()
-                            .expect("draft_project")
-                            .clone();
-                        let picked = draft_model_for_send.lock().expect("draft_model").clone();
-                        let account_id = resolve_account_id_for_provider(
-                            &provider_accounts_for_send.lock().expect("provider_accounts"),
-                            picked.as_ref().map(|m| m.provider.as_str()),
-                            None,
-                        );
-                        *draft_text_for_send.lock().expect("draft_text") = Some(text.clone());
-                        let submit = NewSessionSubmit {
-                            project_id,
-                            provider: picked.as_ref().map(|m| m.provider.clone()),
-                            model: picked.as_ref().and_then(|m| m.model.clone()),
-                            effort: picked.as_ref().and_then(|m| m.effort.clone()),
-                            account_id,
-                            create_worktree: false,
-                            text,
-                        };
-                        *pending_start_for_send.lock().expect("pending_start") = Some(submit.clone());
-                        backend_for_send.start_session(submit);
-                    }
-                }),
+                Arc::new(move |intent| backend_for_send.send_chat(intent)),
                 Arc::new(move || {
                     if let Some(sid) = sid_for_interrupt.lock().expect("sid").clone() {
                         backend_for_interrupt.interrupt_session(sid);
@@ -1896,46 +1862,21 @@ impl DeskApp {
                     }
                 }),
             );
-            let backend_for_send_att = backend.clone();
-            let sid_for_send_att = session_slot.clone();
-            let draft_project_for_send_att = draft_project_slot.clone();
-            let draft_text_for_send_att = draft_text_slot.clone();
-            let draft_model_for_send_att = draft_model_slot.clone();
-            let pending_start_for_send_att = pending_start_submit.clone();
-            let provider_accounts_for_send_att = provider_accounts_slot.clone();
-            pane.set_on_send_with_attachments(Arc::new(move |text, attachments| {
-                if let Some(sid) = sid_for_send_att.lock().expect("sid").clone() {
-                    backend_for_send_att.send_message_with_attachments(attachments_connection.load(Ordering::Acquire), sid, text, attachments);
-                } else {
-                    let project_id = draft_project_for_send_att
-                        .lock()
-                        .expect("draft_project")
-                        .clone();
-                    let picked = draft_model_for_send_att
-                        .lock()
-                        .expect("draft_model")
-                        .clone();
-                    let account_id = resolve_account_id_for_provider(
-                        &provider_accounts_for_send_att
-                            .lock()
-                            .expect("provider_accounts"),
-                        picked.as_ref().map(|m| m.provider.as_str()),
-                        None,
-                    );
-                    *draft_text_for_send_att.lock().expect("draft_text") = Some(text.clone());
-                    let submit = NewSessionSubmit {
-                        project_id,
-                        provider: picked.as_ref().map(|m| m.provider.clone()),
-                        model: picked.as_ref().and_then(|m| m.model.clone()),
-                        effort: picked.as_ref().and_then(|m| m.effort.clone()),
-                        account_id,
-                        create_worktree: false,
-                        text,
-                    };
-                    *pending_start_for_send_att.lock().expect("pending_start") = Some(submit.clone());
-                    backend_for_send_att.start_session_with_attachments(submit, attachments);
+            pane.set_start_options(move || {
+                let project_id = draft_project_for_send.lock().expect("draft project").clone();
+                let picked = draft_model_for_send.lock().expect("draft model");
+                let provider = picked.as_ref().map(|m| m.provider.clone());
+                let account_id = resolve_account_id_for_provider(
+                    &provider_accounts_for_send.lock().expect("provider accounts"), provider.as_deref(), None,
+                );
+                desk_protocol::StartSessionRequest {
+                    project_id, provider, account_id,
+                    model: picked.as_ref().and_then(|m| m.model.clone()),
+                    effort: picked.as_ref().and_then(|m| m.effort.clone()),
+                    create_worktree: Some(false),
+                    ..Default::default()
                 }
-            }));
+            });
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -3147,7 +3088,6 @@ impl DeskApp {
             starting_fresh_home: false,
             session_slot: session_slot.clone(),
             draft_project_slot,
-            draft_text_slot,
             draft_model_slot,
             draft_models_by_project,
             pending_start_submit,
@@ -3422,7 +3362,6 @@ impl DeskApp {
         self.active_session_id = None;
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
-        *self.draft_text_slot.lock().expect("draft_text") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
         self.center_mode = if target_pid.is_some() {
             CenterMode::Project
@@ -3761,7 +3700,6 @@ impl DeskApp {
         self.active_project_id = None;
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
-        *self.draft_text_slot.lock().expect("draft_text") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
         self.center_mode = CenterMode::WorkspaceEmpty;
         self.last_workspace_mode = CenterMode::WorkspaceEmpty;
@@ -4099,7 +4037,6 @@ impl DeskApp {
     ) {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
-        *self.draft_text_slot.lock().expect("draft_text") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
         if let Some(sid) = self.orchestrator_session_id.clone() {
             self.active_session_id = Some(sid.clone());
@@ -4350,6 +4287,8 @@ impl DeskApp {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
             self.quota_connection_generation.store(generation, Ordering::Release);
+            self.thread_pane.update(cx, |pane, _| pane.suspend_send());
+            self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection.store(u64::MAX, Ordering::Release);
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
@@ -4379,6 +4318,7 @@ impl DeskApp {
         }
         match msg {
             BackendMsg::ServerReady {
+                generation: _,
                 auto_discovered,
                 connection_mode,
                 initial_host_mode,
@@ -4393,7 +4333,7 @@ impl DeskApp {
                 self.is_standalone_server = matches!(
                     connection_mode,
                     ConnectionMode::Local {
-                        is_standalone: true
+                        is_standalone: true, ..
                     }
                 );
                 let is_remote = connection_mode.is_remote();
@@ -4781,7 +4721,20 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
-            BackendMsg::StateUpdated(state) | BackendMsg::ConnectionSnapshotUpdated(_, state) => {
+            BackendMsg::ConnectionSnapshotUpdated(connection, state) => {
+                let bind = state.snapshot.is_some() && self.thread_pane.read(cx).send_connection() != Some(connection);
+                let prior_session = bind.then(|| self.active_session_id.clone()).flatten();
+                if bind && let Some(server) = self.backend.chat_server_identity(connection, &self.connection_mode) {
+                    self.thread_pane.update(cx, |pane, _| pane.set_send_connection(connection, server));
+                }
+                self.apply_desk_state(*state, session_slot, cx);
+                if let Some(sid) = prior_session
+                    && self.active_session_id.as_deref() == Some(&sid)
+                {
+                    self.load_session_surfaces(&sid, cx);
+                }
+            }
+            BackendMsg::StateUpdated(state) => {
                 self.apply_desk_state(*state, session_slot, cx);
             }
             BackendMsg::StateError(err) => {
@@ -4937,7 +4890,6 @@ impl DeskApp {
                     Ok(new_sid) => {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft_project") = None;
-                        *self.draft_text_slot.lock().expect("draft_text") = None;
                         *self.draft_model_slot.lock().expect("draft_model") = None;
                         self.center_mode = CenterMode::Home;
                         self.last_workspace_mode = CenterMode::Home;
@@ -4967,7 +4919,6 @@ impl DeskApp {
             BackendMsg::SelectSession(sid) => {
                 self.new_task_draft_mode = false;
                 *self.draft_project_slot.lock().expect("draft_project") = None;
-                *self.draft_text_slot.lock().expect("draft_text") = None;
                 *self.draft_model_slot.lock().expect("draft_model") = None;
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
@@ -5050,7 +5001,6 @@ impl DeskApp {
                     } => {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft_project") = None;
-                        *self.draft_text_slot.lock().expect("draft_text") = None;
                         *self.draft_model_slot.lock().expect("draft_model") = None;
                         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                         self.active_session_id = Some(sid.clone());
@@ -5068,7 +5018,6 @@ impl DeskApp {
                         *session_slot.lock().expect("sid") = None;
                         *self.draft_project_slot.lock().expect("draft_project") =
                             Some(project_id.clone());
-                        *self.draft_text_slot.lock().expect("draft_text") = None;
                         *self.draft_model_slot.lock().expect("draft_model") = None;
                         self.pending_thread_focus = true;
                         self.task_pane.update(cx, |pane, _| {
@@ -5538,27 +5487,36 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::MessageSent {
-                connection: _,
-                session_id,
-                draft,
-                result,
-            } => {
-                let is_active = self.active_session_id.as_deref() == Some(session_id.as_str());
-                self.thread_pane.update(cx, |pane, cx| {
-                    pane.sending = false;
-                    if let Err(err) = &result {
-                        if is_active {
-                            pane.restore_failed_draft(&draft);
-                        }
-                        pane.clear_working_phase();
-                        pane.error_message = Some(err.clone());
+            BackendMsg::ChatSendFinished { request, result } => {
+                let (created, status) = match result {
+                    Ok(sid) => (sid, Ok(())),
+                    Err(failure) => (None, Err(failure)),
+                };
+                let sent = status.is_ok();
+                let active = self.thread_pane.update(cx, |pane, cx| pane.finish_send(request, status, cx));
+                let Some(intent) = active.filter(|i| sent && i.generation == generation) else { return };
+                if let Some(sid) = created {
+                    if self.new_task_draft_mode && !self.show_new_session_modal && self.is_workflow_chat()
+                        && self.thread_pane.read(cx).unchanged_start(&intent)
+                    {
+                        self.new_task_draft_mode = false;
+                        *self.draft_project_slot.lock().expect("draft project") = None;
+                        *self.draft_model_slot.lock().expect("draft model") = None;
+                        self.active_session_id = Some(sid.clone());
+                        self.initial_session_loaded = true;
+                        *session_slot.lock().expect("sid") = Some(sid.clone());
+                        self.load_session_surfaces(&sid, cx);
+                        self.sync_sidebar_projects(cx);
+                        self.sync_thread_pending_approvals(cx);
+                        self.sync_thread_resumable_session(cx);
+                        self.sync_sidebar_selection(cx);
+                        cx.notify();
                     }
-                    cx.notify();
-                });
-                if result.is_ok() && is_active {
+                } else if let thread_pane::chat_send::Chat::Existing(sid) = &intent.origin.chat
+                    && self.active_session_id.as_deref() == Some(sid.as_ref())
+                {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(session_id, t_gen);
+                    self.backend.request_thread(sid.to_string(), t_gen);
                 }
             }
             BackendMsg::OptimisticRemoveInboxItem(item_id) => {
@@ -5818,16 +5776,9 @@ impl DeskApp {
                     self.show_new_session_modal = false;
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
-                    *self.draft_text_slot.lock().expect("draft_text") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.clear_after_submit();
-                    });
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.sending = false;
-                        pane.new_task_draft = false;
-                        pane.error_message = None;
-                        cx.notify();
                     });
                     if let Some(sub) = started_submit {
                         if let Some(pid) = sub.project_id.as_deref()
@@ -5895,10 +5846,6 @@ impl DeskApp {
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.submitting = false;
                     });
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.sending = false;
-                        cx.notify();
-                    });
                     cx.notify();
                 }
                 Ok(StartSessionOutcome::Conflict {
@@ -5916,17 +5863,6 @@ impl DeskApp {
                             .as_deref()
                             .or_else(|| first.map(|w| w.kind.as_str())),
                     );
-                    let failed_draft = self.draft_text_slot.lock().expect("draft_text").take();
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.sending = false;
-                        if let Some(draft) = failed_draft.as_deref() {
-                            pane.restore_failed_draft(draft);
-                        }
-                        if !self.show_new_session_modal {
-                            pane.error_message = Some(msg.clone());
-                        }
-                        cx.notify();
-                    });
                     self.new_session_modal.update(cx, |m, cx| {
                         m.state.submitting = false;
                         m.state.error_message = Some(msg);
@@ -5935,17 +5871,6 @@ impl DeskApp {
                 }
                 Err(err) => {
                     *self.pending_start_submit.lock().expect("pending_start") = None;
-                    let failed_draft = self.draft_text_slot.lock().expect("draft_text").take();
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.sending = false;
-                        if let Some(draft) = failed_draft.as_deref() {
-                            pane.restore_failed_draft(draft);
-                        }
-                        if !self.show_new_session_modal {
-                            pane.error_message = Some(err.clone());
-                        }
-                        cx.notify();
-                    });
                     self.new_session_modal.update(cx, |m, cx| {
                         m.state.submitting = false;
                         m.state.error_message = Some(err);
@@ -7461,7 +7386,6 @@ impl DeskApp {
                 {
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
-                    *self.draft_text_slot.lock().expect("draft_text") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
                     if let Some(next_sid) = next_session_for_project(&self.projects, &project_id, None)
                     {
@@ -7636,7 +7560,6 @@ impl DeskApp {
                             if matched_draft_project {
                                 self.new_task_draft_mode = false;
                                 *self.draft_project_slot.lock().expect("draft_project") = None;
-                                *self.draft_text_slot.lock().expect("draft_text") = None;
                                 *self.draft_model_slot.lock().expect("draft_model") = None;
                             }
                             if active_session_in_project {
@@ -13406,6 +13329,7 @@ fn main() -> Result<()> {
                 Some(error),
                 ConnectionMode::Local {
                     is_standalone: false,
+                    identity: None,
                 },
                 None,
                 None,

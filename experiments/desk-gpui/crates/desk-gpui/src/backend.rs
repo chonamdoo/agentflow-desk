@@ -1,3 +1,5 @@
+#[path = "chat_transport.rs"]
+mod chat_transport;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,7 +45,7 @@ use desk_protocol::{
     UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse,
     UsageLimitsResponse, UsageProjectSummary, UsageReportQuery, UsageReportResponse,
     UsageSessionSummary, UsageSettings, UsageSettingsResponse, VoiceInventoryResponse,
-    WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse,
+    WalkthroughGraph, WorkflowDefinitionRecord, WorkflowDryRunResponse,
     WorkflowRunRecord, WorkflowRunStepsResponse, classify_project_remove_blocker,
     classify_project_remove_op, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
@@ -67,6 +69,7 @@ use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 pub enum ConnectionMode {
     Local {
         is_standalone: bool,
+        identity: Option<Arc<str>>,
     },
     Remote {
         destination: String,
@@ -106,6 +109,7 @@ pub struct NetworkStateBundle {
 
 pub enum BackendMsg {
     ServerReady {
+        generation: u64,
         auto_discovered: bool,
         connection_mode: ConnectionMode,
         initial_host_mode: Option<HostMode>,
@@ -216,11 +220,9 @@ pub enum BackendMsg {
         generation: u64,
         result: Result<(String, String, Vec<ThreadItemView>, usize), String>,
     },
-    MessageSent {
-        connection: u64,
-        session_id: String,
-        draft: String,
-        result: Result<(), String>,
+    ChatSendFinished {
+        request: u64,
+        result: Result<Option<String>, crate::thread_pane::chat_send::SendFailure>,
     },
     InboxActionResult {
         item_id: String,
@@ -582,7 +584,7 @@ impl BackendMsg {
             | Self::ProviderAccountCreated(generation, _) | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderFailoverToast(generation, _) | Self::ProviderLimitReached(generation, _)
             | Self::SettingsDocumentLoaded(generation, _) | Self::OpenAddAccountModal(generation) | Self::CloseAddAccountModal(generation)
-            | Self::MessageSent { connection: generation, .. } | Self::SessionModelPatched { connection: generation, .. }
+            | Self::ServerReady { generation, .. } | Self::SessionModelPatched { connection: generation, .. }
             | Self::SessionModelPatchFailed { connection: generation, .. }
             | Self::AccountLoginCommandLoaded(generation, ..) | Self::ConnectionSnapshotUpdated(generation, _)
             | Self::ProvidersUpdated { connection: generation, .. }
@@ -791,6 +793,20 @@ fn format_discovered_server_label(
     }
 }
 
+async fn explicit_local_connection(url: &str, token: &str) -> Result<ResolvedConnection> {
+    let client = DeskClient::new(DeskConfig::new(url, token)?)?;
+    let identity = DeskClient::probe_health(url).await.ok()
+        .filter(|health| health.ok)
+        .and_then(|health| health.instance_id)
+        .filter(|id| !id.is_empty())
+        .map(|id| Arc::from(format!("local-instance:{id}")));
+    Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
+        client, auto_discovered: false, managed_server: None, remote_tunnel: None,
+        connection_mode: ConnectionMode::Local { is_standalone: false, identity },
+        initial_host_mode: None,
+    })))
+}
+
 pub fn resolve_connection_sync(
     runtime: &Runtime,
     args: &Args,
@@ -821,18 +837,7 @@ pub fn resolve_connection_sync(
 
     let explicit_token = args.resolve_explicit_token()?;
     if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
-        let config = DeskConfig::new(url, token)?;
-        let client = DeskClient::new(config)?;
-        return Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
-            client,
-            auto_discovered: false,
-            managed_server: None,
-            remote_tunnel: None,
-            connection_mode: ConnectionMode::Local {
-                is_standalone: false,
-            },
-            initial_host_mode: None,
-        })));
+        return runtime.block_on(explicit_local_connection(url, token));
     }
 
     let launch_opts = launch_options_from_args(args);
@@ -871,6 +876,7 @@ fn build_from_discovered(
         remote_tunnel: None,
         connection_mode: ConnectionMode::Local {
             is_standalone: managed_pid.is_some(),
+            identity: args.url.is_none().then(|| Arc::from(format!("local-home:{}", discovered.home_dir.display()))),
         },
         initial_host_mode: None,
     })))
@@ -1043,6 +1049,11 @@ impl BackendController {
     }
 
     pub fn retry_discovery(&self, args: Args) {
+        {
+            let mut slot = self.client_slot.lock().expect("client slot");
+            self.realtime_gen.fetch_add(1, Ordering::AcqRel);
+            slot.take();
+        }
         let tx = self.ui_tx.clone();
         let client_slot = self.client_slot.clone();
         let rt_slot = self.realtime_slot.clone();
@@ -1081,6 +1092,7 @@ impl BackendController {
                         }
                         let _ = tx
                             .send(BackendMsg::ServerReady {
+                                generation: expected_gen,
                                 auto_discovered: false,
                                 connection_mode: ConnectionMode::Remote {
                                     destination: attached.destination,
@@ -1115,21 +1127,7 @@ impl BackendController {
                 }
             };
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
-                DeskConfig::new(url, token)
-                    .and_then(DeskClient::new)
-                    .map(|client| {
-                        ResolvedConnection::Connected(Box::new(ConnectedDesk {
-                            client,
-                            auto_discovered: false,
-                            managed_server: None,
-                            remote_tunnel: None,
-                            connection_mode: ConnectionMode::Local {
-                                is_standalone: false,
-                            },
-                            initial_host_mode: None,
-                        }))
-                    })
-                    .map_err(anyhow::Error::new)
+                explicit_local_connection(url, token).await
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
@@ -1163,6 +1161,7 @@ impl BackendController {
                     }
                     let _ = tx
                         .send(BackendMsg::ServerReady {
+                            generation: expected_gen,
                             auto_discovered,
                             connection_mode,
                             initial_host_mode,
@@ -1309,44 +1308,6 @@ impl BackendController {
         });
     }
 
-    pub fn send_message(&self, connection: u64, session_id: String, text: String) {
-        self.send_message_with_attachments(connection, session_id, text, Vec::new());
-    }
-
-    pub fn send_message_with_attachments(
-        &self,
-        connection: u64,
-        session_id: String,
-        text: String,
-        attachments: Vec<desk_protocol::MessageAttachment>,
-    ) {
-        let Some(client) = self.client_for_view(connection) else {
-            let _ = self.ui_tx.try_send(BackendMsg::MessageSent {
-                connection,
-                session_id,
-                draft: text,
-                result: Err("Not connected to Desk server".to_string()),
-            });
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        let draft = text.clone();
-        self.runtime.spawn(async move {
-            let res = client
-                .send_session_message_with_attachments(&session_id, &text, &attachments, WhenBusy::Queue)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::MessageSent {
-                    connection,
-                    session_id,
-                    draft,
-                    result: res,
-                })
-                .await;
-        });
-    }
 
     pub fn interrupt_session(&self, session_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
@@ -1660,14 +1621,6 @@ impl BackendController {
     }
 
     pub fn start_session(&self, submit: NewSessionSubmit) {
-        self.start_session_with_attachments(submit, Vec::new());
-    }
-
-    pub fn start_session_with_attachments(
-        &self,
-        submit: NewSessionSubmit,
-        attachments: Vec<desk_protocol::MessageAttachment>,
-    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
                 "Not connected to Desk server".to_string(),
@@ -1686,7 +1639,7 @@ impl BackendController {
                 purpose: None,
                 title: None,
                 text: Some(submit.text),
-                attachments,
+                attachments: Vec::new(),
                 create_worktree: Some(submit.create_worktree),
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
@@ -5119,7 +5072,11 @@ impl BackendController {
     }
 
     pub fn shutdown(&self) {
-        self.realtime_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut slot = self.client_slot.lock().expect("client slot");
+            self.realtime_gen.fetch_add(1, Ordering::AcqRel);
+            slot.take();
+        }
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
             self.runtime.spawn(async move {
                 handle.shutdown().await;
