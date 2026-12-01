@@ -350,7 +350,9 @@ pub fn parse_dscl_nfs_home(stdout: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 fn run_command_stdout(bins: &[&str], args: &[&str]) -> Option<String> {
     for bin in bins {
-        match Command::new(bin)
+        let mut cmd = Command::new(bin);
+        crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+        match cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

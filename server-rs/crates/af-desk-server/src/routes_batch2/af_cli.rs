@@ -20,7 +20,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::providers::SupportedProvider;
-use crate::publish_credential::{PublishCredentialHandle, strip_publish_credential_env};
+use crate::publish_credential::{
+    PublishCredentialHandle, strip_publish_credential_env_with_isolation,
+};
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -1110,7 +1112,11 @@ pub fn resolve_af_executable(
     )
 }
 
-async fn probe_state_root_from_af(af_exe: &Path, cwd: &Path) -> Option<PathBuf> {
+async fn probe_state_root_from_af(
+    af_exe: &Path,
+    cwd: &Path,
+    isolation_active: bool,
+) -> Option<PathBuf> {
     let mut cmd = Command::new(af_exe);
     cmd.arg("state-root")
         .current_dir(cwd)
@@ -1119,7 +1125,7 @@ async fn probe_state_root_from_af(af_exe: &Path, cwd: &Path) -> Option<PathBuf> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    strip_publish_credential_env(&mut cmd);
+    strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     let child = cmd.spawn().ok()?;
     let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
@@ -1339,7 +1345,8 @@ pub async fn invoke_af_with_env(
     let state_root = match explicit_root {
         Some(r) => Some(r),
         None => {
-            let probed = probe_state_root_from_af(&exe_path, opts.cwd).await;
+            let probed =
+                probe_state_root_from_af(&exe_path, opts.cwd, publish_credential.is_some()).await;
             if let Some(ref root) = probed {
                 exe_path = resolve_af_executable_with_env(
                     opts.home_dir,
@@ -1360,7 +1367,7 @@ pub async fn invoke_af_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    strip_publish_credential_env(&mut cmd);
+    strip_publish_credential_env_with_isolation(&mut cmd, publish_credential.is_some());
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
     }

@@ -36,11 +36,10 @@ pub const PUBLISH_CREDENTIAL_REDACTION: &str = "[REDACTED]";
 
 const INLINE_CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; printf 'username=%s\npassword=%s\n' "$AF_PUBLISH_GIT_USERNAME" "$AF_PUBLISH_GIT_PASSWORD"; }; f"#;
 
-const STRIPPED_PUBLISH_ENV_KEYS: [&str; 4] = [
+const ALWAYS_STRIPPED_PUBLISH_ENV_KEYS: [&str; 3] = [
     CODEDEN_GIT_CREDENTIAL_FILE_ENV,
     PUBLISH_GIT_USERNAME_ENV,
     PUBLISH_GIT_PASSWORD_ENV,
-    "GH_TOKEN",
 ];
 
 /// Machine-readable error codes for publish credential validation and loading.
@@ -236,10 +235,41 @@ impl PublishCredentialHandle {
     }
 }
 
+fn is_publish_credential_env_active() -> bool {
+    std::env::var_os(CODEDEN_GIT_CREDENTIAL_FILE_ENV).is_some_and(|raw| {
+        raw.to_str()
+            .map_or(!raw.is_empty(), |text| !text.trim().is_empty())
+    })
+}
+
 /// Strips publish-credential environment variables from non-publish child commands.
+///
+/// Always removes `CODEDEN_GIT_CREDENTIAL_FILE`, `AF_PUBLISH_GIT_USERNAME`, and
+/// `AF_PUBLISH_GIT_PASSWORD`. Removes `GH_TOKEN` only when publish credential
+/// isolation is active (`CODEDEN_GIT_CREDENTIAL_FILE` is configured), preserving
+/// ambient `GH_TOKEN` in local non-isolated mode.
 pub fn strip_publish_credential_env(cmd: &mut Command) {
-    for key in STRIPPED_PUBLISH_ENV_KEYS {
+    strip_publish_credential_env_with_isolation(cmd, is_publish_credential_env_active());
+}
+
+/// Strips publish-credential environment variables from a non-publish `tokio::process::Command`,
+/// additionally stripping `GH_TOKEN` when `isolation_active` is `true` or `CODEDEN_GIT_CREDENTIAL_FILE` is set.
+pub fn strip_publish_credential_env_with_isolation(cmd: &mut Command, isolation_active: bool) {
+    for key in ALWAYS_STRIPPED_PUBLISH_ENV_KEYS {
         cmd.env_remove(key);
+    }
+    if isolation_active || is_publish_credential_env_active() {
+        cmd.env_remove("GH_TOKEN");
+    }
+}
+
+/// Strips publish-credential environment variables from a non-publish `std::process::Command`.
+pub fn strip_publish_credential_std_env(cmd: &mut std::process::Command) {
+    for key in ALWAYS_STRIPPED_PUBLISH_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    if is_publish_credential_env_active() {
+        cmd.env_remove("GH_TOKEN");
     }
 }
 
@@ -617,7 +647,7 @@ pub fn collect_projection_forbidden_roots(
             )
         })?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| row.get::<_, Option<String>>(0))
             .map_err(|err| {
                 PublishCredentialError::new(
                     PublishCredentialErrorCode::Unreadable,
@@ -628,7 +658,7 @@ pub fn collect_projection_forbidden_roots(
                 )
             })?;
         for row in rows {
-            let raw_json = row.map_err(|err| {
+            let Some(raw_json) = row.map_err(|err| {
                 PublishCredentialError::new(
                     PublishCredentialErrorCode::Unreadable,
                     format!(
@@ -636,7 +666,10 @@ pub fn collect_projection_forbidden_roots(
                         db_path.display()
                     ),
                 )
-            })?;
+            })?
+            else {
+                continue;
+            };
             let val: Value = serde_json::from_str(&raw_json).map_err(|err| {
                 PublishCredentialError::new(
                     PublishCredentialErrorCode::Unreadable,
@@ -659,11 +692,7 @@ pub fn collect_projection_forbidden_roots(
     Ok(roots)
 }
 
-fn append_git_config_entries(
-    target: &mut BTreeMap<String, String>,
-    start_idx: usize,
-    scope: &str,
-) {
+fn append_git_config_entries(target: &mut BTreeMap<String, String>, start_idx: usize, scope: &str) {
     let entries = [
         ("credential.helper".to_string(), String::new()),
         (
@@ -953,7 +982,10 @@ mod tests {
             next.get("GH_TOKEN").map(String::as_str),
             Some("ghp_SyntheticUnitToken+123=")
         );
-        assert_eq!(next.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(
+            next.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
         assert_eq!(next.get("GIT_CONFIG_COUNT").map(String::as_str), Some("3"));
         assert_eq!(
             next.get("GIT_CONFIG_KEY_0").map(String::as_str),

@@ -1744,6 +1744,7 @@ async fn run_tailscale_command(
     timeout: Duration,
 ) -> Result<CliOutput, std::io::Error> {
     let mut command = Command::new(bin);
+    crate::publish_credential::strip_publish_credential_env(&mut command);
     command
         .args(args)
         .stdin(Stdio::null())

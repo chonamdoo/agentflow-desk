@@ -388,11 +388,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             "abort",
             json!({ "project": repo_dir.display().to_string(), "run": "run-cd5-1" }),
         ),
-        (
-            "/api/af/board",
-            "board",
-            json!({}),
-        ),
+        ("/api/af/board", "board", json!({})),
         (
             "/api/af/start",
             "start",
@@ -422,11 +418,22 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
 
     assert!(!format!("{handle:?}").contains(SYNTHETIC_TOKEN));
     assert!(!format!("{handle}").contains(SYNTHETIC_TOKEN));
-    assert!(!handle.to_metadata_json().to_string().contains(SYNTHETIC_TOKEN));
+    assert!(
+        !handle
+            .to_metadata_json()
+            .to_string()
+            .contains(SYNTHETIC_TOKEN)
+    );
 
     assert!(is_publish_af_call(
         AfCallKind::Write,
-        &["--project".into(), "p1".into(), "publish".into(), "--run".into(), "r1".into()]
+        &[
+            "--project".into(),
+            "p1".into(),
+            "publish".into(),
+            "--run".into(),
+            "r1".into()
+        ]
     ));
     assert!(!is_publish_af_call(
         AfCallKind::Read,
@@ -434,7 +441,12 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
     ));
     assert!(!is_publish_af_call(
         AfCallKind::Write,
-        &["incident".into(), "publish".into(), "--id".into(), "inc-1".into()]
+        &[
+            "incident".into(),
+            "publish".into(),
+            "--id".into(),
+            "inc-1".into()
+        ]
     ));
     assert!(!is_publish_af_call(
         AfCallKind::Write,
@@ -562,7 +574,8 @@ async fn refuses_startup_when_credential_inside_forbidden_roots_or_git_repo_incl
     init_git_repo(&db_repo_dir);
     init_git_repo(&unregistered_git);
 
-    let db = DeskDb::open(&home_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&home_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
     let (project, _) = db
         .create_project(&json!({
             "id": "proj-guard-1",
@@ -600,10 +613,13 @@ conn.close()
 
     seed_projection_db(&home_dir, "proj-projected-1", &proj_repo_dir, &proj_wt_dir);
 
-    let inside_data_vol = write_credential_file(&data_vol.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
+    let inside_data_vol =
+        write_credential_file(&data_vol.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
     let inside_home = write_credential_file(&home_dir.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
-    let inside_lock = write_credential_file(&lock_home.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
-    let inside_state = write_credential_file(&state_root.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
+    let inside_lock =
+        write_credential_file(&lock_home.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
+    let inside_state =
+        write_credential_file(&state_root.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
     let inside_env_data =
         write_credential_file(&env_data_dir.join("secret.token"), SYNTHETIC_TOKEN, 0o400);
     let inside_db_repo =
@@ -662,7 +678,10 @@ conn.close()
         ("symlink_to_repo", symlink_to_repo),
         ("symlink_to_unreg_git", symlink_to_unreg_git),
         ("via_symlink_dir", via_symlink_dir),
-        ("symlink_inside_data_to_outside", symlink_inside_data_to_outside),
+        (
+            "symlink_inside_data_to_outside",
+            symlink_inside_data_to_outside,
+        ),
     ];
 
     for (label, bad_path) in forbidden_cases {
@@ -697,7 +716,8 @@ conn.close()
         assert_eq!(cred_err.code.as_str(), "publish_credential_forbidden_path");
     }
 
-    let valid_0600 = write_credential_file(&etc_dir.join("valid-0600.token"), SYNTHETIC_TOKEN, 0o600);
+    let valid_0600 =
+        write_credential_file(&etc_dir.join("valid-0600.token"), SYNTHETIC_TOKEN, 0o600);
     for (label, good_path) in [("0400", valid_outside), ("0600", valid_0600)] {
         let state = ServerState::from_config_with_publish_credential(
             test_config(home_dir.clone(), lock_home.clone(), HostMode::Normal),
@@ -836,7 +856,11 @@ async fn refuses_startup_on_bad_permissions_non_regular_files_relative_paths_and
         }),
     )
     .await;
-    assert_refused(missing_res, PublishCredentialErrorCode::Unreadable, "missing");
+    assert_refused(
+        missing_res,
+        PublishCredentialErrorCode::Unreadable,
+        "missing",
+    );
 
     let rel_res = ServerState::from_config_with_publish_credential(
         test_config(home_dir.clone(), lock_home.clone(), HostMode::Normal),
@@ -858,11 +882,8 @@ async fn refuses_startup_on_bad_permissions_non_regular_files_relative_paths_and
         ("embedded-space", "ghp_abc def\n"),
         ("embedded-nul", "ghp_abc\0def\n"),
     ] {
-        let bad_content = write_credential_file(
-            &etc_dir.join(format!("bad-{label}.token")),
-            content,
-            0o400,
-        );
+        let bad_content =
+            write_credential_file(&etc_dir.join(format!("bad-{label}.token")), content, 0o400);
         let res = ServerState::from_config_with_publish_credential(
             test_config(home_dir.clone(), lock_home.clone(), HostMode::Normal),
             0,
@@ -982,7 +1003,8 @@ impl Drop for ChildGuard {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn live_binary_strips_ambient_credential_envs_from_non_publish_af_probe_and_worker_children() {
+async fn live_binary_strips_ambient_credential_envs_from_non_publish_af_probe_and_worker_children()
+{
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let guard = TempGuard::new("live-bin-isolation");
     let root = guard.path();
@@ -994,7 +1016,14 @@ async fn live_binary_strips_ambient_credential_envs_from_non_publish_af_probe_an
     let repo_dir = data_vol.join("repos").join("demo");
     let capture_dir = root.join("captures");
     let bin_dir = root.join("bin");
-    for dir in [&etc_dir, &home_dir, &lock_home, &state_root, &capture_dir, &bin_dir] {
+    for dir in [
+        &etc_dir,
+        &home_dir,
+        &lock_home,
+        &state_root,
+        &capture_dir,
+        &bin_dir,
+    ] {
         fs::create_dir_all(dir).expect("mkdir");
     }
     init_git_repo(&repo_dir);
@@ -1119,11 +1148,15 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
         Some(SYNTHETIC_TOKEN)
     );
     assert_eq!(
-        publish_env.get(PUBLISH_GIT_PASSWORD_ENV).map(String::as_str),
+        publish_env
+            .get(PUBLISH_GIT_PASSWORD_ENV)
+            .map(String::as_str),
         Some(SYNTHETIC_TOKEN)
     );
     assert_eq!(
-        publish_env.get(PUBLISH_GIT_USERNAME_ENV).map(String::as_str),
+        publish_env
+            .get(PUBLISH_GIT_USERNAME_ENV)
+            .map(String::as_str),
         Some("x-access-token")
     );
     assert!(!publish_env.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV));
@@ -1169,10 +1202,22 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
         let raw = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("expected {label} env dump at {}: {err}", path.display()));
         let map = parse_env_dump(&raw);
-        assert!(!raw.contains(SYNTHETIC_TOKEN), "{label} leaked publish token");
-        assert!(!raw.contains(ambient_user), "{label} inherited ambient user");
-        assert!(!raw.contains(ambient_pass), "{label} inherited ambient password");
-        assert!(!raw.contains(ambient_gh), "{label} inherited ambient GH_TOKEN");
+        assert!(
+            !raw.contains(SYNTHETIC_TOKEN),
+            "{label} leaked publish token"
+        );
+        assert!(
+            !raw.contains(ambient_user),
+            "{label} inherited ambient user"
+        );
+        assert!(
+            !raw.contains(ambient_pass),
+            "{label} inherited ambient password"
+        );
+        assert!(
+            !raw.contains(ambient_gh),
+            "{label} inherited ambient GH_TOKEN"
+        );
         assert!(
             !map.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV),
             "{label} inherited CODEDEN_GIT_CREDENTIAL_FILE"
@@ -1207,8 +1252,11 @@ async fn refuses_startup_when_projection_db_is_corrupt_and_credential_is_configu
         &format!("{SYNTHETIC_TOKEN}\n"),
         0o400,
     );
-    fs::write(home_dir.join("projection.db"), b"not-a-valid-sqlite-database")
-        .expect("write corrupt projection.db");
+    fs::write(
+        home_dir.join("projection.db"),
+        b"not-a-valid-sqlite-database",
+    )
+    .expect("write corrupt projection.db");
 
     let res = ServerState::from_config_with_publish_credential(
         test_config(home_dir, lock_home, HostMode::Normal),
@@ -1235,6 +1283,238 @@ async fn refuses_startup_when_projection_db_is_corrupt_and_credential_is_configu
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn allows_null_row_json_in_projection_db_when_credential_is_configured() {
+    let guard = TempGuard::new("null-row-json");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let home_dir = data_vol.join("desk-home");
+    let lock_home = data_vol.join("lock-home");
+    for dir in [&etc_dir, &home_dir, &lock_home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let cred_file = write_credential_file(
+        &etc_dir.join("git-credential"),
+        &format!("{SYNTHETIC_TOKEN}\n"),
+        0o400,
+    );
+    let seed = StdCommand::new("python3")
+        .args([
+            "-c",
+            r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT)")
+conn.execute("CREATE TABLE runs (origin TEXT, project TEXT, run TEXT, card_state TEXT, desired TEXT, row_json TEXT)")
+conn.execute("INSERT INTO runs (origin, project, run, card_state, desired, row_json) VALUES ('card:1', 'p1', 'r1', 'WORKING', 'live', NULL)")
+conn.commit()
+conn.close()
+"#,
+            &home_dir.join("projection.db").display().to_string(),
+        ])
+        .status()
+        .expect("seed null row_json");
+    assert!(seed.success(), "seed projection.db with NULL row_json");
+
+    let state = ServerState::from_config_with_publish_credential(
+        test_config(home_dir, lock_home, HostMode::Normal),
+        0,
+        None,
+        Some(PublishCredentialOptions {
+            file: Some(cred_file),
+            data_volume_root: Some(data_vol),
+            ..PublishCredentialOptions::default()
+        }),
+    )
+    .await
+    .expect("NULL row_json in projection.db must not fail startup");
+    assert!(state.publish_credential.is_some());
+    state.release_lock();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_mode_without_publish_credential_preserves_ambient_gh_token_while_stripping_publish_vars()
+ {
+    let bin = env!("CARGO_BIN_EXE_af-desk-server");
+    let guard = TempGuard::new("local-gh-token");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let home_dir = data_vol.join("desk-home");
+    let lock_home = data_vol.join("lock-home");
+    let state_root = data_vol.join("af-state");
+    let repo_dir = data_vol.join("repos").join("demo");
+    let capture_dir = root.join("captures");
+    let bin_dir = root.join("bin");
+    for dir in [
+        &etc_dir,
+        &home_dir,
+        &lock_home,
+        &state_root,
+        &capture_dir,
+        &bin_dir,
+    ] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    init_git_repo(&repo_dir);
+
+    let token_file = write_credential_file(&etc_dir.join("install-token"), INSTALL_TOKEN, 0o600);
+    let fake_af = write_executable(
+        &bin_dir.join("af"),
+        &format!(
+            r#"#!/bin/sh
+set -u
+CAPTURE_DIR="{capture_dir}"
+VERB="${{1:-unknown}}"
+if [ "$VERB" = "state-root" ]; then
+  env > "$CAPTURE_DIR/state-root-env.txt"
+  printf '{{"resolved":"%s"}}\n' "{state_root}"
+  exit 0
+fi
+env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
+"#,
+            capture_dir = capture_dir.display(),
+            state_root = state_root.display(),
+        ),
+    );
+    write_tools_lock(&home_dir, &fake_af);
+    write_tools_lock(&state_root, &fake_af);
+
+    let worker_env_file = capture_dir.join("local-worker-env.txt");
+    write_executable(
+        &bin_dir.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+env > "{env_out}"
+printf '{{"type":"thread.started","thread_id":"t-local-cd5"}}\n'
+printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}}\n'
+printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
+"#,
+            env_out = worker_env_file.display(),
+        ),
+    );
+
+    let local_gh_token = "gho_LocalDeveloperAmbientToken123456";
+    let stray_user = "stray-publish-user";
+    let stray_pass = "stray-publish-password";
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let server_path = format!("{}:{base_path}", bin_dir.display());
+
+    let mut child = StdCommand::new(bin)
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            &token_file.display().to_string(),
+            "--lock-home",
+            &lock_home.display().to_string(),
+            "--data-dir",
+            &home_dir.display().to_string(),
+            "--migrations-dir",
+            &migrations_dir().display().to_string(),
+        ])
+        .env("PATH", &server_path)
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
+        .env_remove("AF_BIN")
+        .env_remove(CODEDEN_GIT_CREDENTIAL_FILE_ENV)
+        .env("GH_TOKEN", local_gh_token)
+        .env(PUBLISH_GIT_USERNAME_ENV, stray_user)
+        .env(PUBLISH_GIT_PASSWORD_ENV, stray_pass)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn local-mode af-desk-server");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let _child_guard = ChildGuard(child);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim())
+        .unwrap_or_else(|err| panic!("invalid ready line '{ready_line}': {err}"));
+    let port = ready
+        .get("port")
+        .and_then(Value::as_u64)
+        .expect("bound port") as u16;
+
+    let (pause_status, _) = send_json_request(
+        port,
+        "POST",
+        "/api/af/pause",
+        &json!({
+            "project": repo_dir.display().to_string(),
+            "run": "run-local-1"
+        }),
+    )
+    .await;
+    assert_eq!(pause_status, StatusCode::OK);
+
+    let (pub_status, _) = send_json_request(
+        port,
+        "POST",
+        "/api/af/publish",
+        &json!({
+            "project": repo_dir.display().to_string(),
+            "run": "run-local-1"
+        }),
+    )
+    .await;
+    assert_eq!(pub_status, StatusCode::OK);
+
+    let (sess_status, _) = send_json_request(
+        port,
+        "POST",
+        "/api/sessions",
+        &json!({
+            "provider": "codex",
+            "text": "local mode gh token check",
+            "cwd": repo_dir.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(sess_status, StatusCode::CREATED);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !worker_env_file.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    for (label, path) in [
+        ("state-root-probe", capture_dir.join("state-root-env.txt")),
+        ("pause-af", capture_dir.join("pause-env.txt")),
+        ("publish-af", capture_dir.join("publish-env.txt")),
+        ("provider-worker", worker_env_file),
+    ] {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("expected {label} env dump at {}: {err}", path.display()));
+        let map = parse_env_dump(&raw);
+        assert_eq!(
+            map.get("GH_TOKEN").map(String::as_str),
+            Some(local_gh_token),
+            "{label} must preserve ambient GH_TOKEN in local mode"
+        );
+        assert!(
+            !map.contains_key(CODEDEN_GIT_CREDENTIAL_FILE_ENV),
+            "{label} must strip CODEDEN_GIT_CREDENTIAL_FILE"
+        );
+        assert!(
+            !map.contains_key(PUBLISH_GIT_USERNAME_ENV),
+            "{label} must strip AF_PUBLISH_GIT_USERNAME"
+        );
+        assert!(
+            !map.contains_key(PUBLISH_GIT_PASSWORD_ENV),
+            "{label} must strip AF_PUBLISH_GIT_PASSWORD"
+        );
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn binary_reads_codeden_git_credential_file_env_and_refuses_forbidden_or_permissive_files() {
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
@@ -1254,7 +1534,11 @@ fn binary_reads_codeden_git_credential_file_env_and_refuses_forbidden_or_permiss
 
     for (label, cred_path, expected_substr) in [
         ("inside-data-volume", &inside_data, "forbidden root"),
-        ("open-permissions", &bad_perm, "group/world access is forbidden"),
+        (
+            "open-permissions",
+            &bad_perm,
+            "group/world access is forbidden",
+        ),
     ] {
         let out = StdCommand::new(bin)
             .args([
@@ -1365,4 +1649,3 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
 
     server.shutdown().await;
 }
-

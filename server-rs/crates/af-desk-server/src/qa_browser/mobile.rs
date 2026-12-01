@@ -279,10 +279,11 @@ fn coordinate(value: f64) -> QaResult<i32> {
 
 async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
     let executable = tool_path(program);
+    let mut cmd = Command::new(executable);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
     let output = tokio::time::timeout(
         COMMAND_TIMEOUT,
-        Command::new(executable)
-            .args(args)
+        cmd.args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
