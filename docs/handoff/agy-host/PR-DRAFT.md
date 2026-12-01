@@ -30,7 +30,7 @@
 
 ## 설계 검토 1라운드 반영(Opus, 차단 2·주요 4·경미 6)
 
-B1 ACP launcher를 §7.1a managed CLI profile 확장·Linux 전용·exec 전 `worker.started`(session_id null)·L318 정지 절차 그대로·HOME 예외(소유자 결정)로 정정, B2 권한 응답 = PreToolUse 두 규칙(쓰기 격납은 Landlock, 사용자 규칙 우회 명시), M1 ACP 계약 고정(`clientCapabilities`·`mcpServers: []`·`ask_question`·`reject_once`·인자 5종 거절), M2 재주입 fail closed·기본 OFF·Q1과의 구분, M3 빌드 상수 게이트, M4 선언된 자격 증명 한계·`tool_call` 출력 `secret_shaped()`·"keychain/keyring 또는 HOME 아래 파일", m1 무동작 `{"decision":"allow"}`, m2 약관 §6(c) 규범 줄, m4 인증·trust 요청 무응답(M-3), m5 `exit status 1` `[문서: 예시]`, m6 SessionStart는 채널이 아니라 대상이 없음. (라운드 2: 문서 근거는 검토자가 antigravity.google/docs와 대조해 확인했다.) 라운드 2 반영: agy worker Landlock 집합 열거(READ `~/.gemini/**`·쓰기는 M-13 열거 목록만·config/`settings.json` 읽기 전용·그 밖 HOME 없음)와 file-only 자격 증명(`DBUS_SESSION_BUS_ADDRESS` 비전달), 측정 장소 규칙 정렬, 거절 고정 4종·`Subagents[]` 원소의 `Workspace` 정정.
+B1 ACP launcher를 §7.1a managed CLI profile 확장·Linux 전용·exec 전 `worker.started`(session_id null)·L318 정지 절차 그대로·HOME 예외(소유자 결정)로 정정, B2 권한 응답 = PreToolUse 두 규칙(쓰기 격납은 Landlock, 사용자 규칙 우회 명시), M1 ACP 계약 고정(`clientCapabilities`·`mcpServers: []`·`ask_question`·`reject_once`·인자 4종 거절), M2 재주입 fail closed·기본 OFF·Q1과의 구분, M3 빌드 상수 게이트, M4 선언된 자격 증명 한계·`tool_call` 출력 `secret_shaped()`·"keychain/keyring 또는 HOME 아래 파일", m1 무동작 `{"decision":"allow"}`, m2 약관 §6(c) 규범 줄, m4 인증·trust 요청 무응답(M-3), m5 `exit status 1` `[문서: 예시]`, m6 SessionStart는 채널이 아니라 대상이 없음. (라운드 2: 문서 근거는 검토자가 antigravity.google/docs와 대조해 확인했다.) 라운드 2 반영: agy worker Landlock 집합 열거(READ `~/.gemini/**`·쓰기는 M-13 열거 목록만·config/`settings.json` 읽기 전용·그 밖 HOME 없음)와 file-only 자격 증명(`DBUS_SESSION_BUS_ADDRESS` 비전달), 측정 장소 규칙 정렬, 거절 고정 4종·`Subagents[]` 원소의 `Workspace` 정정.
 
 ## 요약
 
