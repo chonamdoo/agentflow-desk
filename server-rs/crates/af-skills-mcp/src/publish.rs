@@ -4,7 +4,7 @@ use std::path::{self, PathBuf};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::wire::{ProtocolMode, SERVER_NAME, validate_mode_supported};
+use crate::wire::{MAX_TTL_MS, MIN_TTL_MS, ProtocolMode, SERVER_NAME, validate_mode_supported};
 
 const EMBEDDED_PUBLISH_CONFIG: &str = include_str!("../publish.config.json");
 
@@ -31,6 +31,7 @@ pub struct CliOptions {
     pub listen_local: Option<SocketAddr>,
     pub store: Option<PathBuf>,
     pub channel: Option<String>,
+    pub ttl_ms: Option<u64>,
 }
 
 /// Parses and validates embedded `publish.config.json` release entries (`id@version`).
@@ -64,6 +65,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut listen_local: Option<SocketAddr> = None;
     let mut store: Option<PathBuf> = None;
     let mut channel: Option<String> = None;
+    let mut ttl_ms: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -145,9 +147,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 channel = Some(next_flag_value(args, &mut i, "--channel")?);
             }
+            "--ttl-ms" => {
+                if ttl_ms.is_some() {
+                    return Err("Duplicate '--ttl-ms' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--ttl-ms")?;
+                ttl_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("--ttl-ms must be a non-negative integer, got '{val}'")
+                })?);
+            }
             other => {
                 return Err(format!(
-                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>"
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>, --ttl-ms <{MIN_TTL_MS}..{MAX_TTL_MS}>"
                 ));
             }
         }
@@ -185,6 +196,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
         listen_local,
         store,
         channel,
+        ttl_ms,
     })
 }
 
@@ -216,6 +228,10 @@ pub fn render_client_config(
         cli_args.push(store.to_string_lossy().into_owned());
         cli_args.push("--channel".to_string());
         cli_args.push(channel.clone());
+    }
+    if let Some(ttl_ms) = opts.ttl_ms {
+        cli_args.push("--ttl-ms".to_string());
+        cli_args.push(ttl_ms.to_string());
     }
 
     match target {

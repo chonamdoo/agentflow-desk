@@ -185,7 +185,14 @@ fn checked_string(text: String) -> Result<Value, SkillBundleError> {
     Ok(Value::String(text))
 }
 
-fn parse_scalar(rest: &str) -> Result<Value, SkillBundleError> {
+fn parse_scalar(rest: &str, empty_flow: bool) -> Result<Value, SkillBundleError> {
+    if empty_flow {
+        match strip_comment(rest) {
+            "[]" => return Ok(Value::Array(Vec::new())),
+            "{}" => return Ok(Value::Object(Map::new())),
+            _ => {}
+        }
+    }
     if let Some((decoded, tail)) = scan_quoted(rest)? {
         let comment_follows = tail.starts_with(' ') && tail.trim_start().starts_with('#');
         if !tail.is_empty() && !comment_follows {
@@ -267,6 +274,7 @@ fn checked_key(key: String) -> Result<String, SkillBundleError> {
 struct Parser {
     lines: Vec<Line>,
     pos: usize,
+    empty_flow: bool,
 }
 
 impl Parser {
@@ -312,7 +320,7 @@ impl Parser {
         if rest.is_empty() || rest.starts_with('#') {
             return self.nested_or_null(parent_indent, allow_same_indent_sequence, depth);
         }
-        let value = parse_scalar(rest)?;
+        let value = parse_scalar(rest, self.empty_flow)?;
         if self
             .lines
             .get(self.pos)
@@ -436,7 +444,11 @@ pub fn parse_skill_frontmatter(text: &str) -> Result<SkillFrontmatter, SkillBund
     if lines[0].indent != 0 {
         return Err(invalid("Frontmatter must not be indented"));
     }
-    let mut parser = Parser { lines, pos: 0 };
+    let mut parser = Parser {
+        lines,
+        pos: 0,
+        empty_flow: false,
+    };
     let fields = match parser.parse_node(0)? {
         Value::Object(map) => map,
         _ => return Err(invalid("Frontmatter must be a mapping")),
@@ -460,4 +472,50 @@ pub fn parse_skill_frontmatter(text: &str) -> Result<SkillFrontmatter, SkillBund
         description,
         fields,
     })
+}
+
+fn manifest_error(err: SkillBundleError) -> SkillBundleError {
+    match err {
+        SkillBundleError::Rejected { message, .. } => {
+            SkillBundleError::rejected("invalid_manifest", message)
+        }
+        other => other,
+    }
+}
+
+/// Parses a skill's `manifest.yaml` with the same strict YAML subset as the frontmatter, plus the empty flow collections `[]` and `{}`.
+pub fn parse_manifest_mapping(text: &str) -> Result<Map<String, Value>, SkillBundleError> {
+    let invalid_manifest = |message: &str| SkillBundleError::rejected("invalid_manifest", message);
+    if text.len() > MAX_FRONTMATTER_BYTES {
+        return Err(invalid_manifest(&format!(
+            "manifest.yaml exceeds {MAX_FRONTMATTER_BYTES} bytes"
+        )));
+    }
+    let block: Vec<&str> = text.lines().collect();
+    if block.iter().any(|line| contains_forbidden_unicode(line)) {
+        return Err(invalid_manifest(
+            "manifest.yaml contains disallowed control or invisible unicode characters",
+        ));
+    }
+    let lines = lex(&block).map_err(manifest_error)?;
+    if lines.is_empty() || lines[0].indent != 0 {
+        return Err(invalid_manifest(
+            "manifest.yaml must be a non-empty, unindented mapping",
+        ));
+    }
+    let mut parser = Parser {
+        lines,
+        pos: 0,
+        empty_flow: true,
+    };
+    let value = parser.parse_node(0).map_err(manifest_error)?;
+    if parser.pos != parser.lines.len() {
+        return Err(invalid_manifest(
+            "manifest.yaml has trailing content at inconsistent indentation",
+        ));
+    }
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(invalid_manifest("manifest.yaml must be a mapping")),
+    }
 }

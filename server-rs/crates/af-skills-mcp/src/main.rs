@@ -42,7 +42,10 @@ fn main() -> ExitCode {
         _ => SkillsWireState::from_embedded_with_mode(opts.only_id.as_deref(), opts.mode),
     };
     let wire = match built {
-        Ok(w) => w,
+        Ok(w) => match opts.ttl_ms {
+            Some(ttl_ms) => w.with_ttl_ms(ttl_ms),
+            None => w,
+        },
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);

@@ -13,6 +13,30 @@ use crate::store_source::StoreSource;
 
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MIN_TTL_MS: u64 = 1_000;
+pub const MAX_TTL_MS: u64 = 3_600_000;
+
+/// Returns the `ttlMs` the server actually advertises: the request clamped to `MIN_TTL_MS..=MAX_TTL_MS`.
+pub fn clamp_ttl_ms(requested: u64) -> u64 {
+    requested.clamp(MIN_TTL_MS, MAX_TTL_MS)
+}
+
+/// Who may reuse a cached result: `Public` for stdio, `Private` for token-authenticated HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheScope {
+    Public,
+    Private,
+}
+
+impl CacheScope {
+    /// Returns the wire value of the scope.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
 
 /// Protocol exposure mode for `desk-skills`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +96,7 @@ const SKILL_READING_METHODS: &[&str] = &[
 pub struct SkillsWireState {
     source: Source,
     mode: ProtocolMode,
+    ttl_ms: Option<u64>,
 }
 
 impl SkillsWireState {
@@ -90,6 +115,7 @@ impl SkillsWireState {
         Ok(Self {
             source: Source::Embedded(catalog),
             mode,
+            ttl_ms: None,
         })
     }
 
@@ -105,6 +131,7 @@ impl SkillsWireState {
         Ok(Self {
             source: Source::Store(store),
             mode,
+            ttl_ms: None,
         })
     }
 
@@ -137,6 +164,7 @@ impl SkillsWireState {
         Ok(Self {
             source: Source::Embedded(catalog),
             mode,
+            ttl_ms: None,
         })
     }
 
@@ -146,6 +174,12 @@ impl SkillsWireState {
             Source::Embedded(catalog) => Source::Embedded(catalog.with_page_size(page_size)),
             Source::Store(store) => Source::Store(store.with_page_size(page_size)),
         };
+        self
+    }
+
+    /// Sets the `ttlMs` advertised on complete results, clamped to `MIN_TTL_MS..=MAX_TTL_MS`.
+    pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_ms = Some(clamp_ttl_ms(ttl_ms));
         self
     }
 
@@ -169,8 +203,13 @@ impl SkillsWireState {
         }
     }
 
-    /// Dispatches one JSON-RPC 2.0 request object, returning `None` for notifications.
+    /// Dispatches one JSON-RPC 2.0 request object with `cacheScope` public, returning `None` for notifications.
     pub fn dispatch_request(&self, req: &Value) -> Option<Value> {
+        self.dispatch_request_scoped(req, CacheScope::Public)
+    }
+
+    /// Dispatches one JSON-RPC 2.0 request object and stamps complete results with the given `cacheScope`.
+    pub fn dispatch_request_scoped(&self, req: &Value, scope: CacheScope) -> Option<Value> {
         let Some(obj) = req.as_object() else {
             return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
         };
@@ -213,13 +252,30 @@ impl SkillsWireState {
         let result = self.dispatch_method(method, params);
 
         Some(match result {
-            Ok(payload) => json!({
+            Ok(mut payload) => {
+                self.stamp_cache_policy(&mut payload, scope);
+                json!({
                 "jsonrpc": "2.0",
-                "id": id,
-                "result": payload
-            }),
+                    "id": id,
+                    "result": payload
+                })
+            }
             Err((code, message)) => rpc_error(id, code, &message),
         })
+    }
+
+    fn stamp_cache_policy(&self, payload: &mut Value, scope: CacheScope) {
+        let Some(result) = payload
+            .as_object_mut()
+            .filter(|obj| obj.get("resultType").and_then(Value::as_str) == Some("complete"))
+            .filter(|obj| obj.contains_key("cacheScope"))
+        else {
+            return;
+        };
+        result.insert("cacheScope".to_string(), json!(scope.as_str()));
+        if let Some(ttl_ms) = self.ttl_ms {
+            result.insert("ttlMs".to_string(), json!(ttl_ms));
+        }
     }
 
     fn dispatch_method(&self, method: &str, params: &Value) -> Result<Value, RpcErr> {

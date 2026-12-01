@@ -94,6 +94,28 @@ pub fn make_skill_with_md(root: &Path, name: &str, markdown: &str) -> PathBuf {
     dir
 }
 
+#[cfg(feature = "sep2640-beta")]
+pub fn replace_with_binary(dir: &TestDir, name: &str, version: &str, rel: &str, bytes: &[u8]) {
+    let base = dir.store().join(format!("releases/{name}/{version}"));
+    overwrite(base.join("files").join(rel), bytes).expect("write binary file");
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(base.join("release.json")).expect("release.json"))
+            .expect("manifest json");
+    let entry = manifest["files"]
+        .as_array_mut()
+        .expect("files")
+        .iter_mut()
+        .find(|entry| entry["path"] == rel)
+        .expect("entry for the replaced file");
+    entry["sha256"] = json!(sha256_lower_hex(bytes));
+    entry["size"] = json!(bytes.len());
+    overwrite(
+        base.join("release.json"),
+        serde_json::to_vec_pretty(&manifest).expect("encode"),
+    )
+    .expect("rewrite release.json");
+}
+
 pub fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_desk-skills"))
         .args(args)

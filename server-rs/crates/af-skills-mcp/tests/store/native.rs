@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::support::{
     CHANNEL, HttpServer, Rpc, StdioServer, TestDir, activate, base64_decode, digest_of, make_skill,
-    make_skill_with_md, native_uri, overwrite, publish, release_add, skill_md,
+    make_skill_with_md, native_uri, overwrite, publish, release_add, replace_with_binary, skill_md,
 };
 
 fn skill_resources(skill: &Value) -> Vec<(&str, &str, u64)> {
@@ -215,9 +215,10 @@ fn a_multi_file_skill_exposes_every_file_with_matching_digests_and_encodings() {
             ("references/guide.md", guide),
             ("references/data.json", json_bytes),
             ("scripts/run.sh", script),
-            ("assets/logo.png", &binary),
+            ("assets/logo.png", b"placeholder"),
         ],
     );
+    replace_with_binary(&dir, "demo", "1.0.0", "assets/logo.png", &binary);
     activate(&dir, "demo", "1.0.0", 0);
     let mut server = StdioServer::start(&dir, &[]);
 

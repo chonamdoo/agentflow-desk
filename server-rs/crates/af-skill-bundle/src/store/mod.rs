@@ -1,10 +1,15 @@
 pub mod channel;
 pub mod frontmatter;
 mod fsio;
+mod gate;
 pub mod intake;
+pub mod keys;
+pub mod manifest_yaml;
 pub mod paths;
 pub mod reader;
+pub mod release_sig;
 mod safe_fs;
+pub mod signing;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +28,9 @@ pub const MAX_FILES: usize = 512;
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TEXT_FILE_BYTES: u64 = 100_000;
 pub const MAX_TEXT_TOTAL_BYTES: u64 = 400_000;
+pub const MAX_TEXT_COMPANIONS: usize = 64;
+pub const MAX_INJECTED_BYTES: u64 = 32 * 1024;
+pub const MANIFEST_YAML: &str = "manifest.yaml";
 pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 pub const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
 
@@ -68,6 +76,14 @@ pub struct RetainedRelease {
     pub manifest_sha256: String,
 }
 
+/// One release withdrawn from a channel for good, with the reason code recorded at revocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokedRelease {
+    pub release: String,
+    pub reason: String,
+}
+
 /// Contents of `channels/<channel>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +92,8 @@ pub struct ChannelState {
     pub revision: u64,
     pub active: BTreeMap<String, String>,
     pub retained: Vec<RetainedRelease>,
+    #[serde(default)]
+    pub revoked: Vec<RevokedRelease>,
 }
 
 impl ChannelState {
@@ -86,6 +104,7 @@ impl ChannelState {
             revision: 0,
             active: BTreeMap::new(),
             retained: Vec::new(),
+            revoked: Vec::new(),
         }
     }
 
@@ -98,6 +117,17 @@ impl ChannelState {
     /// Returns true when `name@version` was ever activated on this channel.
     pub fn is_retained(&self, name: &str, version: &str) -> bool {
         self.retained_entry(name, version).is_some()
+    }
+
+    /// Returns the revocation recorded for `name@version`, if any.
+    pub fn revoked_entry(&self, name: &str, version: &str) -> Option<&RevokedRelease> {
+        let key = retained_key(name, version);
+        self.revoked.iter().find(|entry| entry.release == key)
+    }
+
+    /// Returns true when `name@version` was revoked on this channel and must never be served.
+    pub fn is_revoked(&self, name: &str, version: &str) -> bool {
+        self.revoked_entry(name, version).is_some()
     }
 }
 

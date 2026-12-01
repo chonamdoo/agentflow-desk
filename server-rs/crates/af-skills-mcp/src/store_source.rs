@@ -4,8 +4,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use af_skill_bundle::SkillBundleError;
+use af_skill_bundle::store::channel::ChannelSignature;
 use af_skill_bundle::store::frontmatter::{SkillFrontmatter, parse_skill_frontmatter};
 use af_skill_bundle::store::paths::{validate_channel_name, validate_skill_name, validate_version};
+use af_skill_bundle::store::signing::ReleaseEnvelope;
 use af_skill_bundle::store::{ChannelState, ReleaseManifest, SKILL_MD, SkillStore};
 
 use crate::catalog::{
@@ -30,6 +32,21 @@ pub struct StoreSource {
 pub struct StoreSnapshot<'a> {
     source: &'a StoreSource,
     state: ChannelState,
+    signature: ChannelSignature,
+}
+
+/// A release that failed verification and was left out of a listing, with its machine-readable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedRelease {
+    pub release: String,
+    pub code: String,
+}
+
+/// The verified active skills of a snapshot together with the releases that were left out.
+#[derive(Debug, Default)]
+pub struct ActiveSkills {
+    pub skills: Vec<VerifiedSkill>,
+    pub excluded: Vec<ExcludedRelease>,
 }
 
 /// A release whose files all matched `release.json` when the request read them.
@@ -41,6 +58,7 @@ pub struct VerifiedSkill {
     pub frontmatter: SkillFrontmatter,
     pub skill_md: Vec<u8>,
     pub binary_paths: BTreeSet<String>,
+    pub signature: Option<ReleaseEnvelope>,
 }
 
 impl VerifiedSkill {
@@ -143,13 +161,14 @@ impl StoreSource {
 
     /// Reads the channel pointer once and returns the snapshot every part of one request must use.
     pub fn snapshot(&self) -> Result<StoreSnapshot<'_>, RpcErr> {
-        let state = self
+        let view = self
             .store
-            .read_channel(&self.channel)
+            .read_channel_view(&self.channel)
             .map_err(|e| rpc_error_from(&e))?;
         Ok(StoreSnapshot {
             source: self,
-            state,
+            state: view.state,
+            signature: view.signature,
         })
     }
 
@@ -159,6 +178,16 @@ impl StoreSource {
 }
 
 impl StoreSnapshot<'_> {
+    /// Returns the channel revision this snapshot was read at.
+    pub fn revision(&self) -> u64 {
+        self.state.revision
+    }
+
+    /// Returns how the channel's stored signature pairs with the channel state of this snapshot.
+    pub fn channel_signature(&self) -> &ChannelSignature {
+        &self.signature
+    }
+
     fn anchor(&self, name: &str, version: &str) -> Result<&str, SkillBundleError> {
         self.state
             .retained_entry(name, version)
@@ -193,6 +222,10 @@ impl StoreSnapshot<'_> {
                 ),
             ));
         }
+        let signature = self
+            .source
+            .store
+            .read_release_signature(&release.manifest)?;
         Ok(VerifiedSkill {
             name: name.to_string(),
             version: version.to_string(),
@@ -200,22 +233,36 @@ impl StoreSnapshot<'_> {
             frontmatter,
             skill_md: release.skill_md,
             binary_paths: release.binary_paths,
+            signature,
         })
+    }
+
+    /// Returns the verified active release of every skill in name order and the releases left out, with their codes.
+    pub fn active_report(&self) -> ActiveSkills {
+        let mut report = ActiveSkills::default();
+        for (name, version) in self
+            .state
+            .active
+            .iter()
+            .filter(|(name, _)| self.source.serves(name))
+        {
+            let loaded = self.load(name, version);
+            self.source
+                .note_verified(name, version, loaded.as_ref().map(|_| ()));
+            match loaded {
+                Ok(skill) => report.skills.push(skill),
+                Err(err) => report.excluded.push(ExcludedRelease {
+                    release: format!("{name}@{version}"),
+                    code: err.code().to_string(),
+                }),
+            }
+        }
+        report
     }
 
     /// Returns the active release of every skill in name order, leaving out any that fail verification.
     pub fn active_skills(&self) -> Vec<VerifiedSkill> {
-        self.state
-            .active
-            .iter()
-            .filter(|(name, _)| self.source.serves(name))
-            .filter_map(|(name, version)| {
-                let loaded = self.load(name, version);
-                self.source
-                    .note_verified(name, version, loaded.as_ref().map(|_| ()));
-                loaded.ok()
-            })
-            .collect()
+        self.active_report().skills
     }
 
     /// Returns a verified release that was ever activated on the channel, whether or not it is current.
@@ -240,6 +287,14 @@ impl StoreSnapshot<'_> {
     }
 
     fn ensure_retained(&self, name: &str, version: &str) -> Result<(), RpcErr> {
+        if self.source.serves(name) && self.state.is_revoked(name, version) {
+            return Err((
+                -32602,
+                format!(
+                    "Skill release {name}@{version} is revoked on this channel and is not served"
+                ),
+            ));
+        }
         if self.source.serves(name) && self.state.is_retained(name, version) {
             return Ok(());
         }
